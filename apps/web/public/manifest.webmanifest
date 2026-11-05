@@ -1,0 +1,12 @@
+{
+  "name": "Alethio",
+  "short_name": "Alethio",
+  "description": "Run and approve coding agents on your own machines.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#091010",
+  "theme_color": "#091010",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
