@@ -39,7 +39,7 @@ describe("summary", () => {
   });
 
   test("summary agrees with reduceSession on replays, unknown types and envelope v2", () => {
-    const log = [...opening(), ev(6, "spawn", { child: "x" }), ev(7, "message_chunk", { channel: "answer", text: "x", parts: 1, meta: [null] }, { actor: "agent", v: 2 })];
+    const log = [...opening(), ev(6, "teleport", { child: "x" }), ev(7, "message_chunk", { channel: "answer", text: "x", parts: 1, meta: [null] }, { actor: "agent", v: 2 })];
     agree([...log, ...opening(), status(8, "failed", { detail: "node restarted mid-turn" })]);
   });
 });

@@ -1,13 +1,18 @@
 import { parseApi, REGISTRY_KINDS, type ApiBody, type DeviceId, type NodeId, type NodeSummary, type RegistryItem, type RegistryVersion, type SessionId } from "@alethio/protocol";
 import { ASSETS } from "alethio:web-assets";
-import { config, node, registry, session, user, type Env } from "./env.ts";
+import { board, config, node, registry, session, swarm, user, type Env } from "./env.ts";
 import { CLOSE } from "./node-do.ts";
 import { MAX_SNAPSHOT_BYTES } from "./registry-do.ts";
+import { sourceOf } from "./pairing.ts";
+import { a2aRoute } from "./a2a.ts";
 import { closedSocket, fail, failure, json, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
 
 export { NodeDO } from "./node-do.ts";
 export { RegistryDO } from "./registry-do.ts";
 export { SessionDO } from "./session-do.ts";
+export { SwarmDO } from "./swarm-do.ts";
+export { TaskBoardDO } from "./board-do.ts";
+export { TopicDO } from "./topic-do.ts";
 export { UserDO } from "./user-do.ts";
 
 const COOKIE = "alethio_device";
@@ -25,6 +30,7 @@ interface Ctx {
 }
 type Route = [method: string, path: RegExp, auth: Auth, run: (c: Ctx) => Promise<Response>];
 
+const RESERVED_SERVERS = ["agents", "board", "topic", "a2a"] as const;
 const isFailure = (v: object): v is Failure => "error" in v && "status" in v;
 const reply = (v: object) => (isFailure(v) ? failure(v) : json(v));
 const sessionOf = (c: Ctx) => session(c.env, `session:${c.params[0]}`);
@@ -45,6 +51,8 @@ function registryItem(text: string, kind: string, name: string): RegistryItem | 
   const item = parsed.value;
   if (item.kind !== kind || item.name !== name) return failure(fail(400, { error: "bad_item", message: `body is ${item.kind}/${item.name}, path is ${kind}/${name}` }));
   if (item.kind === "tool_policy" && item.rules.some((r) => r.verdict === "ask")) return failure(fail(400, { error: "unsupported_verdict" }));
+  if (item.kind === "mcp_server" && (RESERVED_SERVERS as readonly string[]).includes(item.name)) return failure(fail(400, { error: "bad_item", message: `${item.name} is a native server name` }));
+  if (item.kind === "skill" && item.name === "alethio-coordination") return failure(fail(400, { error: "bad_item", message: "alethio-coordination is the generated primer's name" }));
   return item;
 }
 
@@ -76,7 +84,7 @@ const ROUTES: Route[] = [
     async (c) => {
       const req = await body(c, "pair_claim_request");
       if (!req) return badRequest();
-      const r = await user(c.env).claim(req.code, req.kind, req.name);
+      const r = await user(c.env).claim(req.code, req.kind, req.name, sourceOf(c.req.headers));
       if (!r.ok) return failure(r);
       if (r.kind === "node") return json({ node: r.id, token: r.token });
       const secure = c.url.protocol === "https:" || isLoopback(c.url.hostname) ? "; Secure" : "";
@@ -186,6 +194,59 @@ const ROUTES: Route[] = [
     },
   ],
 
+  [
+    "GET",
+    new RegExp(`^/api/trees/${ULID}$`),
+    "device",
+    async (c) => {
+      const view = await swarm(c.env, `session:${c.params[0]}`).view();
+      return view ? json(view) : notFound();
+    },
+  ],
+
+  [
+    "GET",
+    new RegExp(`^/api/trees/${ULID}/board$`),
+    "device",
+    async (c) => {
+      const root = `session:${c.params[0]}`;
+      if (!(await swarm(c.env, root).view())) return notFound();
+      return json(await board(c.env, root).view());
+    },
+  ],
+
+  [
+    "POST",
+    new RegExp(`^/api/trees/${ULID}/kill$`),
+    "device",
+    async (c) => {
+      let req: { agent?: unknown; client_request_id?: unknown };
+      try {
+        req = JSON.parse(await c.req.text());
+      } catch {
+        return badRequest();
+      }
+      if (typeof req.agent !== "string" || !/^[a-z][a-z0-9-]{0,23}$/.test(req.agent) || typeof req.client_request_id !== "string") return badRequest();
+      const tree = swarm(c.env, `session:${c.params[0]}`);
+      if (!(await tree.view())) return notFound();
+      const subtree = await tree.kill(req.agent, "killed", { kind: "user", device: c.who as DeviceId });
+      return json({ subtree });
+    },
+  ],
+
+  [
+    "POST",
+    /^\/api\/a2a\/endpoints\/([a-z][a-z0-9-]{0,31})\/tokens$/,
+    "device",
+    async (c) => {
+      const snap = (await registry(c.env).snapshot())!;
+      if (!snap.items.some((i) => i.kind === "a2a_endpoint" && i.name === c.params[0])) return notFound();
+      return json(await user(c.env).mintA2aToken(c.params[0]!));
+    },
+  ],
+
+  ["DELETE", /^\/api\/a2a\/endpoints\/([a-z][a-z0-9-]{0,31})\/tokens$/, "device", async (c) => json(await user(c.env).revokeA2aTokens(c.params[0]!))],
+
   ["GET", /^\/api\/registry$/, "device", async (c) => json(await registry(c.env).snapshot())],
 
   [
@@ -265,6 +326,8 @@ function asset(url: URL): Response | null {
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
+    const a2a = url.pathname.match(/^\/a2a\/([a-z][a-z0-9-]{0,31})(\/\.well-known\/agent-card\.json)?$/);
+    if (a2a) return a2aRoute(req, env, a2a[1]!, Boolean(a2a[2]));
     let pathMatched = false;
     for (const [method, path, auth, run] of ROUTES) {
       const m = url.pathname.match(path);

@@ -9,7 +9,7 @@ import {
   type SessionId,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
-import { config, session, user, type Env } from "./env.ts";
+import { config, session, swarm, user, type Env } from "./env.ts";
 import { iso, Meta, migrate, ulid } from "./util.ts";
 
 const SCHEMA = [["CREATE TABLE delivery(session TEXT PRIMARY KEY, acked_seq INTEGER, in_flight_seq INTEGER)"]];
@@ -85,6 +85,25 @@ export class NodeDO extends DurableObject<Env> {
         return this.forward(ws, frame);
       case "job_ack":
         return this.jobAck(frame);
+      case "coord":
+        return void this.coord(ws, frame);
+    }
+  }
+
+  /**
+   * A native tool call from this node's hub (M3 §1.6): routed to the tree of a session this node
+   * owns, answered with the same call id. Not chained per session, so a long-poll blocks nothing.
+   */
+  private async coord(ws: CfWebSocket, f: Frame<"coord">): Promise<void> {
+    const reply = await (async () => {
+      const where = await session(this.env, f.session).tree();
+      if (!where || where.node !== this.meta.get("node")) return { ok: false, code: "not_found", text: "no such session on this node", data: null };
+      return swarm(this.env, where.tree.root).coord(f.session, f.call, f.tool, f.args);
+    })().catch((e) => ({ ok: false, code: "unavailable", text: `the control plane failed: ${e}`, data: null }));
+    try {
+      this.send(ws, { t: "coord_reply", call: f.call, reply: reply as never });
+    } catch {
+      // The socket closed; the node resends the call after it reconnects.
     }
   }
 
@@ -134,7 +153,9 @@ export class NodeDO extends DurableObject<Env> {
     const ws = this.welcomed();
     const row = this.sql.exec<{ acked_seq: number; in_flight_seq: number | null }>("SELECT acked_seq, in_flight_seq FROM delivery WHERE session = ?", sessionId).toArray()[0];
     if (!ws || !row || row.in_flight_seq !== null) return;
-    const job = await session(this.env, sessionId).nextCommand(row.acked_seq);
+    const caps = this.meta.get("capabilities");
+    const features = caps ? ((JSON.parse(caps) as NodeCapabilities).features ?? []) : [];
+    const job = await session(this.env, sessionId).nextCommand(row.acked_seq, features);
     if (!job) return;
     const still = this.sql.exec<{ acked_seq: number; in_flight_seq: number | null }>("SELECT acked_seq, in_flight_seq FROM delivery WHERE session = ?", sessionId).one();
     if (still.in_flight_seq !== null || still.acked_seq !== row.acked_seq || this.welcomed() !== ws) return;

@@ -68,7 +68,7 @@ describe("client-api", () => {
     writeSqlite(
       s.data,
       "UserDO",
-      [`INSERT INTO create_requests VALUES ('planted', '${session}', 0, '${JSON.stringify(request)}')`],
+      [`INSERT INTO create_requests(client_request_id, session, init_done, request) VALUES ('planted', '${session}', 0, '${JSON.stringify(request)}')`],
       "SELECT 1 FROM sqlite_master WHERE name = 'create_requests'",
     );
     await s.restart();

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, describe, test } from "node:test";
 import { mintCode } from "../dev/codes.ts";
-import { gated, newSalt, parseCode, pbkdf2, verify, type CodeRow, type Hash } from "../src/pairing.ts";
+import { Gate, GateRefused, newSalt, parseCode, pbkdf2, verify, type CodeRow, type Hash } from "../src/pairing.ts";
 import { claimDevice, claimNode, stack, until, sleep, writeSqlite, type Stack } from "./lib.ts";
 
 const PORT = 8791;
@@ -160,6 +160,11 @@ describe("pairing", () => {
       [
         "ALTER TABLE pairing_codes ADD COLUMN failures INTEGER NOT NULL DEFAULT 5",
         "UPDATE pairing_codes SET closed_by = 'burned'",
+        "ALTER TABLE sessions DROP COLUMN tree",
+        "ALTER TABLE create_requests DROP COLUMN tree",
+        "DROP TABLE a2a_tokens",
+        "DROP TABLE a2a_tasks",
+        "DROP TABLE a2a_sends",
         "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
       ],
       "SELECT 1 FROM sqlite_master WHERE name = 'pairing_codes'",
@@ -293,7 +298,7 @@ describe("pairing claim cost", () => {
     }
   });
 
-  test("the hash gate runs one pbkdf2 at a time, gapMs apart, and refuses none", async () => {
+  test("the hash gate runs one pbkdf2 at a time, gapMs apart", async () => {
     const starts: number[] = [];
     let running = 0;
     let most = 0;
@@ -304,14 +309,50 @@ describe("pairing claim cost", () => {
       running--;
       return "h";
     };
-    const hash = gated(slow, 40);
-    const out = await Promise.all(Array.from({ length: 6 }, () => hash("s", "00")));
-    assert.deepEqual(out, Array(6).fill("h"), "every caller gets its hash");
+    const gate = new Gate(slow, 40);
+    const out = await Promise.all(Array.from({ length: 6 }, (_, i) => gate.run(`ip:${i}`, `${i}`, "s", "00")));
+    assert.deepEqual(out, Array(6).fill("h"), "every admitted caller gets its hash");
     assert.equal(most, 1, "never two at once");
     for (let i = 1; i < starts.length; i++) assert.ok(starts[i]! - starts[i - 1]! >= 39, `start ${i} is ${starts[i]! - starts[i - 1]!}ms after the previous`);
     let calls = 0;
-    const flaky = gated(() => (calls++ === 0 ? Promise.reject(new Error("boom")) : Promise.resolve("ok")), 0);
-    await assert.rejects(flaky("s", "00"));
-    assert.equal(await flaky("s", "00"), "ok", "a failed hash does not wedge the gate");
+    const flaky = new Gate(() => (calls++ === 0 ? Promise.reject(new Error("boom")) : Promise.resolve("ok")), 0);
+    await assert.rejects(flaky.run("a", "1", "s", "00"));
+    assert.equal(await flaky.run("a", "1", "s", "00"), "ok", "a failed hash does not wedge the gate");
+  });
+
+  test("the gate is bounded: 2 per source, 32 in all, one per (code, source); a flood cannot grow it", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const gate = new Gate(async () => (await held, "h"), 0);
+    const admitted: Promise<string>[] = [];
+    const refused = (p: Promise<string>) => p.then(() => false, (e) => e instanceof GateRefused);
+    admitted.push(gate.run("listener:lan", "1111", "s", "00"));
+    await sleep(1);
+    admitted.push(gate.run("listener:lan", "2222", "s", "00"));
+    assert.equal(await refused(gate.run("listener:lan", "2222", "s", "00")), true, "the same code from the same source");
+    admitted.push(gate.run("listener:lan", "3333", "s", "00"));
+    const flood = await Promise.all(Array.from({ length: 300 }, (_, i) => refused(gate.run("listener:lan", `f${i}`, "s", "00"))));
+    assert.equal(flood.every(Boolean), true, "a third queued claim from one source is refused without a hash");
+    for (let i = 0; i < 40; i++) {
+      const p = gate.run(`ip:${i}`, "x", "s", "00");
+      p.catch(() => {});
+      admitted.push(p.catch(() => "refused"));
+    }
+    assert.equal(gate.size(), 32, "never more than 32 wait");
+    release();
+    await Promise.all(admitted.map((p) => p.catch(() => "")));
+  });
+
+  test("a claim from another source waits at most the hash in flight and one round of a flooding source", async () => {
+    const order: string[] = [];
+    const tagged: Hash = async (secret) => {
+      order.push(secret);
+      return "h";
+    };
+    const gate = new Gate(tagged, 1);
+    const lan = [gate.run("listener:lan", "1", "lan-1", "00"), gate.run("listener:lan", "2", "lan-2", "00")];
+    const owner = gate.run("listener:loopback", "1234", "owner", "00");
+    await Promise.all([...lan, owner]);
+    assert.ok(order.indexOf("owner") <= 2, `the owner's claim was hash ${order.indexOf("owner") + 1}: ${order}`);
   });
 });

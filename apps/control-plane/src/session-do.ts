@@ -1,6 +1,10 @@
 import type {
   AckEntry,
   Actor,
+  AgentName,
+  AgentSetup,
+  PromptOrigin,
+  TreeRef,
   ApprovalRequest,
   DecideRequest,
   DeviceId,
@@ -24,7 +28,7 @@ import type {
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { nodeBatchViolation, originOf } from "./allow.ts";
-import { node, user, type Env } from "./env.ts";
+import { node, swarm, user, type Env } from "./env.ts";
 import { snapshotOf } from "./registry-do.ts";
 import { EMPTY, isTerminal, step, type Fold } from "./summary.ts";
 import { closedSocket, fail, iso, Meta, migrate, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
@@ -40,7 +44,9 @@ const SCHEMA = [
 ];
 
 const EPOCH = 16 as Epoch;
-const COMMANDS = "('prompt','approval','cancel_request')";
+const COMMANDS = "('prompt','approval','cancel_request','close_request')";
+/** Event types SwarmDO folds into a tree (spend, turns, results, approvals). */
+const PROGRESS = "('model_call','status','result','approval_request','approval','tool_call')";
 const FRAME_BUDGET = 512 << 10;
 const MAX_PAGE = 1000;
 const BACKOFF_MIN_MS = 1_000;
@@ -58,9 +64,33 @@ export interface InitArgs {
   prompt: string;
   device: DeviceId;
   created_at: string;
+  /** M3: the session's place in its tree, the setup its node needs, and who wrote the first prompt. */
+  tree?: TreeRef;
+  agent?: AgentSetup;
+  prompt_actor?: Actor;
+  prompt_origin?: PromptOrigin;
+  /** An inbound A2A message the validator rejected: these events and `failed`, never a job. */
+  rejected?: CpDraft[];
 }
 
-type Info = Omit<InitArgs, "prompt" | "device" | "registry"> & { registry_version: number };
+type Info = Omit<InitArgs, "prompt" | "device" | "registry" | "prompt_actor" | "prompt_origin"> & { registry_version: number };
+
+/** What SessionDO tells its tree about each new event (M3 §1.9). */
+export interface ProgressItem {
+  seq: number;
+  ts: string;
+  type: string;
+  payload: Record<string, unknown>;
+}
+
+/** A control-plane event appended by SwarmDO: `rest` makes its eid, so a retry appends nothing twice. */
+export interface CpDraft {
+  rest: string;
+  type: string;
+  payload: unknown;
+  actor?: Actor;
+  causation_id?: EventId | null;
+}
 
 export type AppendResult = { ok: true; acks: AckEntry[] } | { ok: false; reject: RejectReason };
 export type JobFrame = { seq: Seq; eid: EventId; body: Job };
@@ -211,14 +241,20 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   async init(a: InitArgs): Promise<SessionSummary> {
-    const drafts = await Promise.all([
+    const opening = a.rejected
+      ? [
+          ...a.rejected.map((d) => cpEvent(a.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">)),
+          cpEvent(a.session, "rejected", { kind: "control_plane" }, { type: "status", payload: { state: "failed", detail: "rejected by the communication validator" } }),
+        ]
+      : null;
+    const drafts = await Promise.all(opening ? [cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }), ...opening] as Promise<Draft>[] : [
       cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }),
-      cpEvent(a.session, "prompt", { kind: "user", device: a.device }, { type: "prompt", payload: { text: a.prompt } }),
+      cpEvent(a.session, "prompt", a.prompt_actor ?? { kind: "user", device: a.device }, { type: "prompt", payload: a.prompt_origin ? { text: a.prompt, origin: a.prompt_origin } : { text: a.prompt } } as Pick<Event, "type" | "payload">),
       cpEvent(a.session, "queued", { kind: "control_plane" }, { type: "status", payload: { state: "queued" } }),
     ] as Promise<Draft>[]);
     const { fresh } = this.ctx.storage.transactionSync(() => {
       if (!this.info()) {
-        const { prompt: _p, device: _d, registry, ...rest } = a;
+        const { prompt: _p, device: _d, registry, prompt_actor: _pa, prompt_origin: _po, rejected: _r, ...rest } = a;
         const info: Info = { ...rest, effort: rest.effort ?? null, registry_version: registry?.version ?? 0 };
         this.meta.set("info", JSON.stringify(info));
         if (registry) this.meta.set("registry", JSON.stringify(registry));
@@ -248,7 +284,39 @@ export class SessionDO extends DurableObject<Env> {
       effort: info.effort ?? null,
       registry_version: (info.registry_version ?? 0) as RegistryVersion,
       spend_nanousd: f.spend_nanousd,
+      ...(info.tree ? { tree: info.tree } : {}),
     };
+  }
+
+  tree(): { tree: TreeRef; node: NodeId } | null {
+    const info = this.info();
+    return info?.tree ? { tree: info.tree, node: info.node } : null;
+  }
+
+  /**
+   * Appends control-plane events (M3: spawn, messages, pings, validations, board ops, swarm
+   * notices, close requests, prompts of later turns). Idempotent by `rest`.
+   */
+  async appendCp(drafts: CpDraft[]): Promise<Seq[]> {
+    const info = this.info();
+    if (!info) return [];
+    const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
+    const { seqs, fresh } = this.ctx.storage.transactionSync(() => this.write(info.session, built));
+    await this.published(fresh);
+    return seqs;
+  }
+
+  /**
+   * The control plane ends a session no node has accepted (M3 §1.5): `status` before any
+   * `starting`. False once a node wrote `starting` or the session is terminal.
+   */
+  async endUnstarted(state: "cancelled" | "failed", detail: string): Promise<boolean> {
+    const info = this.info();
+    if (!info) return false;
+    const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
+    if (started || isTerminal(this.fold().state)) return false;
+    await this.appendCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }]);
+    return true;
   }
 
   async append(from: NodeId, events: NodeEvent[]): Promise<AppendResult> {
@@ -292,26 +360,44 @@ export class SessionDO extends DurableObject<Env> {
     return { ok: false, reject: { reason: "eid_conflict", eid: conflict.eid } };
   }
 
-  /** The first command after `after`, as the job the node runs. */
-  async nextCommand(after: number): Promise<JobFrame | null> {
+  /**
+   * The first command after `after`, as the job the node runs. A node whose hello names the
+   * `agents` feature gets the agent setup, later turns as `prompt` jobs and `close`; any other
+   * node gets the M2 one-turn job and never a later turn.
+   */
+  async nextCommand(after: number, features: string[] = []): Promise<JobFrame | null> {
     const info = this.info();
-    const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, after).toArray()[0];
-    if (!info || !r) return null;
-    const payload = JSON.parse(r.payload);
-    const jobs: Record<string, () => Promise<Job>> = {
-      prompt: async () => ({
-        kind: "start_session",
-        prompt: payload.text,
-        harness: info.harness,
-        model: info.model,
-        effort: info.effort ?? null,
-        repo: info.repo,
-        registry: await this.registry(),
-      }),
-      approval: async () => ({ kind: "approval_decision", decision: payload }),
-      cancel_request: async () => ({ kind: "cancel" }),
-    };
-    return { seq: r.seq as Seq, eid: r.eid as EventId, body: await jobs[r.type]!() };
+    if (!info) return null;
+    const agents = features.includes("agents") && info.agent !== undefined;
+    for (let from = after; ; ) {
+      const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, from).toArray()[0];
+      if (!r) return null;
+      const payload = JSON.parse(r.payload);
+      const turn = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
+      const jobs: Record<string, () => Promise<Job | null>> = {
+        prompt: async () =>
+          turn === 1
+            ? {
+                kind: "start_session",
+                prompt: payload.text,
+                harness: info.harness,
+                model: info.model,
+                effort: info.effort ?? null,
+                repo: info.repo,
+                registry: await this.registry(),
+                ...(agents ? { agent: info.agent } : {}),
+              }
+            : agents
+              ? { kind: "prompt", text: payload.text, turn }
+              : null,
+        approval: async () => ({ kind: "approval_decision", decision: payload }),
+        cancel_request: async () => ({ kind: "cancel" }),
+        close_request: async () => (agents ? { kind: "close", reason: payload.reason } : null),
+      };
+      const body = await jobs[r.type]!();
+      if (body) return { seq: r.seq as Seq, eid: r.eid as EventId, body };
+      from = r.seq;
+    }
   }
 
   private eventsAfter(after: number, limit = Number.MAX_SAFE_INTEGER): Event[] {
@@ -382,6 +468,7 @@ export class SessionDO extends DurableObject<Env> {
     });
     if ("error" in result) return result;
     await this.published(result.fresh);
+    if (info.tree) await swarm(this.env, info.tree.root).kill(info.tree.name, "cancelled", { kind: "user", device });
     return { seq: result.seq };
   }
 
@@ -416,6 +503,21 @@ export class SessionDO extends DurableObject<Env> {
         await node(this.env, info.node).kick(info.session);
         this.meta.set("kicked_seq", lastCommand);
       } catch {
+        failed = true;
+      }
+    }
+    if (info.tree && this.fold().last_seq > this.meta.num("swarm_acked")) {
+      try {
+        const acked = this.meta.num("swarm_acked");
+        const items: ProgressItem[] = this.sql
+          .exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${PROGRESS} ORDER BY seq`, acked)
+          .toArray()
+          .map((r) => ({ seq: r.seq, ts: r.ts, type: r.type, payload: JSON.parse(r.payload) }));
+        const upto = this.fold().last_seq;
+        await swarm(this.env, info.tree.root).progress(info.session, items, upto);
+        this.meta.set("swarm_acked", upto);
+      } catch (e) {
+        console.log(`progress for ${info.session} failed: ${e}`);
         failed = true;
       }
     }

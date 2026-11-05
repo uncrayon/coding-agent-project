@@ -1,0 +1,1293 @@
+// SwarmDO `swarm:<root ulid>` (M3 §8.4): the one writer of a tree's coordination state. Native
+// tool calls arrive from NodeDO as `coord`; spend, turns and results arrive from each SessionDO as
+// `progress`. Every event it causes goes into its own outbox in the same transaction as the state
+// change, and is then appended to the SessionDOs (idempotent by eid), so a crash between the two
+// loses nothing. Limits are enforced here, never trusted to a harness.
+import type {
+  A2aName,
+  A2aTaskState,
+  Actor,
+  AgentName,
+  AgentSetup,
+  AgentStatus,
+  ApprovalFloor,
+  Budget,
+  CloseReason,
+  CoordReply,
+  DeviceId,
+  Effort,
+  HarnessId,
+  NodeId,
+  Party,
+  PromptOrigin,
+  RegistryItem,
+  RegistrySnapshot,
+  SessionId,
+  SessionState,
+  ToolRule,
+  TreeAgent,
+  TreeLimits,
+  TreeView,
+  TurnResult,
+  WorkspaceMode,
+} from "@alethio/protocol";
+import { DurableObject } from "cloudflare:workers";
+import type { BoardWrite } from "./board-do.ts";
+import { board, node, session, topic, user, type Env } from "./env.ts";
+import { capReached, enforces, exceeds, room, type Capped, type Dim, type Spent } from "./limits.ts";
+import { briefMd, briefBody, digest, firstPrompt, notices, partyName, sendBackPrompt, wakePrompt, BYTES_PER_TOKEN, type DigestMessage, type DigestPing } from "./render.ts";
+import type { CpDraft, InitArgs } from "./session-do.ts";
+import { ArgError, isTool, nativeTools, parseArgs, type ArgsOf, type Criterion, type NativeServer, type ToolName } from "./tools.ts";
+import { iso, Meta, migrate, sha256Hex, ulid } from "./util.ts";
+import { communication, response, type CommInput } from "./validate.ts";
+
+const SCHEMA = [
+  [
+    "CREATE TABLE log(seq INTEGER PRIMARY KEY, ts TEXT, op TEXT, payload TEXT)",
+    `CREATE TABLE agents(name TEXT PRIMARY KEY, session TEXT UNIQUE, parent TEXT, depth INTEGER, harness TEXT, model TEXT,
+       effort TEXT, profile TEXT, workspace TEXT, owner TEXT, budget TEXT, criteria TEXT, roster TEXT, deny TEXT,
+       state TEXT NOT NULL DEFAULT 'queued', turn INTEGER NOT NULL DEFAULT 0, created_at INTEGER, started_at INTEGER,
+       last_progress_at INTEGER, stop_reason TEXT, tokens INTEGER NOT NULL DEFAULT 0, nanousd INTEGER NOT NULL DEFAULT 0,
+       sub_tokens INTEGER NOT NULL DEFAULT 0, sub_nanousd INTEGER NOT NULL DEFAULT 0, charged_seq INTEGER NOT NULL DEFAULT 0,
+       send_backs INTEGER NOT NULL DEFAULT 0, verdict TEXT, result TEXT, killing INTEGER NOT NULL DEFAULT 0, closing INTEGER NOT NULL DEFAULT 0,
+       pending_approvals INTEGER NOT NULL DEFAULT 0, stuck_since INTEGER, native_subagents INTEGER NOT NULL DEFAULT 0,
+       writes_turn INTEGER NOT NULL DEFAULT 0, writes INTEGER NOT NULL DEFAULT 0)`,
+    "CREATE TABLE calls(call TEXT PRIMARY KEY, session TEXT, reply TEXT)",
+    "CREATE TABLE waits(waiter TEXT, target TEXT, kind TEXT, since INTEGER, PRIMARY KEY (waiter, target))",
+    "CREATE TABLE blocked(waiter TEXT, target TEXT, until INTEGER, PRIMARY KEY (waiter, target))",
+    `CREATE TABLE messages(id TEXT PRIMARY KEY, n INTEGER, sender TEXT, from_party TEXT, target TEXT, kind TEXT, text TEXT,
+       files TEXT, data TEXT, label TEXT, created_at INTEGER, expires_at INTEGER, read_at INTEGER, causation TEXT)`,
+    "CREATE TABLE pairs(a TEXT, b TEXT, rounds INTEGER, recent TEXT, PRIMARY KEY (a, b))",
+    "CREATE TABLE pings(id INTEGER PRIMARY KEY, target TEXT, from_party TEXT, note TEXT, reason TEXT, rest TEXT, delivered INTEGER NOT NULL DEFAULT 0, created_at INTEGER)",
+    "CREATE TABLE peer_pings(sender TEXT, target TEXT, at INTEGER, PRIMARY KEY (sender, target))",
+    "CREATE TABLE outbox(id INTEGER PRIMARY KEY, session TEXT, kind TEXT, body TEXT)",
+  ],
+];
+
+const TERMINAL = new Set(["done", "failed", "cancelled"]);
+const WAIT_CEILING_MS = 25_000;
+const DEADLOCK_COOLDOWN_MS = 60_000;
+const START_TIMEOUT_MS = 120_000;
+const ALARM_EVERY_MS = 5_000;
+const WRITES_PER_TURN = 32;
+const PEER_PING_GAP_MS = 60_000;
+const TTL_DEFAULT_S = 3600;
+const CONTEXT_FALLBACK_TOKENS = 128_000;
+/** Ops whose reply is stored by call id, so a resent frame never acts twice (§1.6). */
+const READS = new Set<ToolName>(["agents__wait", "agents__inbox", "agents__status", "board__list"]);
+
+export interface TreeInit {
+  root: SessionId;
+  node: NodeId;
+  harness: HarnessId;
+  model: string;
+  effort: Effort | null;
+  limits: TreeLimits;
+  floor: ApprovalFloor;
+  registry: RegistrySnapshot;
+  origin: "human" | "a2a";
+  endpoint: A2aName | null;
+  servers: NativeServer[];
+  device: DeviceId;
+  /** The gateway profile's context window for the root's model, for the digest budget. */
+  context_window: number | null;
+}
+
+type Row = {
+  name: AgentName;
+  session: SessionId;
+  parent: AgentName | null;
+  depth: number;
+  harness: HarnessId;
+  model: string;
+  effort: Effort | null;
+  profile: string | null;
+  workspace: WorkspaceMode | null;
+  owner: SessionId;
+  budget: string;
+  criteria: string;
+  roster: string;
+  deny: string;
+  state: string;
+  turn: number;
+  created_at: number;
+  started_at: number | null;
+  last_progress_at: number | null;
+  stop_reason: string | null;
+  tokens: number;
+  nanousd: number;
+  sub_tokens: number;
+  sub_nanousd: number;
+  charged_seq: number;
+  send_backs: number;
+  verdict: string | null;
+  result: string | null;
+  killing: number;
+  closing: number;
+  pending_approvals: number;
+  stuck_since: number | null;
+  native_subagents: number;
+  writes_turn: number;
+  writes: number;
+};
+
+type MsgRow = { id: string; n: number; sender: string; from_party: string; target: string; kind: string; text: string; files: string; data: string | null; label: string | null; created_at: number; expires_at: number | null; read_at: number | null; causation: string | null };
+
+type Out = { kind: "events"; drafts: CpDraft[] } | { kind: "create"; args: InitArgs } | { kind: "end_unstarted"; state: "cancelled" | "failed"; detail: string };
+
+interface Waiter {
+  agent: AgentName;
+  kind: "wait" | "inbox";
+  targets: AgentName[];
+  since: string | null;
+  call: string;
+  resolve: (r: CoordReply) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+type Reply = Omit<CoordReply, "text"> & { text: string };
+const ok = (text: string, data: unknown = {}): Reply => ({ ok: true, code: null, text, data: data as never });
+const err = (code: string, text: string, data: unknown = null): Reply => ({ ok: false, code, text, data: data as never });
+
+const agentParty = (a: Row): Party => ({ kind: "agent", name: a.name, session: a.session, harness: a.harness });
+const SWARM: Party = { kind: "swarm" };
+
+function taskState(a: Row): A2aTaskState {
+  if (a.state === "queued" || a.state === "starting") return "submitted";
+  if (a.state === "failed") return "failed";
+  if (a.state === "cancelled") return "canceled";
+  if (a.state === "done") return "completed";
+  return "working";
+}
+
+export class SwarmDO extends DurableObject<Env> {
+  private sql: SqlStorage;
+  private meta: Meta;
+  private waiters = new Map<string, Waiter>();
+  private flushing: Promise<void> = Promise.resolve();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.meta = new Meta(this.sql);
+    migrate(this.sql, SCHEMA);
+  }
+
+  // ---------- state helpers ----------
+
+  private init_(): TreeInit | null {
+    const raw = this.meta.get("tree");
+    return raw ? (JSON.parse(raw) as TreeInit) : null;
+  }
+
+  private agent(name: string | null | undefined): Row | null {
+    if (!name) return null;
+    return this.sql.exec<Row>("SELECT * FROM agents WHERE name = ?", name).toArray()[0] ?? null;
+  }
+
+  private bySession(s: string): Row | null {
+    return this.sql.exec<Row>("SELECT * FROM agents WHERE session = ?", s).toArray()[0] ?? null;
+  }
+
+  private all(): Row[] {
+    return this.sql.exec<Row>("SELECT * FROM agents ORDER BY created_at, name").toArray();
+  }
+
+  private children(name: string): Row[] {
+    return this.sql.exec<Row>("SELECT * FROM agents WHERE parent = ? ORDER BY created_at, name", name).toArray();
+  }
+
+  /** Self first, up to the root. */
+  private chain(a: Row): Row[] {
+    const out = [a];
+    for (let p = this.agent(a.parent); p; p = this.agent(p.parent)) out.push(p);
+    return out;
+  }
+
+  private isAncestor(anc: Row, of: Row): boolean {
+    return this.chain(of).slice(1).some((x) => x.name === anc.name);
+  }
+
+  private subtree(a: Row): Row[] {
+    const out: Row[] = [];
+    const walk = (r: Row) => {
+      for (const c of this.children(r.name)) walk(c);
+      out.push(r);
+    };
+    walk(a);
+    return out;
+  }
+
+  private terminal = (a: Row) => TERMINAL.has(a.state);
+  /** Finished for everything SwarmDO decides: a verdict, a terminal state, or a kill underway. */
+  private finished = (a: Row) => this.terminal(a) || a.killing === 1 || a.verdict !== null;
+  private live = (a: Row) => !this.terminal(a) && a.killing === 0;
+
+  private liveDescendants(a: Row): Row[] {
+    return this.subtree(a).filter((x) => x.name !== a.name && this.live(x) && x.verdict === null);
+  }
+
+  private capped(a: Row): Capped {
+    return { budget: JSON.parse(a.budget) as Budget, subtree: { tokens: a.sub_tokens, nanousd: a.sub_nanousd, wall_ms: a.started_at ? Date.now() - a.started_at : 0 } };
+  }
+
+  private spent(a: Row): Spent {
+    return { tokens: a.tokens, nanousd: a.nanousd, wall_ms: a.started_at ? Date.now() - a.started_at : 0 };
+  }
+
+  private logOp(op: string, payload: unknown): number {
+    this.sql.exec("INSERT INTO log(ts, op, payload) VALUES (?, ?, ?)", iso(), op, JSON.stringify(payload));
+    return this.sql.exec<{ s: number }>("SELECT max(seq) AS s FROM log").one().s;
+  }
+
+  /** Queues control-plane events for `a`'s log; `tag` makes their eids unique and stable. */
+  private emit(target: Row | SessionId, tag: string, items: { type: string; payload: unknown; actor?: Actor }[]): void {
+    const s = typeof target === "string" ? target : target.session;
+    if (!items.length) return;
+    const drafts: CpDraft[] = items.map((it, i) => ({ rest: `sw/${tag}/${i}`, type: it.type, payload: it.payload, ...(it.actor ? { actor: it.actor } : {}) }));
+    this.sql.exec("INSERT INTO outbox(session, kind, body) VALUES (?, 'events', ?)", s, JSON.stringify({ kind: "events", drafts } satisfies Out));
+  }
+
+  private queue(s: SessionId, out: Out): void {
+    this.sql.exec("INSERT INTO outbox(session, kind, body) VALUES (?, ?, ?)", s, out.kind, JSON.stringify(out));
+  }
+
+  /** Delivers the outbox in order. A failure stops at that row; the alarm retries. */
+  private flush(): Promise<void> {
+    this.flushing = this.flushing.then(async () => {
+      for (;;) {
+        const row = this.sql.exec<{ id: number; session: SessionId; body: string }>("SELECT id, session, body FROM outbox ORDER BY id LIMIT 1").toArray()[0];
+        if (!row) return;
+        const out = JSON.parse(row.body) as Out;
+        try {
+          if (out.kind === "events") await session(this.env, row.session).appendCp(out.drafts);
+          else if (out.kind === "create") await user(this.env).createChild(out.args);
+          else await session(this.env, row.session).endUnstarted(out.state, out.detail);
+        } catch (e) {
+          console.log(`swarm outbox ${row.id} for ${row.session} failed: ${e}`);
+          await this.ctx.storage.setAlarm(Date.now() + 1000);
+          return;
+        }
+        this.sql.exec("DELETE FROM outbox WHERE id = ?", row.id);
+      }
+    });
+    return this.flushing;
+  }
+
+  // ---------- tree creation ----------
+
+  /** The setup of every session this tree starts: the native tools of the tree's servers. */
+  static rootSetup(t: Pick<TreeInit, "root" | "limits" | "floor" | "servers">, deny: ToolRule[] = [], role: string | null = null, profile: string | null = null): AgentSetup {
+    return {
+      root: t.root,
+      parent: null,
+      name: "root" as AgentName,
+      depth: 0,
+      profile: profile as never,
+      role,
+      skills: null,
+      brief_md: null,
+      checks: [],
+      limits: { tokens: t.limits.budget.tokens, nanousd: t.limits.budget.nanousd },
+      floor: t.floor,
+      deny,
+      tools: nativeTools(t.servers),
+    };
+  }
+
+  /** Idempotent. The root agent row carries the tree's own budget. */
+  async init(t: TreeInit): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      if (this.init_()) return;
+      this.meta.set("tree", JSON.stringify(t));
+      this.sql.exec(
+        `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at)
+         VALUES ('root', ?, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, '[]', '[]', '[]', ?)`,
+        t.root,
+        t.harness,
+        t.model,
+        t.effort,
+        t.root,
+        JSON.stringify(t.limits.budget),
+        Date.now(),
+      );
+      this.logOp("tree", { root: t.root, limits: t.limits, floor: t.floor, origin: t.origin });
+    });
+    await this.ctx.storage.setAlarm(Date.now() + ALARM_EVERY_MS);
+  }
+
+  // ---------- the coordination entry point ----------
+
+  async coord(sessionId: SessionId, call: string, tool: string, rawArgs: unknown): Promise<CoordReply> {
+    const me = this.bySession(sessionId);
+    if (!me || !this.init_()) return err("not_found", "this session is not in this tree");
+    if (!isTool(tool)) return err("invalid", `unknown native tool ${tool}`);
+    const stored = this.sql.exec<{ reply: string }>("SELECT reply FROM calls WHERE call = ?", call).toArray()[0];
+    if (stored) return JSON.parse(stored.reply) as CoordReply;
+    if (me.killing || this.terminal(me)) return err("killed", "this agent is being stopped");
+    if (tool !== "agents__wait" && tool !== "agents__inbox") this.sql.exec("DELETE FROM waits WHERE waiter = ?", me.name);
+    let reply: Reply;
+    try {
+      const op = OPS[tool] as (s: SwarmDO, me: Row, call: string, args: never) => Promise<Reply>;
+      reply = await op(this, me, call, parseArgs(tool, rawArgs) as never);
+    } catch (e) {
+      if (!(e instanceof ArgError)) throw e;
+      reply = err("invalid", e.message);
+    }
+    const fresh = this.bySession(sessionId)!;
+    const head = this.noticesFor(fresh);
+    const full: CoordReply = { ...reply, text: head + reply.text };
+    if (!READS.has(tool)) this.sql.exec("INSERT OR IGNORE INTO calls VALUES (?, ?, ?)", call, sessionId, JSON.stringify(full));
+    await this.flush();
+    return full;
+  }
+
+  /** Undelivered pings for `a`, rendered for the head of its next tool result, and marked delivered. */
+  private noticesFor(a: Row): string {
+    const pings = this.sql.exec<{ id: number; from_party: string; note: string }>("SELECT id, from_party, note FROM pings WHERE target = ? AND delivered = 0 ORDER BY id", a.name).toArray();
+    for (const p of pings) this.sql.exec("UPDATE pings SET delivered = 1 WHERE id = ?", p.id);
+    const waiting = this.unread(a).length;
+    return notices(pings.map((p) => ({ seq: p.id, from: JSON.parse(p.from_party) as Party, note: p.note })), waiting);
+  }
+
+  // ---------- spawn ----------
+
+  async spawn(me: Row, call: string, a: ArgsOf<"agents__spawn">): Promise<Reply> {
+    const t = this.init_()!;
+    const profile = a.profile ? (t.registry.items.find((i) => i.kind === "profile" && i.name === a.profile) as Extract<RegistryItem, { kind: "profile" }> | undefined) : undefined;
+    if (a.profile && !profile) return err("not_found", `no profile ${a.profile} in this tree's registry`);
+    const harness = (a.harness ?? profile?.harness ?? null) as HarnessId | null;
+    const model = a.model ?? profile?.model ?? null;
+    if (!harness || !model) return err("invalid", "give harness and model, or a profile that names them");
+    if (this.agent(a.name)) return err("invalid", `an agent named ${a.name} already exists in this tree`);
+    if (a.workspace === "share" && a.brief.acceptance.some((c) => c.check?.kind === "file_exists" || c.check?.kind === "file_contains")) {
+      return err("invalid", "file_* criteria need workspace fork: a share child has no worktree of its own");
+    }
+    for (const c of a.brief.acceptance) {
+      if (c.check && c.check.kind !== "result_contains" && !c.check.path) return err("invalid", `criterion ${c.id}: ${c.check.kind} needs a path`);
+      if (c.check && c.check.kind !== "file_exists" && !c.check.text?.trim()) return err("invalid", `criterion ${c.id}: ${c.check.kind} needs a non-blank text`);
+    }
+    const status = await node(this.env, t.node).status();
+    const h = status.capabilities?.harnesses.find((x) => x.id === harness);
+    if (!status.capabilities?.features?.includes("agents")) return err("unavailable", "the tree's node does not run agent trees");
+    if (!h || h.state !== "ready" || !h.models.includes(model)) return err("unavailable", `${harness} with ${model} is not ready on the node`);
+    if (!enforces(harness, t.floor)) return err("not_allowed", `${harness} cannot enforce this tree's approval floor ${t.floor}; a child is never more permissive than its tree`);
+    const refuse = async (limit: string, spent: number, cap: number, text: string) => {
+      this.emit(me, `refuse/${call}`, [{ type: "swarm", payload: { kind: "limit", limit, scope: me.session, spent, cap, action: "refused" } }]);
+      return err("limit", text, { limit });
+    };
+    if (me.depth + 1 > t.limits.max_depth) return refuse("depth", me.depth + 1, t.limits.max_depth, `depth ${me.depth + 1} is over the tree's max_depth ${t.limits.max_depth}`);
+    const fan = this.children(me.name).length;
+    if (fan >= t.limits.max_fanout) return refuse("fanout", fan, t.limits.max_fanout, `you already have ${fan} children, the max_fanout`);
+    const count = this.all().length;
+    if (count >= t.limits.max_agents) return refuse("agents", count, t.limits.max_agents, `the tree has ${count} agents, the max_agents`);
+    const liveOnNode = this.all().filter((x) => !this.terminal(x)).length;
+    const nodeCap = status.capabilities?.max_live_sessions ?? 12;
+    if (liveOnNode >= nodeCap) return refuse("node_sessions", liveOnNode, nodeCap, "the node runs as many sessions as it allows");
+    const want: Budget = a.budget ? { tokens: a.budget.tokens, nanousd: a.budget.nanousd, wall_ms: a.budget.wall_ms } : (profile?.budget ?? { tokens: null, nanousd: null, wall_ms: null });
+    const have = room(this.chain(me).map((x) => this.capped(x)));
+    const over = exceeds(want, have);
+    if (over) return refuse(over, want[over]!, have[over]!, `budget.${over} ${want[over]} is over your remaining room ${have[over]}`);
+    const contracts = a.brief.contracts?.length ? await board(this.env, t.root).contractVersions(a.brief.contracts) : [];
+    if (contracts === null) return err("invalid", "a contract named in the brief is not on the board");
+
+    const child = `session:${ulid()}` as SessionId;
+    const owner = a.workspace === "share" ? me.owner : child;
+    const briefCtx = {
+      child,
+      name: a.name as AgentName,
+      parent: { name: me.name, harness: me.harness, session: me.session },
+      brief: a.brief,
+      budget: want,
+      contracts,
+      file: a.workspace === "share" ? "<your session home>/.agent/brief.md" : ".agent/brief.md",
+    };
+    const sha = await sha256Hex(briefBody(briefCtx));
+    const brief_md = briefMd(briefCtx, sha);
+    const deny = [...(profile?.tool_rules ?? []), ...(JSON.parse(me.deny) as ToolRule[])];
+    const limits = room([{ budget: want, subtree: { tokens: 0, nanousd: 0, wall_ms: 0 } }, ...this.chain(me).map((x) => this.capped(x))]);
+    const setup: AgentSetup = {
+      root: t.root,
+      parent: me.session,
+      name: a.name as AgentName,
+      depth: me.depth + 1,
+      profile: (profile?.name ?? null) as never,
+      role: profile?.role ?? null,
+      skills: profile?.skills ?? null,
+      brief_md,
+      checks: a.brief.acceptance.filter((c) => c.check && c.check.kind !== "result_contains").map((c) => ({ criterion: c.id, kind: c.check!.kind as "file_exists" | "file_contains", path: c.check!.path!, text: c.check!.text })),
+      limits: { tokens: limits.tokens, nanousd: limits.nanousd },
+      floor: t.floor,
+      deny,
+      tools: nativeTools(t.servers),
+    };
+    const effort = (a.effort ?? profile?.effort ?? null) as Effort | null;
+    const init: InitArgs = {
+      session: child,
+      node: t.node,
+      harness,
+      model,
+      effort,
+      registry: t.registry,
+      repo: a.workspace === "share" ? { provider: "session_share", node: t.node, parent: owner } : { provider: "session_fork", node: t.node, parent: me.owner },
+      prompt: firstPrompt(brief_md),
+      device: t.device,
+      created_at: iso(),
+      tree: { root: t.root, parent: me.session, name: a.name as AgentName, depth: me.depth + 1, origin: "spawn" },
+      agent: setup,
+      prompt_actor: { kind: "control_plane" },
+      prompt_origin: { kind: "brief", parent: me.session },
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        a.name,
+        child,
+        me.name,
+        me.depth + 1,
+        harness,
+        model,
+        effort,
+        profile?.name ?? null,
+        a.workspace,
+        owner,
+        JSON.stringify(want),
+        JSON.stringify(a.brief.acceptance),
+        JSON.stringify(a.brief.roster ?? []),
+        JSON.stringify(deny),
+        Date.now(),
+      );
+      const seq = this.logOp("spawn", { call, by: me.name, child, name: a.name });
+      this.queue(child, { kind: "create", args: init });
+      this.emit(me, `spawn/${seq}`, [
+        {
+          type: "spawn",
+          payload: { call_id: call, child, name: a.name, profile: profile?.name ?? null, harness, model, effort, workspace: a.workspace, budget: want, depth: me.depth + 1, floor: t.floor, brief_sha256: sha },
+        },
+      ]);
+    });
+    return ok(`spawned ${a.name} (${harness}, ${model}, ${a.workspace}) as session ${child}. Wait for it with agents__wait.`, { session: child, name: a.name, budget: want, effective: limits });
+  }
+
+  // ---------- status, wait, cancel ----------
+
+  private status(a: Row): AgentStatus {
+    const r = a.result ? (JSON.parse(a.result) as TurnResult) : null;
+    const sub = this.subtree(a);
+    const state = (a.killing && !this.terminal(a) ? a.state : a.state) as SessionState;
+    return {
+      name: a.name,
+      session: a.session,
+      harness: a.harness,
+      model: a.model,
+      depth: a.depth,
+      state,
+      task: taskState(a),
+      turn: a.turn,
+      spent: this.spent(a),
+      subtree_spent: { tokens: a.sub_tokens, nanousd: a.sub_nanousd, wall_ms: Math.max(...sub.map((x) => this.spent(x).wall_ms)) },
+      budget: JSON.parse(a.budget) as Budget,
+      result: a.verdict ? { text: r?.text ?? "", verdict: a.verdict as never, rounds: a.send_backs } : null,
+      killing: a.killing === 1 && !this.terminal(a),
+    };
+  }
+
+  private statusText(s: AgentStatus): string {
+    const head = `${s.name} (${s.harness}, ${s.state}${s.killing ? ", stopping" : ""}, turn ${s.turn}, $${(s.subtree_spent.nanousd / 1e9).toFixed(4)})`;
+    return s.result ? `${head}: verdict ${s.result.verdict} after ${s.result.rounds} send-back(s); result:\n${s.result.text}` : head;
+  }
+
+  async agentsStatus(me: Row, _call: string, a: ArgsOf<"agents__status">): Promise<Reply> {
+    const rows = a.agents ? a.agents.map((n) => this.agent(n)) : this.children(me.name);
+    if (rows.some((r) => !r)) return err("not_found", "no such agent in this tree");
+    const st = (rows as Row[]).map((r) => this.status(r));
+    return ok(st.length ? st.map((s) => this.statusText(s)).join("\n\n") : "no children", { agents: st });
+  }
+
+  private evalWait(w: Waiter): Reply | null {
+    const me = this.agent(w.agent);
+    if (!me || me.killing || this.terminal(me)) return err("killed", "this agent is being stopped");
+    if (w.kind === "wait") {
+      const rows = w.targets.map((n) => this.agent(n)!);
+      const pending = rows.filter((r) => !this.finished(r));
+      if (pending.length) return null;
+      return this.waitReply(me, rows, [], false);
+    }
+    const unread = this.unread(me).filter((m) => (w.targets[0] ? m.sender === w.targets[0] : true));
+    const target = this.agent(w.targets[0]);
+    if (unread.length || (target && this.finished(target))) return this.inboxReply(me, w.since, target && this.finished(target) ? [target.name] : []);
+    return null;
+  }
+
+  private waitReply(me: Row, finished: Row[], pending: AgentName[], timedOut: boolean): Reply {
+    const st = finished.map((r) => this.status(r));
+    for (const r of finished) this.sql.exec("UPDATE messages SET read_at = ? WHERE target = ? AND sender = ? AND kind = 'result' AND read_at IS NULL", Date.now(), me.name, r.name);
+    const text = [
+      ...st.map((s) => this.statusText(s)),
+      ...(pending.length ? [`still pending: ${pending.join(", ")}${timedOut ? " (timed out; call agents__wait again)" : ""}`] : []),
+    ].join("\n\n");
+    return ok(text || "nothing to wait for", { finished: st, pending, timed_out: timedOut });
+  }
+
+  async agentsWait(me: Row, call: string, a: ArgsOf<"agents__wait">): Promise<Reply> {
+    const rows = a.agents.map((n) => this.agent(n));
+    if (rows.some((r) => !r)) return err("not_found", `no such agent: ${a.agents.filter((n, i) => !rows[i]).join(", ")}`);
+    const targets = rows as Row[];
+    if (targets.some((r) => !this.isAncestor(me, r))) return err("not_allowed", "you can wait only for your own descendants");
+    return this.longPoll(me, call, "wait", targets.map((r) => r.name), null, a.timeout_ms);
+  }
+
+  async agentsInbox(me: Row, call: string, a: ArgsOf<"agents__inbox">): Promise<Reply> {
+    if (a.wait_for && !this.agent(a.wait_for)) return err("not_found", `no agent ${a.wait_for}`);
+    const unread = this.unread(me);
+    const target = this.agent(a.wait_for);
+    if (unread.length || !a.wait_for || (target && this.finished(target))) return this.inboxReply(me, a.since, target && this.finished(target) ? [target.name] : []);
+    return this.longPoll(me, call, "inbox", [a.wait_for as AgentName], a.since, a.timeout_ms);
+  }
+
+  /** Holds the reply until satisfied, the timeout, a deadlock, or this agent being stopped. */
+  private longPoll(me: Row, call: string, kind: "wait" | "inbox", targets: AgentName[], since: string | null, timeoutMs: number | null): Promise<Reply> {
+    const now = Date.now();
+    const pending = targets.filter((n) => !this.finished(this.agent(n)!));
+    const w0: Waiter = { agent: me.name, kind, targets, since, call, resolve: () => {}, timer: setTimeout(() => {}, 0) };
+    clearTimeout(w0.timer);
+    const immediate = this.evalWait(w0);
+    if (immediate) return Promise.resolve(immediate);
+    const blocked = pending.find((t) => this.sql.exec("SELECT 1 FROM blocked WHERE waiter = ? AND target = ? AND until > ?", me.name, t, now).toArray().length);
+    if (blocked) return Promise.resolve(err("deadlock", `waiting on ${blocked} was part of a deadlock; do not wait on it again for a minute`));
+    for (const t of pending) this.sql.exec("INSERT OR IGNORE INTO waits VALUES (?, ?, ?, ?)", me.name, t, kind, now);
+    const cycle = this.findCycle(me.name);
+    return new Promise<Reply>((resolve) => {
+      const ms = Math.min(timeoutMs ?? WAIT_CEILING_MS, WAIT_CEILING_MS);
+      const w: Waiter = {
+        ...w0,
+        resolve: (r) => resolve(r as Reply),
+        timer: setTimeout(() => {
+          if (!this.waiters.delete(call)) return;
+          const rows = w.targets.map((n) => this.agent(n)!);
+          if (kind === "wait") resolve(this.waitReply(me, rows.filter((r) => this.finished(r)), rows.filter((r) => !this.finished(r)).map((r) => r.name), true));
+          else resolve({ ...this.inboxReply(this.agent(me.name)!, since, []), data: { messages: [], more: 0, expired: 0, finished: [], timed_out: true } as never });
+        }, ms),
+      };
+      this.waiters.set(call, w);
+      if (cycle) void this.deadlock(cycle);
+    });
+  }
+
+  /** A path from `start` along wait edges back to `start`, if any. */
+  private findCycle(start: AgentName): AgentName[] | null {
+    const edges = this.sql.exec<{ waiter: AgentName; target: AgentName }>("SELECT waiter, target FROM waits").toArray();
+    const next = (n: AgentName) => edges.filter((e) => e.waiter === n).map((e) => e.target);
+    const path: AgentName[] = [];
+    const seen = new Set<AgentName>();
+    const dfs = (n: AgentName): boolean => {
+      path.push(n);
+      for (const m of next(n)) {
+        if (m === start) return true;
+        if (!seen.has(m)) {
+          seen.add(m);
+          if (dfs(m)) return true;
+        }
+      }
+      path.pop();
+      return false;
+    };
+    return dfs(start) ? path : null;
+  }
+
+  private async deadlock(cycle: AgentName[]): Promise<void> {
+    const t = this.init_()!;
+    const until = Date.now() + DEADLOCK_COOLDOWN_MS;
+    const rows = cycle.map((n) => this.agent(n)!);
+    const lca = this.lca(rows);
+    this.ctx.storage.transactionSync(() => {
+      const seq = this.logOp("deadlock", { cycle });
+      for (let i = 0; i < cycle.length; i++) {
+        const a = cycle[i]!;
+        const b = cycle[(i + 1) % cycle.length]!;
+        this.sql.exec("DELETE FROM waits WHERE waiter = ? AND target = ?", a, b);
+        this.sql.exec("INSERT OR REPLACE INTO blocked VALUES (?, ?, ?)", a, b, until);
+      }
+      const notice = { type: "swarm", payload: { kind: "deadlock", cycle } };
+      for (const r of rows) this.emit(r, `deadlock/${seq}`, [notice]);
+      if (!rows.some((r) => r.session === t.root)) this.emit(t.root, `deadlock/${seq}`, [notice]);
+      if (lca) this.pingInTx(lca, SWARM, `agents ${cycle.join(" and ")} were waiting on each other (a deadlock); their waits failed. Decide who goes first.`, "deadlock", `deadlock/${seq}`);
+    });
+    for (const [key, w] of this.waiters) {
+      if (!cycle.includes(w.agent)) continue;
+      this.waiters.delete(key);
+      clearTimeout(w.timer);
+      w.resolve(err("deadlock", `deadlock: ${cycle.join(" -> ")} -> ${cycle[0]} were all waiting on each other; this wait failed`, { cycle }));
+    }
+    await this.flush();
+    await this.wakeIfIdle(lca);
+  }
+
+  private lca(rows: Row[]): Row | null {
+    if (!rows.length) return null;
+    const chains = rows.map((r) => this.chain(r).map((x) => x.name));
+    const common = chains[0]!.find((n) => chains.every((c) => c.includes(n)));
+    return this.agent(common ?? "root");
+  }
+
+  /** Re-evaluates every open long-poll after a state change. */
+  private settleWaiters(): void {
+    for (const [key, w] of this.waiters) {
+      const r = this.evalWait(w);
+      if (!r) continue;
+      this.waiters.delete(key);
+      clearTimeout(w.timer);
+      this.sql.exec("DELETE FROM waits WHERE waiter = ?", w.agent);
+      w.resolve(r);
+    }
+  }
+
+  async agentsCancel(me: Row, call: string, a: ArgsOf<"agents__cancel">): Promise<Reply> {
+    const target = this.agent(a.agent);
+    if (!target) return err("not_found", `no agent ${a.agent}`);
+    if (!this.isAncestor(me, target)) return err("not_allowed", "only an ancestor may cancel an agent");
+    const killed = this.killInTx(target, "cancelled", agentParty(me), `cancel/${call}`);
+    this.settleWaiters();
+    return ok(`stopping ${a.agent} and its subtree (${killed.length} sessions)`, { subtree: killed });
+  }
+
+  // ---------- messages ----------
+
+  private unread(a: Row): MsgRow[] {
+    const now = Date.now();
+    return this.sql.exec<MsgRow>("SELECT * FROM messages WHERE target = ? AND read_at IS NULL AND (expires_at IS NULL OR expires_at > ?) ORDER BY n", a.name, now).toArray();
+  }
+
+  private expiredCount(a: Row): number {
+    return this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM messages WHERE target = ? AND read_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?", a.name, Date.now()).one().n;
+  }
+
+  private inboxReply(me: Row, since: string | null, finished: AgentName[]): Reply {
+    let rows = this.unread(me);
+    if (since) {
+      const at = this.sql.exec<{ n: number }>("SELECT n FROM messages WHERE id = ?", since).toArray()[0]?.n ?? 0;
+      rows = rows.filter((m) => m.n > at);
+    }
+    const shown = rows.slice(0, 20);
+    for (const m of shown) this.sql.exec("UPDATE messages SET read_at = ? WHERE id = ?", Date.now(), m.id);
+    const items = shown.map((m) => ({ id: m.id, from: JSON.parse(m.from_party) as Party, kind: m.kind, text: m.text, files: JSON.parse(m.files) as string[], label: m.label }));
+    const text = [
+      ...items.map((m) => `[${m.id} from ${partyName(m.from)}, kind ${m.kind}]${m.label === "flagged" ? " [flagged by the communication validator]" : ""} ${m.text}`),
+      ...finished.map((f) => `${f} has finished`),
+    ].join("\n");
+    return ok(text || "no messages", { messages: items, more: rows.length - shown.length, expired: this.expiredCount(me), finished });
+  }
+
+  /** The communication validator's context for `from` writing to `to`, and its verdict. */
+  private validate(from: Row | null, subject: CommInput["subject"], texts: string[], o: { to?: Row | null; parts?: number; data_bytes?: number; roster_problem?: string | null; inbound?: boolean }): ReturnType<typeof communication> {
+    const t = this.init_()!;
+    let pair = { rounds: 0, recent: [] as string[] };
+    if (from && o.to) {
+      const [a, b] = [from.name, o.to.name].sort() as AgentName[] as [AgentName, AgentName];
+      const r = this.sql.exec<{ rounds: number; recent: string }>("SELECT rounds, recent FROM pairs WHERE a = ? AND b = ?", a, b).toArray()[0];
+      if (r) pair = { rounds: r.rounds, recent: JSON.parse(r.recent) as string[] };
+    }
+    const bodyKey = from && o.to ? `${from.name}>${o.to.name}:${texts.join("\n")}` : "";
+    let budget: string | null = null;
+    if (from) {
+      const reached = capReached(this.chain(from).map((x) => this.capped(x)));
+      if (reached) budget = `the budget (${reached.dim}) is spent`;
+      else if (from.writes_turn === from.turn && from.writes >= WRITES_PER_TURN) budget = `${WRITES_PER_TURN} messages and board writes this turn already`;
+    }
+    return communication({
+      subject,
+      texts,
+      parts: o.parts ?? 1,
+      data_bytes: o.data_bytes ?? 0,
+      roster_problem: o.roster_problem ?? null,
+      pair_rounds: pair.rounds,
+      max_pair_rounds: t.limits.max_pair_rounds,
+      repeated: Boolean(bodyKey) && pair.recent.includes(bodyKey),
+      budget_problem: budget,
+      inbound: o.inbound ?? false,
+    });
+  }
+
+  private countWrite(a: Row): void {
+    if (a.writes_turn === a.turn) this.sql.exec("UPDATE agents SET writes = writes + 1 WHERE name = ?", a.name);
+    else this.sql.exec("UPDATE agents SET writes = 1, writes_turn = ? WHERE name = ?", a.turn, a.name);
+  }
+
+  private bumpPair(from: Row, to: Row, texts: string[]): void {
+    const [a, b] = [from.name, to.name].sort() as AgentName[] as [AgentName, AgentName];
+    const key = `${from.name}>${to.name}:${texts.join("\n")}`;
+    const r = this.sql.exec<{ rounds: number; recent: string }>("SELECT rounds, recent FROM pairs WHERE a = ? AND b = ?", a, b).toArray()[0];
+    const recent = [...(r ? (JSON.parse(r.recent) as string[]) : []), key].slice(-10);
+    this.sql.exec("INSERT OR REPLACE INTO pairs VALUES (?, ?, ?, ?)", a, b, (r?.rounds ?? 0) + 1, JSON.stringify(recent));
+  }
+
+  private rosterProblem(from: Row, to: Row): string | null {
+    if (to.name === from.parent || to.parent === from.name) return null;
+    if ((JSON.parse(from.roster) as string[]).includes(to.name)) return null;
+    if ((JSON.parse(to.roster) as string[]).includes(from.name)) return null;
+    return `${to.name} is not your parent, your child or on your brief's roster`;
+  }
+
+  /**
+   * Stores one message per receiver and queues its events: `out` in the sender's log with its
+   * validation, `in` in each receiver's. Caller holds the transaction.
+   */
+  private deliver(o: { from: Party; sender: Row | null; to: string; receivers: Row[]; kind: string; text: string; files: string[]; data: Record<string, unknown> | null; label: "flagged" | null; call: string | null; ttl_s: number | null; causation: string | null; tag: string; validation?: unknown }): string {
+    const t = this.init_()!;
+    const id = `msg_${ulid()}`;
+    const now = Date.now();
+    const n = (this.sql.exec<{ n: number | null }>("SELECT max(n) AS n FROM messages").one().n ?? 0) + 1;
+    const never = o.kind === "result" || o.kind === "claim" || o.kind === "ping";
+    const ttl = never ? null : (o.ttl_s ?? TTL_DEFAULT_S);
+    const parts = [{ kind: "text", text: o.text }, ...(o.data ? [{ kind: "data", data: o.data }] : []), ...o.files.map((path) => ({ kind: "file_ref", path, commit: null }))];
+    const message = { message_id: id, role: "agent", parts, context_id: t.root, task_id: o.sender?.session ?? null, metadata: { kind: o.kind, causation: o.causation, ttl_s: ttl } };
+    for (const r of o.receivers) {
+      this.sql.exec(
+        "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        o.receivers.length > 1 ? `${id}.${r.name}` : id,
+        n,
+        o.sender?.name ?? null,
+        JSON.stringify(o.from),
+        r.name,
+        o.kind,
+        o.text,
+        JSON.stringify(o.files),
+        o.data ? JSON.stringify(o.data) : null,
+        o.label,
+        now,
+        ttl === null ? null : now + ttl * 1000,
+        o.causation,
+      );
+      if (o.sender) this.bumpPair(o.sender, r, [o.text]);
+      this.emit(r, `${o.tag}/in/${r.name}`, [{ type: "agent_message", payload: { direction: "in", from: o.from, to: o.to, message, call_id: o.call, delivered_to: [], label: o.label } }]);
+    }
+    if (o.sender) {
+      this.countWrite(o.sender);
+      const out = { type: "agent_message", payload: { direction: "out", from: o.from, to: o.to, message, call_id: o.call, delivered_to: o.receivers.map((r) => r.session), label: o.label } };
+      this.emit(o.sender, `${o.tag}/out`, o.validation ? [{ type: "validation", payload: o.validation }, out] : [out]);
+    }
+    return id;
+  }
+
+  async agentsSend(me: Row, call: string, a: ArgsOf<"agents__send">): Promise<Reply> {
+    if (a.to.startsWith("topic:")) return this.publish(me, call, { topic: a.to.slice(6), kind: a.kind, text: a.text });
+    if (a.to.startsWith("a2a:")) return err("invalid", "call external agents with a2a__call");
+    const receivers: Row[] = a.to === "parent" ? [this.agent(me.parent)].filter((x): x is Row => !!x) : a.to === "children" ? this.children(me.name).filter((c) => this.live(c)) : [this.agent(a.to.slice(6))].filter((x): x is Row => !!x);
+    if (!receivers.length) return err(a.to === "children" ? "gone" : "not_found", a.to === "children" ? "you have no live children" : `no agent for ${a.to}`);
+    const gone = receivers.filter((r) => this.terminal(r) || r.killing);
+    if (a.to.startsWith("agent:") && gone.length) return err("gone", `${a.to.slice(6)} has finished; nothing was delivered`);
+    const to = receivers.length === 1 ? receivers[0]! : null;
+    const roster = receivers.map((r) => this.rosterProblem(me, r)).find(Boolean) ?? null;
+    const data_bytes = a.data ? JSON.stringify(a.data).length : 0;
+    const v = this.validate(me, "message", [a.text], { to, parts: 1 + (a.data ? 1 : 0) + (a.files?.length ?? 0), data_bytes, roster_problem: roster });
+    const tag = `send/${call}`;
+    const subjectId = `msg_${call}`;
+    const validation = { validator: "communication", subject: { message: subjectId }, verdict: v.verdict, round: null, checks: v.checks };
+    if (v.verdict === "reject") {
+      this.ctx.storage.transactionSync(() => this.emit(me, tag, [{ type: "validation", payload: validation }]));
+      return err("rejected", `the communication validator rejected this message: ${v.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.detail}`).join("; ")}`, { validation: v });
+    }
+    let id = "";
+    this.ctx.storage.transactionSync(() => {
+      id = this.deliver({ from: agentParty(me), sender: me, to: a.to, receivers: receivers.filter((r) => !gone.includes(r)), kind: a.kind, text: a.text, files: a.files ?? [], data: a.data, label: v.verdict === "flag" ? "flagged" : null, call, ttl_s: a.ttl_s, causation: a.causation, tag, validation: { ...validation, subject: { message: "pending" } } });
+    });
+    this.fixValidationSubject(me, tag, id);
+    this.settleWaiters();
+    for (const r of receivers) await this.wakeIfIdle(r);
+    return ok(`delivered ${id} to ${receivers.map((r) => r.name).join(", ")}${v.verdict === "flag" ? " (flagged by the communication validator)" : ""}`, { message: id, delivered_to: receivers.map((r) => r.name), label: v.verdict === "flag" ? "flagged" : null });
+  }
+
+  /** The validation queued with a message names the message id minted inside `deliver`. */
+  private fixValidationSubject(me: Row, tag: string, id: string): void {
+    const rows = this.sql.exec<{ id: number; body: string }>("SELECT id, body FROM outbox WHERE session = ? AND kind = 'events'", me.session).toArray();
+    for (const r of rows) {
+      const out = JSON.parse(r.body) as Extract<Out, { kind: "events" }>;
+      let changed = false;
+      for (const d of out.drafts) {
+        if (d.rest.startsWith(`sw/${tag}/out/`) && d.type === "validation") {
+          (d.payload as { subject: unknown }).subject = { message: id };
+          changed = true;
+        }
+      }
+      if (changed) this.sql.exec("UPDATE outbox SET body = ? WHERE id = ?", JSON.stringify(out), r.id);
+    }
+  }
+
+  async publish(me: Row, call: string, a: { topic: string; kind: string; text: string }): Promise<Reply> {
+    const t = this.init_()!;
+    if (a.topic === "board") return err("not_allowed", "topic board is read-only; it carries the board's claim notices");
+    const subs = await topic(this.env, t.root, a.topic).subscribers();
+    const receivers = subs.map((s) => this.agent(s.agent)).filter((r): r is Row => !!r && r.name !== me.name && this.live(r));
+    const v = this.validate(me, "message", [a.text], { roster_problem: null });
+    const tag = `publish/${call}`;
+    if (v.verdict === "reject") {
+      this.ctx.storage.transactionSync(() => this.emit(me, tag, [{ type: "validation", payload: { validator: "communication", subject: { message: `msg_${call}` }, verdict: "reject", round: null, checks: v.checks } }]));
+      return err("rejected", `the communication validator rejected this message: ${v.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ")}`);
+    }
+    let id = "";
+    this.ctx.storage.transactionSync(() => {
+      id = this.deliver({ from: agentParty(me), sender: me, to: `topic:${a.topic}`, receivers, kind: a.kind, text: a.text, files: [], data: null, label: v.verdict === "flag" ? "flagged" : null, call, ttl_s: null, causation: null, tag, validation: { validator: "communication", subject: { message: "pending" }, verdict: v.verdict, round: null, checks: v.checks } });
+    });
+    this.fixValidationSubject(me, tag, id);
+    await topic(this.env, t.root, a.topic).publish(me.name, id);
+    this.settleWaiters();
+    for (const r of receivers) await this.wakeIfIdle(r);
+    return ok(`published ${id} to ${receivers.length} subscriber(s) of ${a.topic}`, { message: id, delivered_to: receivers.map((r) => r.name), label: v.verdict === "flag" ? "flagged" : null });
+  }
+
+  async topicSubscribe(me: Row, _call: string, a: ArgsOf<"topic__subscribe">): Promise<Reply> {
+    await topic(this.env, this.init_()!.root, a.topic).subscribe(me.name, me.session);
+    return ok(`subscribed to ${a.topic}`);
+  }
+
+  // ---------- pings ----------
+
+  private pingInTx(target: Row, from: Party, note: string, reason: "agent" | "stuck" | "deadlock" | "limit", tag: string): void {
+    this.sql.exec("INSERT INTO pings(target, from_party, note, reason, rest, created_at) VALUES (?, ?, ?, ?, ?, ?)", target.name, JSON.stringify(from), note, reason, `sw/${tag}/ping/0`, Date.now());
+    this.sql.exec("INSERT INTO outbox(session, kind, body) VALUES (?, 'events', ?)", target.session, JSON.stringify({ kind: "events", drafts: [{ rest: `sw/${tag}/ping/0`, type: "ping", payload: { from, note, reason } }] }));
+  }
+
+  async agentsPing(me: Row, call: string, a: ArgsOf<"agents__ping">): Promise<Reply> {
+    const target = this.agent(a.agent);
+    if (!target) return err("not_found", `no agent ${a.agent}`);
+    if (!this.live(target)) return err("gone", `${a.agent} has finished`);
+    const ancestor = this.isAncestor(me, target);
+    const peer = (JSON.parse(me.roster) as string[]).includes(target.name);
+    if (!ancestor && !peer) return err("not_allowed", "you may ping your descendants, and agents on your roster once a minute");
+    if (!ancestor) {
+      const last = this.sql.exec<{ at: number }>("SELECT at FROM peer_pings WHERE sender = ? AND target = ?", me.name, target.name).toArray()[0];
+      if (last && Date.now() - last.at < PEER_PING_GAP_MS) return err("not_allowed", "you pinged this peer less than a minute ago");
+    }
+    const v = this.validate(me, "ping", [a.note], { roster_problem: null });
+    if (v.verdict === "reject") return err("rejected", `the communication validator rejected this ping: ${v.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ")}`);
+    this.ctx.storage.transactionSync(() => {
+      if (!ancestor) this.sql.exec("INSERT OR REPLACE INTO peer_pings VALUES (?, ?, ?)", me.name, target.name, Date.now());
+      this.countWrite(me);
+      this.pingInTx(target, agentParty(me), a.note, "agent", `ping/${call}`);
+    });
+    await this.wakeIfIdle(target);
+    return ok(`pinged ${a.agent}; it sees the note, attributed to you, at its next tool result or turn`);
+  }
+
+  // ---------- board ----------
+
+  async boardList(_me: Row): Promise<Reply> {
+    const view = await board(this.env, this.init_()!.root).view();
+    return ok(renderBoard(view), view);
+  }
+
+  async boardWrite(me: Row, call: string, w: BoardWrite, texts: string[]): Promise<Reply> {
+    const t = this.init_()!;
+    const tag = `board/${call}`;
+    const v = texts.length ? this.validate(me, "board", texts, {}) : null;
+    const validation = v ? { type: "validation", payload: { validator: "communication", subject: { board: call }, verdict: v.verdict, round: null, checks: v.checks } } : null;
+    if (v?.verdict === "reject") {
+      this.ctx.storage.transactionSync(() => this.emit(me, tag, [validation!, { type: "board", payload: { call_id: call, op: w.op, key: "task" in w ? w.task : "key" in w ? w.key : w.name, ok: false, refusal: null, version: 0 } }]));
+      return err("rejected", `the communication validator rejected this board text: ${v.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.detail}`).join("; ")}`);
+    }
+    const r = await board(this.env, t.root).write(me.name, w, v?.verdict === "flag" ? "flagged" : null);
+    let claimTo: Row[] = [];
+    if (r.ok && w.op === "claim") {
+      const subs = await topic(this.env, t.root, "board").subscribers();
+      claimTo = subs.map((s) => this.agent(s.agent)).filter((x): x is Row => !!x && x.name !== me.name && this.live(x));
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.countWrite(me);
+      this.emit(me, tag, [...(validation ? [validation] : []), { type: "board", payload: { call_id: call, op: w.op, key: r.key, ok: r.ok, refusal: r.refusal, version: r.version } }]);
+      if (claimTo.length) this.deliver({ from: SWARM, sender: null, to: "topic:board", receivers: claimTo, kind: "claim", text: `${me.name} claimed ${r.key}`, files: [], data: null, label: null, call, ttl_s: null, causation: null, tag: `${tag}/claim` });
+    });
+    const text = r.ok ? `${w.op} ${r.key}: ok (board version ${r.version})\n${renderBoard(r.view)}` : `${w.op} ${r.key}: refused, ${r.refusal}\n${renderBoard(r.view)}`;
+    return r.ok ? ok(text, { board: r.view }) : err("conflict", text, { refusal: r.refusal, board: r.view });
+  }
+
+  // ---------- A2A out ----------
+
+  async a2aCall(me: Row, call: string, a: ArgsOf<"a2a__call">): Promise<Reply> {
+    const t = this.init_()!;
+    const agent = t.registry.items.find((i) => i.kind === "a2a_agent" && i.name === a.agent) as Extract<RegistryItem, { kind: "a2a_agent" }> | undefined;
+    if (!agent) return err("not_found", `no registered A2A agent ${a.agent}`);
+    const v = this.validate(me, "message", [a.text], { roster_problem: null });
+    const id = `msg_${ulid()}`;
+    const message = { message_id: id, role: "user", parts: [{ kind: "text", text: a.text }], context_id: t.root, task_id: me.session, metadata: { kind: "request", causation: null, ttl_s: null } };
+    const validation = { type: "validation", payload: { validator: "communication", subject: { message: id }, verdict: v.verdict, round: null, checks: v.checks } };
+    this.ctx.storage.transactionSync(() =>
+      this.emit(me, `a2a/${call}`, v.verdict === "reject" ? [validation] : [{ type: "agent_message", payload: { direction: "out", from: agentParty(me), to: `a2a:${a.agent}`, message, call_id: call, delivered_to: [], label: v.verdict === "flag" ? "flagged" : null } }, validation]),
+    );
+    if (v.verdict === "reject") return err("rejected", `the communication validator rejected this message: ${v.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ")}`);
+    return ok(`calling ${a.agent}`, { agent: a.agent, card_url: agent.card_url, auth: agent.auth, message_id: id });
+  }
+
+  async a2aReply(me: Row, call: string, a: ArgsOf<"a2a__reply">): Promise<Reply> {
+    const t = this.init_()!;
+    const text = a.error ? `error: ${a.error}` : (a.text ?? "");
+    const v = this.validate(null, "message", [text], { inbound: true });
+    const id = `msg_${ulid()}`;
+    const message = { message_id: id, role: "agent", parts: [{ kind: "text", text }], context_id: t.root, task_id: me.session, metadata: { kind: "result", causation: a.out, ttl_s: null } };
+    this.ctx.storage.transactionSync(() =>
+      this.emit(me, `a2a-reply/${call}`, [
+        { type: "validation", payload: { validator: "communication", subject: { message: id }, verdict: v.verdict, round: null, checks: v.checks } },
+        ...(v.verdict === "reject" ? [] : [{ type: "agent_message", payload: { direction: "in", from: { kind: "a2a_agent", agent: a.agent }, to: `agent:${me.name}`, message, call_id: call, delivered_to: [], label: v.verdict === "flag" ? "flagged" : null } }]),
+      ]),
+    );
+    if (a.error) return err("unavailable", `${a.agent} failed: ${a.error}`);
+    if (v.verdict === "reject") return err("rejected", `the reply from ${a.agent} was rejected by the communication validator`);
+    return ok(`${a.agent} replied (${a.state ?? "message"}):\n${text}`, { text, state: a.state });
+  }
+
+  // ---------- kill ----------
+
+  /** Post-order over the live subtree of `top`: each gets a close request; unstarted ones end now. */
+  private killInTx(top: Row, reason: CloseReason, by: Party, tag: string): SessionId[] {
+    const t = this.init_()!;
+    const victims = this.subtree(top).filter((x) => !this.terminal(x) && !x.killing && x.closing === 0);
+    const seq = this.logOp("kill", { top: top.name, reason, by, victims: victims.map((v) => v.name) });
+    for (const v of victims) {
+      this.sql.exec("UPDATE agents SET killing = 1 WHERE name = ?", v.name);
+      if (v.state === "queued") this.queue(v.session, { kind: "end_unstarted", state: "cancelled", detail: `killed: ${reason}` });
+      else this.emit(v, `kill/${seq}`, [{ type: "close_request", payload: { reason, by } }]);
+    }
+    const notice = { type: "swarm", payload: { kind: "killed", by, subtree: victims.map((v) => v.session), reason } };
+    this.emit(t.root, `${tag}/killed/${seq}`, [notice]);
+    if (top.session !== t.root) this.emit(top, `${tag}/killed/${seq}`, [notice]);
+    return victims.map((v) => v.session);
+  }
+
+  /** Kills the subtree rooted at agent `name` (the PWA, a user cancel, or a limit). */
+  async kill(name: string, reason: CloseReason, by: Party): Promise<SessionId[]> {
+    const top = this.agent(name);
+    if (!top) return [];
+    const subtree = this.ctx.storage.transactionSync(() => this.killInTx(top, reason, by, `kill/${reason}`));
+    this.settleWaiters();
+    await this.flush();
+    if (top.parent) await this.engine(top.parent);
+    return subtree;
+  }
+
+  // ---------- progress and the turn engine ----------
+
+  /** SessionDO's feed (§1.9): every event after its watermark, at least once, in order. */
+  async progress(sessionId: SessionId, items: { seq: number; ts: string; type: string; payload: Record<string, unknown> }[], _upto: number): Promise<void> {
+    const me = this.bySession(sessionId);
+    if (!me) return;
+    let turnEnded = false;
+    let ended = false;
+    let limit: { at: Row; dim: Dim; spent: number; cap: number } | null = null;
+    this.ctx.storage.transactionSync(() => {
+      const a = this.bySession(sessionId)!;
+      let charged = a.charged_seq;
+      const now = Date.now();
+      for (const it of items) {
+        if (it.seq <= charged) continue;
+        charged = it.seq;
+        const p = it.payload;
+        this.sql.exec("UPDATE agents SET last_progress_at = ?, stuck_since = NULL WHERE name = ?", now, a.name);
+        switch (it.type) {
+          case "model_call": {
+            if (p.outcome !== "ok") break;
+            const tk = p.tokens as { input_total: number; output: number } | null;
+            const tokens = tk ? tk.input_total + tk.output : 0;
+            const nanousd = (p.cost as { nanousd: number } | null)?.nanousd ?? 0;
+            this.logOp("charge", { agent: a.name, seq: it.seq, tokens, nanousd });
+            this.sql.exec("UPDATE agents SET tokens = tokens + ?, nanousd = nanousd + ? WHERE name = ?", tokens, nanousd, a.name);
+            for (const x of this.chain(a)) this.sql.exec("UPDATE agents SET sub_tokens = sub_tokens + ?, sub_nanousd = sub_nanousd + ? WHERE name = ?", tokens, nanousd, x.name);
+            break;
+          }
+          case "status": {
+            const state = p.state as string;
+            if (state === "running" && a.started_at === null) this.sql.exec("UPDATE agents SET started_at = ? WHERE name = ? AND started_at IS NULL", now, a.name);
+            if (state === "idle") turnEnded = true;
+            if (TERMINAL.has(state)) ended = true;
+            this.sql.exec("UPDATE agents SET state = ?, turn = coalesce(?, turn), stop_reason = coalesce(?, stop_reason) WHERE name = ?", state, (p.turn as number | undefined) ?? null, (p.stop_reason as string | undefined) ?? null, a.name);
+            if (state === "idle" || TERMINAL.has(state)) this.sql.exec("DELETE FROM waits WHERE waiter = ?", a.name);
+            break;
+          }
+          case "result":
+            this.sql.exec("UPDATE agents SET result = ? WHERE name = ?", JSON.stringify(p), a.name);
+            break;
+          case "approval_request":
+            this.sql.exec("UPDATE agents SET pending_approvals = pending_approvals + 1 WHERE name = ?", a.name);
+            break;
+          case "approval":
+            this.sql.exec("UPDATE agents SET pending_approvals = max(0, pending_approvals - 1) WHERE name = ?", a.name);
+            break;
+          case "tool_call":
+            if (p.native_subagent === true) this.sql.exec("UPDATE agents SET native_subagents = native_subagents + 1 WHERE name = ?", a.name);
+            break;
+        }
+      }
+      this.sql.exec("UPDATE agents SET charged_seq = ? WHERE name = ?", charged, a.name);
+      const fresh = this.bySession(sessionId)!;
+      const chain = this.chain(fresh);
+      const hit = capReached(chain.map((x) => this.capped(x)));
+      if (hit && !chain[hit.at]!.killing) limit = { at: chain[hit.at]!, dim: hit.dim, spent: hit.spent, cap: hit.cap };
+    });
+    if (limit) await this.limitKill(limit);
+    this.settleWaiters();
+    await this.flush();
+    if (turnEnded || ended) await this.engine(me.name);
+    if (ended && me.parent) await this.engine(me.parent);
+  }
+
+  private async limitKill(l: { at: Row; dim: string; spent: number; cap: number }): Promise<void> {
+    const t = this.init_()!;
+    this.ctx.storage.transactionSync(() => {
+      const seq = this.logOp("limit", { agent: l.at.name, dim: l.dim, spent: l.spent, cap: l.cap });
+      const notice = { type: "swarm", payload: { kind: "limit", limit: l.dim, scope: l.at.session, spent: l.spent, cap: l.cap, action: "killed" } };
+      this.emit(l.at, `limit/${seq}`, [notice]);
+      if (l.at.session !== t.root) this.emit(t.root, `limit/${seq}`, [notice]);
+      this.killInTx(l.at, "limit", SWARM, `limit/${seq}`);
+    });
+    this.settleWaiters();
+    await this.flush();
+    if (l.at.parent) await this.engine(l.at.parent);
+  }
+
+  private async wakeIfIdle(a: Row | null): Promise<void> {
+    if (a && this.agent(a.name)?.state === "idle") await this.engine(a.name);
+  }
+
+  /** The turn engine (§1.9): what happens when a session idles or a descendant finishes. */
+  private async engine(name: string): Promise<void> {
+    const t = this.init_()!;
+    const a = this.agent(name);
+    if (!a || a.killing || a.closing || this.terminal(a)) {
+      if (a && this.terminal(a) && a.parent && a.verdict === null) await this.reportFailure(a);
+      return;
+    }
+    if (a.state !== "idle") return;
+    const live = this.liveDescendants(a);
+    let parentToWake: string | null = null;
+    this.ctx.storage.transactionSync(() => {
+      const seq = this.logOp("engine", { agent: a.name, turn: a.turn });
+      const tag = `engine/${seq}`;
+      if (a.parent && live.length === 0) {
+        parentToWake = a.parent;
+        const result = (a.result ? JSON.parse(a.result) : { turn: a.turn, text: "", stop_reason: a.stop_reason ?? "unknown", checks: [] }) as TurnResult;
+        if (a.stop_reason === "cancelled") return this.conclude(a, "failed", result, tag, []);
+        const r = response(JSON.parse(a.criteria) as Criterion[], result);
+        if (r.verdict !== "send_back") return this.conclude(a, r.verdict, result, tag, r.checks);
+        if (a.send_backs < t.limits.send_back_rounds && a.turn < t.limits.max_turns) {
+          const round = a.send_backs + 1;
+          this.sql.exec("UPDATE agents SET send_backs = ? WHERE name = ?", round, a.name);
+          const failed = r.failed.map((c) => ({ c, detail: r.checks.find((k) => k.name === `criterion:${c.id}`)?.detail ?? null }));
+          const d = this.digestFor(a);
+          this.emit(a, tag, [
+            { type: "validation", payload: { validator: "response", subject: { turn: result.turn }, verdict: "send_back", round, checks: r.checks } },
+            { type: "prompt", payload: { text: sendBackPrompt(d?.text ?? null, round, t.limits.send_back_rounds, failed), origin: { kind: "send_back", round } satisfies PromptOrigin, ...(d ? { notices: d.notices } : {}) } },
+          ]);
+          parentToWake = null;
+          return;
+        }
+        return this.conclude(a, "escalate", result, tag, r.checks);
+      }
+      const unread = this.unread(a).filter((m) => m.kind === "result" || m.kind === "request").length;
+      const pings = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM pings WHERE target = ? AND delivered = 0", a.name).one().n;
+      if ((unread || pings) && a.turn < t.limits.max_turns) {
+        const d = this.digestFor(a)!;
+        this.emit(a, tag, [{ type: "prompt", payload: { text: wakePrompt(d.text), origin: { kind: "wake", reason: unread ? "message" : "ping" } satisfies PromptOrigin, notices: d.notices } }]);
+        return;
+      }
+      if ((unread || pings || live.length) && a.turn >= t.limits.max_turns) {
+        const notice = { type: "swarm", payload: { kind: "limit", limit: "turns", scope: a.session, spent: a.turn, cap: t.limits.max_turns, action: "killed" } };
+        this.emit(a, tag, [notice]);
+        this.killInTx(a, "limit", SWARM, tag);
+        return;
+      }
+      if (live.length) return;
+      if (!a.parent) {
+        this.sql.exec("UPDATE agents SET closing = 1 WHERE name = ?", a.name);
+        this.emit(a, tag, [{ type: "close_request", payload: { reason: "done", by: SWARM } }]);
+      }
+    });
+    this.settleWaiters();
+    await this.flush();
+    if (parentToWake) await this.wakeIfIdle(this.agent(parentToWake));
+  }
+
+  /** A child's final verdict: the validation, the result message to its parent, and its close. */
+  private conclude(a: Row, verdict: "accept" | "accept_unchecked" | "escalate" | "failed", result: TurnResult, tag: string, checks: { name: string; ok: boolean; detail: string | null }[]): void {
+    const parent = this.agent(a.parent)!;
+    this.sql.exec("UPDATE agents SET verdict = ?, closing = 1 WHERE name = ?", verdict, a.name);
+    const validation = verdict === "failed" ? [] : [{ type: "validation", payload: { validator: "response", subject: { turn: result.turn }, verdict, round: a.send_backs || null, checks } }];
+    this.emit(a, `${tag}/v`, validation);
+    this.deliver({
+      from: agentParty(a),
+      sender: a,
+      to: "parent",
+      receivers: [parent],
+      kind: "result",
+      text: result.text,
+      files: [],
+      data: { verdict, rounds: a.send_backs, turn: result.turn },
+      label: null,
+      call: null,
+      ttl_s: null,
+      causation: null,
+      tag: `${tag}/result`,
+    });
+    const reason: CloseReason = verdict === "escalate" ? "escalated" : verdict === "failed" ? "failed" : "accepted";
+    this.emit(a, `${tag}/close`, [{ type: "close_request", payload: { reason, by: { kind: "validator", validator: "response" } } }]);
+  }
+
+  /** A child that ended without a verdict (failed, killed): its parent still hears of it. */
+  private async reportFailure(a: Row): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      const fresh = this.agent(a.name)!;
+      if (fresh.verdict !== null) return;
+      const verdict = fresh.killing || fresh.state === "cancelled" ? "killed" : "failed";
+      this.sql.exec("UPDATE agents SET verdict = ? WHERE name = ?", verdict, a.name);
+      const seq = this.logOp("ended", { agent: a.name, verdict });
+      const result = (fresh.result ? JSON.parse(fresh.result) : { text: "" }) as TurnResult;
+      this.deliver({ from: agentParty(fresh), sender: null, to: "parent", receivers: [this.agent(a.parent)!], kind: "result", text: result.text || `${a.name} ended ${fresh.state}`, files: [], data: { verdict, rounds: fresh.send_backs }, label: null, call: null, ttl_s: null, causation: null, tag: `ended/${seq}` });
+    });
+    this.settleWaiters();
+    await this.flush();
+    await this.wakeIfIdle(this.agent(a.parent));
+  }
+
+  /** The digest for `a`'s next prompt; marks what it shows read and delivered. */
+  private digestFor(a: Row): { text: string; notices: { pings: number[]; messages: string[] } } | null {
+    const t = this.init_()!;
+    const pings = this.sql.exec<{ id: number; from_party: string; note: string }>("SELECT id, from_party, note FROM pings WHERE target = ? AND delivered = 0 ORDER BY id", a.name).toArray();
+    const msgs = this.unread(a);
+    if (!pings.length && !msgs.length) return null;
+    const budget = Math.floor((((t.context_window ?? CONTEXT_FALLBACK_TOKENS) * t.limits.coordination_budget_pct) / 100) * BYTES_PER_TOKEN);
+    const d = digest(
+      pings.map((p): DigestPing => ({ seq: p.id, from: JSON.parse(p.from_party) as Party, note: p.note })),
+      msgs.map((m): DigestMessage => ({ id: m.id, from: JSON.parse(m.from_party) as Party, kind: m.kind, text: m.text, files: JSON.parse(m.files) as string[], label: m.label === "flagged" ? "flagged" : null })),
+      this.expiredCount(a),
+      budget,
+    );
+    for (const id of d.pings) this.sql.exec("UPDATE pings SET delivered = 1 WHERE id = ?", id);
+    for (const id of d.messages) this.sql.exec("UPDATE messages SET read_at = ? WHERE id = ?", Date.now(), id);
+    return { text: d.text, notices: { pings: d.pings, messages: d.messages } };
+  }
+
+  // ---------- the clock: stuck, wall time, start timeout, outbox retry ----------
+
+  async alarm(): Promise<void> {
+    const t = this.init_();
+    if (!t) return;
+    await this.flush();
+    const now = Date.now();
+    const stuck: Row[] = [];
+    const walls: { at: Row; spent: number; cap: number }[] = [];
+    const unstarted: Row[] = [];
+    for (const a of this.all()) {
+      if (!this.live(a)) continue;
+      const cap = (JSON.parse(a.budget) as Budget).wall_ms;
+      if (cap !== null && a.started_at !== null && now - a.started_at >= cap) walls.push({ at: a, spent: now - a.started_at, cap });
+      if (a.state === "queued" && now - a.created_at >= START_TIMEOUT_MS) unstarted.push(a);
+      const waiting = this.sql.exec("SELECT 1 FROM waits WHERE waiter = ?", a.name).toArray().length > 0;
+      if (a.state === "running" && !waiting && a.pending_approvals === 0 && a.stuck_since === null && a.last_progress_at !== null && now - a.last_progress_at >= t.limits.stuck_after_ms) stuck.push(a);
+    }
+    for (const a of stuck) {
+      this.ctx.storage.transactionSync(() => {
+        const seq = this.logOp("stuck", { agent: a.name });
+        const parent = this.agent(a.parent);
+        this.sql.exec("UPDATE agents SET stuck_since = ? WHERE name = ?", now, a.name);
+        const notice = { type: "swarm", payload: { kind: "stuck", agent: a.name, idle_ms: now - a.last_progress_at!, pinged: parent?.name ?? null } };
+        this.emit(a, `stuck/${seq}`, [notice]);
+        if (a.session !== t.root) this.emit(t.root, `stuck/${seq}`, [notice]);
+        if (parent) this.pingInTx(parent, SWARM, `${a.name} has made no progress for ${Math.round((now - a.last_progress_at!) / 1000)} s. Check on it, or cancel it.`, "stuck", `stuck/${seq}`);
+      });
+      await this.wakeIfIdle(this.agent(a.parent));
+    }
+    for (const w of walls) if (!this.agent(w.at.name)!.killing) await this.limitKill({ at: w.at, dim: "wall_ms", spent: w.spent, cap: w.cap });
+    for (const a of unstarted) {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("UPDATE agents SET killing = 1 WHERE name = ?", a.name);
+        this.queue(a.session, { kind: "end_unstarted", state: "failed", detail: "node_offline" });
+      });
+    }
+    await this.flush();
+    this.settleWaiters();
+    if (this.all().some((a) => this.live(a)) || this.sql.exec("SELECT 1 FROM outbox LIMIT 1").toArray().length) await this.ctx.storage.setAlarm(Date.now() + ALARM_EVERY_MS);
+  }
+
+  // ---------- views ----------
+
+  view(): TreeView | null {
+    const t = this.init_();
+    if (!t) return null;
+    const rows = this.all();
+    const out: TreeAgent[] = [];
+    const walk = (r: Row) => {
+      out.push({
+        ...this.status(r),
+        parent: r.parent,
+        profile: r.profile as never,
+        workspace: r.workspace,
+        pending_approvals: r.pending_approvals,
+        last_progress_at: r.last_progress_at ? iso(r.last_progress_at) : iso(r.created_at),
+        native_subagents: r.native_subagents,
+      });
+      for (const c of rows.filter((x) => x.parent === r.name)) walk(c);
+    };
+    const root = rows.find((r) => r.parent === null);
+    if (root) walk(root);
+    const waits = this.sql.exec<{ waiter: AgentName; target: AgentName; kind: "wait" | "inbox"; since: number }>("SELECT * FROM waits ORDER BY since").toArray();
+    return {
+      root: t.root,
+      floor: t.floor,
+      limits: t.limits,
+      spent: root ? { tokens: root.sub_tokens, nanousd: root.sub_nanousd, wall_ms: root.started_at ? Date.now() - root.started_at : 0 } : { tokens: 0, nanousd: 0, wall_ms: 0 },
+      agents: out,
+      waits: waits.map((w) => ({ from: w.waiter, to: w.target, kind: w.kind, since: iso(w.since) })),
+    };
+  }
+
+  async boardView() {
+    return board(this.env, this.init_()!.root).view();
+  }
+
+  /** Live trees of an inbound endpoint count against its cap. */
+  isLive(): boolean {
+    const root = this.agent("root");
+    return !!root && !this.terminal(root);
+  }
+
+  rootStatus(): { state: string; result: string | null; verdict: string | null } | null {
+    const root = this.agent("root");
+    if (!root) return null;
+    return { state: root.state, result: root.result ? (JSON.parse(root.result) as TurnResult).text : null, verdict: root.verdict };
+  }
+}
+
+function renderBoard(v: { version: number; tasks: { id: string; title: string; status: string; claimed_by: string | null; note: string; label: string | null }[]; decisions: { key: string; text: string; by: string }[]; contracts: { name: string; body: string; version: number }[] }): string {
+  const lines = [`board version ${v.version}`];
+  for (const t of v.tasks) lines.push(`task ${t.id} [${t.status}]${t.claimed_by ? ` claimed by ${t.claimed_by}` : ""}: ${t.title}${t.note ? ` (${t.note})` : ""}${t.label ? " [flagged]" : ""}`);
+  for (const d of v.decisions) lines.push(`decision ${d.key} by ${d.by}: ${d.text}`);
+  for (const c of v.contracts) lines.push(`contract ${c.name} v${c.version}: ${c.body}`);
+  return lines.join("\n");
+}
+
+type Op = (s: SwarmDO, me: Row, call: string, args: never) => Promise<Reply>;
+const board_ = (op: BoardWrite["op"]): Op => async (s, me, call, a: never) => {
+  const args = a as Record<string, unknown>;
+  const w = { op, ...args, files: (args.files as string[] | null) ?? [], expect_version: (args.expect_version as number | null) ?? null } as unknown as BoardWrite;
+  const texts = [args.title, args.note, args.text, args.body].filter((x): x is string => typeof x === "string" && x.length > 0);
+  return s.boardWrite(me, call, w, texts);
+};
+
+const OPS: Record<ToolName, Op> = {
+  agents__spawn: (s, me, call, a) => s.spawn(me, call, a),
+  agents__wait: (s, me, call, a) => s.agentsWait(me, call, a),
+  agents__status: (s, me, call, a) => s.agentsStatus(me, call, a),
+  agents__cancel: (s, me, call, a) => s.agentsCancel(me, call, a),
+  agents__send: (s, me, call, a) => s.agentsSend(me, call, a),
+  agents__inbox: (s, me, call, a) => s.agentsInbox(me, call, a),
+  agents__ping: (s, me, call, a) => s.agentsPing(me, call, a),
+  board__list: (s, me) => s.boardList(me),
+  board__add: board_("add"),
+  board__claim: board_("claim"),
+  board__release: board_("release"),
+  board__update: board_("update"),
+  board__decide: board_("decide"),
+  board__contract: board_("contract"),
+  topic__subscribe: (s, me, call, a) => s.topicSubscribe(me, call, a),
+  topic__publish: (s, me, call, a) => s.publish(me, call, a),
+  a2a__call: (s, me, call, a) => s.a2aCall(me, call, a),
+  a2a__reply: (s, me, call, a) => s.a2aReply(me, call, a),
+};

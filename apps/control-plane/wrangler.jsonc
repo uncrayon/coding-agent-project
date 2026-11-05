@@ -10,11 +10,15 @@
       { "name": "USER", "class_name": "UserDO" },
       { "name": "SESSION", "class_name": "SessionDO" },
       { "name": "NODE", "class_name": "NodeDO" },
-      { "name": "REGISTRY", "class_name": "RegistryDO" }
+      { "name": "REGISTRY", "class_name": "RegistryDO" },
+      { "name": "SWARM", "class_name": "SwarmDO" },
+      { "name": "BOARD", "class_name": "TaskBoardDO" },
+      { "name": "TOPIC", "class_name": "TopicDO" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["UserDO", "SessionDO", "NodeDO"] },
-    { "tag": "v2", "new_sqlite_classes": ["RegistryDO"] }
+    { "tag": "v2", "new_sqlite_classes": ["RegistryDO"] },
+    { "tag": "v3", "new_sqlite_classes": ["SwarmDO", "TaskBoardDO", "TopicDO"] }
   ]
 }

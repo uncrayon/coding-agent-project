@@ -34,23 +34,91 @@ export const pbkdf2: Hash = async (secret, saltHex) => {
   return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unhex(saltHex), iterations: PBKDF2_ITERATIONS }, key, 256));
 };
 
+/** Who a claim came from, as far as the control plane can tell (M3 §1.13, carry-over a). */
+export type Source = string;
+
+/** `ip:<addr>` behind Cloudflare; on local workerd the listener the socket injects; else `unknown`. */
+export function sourceOf(headers: Headers): Source {
+  const ip = headers.get("cf-connecting-ip");
+  if (ip) return `ip:${ip}`;
+  const listener = headers.get("x-alethio-listener");
+  return listener === "loopback" || listener === "lan" ? `listener:${listener}` : "unknown";
+}
+
+export const GATE_LIMITS = { perSource: 2, total: 32 } as const;
+
+export class GateRefused extends Error {}
+
+type Queued = { key: string; run: () => Promise<void> };
+
 /**
- * `hash` run one call at a time, each starting at least `gapMs` after the previous one started.
- * Callers wait their turn; none is refused, so a flood slows the owner's claim but cannot close it.
+ * PBKDF2 one call at a time, each starting at least `gapMs` after the previous one, so the M2
+ * guessing bound holds. Each source has its own queue of at most `perSource` entries, at most
+ * `total` wait in all, and one source cannot queue the same code id twice; sources are served
+ * round-robin. A full queue refuses at once, so a flood can neither grow memory nor push a claim
+ * from another source back by more than one round.
  */
-export function gated(hash: Hash, gapMs: number): Hash {
-  let tail: Promise<unknown> = Promise.resolve();
-  let nextStart = 0;
-  return (secret, saltHex) => {
-    const run = tail.then(async () => {
-      const wait = nextStart - Date.now();
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      nextStart = Date.now() + gapMs;
-      return hash(secret, saltHex);
+export class Gate {
+  private queues = new Map<Source, Queued[]>();
+  private order: Source[] = [];
+  private busy = false;
+  private nextStart = 0;
+  private hash: Hash;
+  private gapMs: number;
+  private limits: { perSource: number; total: number };
+  private now: () => number;
+
+  constructor(hash: Hash, gapMs: number, limits: { perSource: number; total: number } = GATE_LIMITS, now: () => number = Date.now) {
+    this.hash = hash;
+    this.gapMs = gapMs;
+    this.limits = limits;
+    this.now = now;
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  size(): number {
+    let n = 0;
+    for (const q of this.queues.values()) n += q.length;
+    return n;
+  }
+
+  /** Hashes `secret` in `source`'s turn, or throws `GateRefused` without hashing. */
+  run(source: Source, codeId: string, secret: string, saltHex: string): Promise<string> {
+    const q = this.queues.get(source) ?? [];
+    if (q.length >= this.limits.perSource || this.size() >= this.limits.total || q.some((x) => x.key === codeId)) {
+      return Promise.reject(new GateRefused(`claim queue full for ${source}`));
+    }
+    return new Promise<string>((resolve, reject) => {
+      q.push({ key: codeId, run: () => this.hash(secret, saltHex).then(resolve, reject) });
+      this.queues.set(source, q);
+      if (!this.order.includes(source)) this.order.push(source);
+      void this.pump();
     });
-    tail = run.catch(() => undefined);
-    return run;
-  };
+  }
+
+  private async pump(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      for (;;) {
+        const source = this.order.shift();
+        if (source === undefined) return;
+        const q = this.queues.get(source)!;
+        const item = q.shift()!;
+        if (q.length) this.order.push(source);
+        else this.queues.delete(source);
+        const wait = this.nextStart - this.now();
+        if (wait > 0) await this.sleep(wait);
+        this.nextStart = this.now() + this.gapMs;
+        await item.run();
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
 }
 
 export const newSalt = () => hex(crypto.getRandomValues(new Uint8Array(16)));

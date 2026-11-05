@@ -30,6 +30,14 @@ export const FAKE_CAPABILITIES: NodeCapabilities = {
     ],
   },
 };
+/** An M3 node: runs trees, every harness ready. */
+export const AGENT_CAPABILITIES: NodeCapabilities = {
+  ...FAKE_CAPABILITIES,
+  harnesses: FAKE_CAPABILITIES.harnesses.map((h) => (h.id === "pi" ? { ...h, version: "0.80.1", adapter_version: "0.0.30", models: ["deepseek-flash"], efforts: ["low"], state: "ready", detail: null } : h)),
+  features: ["agents"],
+  max_live_sessions: 12,
+};
+
 type JobFrame = Extract<CpToNode, { t: "job" }>;
 
 export interface Draft {
@@ -100,7 +108,7 @@ export class FakeNode {
     });
   }
 
-  async hello(name = "fake"): Promise<Frame> {
+  async hello(name = "fake", capabilities: NodeCapabilities = FAKE_CAPABILITIES): Promise<Frame> {
     const welcome = this.next((f) => f.t === "welcome", 10_000, true);
     this.send({
       t: "hello",
@@ -108,10 +116,25 @@ export class FakeNode {
       node: this.node,
       name,
       version: "fake-0",
-      capabilities: FAKE_CAPABILITIES,
+      capabilities,
       pending_events: 0,
     });
     return welcome;
+  }
+
+  /** A native tool call as a hub forwards it (M3 §1.6), and its reply. */
+  async coord(session: SessionId, tool: string, args: unknown, call = `hc_${ulid()}`, ms = 30_000): Promise<Extract<Frame, { t: "coord_reply" }>["reply"] & { call: string }> {
+    const reply = this.next<Extract<Frame, { t: "coord_reply" }>>((f) => f.t === "coord_reply" && f.call === call, ms, true);
+    this.send({ t: "coord", call, session, tool, args });
+    return { ...(await reply).reply, call };
+  }
+
+  /** Sends events one batch each, in order, failing on a reject. */
+  async emit(session: SessionId, drafts: Draft[]): Promise<void> {
+    for (const d of drafts) {
+      const r = await this.batch(session, [this.event(session, d)]);
+      if (r.t === "reject") throw new Error(`rejected: ${JSON.stringify(r)}`);
+    }
   }
 
   /** A node event for `session` with the next node_seq and a fresh node eid. */

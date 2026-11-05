@@ -1,4 +1,7 @@
 import type {
+  AgentName,
+  RegistryItem,
+  TreeLimits,
   CreateSessionRequest,
   DeviceId,
   MeResponse,
@@ -10,9 +13,11 @@ import type {
   SessionSummary,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
-import { config, registry, session, type Env } from "./env.ts";
+import { config, registry, session, swarm, type Env } from "./env.ts";
+import { DEFAULT_LIMITS, enforces, limitsProblem } from "./limits.ts";
+import { SwarmDO, type TreeInit } from "./swarm-do.ts";
 import type { InitArgs } from "./session-do.ts";
-import { formatCode, gated, HASH_GAP_MS, ID_DIGITS, isLive, MAX_LIVE_PER_KIND, newSalt, pbkdf2, randomDigits, SECRET_DIGITS, verify, type CodeRow } from "./pairing.ts";
+import { formatCode, Gate, GateRefused, HASH_GAP_MS, ID_DIGITS, isLive, MAX_LIVE_PER_KIND, newSalt, parseCode, pbkdf2, randomDigits, SECRET_DIGITS, verify, type CodeRow, type Source } from "./pairing.ts";
 import { fail, iso, Meta, migrate, randomToken, sha256Hex, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
@@ -38,7 +43,16 @@ const SCHEMA = [
     "ALTER TABLE sessions ADD COLUMN spend_nanousd INTEGER NOT NULL DEFAULT 0",
   ],
   ["UPDATE pairing_codes SET closed_by = NULL WHERE closed_by = 'burned'", "ALTER TABLE pairing_codes DROP COLUMN failures"],
+  ["ALTER TABLE sessions ADD COLUMN tree TEXT", "ALTER TABLE create_requests ADD COLUMN tree TEXT"],
+  [
+    "CREATE TABLE a2a_tokens(sha256 TEXT PRIMARY KEY, endpoint TEXT, created_at TEXT, revoked_at TEXT)",
+    "CREATE TABLE a2a_tasks(session TEXT PRIMARY KEY, endpoint TEXT, rejected INTEGER, created_at TEXT)",
+    "CREATE TABLE a2a_sends(sha256 TEXT, at INTEGER)",
+  ],
 ];
+
+/** Stands in for the device of sessions no device started (inbound A2A); never authenticated. */
+const NO_DEVICE = "device:00000000000000000000000000" as DeviceId;
 
 const TERMINAL = "('done','failed','cancelled')";
 const LAST_SEEN_EVERY_MS = 60_000;
@@ -52,7 +66,7 @@ type Row = Record<string, SqlValue>;
 export class UserDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private meta: Meta;
-  private hash = gated(pbkdf2, HASH_GAP_MS);
+  private gate = new Gate(pbkdf2, HASH_GAP_MS);
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -97,10 +111,17 @@ export class UserDO extends DurableObject<Env> {
    * One claim costs at most one PBKDF2, run outside the transaction behind the hash gate; the
    * transaction then re-reads the row, so a code claimed meanwhile is not claimed twice.
    */
-  async claim(code: string, kind: PairKind, name: string): Promise<ClaimResult> {
+  async claim(code: string, kind: PairKind, name: string, source: Source = "unknown"): Promise<ClaimResult> {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => this.seeBootstrap(now));
-    const verdict = await verify((id) => this.code(id), this.hash, code, kind, now, (k) => this.bootstrapAlive(k));
+    const id = parseCode(code)?.id ?? "";
+    let verdict;
+    try {
+      verdict = await verify((x) => this.code(x), (secret, salt) => this.gate.run(source, id, secret, salt), code, kind, now, (k) => this.bootstrapAlive(k));
+    } catch (e) {
+      if (e instanceof GateRefused) return { ok: false, ...fail(429, { error: "rate_limited" }) };
+      throw e;
+    }
     const token = randomToken();
     const credential = await sha256Hex(token);
     const unauthorized: ClaimResult = { ok: false, ...fail(401, { error: "unauthorized" }) };
@@ -171,18 +192,39 @@ export class UserDO extends DurableObject<Env> {
       .map((r) => ({ node: r.device_id as NodeId, name: r.name, last_seen: r.last_seen }));
   }
 
-  async createSession(device: DeviceId, req: CreateSessionRequest & { effort: Effort | null }): Promise<{ session: SessionId } | Failure> {
-    const existing = this.one("SELECT session, init_done, request FROM create_requests WHERE client_request_id = ?", req.client_request_id);
+  async createSession(device: DeviceId, req: CreateSessionRequest & { effort: Effort | null }, o: { origin?: "human" | "a2a"; endpoint?: TreeInit["endpoint"]; servers?: TreeInit["servers"]; deny?: TreeInit extends never ? never : import("@alethio/protocol").ToolRule[]; role?: string | null; profile?: string | null; prompt_origin?: InitArgs["prompt_origin"] } = {}): Promise<{ session: SessionId } | Failure> {
+    const existing = this.one("SELECT session, init_done, request, tree FROM create_requests WHERE client_request_id = ?", req.client_request_id);
     if (existing) {
-      if (!existing.init_done) await this.initSession(JSON.parse(String(existing.request)) as InitArgs);
+      if (!existing.init_done) await this.initSession(JSON.parse(String(existing.request)) as InitArgs, existing.tree ? (JSON.parse(String(existing.tree)) as TreeInit) : null);
       return { session: existing.session as SessionId };
     }
     const nodeOk = this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", req.node);
-    if (!nodeOk || req.repo.node !== req.node) return fail(400, { error: "bad_request" });
+    if (!nodeOk || req.repo.provider !== "node_local" || req.repo.node !== req.node) return fail(400, { error: "bad_request" });
+    const limits = req.limits ?? DEFAULT_LIMITS;
+    const problem = limitsProblem(limits);
+    if (problem) return fail(400, { error: "bad_limits", message: problem });
+    const floor = req.approval_floor ?? "escalation";
+    if (!enforces(req.harness, floor)) return fail(409, { error: "floor_unenforceable" });
     const snapshot = (await registry(this.env).snapshot())!;
     const now = Date.now();
+    const id = `session:${ulid(now)}` as SessionId;
+    const tree: TreeInit = {
+      root: id,
+      node: req.node,
+      harness: req.harness,
+      model: req.model,
+      effort: req.effort,
+      limits,
+      floor,
+      registry: snapshot,
+      origin: o.origin ?? "human",
+      endpoint: o.endpoint ?? null,
+      servers: o.servers ?? ["agents", "board", "topic", "a2a"],
+      device,
+      context_window: null,
+    };
     const args: InitArgs = {
-      session: `session:${ulid(now)}` as SessionId,
+      session: id,
       node: req.node,
       harness: req.harness,
       model: req.model,
@@ -192,17 +234,129 @@ export class UserDO extends DurableObject<Env> {
       prompt: req.prompt,
       device,
       created_at: iso(now),
+      tree: { root: id, parent: null, name: "root" as AgentName, depth: 0, origin: tree.origin },
+      agent: SwarmDO.rootSetup(tree, o.deny ?? [], o.role ?? null, o.profile ?? null),
+      ...(o.prompt_origin ? { prompt_origin: o.prompt_origin } : {}),
     };
     this.ctx.storage.transactionSync(() => {
-      this.sql.exec("INSERT INTO create_requests VALUES (?, ?, 0, ?)", req.client_request_id, args.session, JSON.stringify(args));
+      this.sql.exec("INSERT INTO create_requests(client_request_id, session, init_done, request, tree) VALUES (?, ?, 0, ?, ?)", req.client_request_id, args.session, JSON.stringify(args), JSON.stringify(tree));
       this.sql.exec("INSERT INTO objects VALUES (?, 'SessionDO', ?)", args.session, args.created_at);
     });
-    await this.initSession(args);
+    await this.initSession(args, tree);
     return { session: args.session };
   }
 
-  private async initSession(args: InitArgs): Promise<void> {
+  // ---------- inbound A2A (M3 §8.7) ----------
+
+  /** A fresh endpoint token, shown once: `a2a_` and 32 random bytes. Only its SHA-256 is kept. */
+  async mintA2aToken(endpoint: string): Promise<{ token: string }> {
+    const token = `a2a_${randomToken()}`;
+    this.sql.exec("INSERT INTO a2a_tokens VALUES (?, ?, ?, NULL)", await sha256Hex(token), endpoint, iso());
+    return { token };
+  }
+
+  revokeA2aTokens(endpoint: string): { revoked: number } {
+    const n = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM a2a_tokens WHERE endpoint = ? AND revoked_at IS NULL", endpoint).one().n;
+    this.sql.exec("UPDATE a2a_tokens SET revoked_at = ? WHERE endpoint = ? AND revoked_at IS NULL", iso(), endpoint);
+    return { revoked: n };
+  }
+
+  a2aAuthorized(endpoint: string, sha: string): boolean {
+    return this.sql.exec("SELECT 1 FROM a2a_tokens WHERE sha256 = ? AND endpoint = ? AND revoked_at IS NULL", sha, endpoint).toArray().length > 0;
+  }
+
+  /** At most `perMinute` sends per token; counts this one when allowed. */
+  a2aSendAllowed(sha: string, perMinute: number): boolean {
+    const now = Date.now();
+    this.sql.exec("DELETE FROM a2a_sends WHERE at < ?", now - 60_000);
+    const n = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM a2a_sends WHERE sha256 = ?", sha).one().n;
+    if (n >= perMinute) return false;
+    this.sql.exec("INSERT INTO a2a_sends VALUES (?, ?)", sha, now);
+    return true;
+  }
+
+  a2aLiveTrees(endpoint: string): number {
+    return this.sql.exec<{ n: number }>(
+      `SELECT count(*) AS n FROM a2a_tasks t JOIN sessions s ON s.session = t.session WHERE t.endpoint = ? AND t.rejected = 0 AND s.state NOT IN ${TERMINAL}`,
+      endpoint,
+    ).one().n;
+  }
+
+  a2aTask(endpoint: string, s: SessionId): { rejected: boolean } | null {
+    const r = this.one("SELECT rejected FROM a2a_tasks WHERE session = ? AND endpoint = ?", s, endpoint);
+    return r ? { rejected: Number(r.rejected) === 1 } : null;
+  }
+
+  /** A root session for one inbound message, or a failed session holding its rejection. */
+  async a2aCreate(o: {
+    endpoint: Extract<RegistryItem, { kind: "a2a_endpoint" }>;
+    profile: Extract<RegistryItem, { kind: "profile" }>;
+    text: string;
+    prompt: string;
+    verdict: { verdict: string; checks: unknown[] };
+    from: { kind: "a2a_client"; endpoint: string };
+    limits: TreeLimits;
+    message_id: string;
+  }): Promise<{ session: SessionId; rejected: boolean } | { error: string }> {
+    const e = o.endpoint;
+    const repo = { provider: "node_local" as const, node: e.node, name: `a2a-${e.name}` };
+    const message = { message_id: o.message_id, role: "user", parts: [{ kind: "text", text: o.text }], context_id: null, task_id: null, metadata: { kind: "request", causation: null, ttl_s: null } };
+    const validation = { validator: "communication", subject: { message: o.message_id }, verdict: o.verdict.verdict, round: null, checks: o.verdict.checks };
+    if (o.verdict.verdict === "reject") {
+      const now = Date.now();
+      const id = `session:${ulid(now)}` as SessionId;
+      const args: InitArgs = {
+        session: id,
+        node: e.node,
+        harness: o.profile.harness!,
+        model: o.profile.model!,
+        effort: o.profile.effort,
+        repo,
+        prompt: "",
+        device: NO_DEVICE,
+        created_at: iso(now),
+        rejected: [
+          { rest: "a2a/in", type: "agent_message", payload: { direction: "in", from: o.from, to: "agent:root", message: { ...message, context_id: id, task_id: id }, call_id: null, delivered_to: [], label: null } },
+          { rest: "a2a/validation", type: "validation", payload: validation },
+        ],
+      };
+      this.sql.exec("INSERT INTO objects VALUES (?, 'SessionDO', ?)", id, args.created_at);
+      this.upsertSummary(await session(this.env, id).init(args));
+      this.sql.exec("INSERT INTO a2a_tasks VALUES (?, ?, 1, ?)", id, e.name, iso());
+      return { session: id, rejected: true };
+    }
+    const created = await this.createSession(
+      NO_DEVICE,
+      { client_request_id: o.message_id, prompt: o.prompt, node: e.node, harness: o.profile.harness!, model: o.profile.model!, repo, effort: o.profile.effort, limits: o.limits, approval_floor: e.approval_floor ?? "per_tool" },
+      {
+        origin: "a2a",
+        endpoint: e.name,
+        servers: (e.allow_tools as string[]).filter((t): t is "agents" | "board" | "topic" | "a2a" => ["agents", "board", "topic", "a2a"].includes(t)),
+        deny: o.profile.tool_rules,
+        role: o.profile.role,
+        profile: o.profile.name,
+        prompt_origin: { kind: "a2a", endpoint: e.name },
+      },
+    );
+    if ("error" in created) return { error: `cannot start: ${created.error.error}` };
+    this.sql.exec("INSERT INTO a2a_tasks VALUES (?, ?, 0, ?)", created.session, e.name, iso());
+    await session(this.env, created.session).appendCp([
+      { rest: "a2a/in", type: "agent_message", payload: { direction: "in", from: o.from, to: "agent:root", message: { ...message, context_id: created.session, task_id: created.session }, call_id: null, delivered_to: [], label: o.verdict.verdict === "flag" ? "flagged" : null } },
+      { rest: "a2a/validation", type: "validation", payload: validation },
+    ]);
+    return { session: created.session, rejected: false };
+  }
+
+  /** A session SwarmDO spawned. Idempotent: SwarmDO's outbox may deliver it more than once. */
+  async createChild(args: InitArgs): Promise<void> {
+    this.sql.exec("INSERT OR IGNORE INTO objects VALUES (?, 'SessionDO', ?)", args.session, args.created_at);
+    const summary = await session(this.env, args.session).init(args);
+    this.upsertSummary(summary);
+  }
+
+  private async initSession(args: InitArgs, tree: TreeInit | null = null): Promise<void> {
     try {
+      if (tree) await swarm(this.env, tree.root).init(tree);
       const summary = await session(this.env, args.session).init(args);
       this.sql.exec("UPDATE create_requests SET init_done = 1 WHERE session = ?", args.session);
       this.upsertSummary(summary);
@@ -218,7 +372,7 @@ export class UserDO extends DurableObject<Env> {
     if (cur && Number(cur.last_seq) > s.last_seq) return;
     this.sql.exec(
       `INSERT OR REPLACE INTO sessions(session, title, state, node, harness, model, created_at, updated_at, last_seq, pending_approvals,
-         effort, registry_version, spend_nanousd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         effort, registry_version, spend_nanousd, tree) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       s.session,
       s.title,
       s.state,
@@ -232,6 +386,7 @@ export class UserDO extends DurableObject<Env> {
       s.effort,
       s.registry_version,
       s.spend_nanousd,
+      s.tree ? JSON.stringify(s.tree) : null,
     );
   }
 
@@ -239,16 +394,17 @@ export class UserDO extends DurableObject<Env> {
     return this.sql
       .exec("SELECT * FROM sessions ORDER BY created_at DESC, session DESC")
       .toArray()
-      .map(
-        (r) =>
-          ({
-            ...r,
-            last_seq: Number(r.last_seq),
-            pending_approvals: Number(r.pending_approvals),
-            registry_version: Number(r.registry_version),
-            spend_nanousd: Number(r.spend_nanousd),
-          }) as unknown as SessionSummary,
-      );
+      .map((r) => {
+        const { tree, ...rest } = r;
+        return {
+          ...rest,
+          last_seq: Number(r.last_seq),
+          pending_approvals: Number(r.pending_approvals),
+          registry_version: Number(r.registry_version),
+          spend_nanousd: Number(r.spend_nanousd),
+          ...(tree ? { tree: JSON.parse(String(tree)) } : {}),
+        } as unknown as SessionSummary;
+      });
   }
 
   nodeSessions(node: NodeId): SessionId[] {
@@ -269,10 +425,10 @@ export class UserDO extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     this.sql.exec("DELETE FROM pairing_codes WHERE created_by != 'bootstrap' AND (expires_at <= ? OR closed_by IS NOT NULL)", Date.now());
-    const pending = this.sql.exec<{ request: string }>("SELECT request FROM create_requests WHERE init_done = 0").toArray();
+    const pending = this.sql.exec<{ request: string; tree: string | null }>("SELECT request, tree FROM create_requests WHERE init_done = 0").toArray();
     for (const row of pending) {
       try {
-        await this.initSession(JSON.parse(row.request) as InitArgs);
+        await this.initSession(JSON.parse(row.request) as InitArgs, row.tree ? (JSON.parse(row.tree) as TreeInit) : null);
       } catch {
         // initSession re-armed the alarm.
       }
