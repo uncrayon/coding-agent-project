@@ -1,10 +1,14 @@
-# Architecture (draft v0.2)
+# Architecture (draft v0.3)
 
 Status: proposal. Nothing here is implemented yet. Items marked **[verify]** are
 assumptions to confirm with a spike before we build on them. Items marked
 **[open]** are undecided.
 
-Changes since v0.1: high-level mode redefined; new promise "adapts as the tech
+Changes in v0.3: we compete with `dsh` at the orchestration layer (§6.1);
+lessons from Anthropic's Scion and Zed's DeltaDB (§7.1); portable
+`changeset-log` with provenance and rewind replaces `RepoDO` (§7.2).
+
+Changes in v0.2: high-level mode redefined; new promise "adapts as the tech
 moves"; desktop node generalised to N execution nodes; replication replaces
 one-shot migration as the core mechanism; DeepSeek Harness (`dsh`) added as a
 harness; per-provider auth policy; native + cross-harness sub-agents with model
@@ -222,11 +226,27 @@ says so.
 its own sub-agents (including Claude Code and Codex children) and a team task
 board; when it uses them, they count as **native** sub-agents for us (§8.2).
 
-**[open] Position relative to `dsh`.** It already covers much of the low level
-for its own ecosystem. Our differentiators are the DO backend that runs
-anywhere with replication, one config compiled into *other* harnesses,
-multi-node agent trees, phone access, and the high-level mode. Decide: treat
-`dsh` as one harness among many (current plan), or as the default engine.
+**Position relative to `dsh`: we compete, at the orchestration layer.**
+`dsh` is one harness with a plugin platform around it (and it can host Claude
+Code / Codex as its own sub-agents). We compete one level up: across
+harnesses, machines and backends. `dsh` stays supported as a harness, because
+supporting it costs one ACP adapter and makes us a superset.
+
+Ideas taken from `dsh`, and how we go further:
+
+| `dsh` idea | Ours, beyond it |
+|---|---|
+| Everything is a plugin (Cordis) | Same principle, but the plugin seams are *across* tools: harness, model, workspace, node, backend, validator (§1 principle 4). |
+| Durable session log with derived projections | Same, but in Durable Objects that run locally, self-hosted or on Cloudflare, and replicate between them (§3.1). |
+| Team task board with compare-and-set claims | Same, plus topics, budgets, deadlock/stuck detection, validators and pings, and members on different harnesses and machines (§8). |
+| Sub-agents backed by Claude Code / Codex (results only, internals hidden from parent) | Cross-harness sub-agents whose full event logs are visible to the human, with profiles and briefs (§8.2–8.3). |
+| Per-peer remote access policy | Device/node enrolment, phone approvals, per-action approval policy (§10). |
+| Presets / profiles | Profiles compiled into *every* harness's native format (§5). |
+| Sources (`dsh-superagent`: GitHub, chat open work items) | Sources as plugins feeding the high-level mode (§9). |
+
+**[open] Our own agent loop.** Competing does not require writing our own
+harness; v0 drives existing harnesses only. Revisit after M3 if a gap appears
+that no harness fills.
 
 `dsh-superagent-prototype` (research prototype, MIT) contributes ideas, not
 code: **Sources** (GitHub, chat) that open work items, and the
@@ -262,20 +282,67 @@ merge(ws → target) · discard(ws) · describe(ws)
 | `git-worktree` | Files, per agent branch | Default for code. |
 | `github` | Remote branches, PRs, issues | Also a **Source**: issues and PR comments can open work; results come back as PRs. Uses the user's `gh` login on the node. |
 | `dolt` | Versioned SQL data with branches and merges | For agents that change data. Runs as a service on a node; Dolt cannot run inside a DO. |
-| `container` | Whole environment (Scion-style: container + worktree + credentials per agent) | Docker/Podman/Apple containers. |
+| `container` | Whole environment: container + worktree + credentials per agent (the pattern of Google's open-source Scion testbed) | Docker/Podman/Apple containers. |
 | `vm` | Whole desktop (cua) | For computer use. |
-| [open] `pando` | ? | Need a link; not found by search. |
+| `delta` [verify] | Zed's DeltaDB: CRDT history where every edit is tied to the conversation that produced it | Beta; licence and embeddability not stated. Candidate provider, not a dependency. |
+| `changeset-log` [open] | Our own, see §7.2 | Portable to all three backends. |
 
 **Where the state lives.** Repositories and databases live on execution nodes
 (or GitHub). The control plane stores **metadata as events** in `WorkspaceDO`:
 provider, branch, commit SHA, Dolt commit, diffstat, checkpoints, PR URL. That
 metadata replicates like everything else.
 
-**[open] Hosting git inside the control plane.** Possible: a `RepoDO` per
-repository storing git objects in DO SQLite with a git server compiled to
-Wasm. Cloudflare's *Artifacts* (beta) does exactly this, but it is a
-Cloudflare-only service; our own `RepoDO` would run on all three targets.
-Large effort; not before M4.
+### 7.1 Lessons from source control built for agents
+
+Three systems redesign source control for agent workloads:
+
+- **Anthropic's Scion** (in-house, not open source; not to be confused with
+  Google's Scion above). Anthropic replaced git for its monorepo: ~30,000
+  merges/day, history ~100 GB.
+- **Zed's DeltaDB** (beta). Records every edit as a delta tied to the
+  conversation behind it, built on CRDTs; git stays for commits, branches
+  and remotes.
+- **OpenAI's Pando** ("Scaling git at OpenAI"). [open] The article could not be
+  fetched from this environment (HTTP 403); not yet incorporated.
+
+What we take from them:
+
+1. **The server is the source of truth for agent work** (Scion). Agents should
+   not need a full checkout; where an API can answer (read a file, apply an
+   edit, query history), use the API. Our MCP hub exposes `workspace.read`,
+   `workspace.edit`, `workspace.history` for this.
+2. **Cheap, lock-free changes; no global merge lock** (Scion). Changes are
+   entries in a write-ahead log; conflicts are caught by tests after merge and
+   fixed by agents, not prevented by a human-scale queue.
+3. **Content-addressed immutable blobs + a minimal primary log, everything
+   else derived lazily** (Scion). This is the same shape as our event log
+   (§3.1), applied to code.
+4. **Provenance at edit granularity** (DeltaDB). Every file change links to the
+   event (model message / tool call) that produced it.
+5. **Rewind** (DeltaDB). Rewinding a session to an earlier event restores the
+   workspace to match.
+6. **Review intent, not every line** (Scion). Validators and the high-level
+   mode present *what was intended and whether it was achieved*; line diffs are
+   one click down.
+
+### 7.2 `changeset-log`: our portable workspace history [open]
+
+Replaces the earlier "git server inside a DO" idea (`RepoDO`), which was the
+shape of Cloudflare's Artifacts (Cloudflare-only).
+
+- `WorkspaceDO` holds a **changeset log**: each changeset = parent + list of
+  changed paths + content hashes + the `causation_id` of the event that made
+  it. Blobs are content-addressed in the backend's object storage (local
+  disk, the Celld bucket, or R2).
+- Every edit an agent makes, through the API or detected in a checkout, becomes
+  a changeset. Provenance (4) and rewind (5) fall out of this for free.
+- **Git stays the interchange format**: a workspace exports to a git branch or
+  PR on *accept*, and imports from git on create. We do not replace git; we
+  add a fine-grained, provenance-carrying log in front of it.
+- Runs on all three backends; replicates with everything else.
+
+Effort is significant. v0 uses `git-worktree` plus checkpoint events; the
+changeset log comes in M4.
 
 **High-level presentation** (no git vocabulary unless asked):
 
@@ -486,7 +553,8 @@ docs/
 - **M3, agent graph:** cross-harness spawn with profiles and briefs, task
   board, topics, ping, validators, budgets; A2A in and out.
 - **M4, run anywhere:** second node (EC2), cross-node trees, replication to
-  cloud, promote/migrate; GitHub as a Source; Dolt and container workspaces.
+  cloud, promote/migrate; GitHub as a Source; Dolt and container workspaces; `changeset-log` with
+  provenance and rewind.
 - **M5, CUA** in a VM, host opt-in.
 - **M6, high-level mode** with recipes.
 
@@ -494,13 +562,13 @@ docs/
 
 ## 13. Open questions
 
-1. Position relative to `dsh`: one harness among many, or the default engine
-   (§6.1).
-2. What "pando" refers to; link needed (§7).
+1. Our own agent loop: needed at all, and if so when (§6.1).
+2. OpenAI's Pando: article not readable from here; incorporate once read (§7.1).
 3. Pi ACP adapter: which fork, or our own over `pi --mode rpc`.
 4. OpenAI terms for ChatGPT login in third-party harnesses: confirm before
    shipping the broker (§6.2).
-5. `RepoDO` (git inside the control plane): build, or rely on nodes + GitHub.
+5. `changeset-log` (§7.2): build our own, or adopt DeltaDB if it turns out to
+   be open and embeddable.
 6. Phone reachability in local-only mode: Tailscale vs Cloudflare Tunnel vs
    cloud replica as the default.
 7. Multi-user: single-user only, or design `UserDO` for teams now.
