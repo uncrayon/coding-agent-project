@@ -221,10 +221,10 @@ async function scenarioS() {
   let refused = 0;
   let stop = false;
   const flood = (async () => {
-    for (let i = 0; i < 300 && !stop; i += 20) {
+    for (let i = 0; i < 300 && !stop; i += 50) {
       const batch = await Promise.all(
-        Array.from({ length: 20 }, () =>
-          fetch(`${lan}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: `${id}-${String(Math.floor(Math.random() * 1e12)).padStart(12, "0")}`, kind: "device", name: "flood" }) }).then((r) => r.status).catch(() => 0),
+        Array.from({ length: 50 }, (_, j) =>
+          fetch(`${lan}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": `203.0.113.${(i + j) % 250}` }, body: JSON.stringify({ code: `${id}-${String(Math.floor(Math.random() * 1e12)).padStart(12, "0")}`, kind: "device", name: "flood" }) }).then((r) => r.status).catch(() => 0),
         ),
       );
       refused += batch.filter((s) => s === 429).length;

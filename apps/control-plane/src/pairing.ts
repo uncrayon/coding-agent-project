@@ -37,26 +37,52 @@ export const pbkdf2: Hash = async (secret, saltHex) => {
 /** Who a claim came from, as far as the control plane can tell (M3 §1.13, carry-over a). */
 export type Source = string;
 
-/** `ip:<addr>` behind Cloudflare; on local workerd the listener the socket injects; else `unknown`. */
-export function sourceOf(headers: Headers): Source {
-  const ip = headers.get("cf-connecting-ip");
-  if (ip) return `ip:${ip}`;
-  const listener = headers.get("x-alethio-listener");
-  return listener === "loopback" || listener === "lan" ? `listener:${listener}` : "unknown";
+/** An IPv4 address as is; an IPv6 address as its /64, which one host can fill with addresses. */
+function addressSource(addr: string): Source | null {
+  const v4 = /^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(addr)?.[1];
+  if (v4) return `ip:${v4}`;
+  if (!/^[0-9a-f:]+$/i.test(addr)) return null;
+  const [head = "", tail] = addr.toLowerCase().split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  return `ip6:${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}::/64`;
+}
+
+/**
+ * Where a claim came from, by what the runtime vouches for and no client can forge. Local workerd
+ * records the socket peer in `cf.clientIp` and injects `x-alethio-listener` per socket, replacing
+ * any client-sent value: the source is the listener and the peer address. Cloudflare's edge sets
+ * `cf.colo` and overwrites `cf-connecting-ip`: the source is that address. Anything else (Celld,
+ * unverified) gets the listener if workerd named one, else `unknown`. Client headers alone never
+ * mint a source.
+ */
+export function sourceOf(req: { headers: Headers; cf?: unknown }): Source {
+  const cf = (req.cf ?? {}) as { clientIp?: unknown; colo?: unknown };
+  const named = req.headers.get("x-alethio-listener");
+  const listener = named === "loopback" || named === "lan" ? `listener:${named}` : null;
+  if (typeof cf.clientIp === "string") {
+    const peer = addressSource(cf.clientIp.replace(/^\[(.*)\]:\d+$/, "$1").replace(/^([\d.]+):\d+$/, "$1"));
+    return [listener ?? "listener:other", peer].filter(Boolean).join("/");
+  }
+  const edge = typeof cf.colo === "string" ? req.headers.get("cf-connecting-ip") : null;
+  return (edge && addressSource(edge)) || listener || "unknown";
 }
 
 export const GATE_LIMITS = { perSource: 2, total: 32 } as const;
 
 export class GateRefused extends Error {}
 
-type Queued = { key: string; run: () => Promise<void> };
+type Queued = { key: string; run: () => Promise<void>; refuse: (e: GateRefused) => void };
 
 /**
  * PBKDF2 one call at a time, each starting at least `gapMs` after the previous one, so the M2
  * guessing bound holds. Each source has its own queue of at most `perSource` entries, at most
  * `total` wait in all, and one source cannot queue the same code id twice; sources are served
- * round-robin. A full queue refuses at once, so a flood can neither grow memory nor push a claim
- * from another source back by more than one round.
+ * round-robin. When `total` are waiting, a claim from a source with nothing queued takes the slot
+ * of the newest claim from a source holding two, so it is refused only while `total` distinct
+ * sources wait. A flood can neither grow memory nor push a claim from another source back by
+ * more than one round.
  */
 export class Gate {
   private queues = new Map<Source, Queued[]>();
@@ -88,11 +114,15 @@ export class Gate {
   /** Hashes `secret` in `source`'s turn, or throws `GateRefused` without hashing. */
   run(source: Source, codeId: string, secret: string, saltHex: string): Promise<string> {
     const q = this.queues.get(source) ?? [];
-    if (q.length >= this.limits.perSource || this.size() >= this.limits.total || q.some((x) => x.key === codeId)) {
-      return Promise.reject(new GateRefused(`claim queue full for ${source}`));
+    const full = new GateRefused(`claim queue full for ${source}`);
+    if (q.length >= this.limits.perSource || q.some((x) => x.key === codeId)) return Promise.reject(full);
+    if (this.size() >= this.limits.total) {
+      const donor = q.length ? undefined : [...this.queues.values()].reduce<Queued[] | undefined>((m, x) => (x.length > 1 && x.length > (m?.length ?? 1) ? x : m), undefined);
+      if (!donor) return Promise.reject(full);
+      donor.pop()!.refuse(new GateRefused("claim queue full: slot given to another source"));
     }
     return new Promise<string>((resolve, reject) => {
-      q.push({ key: codeId, run: () => this.hash(secret, saltHex).then(resolve, reject) });
+      q.push({ key: codeId, run: () => this.hash(secret, saltHex).then(resolve, reject), refuse: reject });
       this.queues.set(source, q);
       if (!this.order.includes(source)) this.order.push(source);
       void this.pump();

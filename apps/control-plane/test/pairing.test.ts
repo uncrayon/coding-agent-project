@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, describe, test } from "node:test";
 import { mintCode } from "../dev/codes.ts";
-import { Gate, GateRefused, newSalt, parseCode, pbkdf2, verify, type CodeRow, type Hash } from "../src/pairing.ts";
+import { Gate, GateRefused, newSalt, parseCode, pbkdf2, sourceOf, verify, type CodeRow, type Hash } from "../src/pairing.ts";
 import { claimDevice, claimNode, stack, until, sleep, writeSqlite, type Stack } from "./lib.ts";
 
 const PORT = 8791;
@@ -131,6 +131,21 @@ describe("pairing", () => {
       sent++;
     }
     assert.equal((await claimDevice(s)).res.status, 200, "no shared bucket stands between the owner and a live code");
+    await done(s);
+  });
+
+  test("a forged cf-connecting-ip on a local listener mints no new source: the flood shares one queue", async () => {
+    const s = await fresh();
+    const id = s.codes.device.slice(0, 4);
+    const statuses = await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        s.api("/api/pair/claim", { body: { code: `${id}-${String(i).padStart(12, "0")}`, kind: "device", name: "flood" }, headers: { "cf-connecting-ip": `203.0.113.${i}` } }).then((r) => r.status),
+      ),
+    );
+    const refused = statuses.filter((x) => x === 429).length;
+    assert.ok(refused >= 30, `${refused} of 40 refused 429: one listener queue holds 2, not one queue per forged address`);
+    assert.equal(statuses.filter((x) => x !== 429 && x !== 401).length, 0, `${statuses}`);
+    assert.equal((await claimDevice(s)).res.status, 200, "the code survives the flood");
     await done(s);
   });
 
@@ -318,6 +333,39 @@ describe("pairing claim cost", () => {
     const flaky = new Gate(() => (calls++ === 0 ? Promise.reject(new Error("boom")) : Promise.resolve("ok")), 0);
     await assert.rejects(flaky.run("a", "1", "s", "00"));
     assert.equal(await flaky.run("a", "1", "s", "00"), "ok", "a failed hash does not wedge the gate");
+  });
+
+  test("a source is what the runtime vouches for; a client header alone never mints one", () => {
+    const at = (headers: Record<string, string>, cf?: unknown) => sourceOf({ headers: new Headers(headers), cf });
+    const forged = { "cf-connecting-ip": "203.0.113.9" };
+    assert.equal(at({ ...forged, "x-alethio-listener": "lan" }, { clientIp: "192.168.1.20:51234" }), "listener:lan/ip:192.168.1.20", "workerd: listener and socket peer");
+    assert.equal(at({ "x-alethio-listener": "loopback" }, { clientIp: "127.0.0.1:4000" }), "listener:loopback/ip:127.0.0.1");
+    assert.equal(at({ "x-alethio-listener": "lan" }, { clientIp: "[fd00:1:2:3:aaaa::1]:4000" }), "listener:lan/ip6:fd00:1:2:3::/64", "one host's v6 addresses share a /64");
+    assert.equal(at({ "x-alethio-listener": "lan" }, { clientIp: "[fd00:1:2:3:bbbb::9]:4000" }), "listener:lan/ip6:fd00:1:2:3::/64");
+    assert.equal(at({ "x-alethio-listener": "lan" }, { clientIp: "[::ffff:10.0.0.7]:4000" }), "listener:lan/ip:10.0.0.7");
+    assert.equal(at(forged, { colo: "AMS" }), "ip:203.0.113.9", "Cloudflare: the edge set it");
+    assert.equal(at({ ...forged, "x-alethio-listener": "loopback" }, { colo: "AMS", clientIp: "198.51.100.1" }), "listener:loopback/ip:198.51.100.1", "the socket peer beats cf-connecting-ip");
+    assert.equal(at(forged), "unknown", "no runtime word: one shared source");
+    assert.equal(at({ ...forged, "x-alethio-listener": "lan" }), "listener:lan");
+    assert.equal(at({ "cf-connecting-ip": "not an ip" }, { colo: "AMS" }), "unknown");
+  });
+
+  test("a full gate hands a newcomer the slot of a source holding two; it refuses only when every waiter is a different source", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const gate = new Gate(async () => (await held, "h"), 0, { perSource: 2, total: 4 });
+    const settled = (p: Promise<string>) => p.then(() => "hashed", (e) => (e instanceof GateRefused ? "refused" : "error"));
+    const inFlight = settled(gate.run("flood", "0", "s", "00"));
+    await sleep(1);
+    const flood = [gate.run("flood", "1", "s", "00"), gate.run("flood", "2", "s", "00")].map(settled);
+    const others = [gate.run("a", "x", "s", "00"), gate.run("b", "x", "s", "00")].map(settled);
+    assert.equal(gate.size(), 4);
+    const owner = settled(gate.run("owner", "1234", "s", "00"));
+    assert.equal(gate.size(), 4, "still bounded");
+    assert.equal(await flood[1], "refused", "the flood's newest claim gave up its slot");
+    assert.equal(await settled(gate.run("c", "x", "s", "00")), "refused", "every waiter is now a different source");
+    release();
+    assert.deepEqual(await Promise.all([inFlight, flood[0]!, ...others, owner]), ["hashed", "hashed", "hashed", "hashed", "hashed"]);
   });
 
   test("the gate is bounded: 2 per source, 32 in all, one per (code, source); a flood cannot grow it", async () => {

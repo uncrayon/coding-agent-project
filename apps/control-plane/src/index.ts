@@ -84,7 +84,7 @@ const ROUTES: Route[] = [
     async (c) => {
       const req = await body(c, "pair_claim_request");
       if (!req) return badRequest();
-      const r = await user(c.env).claim(req.code, req.kind, req.name, sourceOf(c.req.headers));
+      const r = await user(c.env).claim(req.code, req.kind, req.name, sourceOf(c.req));
       if (!r.ok) return failure(r);
       if (r.kind === "node") return json({ node: r.id, token: r.token });
       const secure = c.url.protocol === "https:" || isLoopback(c.url.hostname) ? "; Secure" : "";

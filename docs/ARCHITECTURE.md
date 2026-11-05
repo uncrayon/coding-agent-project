@@ -630,7 +630,9 @@ a hurry.
 
 **M3 decision.** Each tree has an approval floor (`per_tool`, `escalation`, `none`), fixed at the root and enforced by every child's launch config; a spawn of a harness that cannot enforce it is refused, and profile tool rules can only deny, inherited down the tree. Measured in M3 P0: Claude Code enforces all three, Codex `escalation` and `none`, `dsh` and Pi only `none` (`dsh` has no network sandbox), so a tree with a `dsh` or Pi child is created with floor `none` explicitly.
 
-**M3 decision.** The pairing hash gate keeps one PBKDF2 at a time but bounds who waits: per source (the listener on local workerd, the client address behind Cloudflare) at most 2 queued, 32 in all, one per (code id, source), served round-robin; anything more is refused 429 without a hash. A flood cannot grow memory or push a claim from another source back by more than one round. A typed claim on the same listener as a flood can be refused while the flood lasts; a pairing link with a ticket that skips the queue is left for later.
+**M3 decision.** The pairing hash gate keeps one PBKDF2 at a time but bounds who waits: per source at most 2 queued, 32 in all, one per (code id, source), served round-robin. A source is only what the runtime vouches for: on local workerd the injected listener plus the socket peer from `request.cf.clientIp` (IPv6 by /64); on Cloudflare `cf-connecting-ip` when `cf.colo` is set; else the listener or `unknown`. A client header never mints a source. When 32 wait, a claim from a new source takes the newest slot of a source holding two, so it is refused only while 32 distinct sources wait. A flood cannot grow memory or push a claim from another source back by more than one round. A typed claim from the same address as a flood can be refused while it lasts; a pairing link with a ticket that skips the queue is left for later. Celld's `request.cf` is unverified; there every claim shares the listener or `unknown` source.
+
+**M3 decision.** Outbound `a2a.call` sends the bearer only to the registered card URL's origin: the card's JSON-RPC URL must share that origin, and redirects are not followed.
 
 ---
 
