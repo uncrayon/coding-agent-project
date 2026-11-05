@@ -119,7 +119,20 @@ VERDICT: PARTIAL one unchanged bundle passes all 6 API checks identically on wor
 
 ## Verdict
 
-**PARTIAL.** The unchanged bundle passes all six API checks on workerd (`wrangler dev`) and on Celld 0.6.3 (`celld dev`), and the outputs diff empty. Neither target forced a source or config change. The real Cloudflare deploy is BLOCKED because no account or API token exists in this container. `wrangler deploy --dry-run` builds the same config into a 5.08 KiB upload, so the remaining risk is runtime behaviour on Cloudflare, not packaging. To close it:
+**PASS.** The unchanged bundle passes all six API checks on workerd (`wrangler dev`), on Celld 0.6.3 (`celld dev`) and on real Cloudflare, and all three outputs diff empty. No target forced a source or config change.
+
+The Cloudflare half was closed after the first run, once an account-scoped API token was available as a network secret (the proxy injects it; `wrangler` gets the placeholder `CLOUDFLARE_API_TOKEN=proxy-injected`). Note that `/user/tokens/verify` reports an account-scoped token as invalid; `GET /accounts` is the working check. Deployed with wrangler 4.151.3 to `https://m0-2-portability.uliarp15.workers.dev`, version `343ff3bc-f334-4a3d-80c2-e7e126ca5b40`. Output against Cloudflare:
+
+```
+OBSERVE sql_exec_write_read: {"rows":[{"k":"a","v":"3"},{"k":"b","v":"2"}],"count":2,"columnNames":["n"]}
+OBSERVE sql_isolation_per_name: {"rows":[],"count":0,"columnNames":["n"]}
+OBSERVE idFromName_and_getByName_same_object: {"first":1,"second":2,"idMatchesDerived":true,"idEquals":true,"idRoundTrips":true,"idFormat":"64-hex","ctxIdName":"spike-room","otherNameDiffers":true}
+OBSERVE alarm_set_and_fire: {"armed":true,"fired":1,"pending":false}
+OBSERVE do_rpc_room_to_ledger: [{"entries":1,"total":5,"ledgerName":"spike-room"},{"entries":2,"total":12,"ledgerName":"spike-room"}]
+OBSERVE hibernatable_websocket: {"replies":[{"echo":"ping-1","persistedFrames":1,"sockets":1,"taggedSockets":1,"attachment":{"joinedAt":"attached"}},{"echo":"ping-2","persistedFrames":2,"sockets":1,"taggedSockets":1,"attachment":{"joinedAt":"attached"}}],"closeCode":1000}
+```
+
+`diff .state/wrangler.out .state/cloudflare.out` is empty. To repeat it:
 
 ```sh
 cd spikes/m0-2-portability

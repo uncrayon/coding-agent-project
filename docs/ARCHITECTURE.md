@@ -641,7 +641,7 @@ docs/
   | Spike | Verdict | What it changed |
   |---|---|---|
   | 1 workerd local | PASS (Linux) | §3 constraints; alarms in `metadata.sqlite`. |
-  | 2 portability | PARTIAL: workerd and Celld 0.6.3 identical; real Cloudflare blocked on a token | Minimal shared config; permanent class and Worker names. |
+  | 2 portability | PASS: identical output on workerd, Celld 0.6.3 and real Cloudflare | Minimal shared config; permanent class and Worker names. |
   | 3 ACP | PASS for Claude Code on DeepSeek and `dsh` | Per-harness launch profiles with allowlisted env; event schema gains `usage`, a thought channel and create-then-patch tool calls; the gateway computes cost (Claude Code mis-prices DeepSeek and reports the model as `opus`); native sub-agents are not visible over stable ACP. |
   | 4 replication | PASS, 26/26 checks | §3.1: explicit promote, epoch marker, node-tagged epochs, park-and-resend. |
   | 5 baby Pando | PASS on clone, concurrent branches, same-branch race, fetch, force-with-lease | §7.2: hand-written pack indexer (no git library); packs in R2; advertise trunk plus the pusher's branches; big first imports from a node; periodic repack. |
