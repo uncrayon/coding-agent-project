@@ -228,6 +228,8 @@ A Rust binary: embedded in the Tauri app on desktops, headless on servers.
 - **Workspace providers** (§7) and **CUA manager** (cua; VM by default, host
   control only with explicit per-session opt-in and phone approval).
 
+**M2 decision.** One loopback HTTP server per node carries both the model gateway and the MCP hub; a harness authenticates with a per-session token that lives as long as its process group and is revoked, not deleted, at the end of a turn. The gateway is pass-through (Anthropic Messages and OpenAI Responses, no translation) and prices calls itself in integer nano-USD; the hub runs only MCP servers whose launch hash the node's local user trusted.
+
 ---
 
 ## 6. Harnesses, models, auth
@@ -278,6 +280,9 @@ appears that no harness fills.
 code: **Sources** (GitHub, chat) that open work items, and the
 minimal-attention principle.
 
+**M2 decision.** Four harnesses ship, all on the gateway: Claude Code (`claude-agent-acp`), Codex (`codex-acp` 2.5.0, Responses API, `workspace-write`, repo `.codex/config.toml` refused), `dsh`, and Pi through upstream `pi-acp` 0.0.34, with model, effort, skills and its one MCP entry set in the session home's `~/.pi/agent/` files because `pi-acp` passes no flags to pi (P0 §6). Pi asks no approvals.
+
+
 ### 6.2 Auth policy per provider
 
 | Provider | Third-party harness use of the subscription | Our behaviour |
@@ -290,6 +295,8 @@ Why a broker rather than copying the token file into each harness: OAuth
 refresh tokens rotate. If two harnesses share a refresh token and one
 refreshes, the other's copy can stop working. The broker is the single holder
 and refresher. Tokens never leave the node.
+
+**M2 decision.** The policy is a table in the node (`auth.rs`); only `gateway_api_key` launches. Provider keys are node secrets (`provider/<id>`) read only by the gateway; MCP secrets (`mcp/<server>/<VAR>`) only by the hub. Logins and the OAuth broker wait for M3+.
 
 ---
 
@@ -623,6 +630,8 @@ packages/
 docs/
 ```
 
+**M2 decision.** The node gained `gateway/`, `hub/`, `compiler.rs`, `local_http.rs`, `tokens.rs`, `secrets.rs` and `auth.rs`; harness packages live under `apps/node/harness/<id>/` with exact pins checked by `scripts/check-pins.mjs`.
+
 ---
 
 ## 12. Milestones
@@ -650,6 +659,7 @@ docs/
   laptop, events stream live; the git-worktree workspace with versions.
 - **M2, one config, every harness:** Codex, Pi, `dsh`; model gateway, auth
   broker, MCP hub, skills compiler.
+  **M2 decision.** Done when `scripts/e2e-m2.sh` passed twice in a row on all four harnesses (Claude Code, Codex, `dsh`, Pi): every model call priced by the gateway, every tool call through the hub, generated skills in each native path.
 - **M3, agent graph:** cross-harness spawn with profiles and briefs, task
   board, topics, ping, validators, budgets; A2A in and out.
 - **M4, run anywhere:** second node (EC2), cross-node trees, replication to
