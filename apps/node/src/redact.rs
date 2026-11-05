@@ -210,13 +210,25 @@ fn walk_mut(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
 mod tests {
     use super::*;
 
+    /// `{c*n}` in a table sample is n copies of c.
+    fn sample(s: &str) -> String {
+        match (s.find('{'), s.find('}')) {
+            (Some(a), Some(b)) if b > a => {
+                let (c, n) = s[a + 1..b].split_once('*').expect("{c*n}");
+                format!("{}{}{}", &s[..a], c.repeat(n.parse().expect("n")), sample(&s[b + 1..]))
+            }
+            _ => s.to_string(),
+        }
+    }
+
     #[test]
     fn every_sample_in_the_table_is_classified_as_labelled() {
         let r = Redactor::default();
         for p in patterns() {
-            assert!(!p.find(&p.positive).is_empty(), "{} positive", p.name);
-            assert!(p.find(&p.negative).is_empty(), "{} negative", p.name);
-            assert!(r.text(&p.positive).0.contains(PATTERN), "{}", p.name);
+            let (pos, neg) = (sample(&p.positive), sample(&p.negative));
+            assert!(!p.find(&pos).is_empty(), "{} positive", p.name);
+            assert!(p.find(&neg).is_empty(), "{} negative", p.name);
+            assert!(r.text(&pos).0.contains(PATTERN), "{}", p.name);
         }
     }
 
@@ -224,10 +236,10 @@ mod tests {
     fn word_boundary_and_exact_values() {
         let r = Redactor::default();
         assert_eq!(r.text("risk-assessment-for-the-whole-project").1, 0);
-        assert_eq!(r.text("key=sk-abcdefghijklmnopqrstuvwxyz").0, "key=<redacted:pattern>");
-        r.add("sentinel-0123456789abcdef");
+        assert_eq!(r.text("key=sk-test_abcdefghijklmnopqrstuvwxyz").0, "key=<redacted:pattern>");
+        r.add("sentinel-xyz-0123456789");
         r.add("short");
-        assert_eq!(r.text("x sentinel-0123456789abcdef y short").0, "x <redacted:secret> y short");
-        assert!(r.has_exact(&serde_json::json!({"a": ["zz sentinel-0123456789abcdef"]})));
+        assert_eq!(r.text("x sentinel-xyz-0123456789 y short").0, "x <redacted:secret> y short");
+        assert!(r.has_exact(&serde_json::json!({"a": ["zz sentinel-xyz-0123456789"]})));
     }
 }
