@@ -1,0 +1,17 @@
+{
+  "t": "job",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "seq": 2,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/prompt",
+  "body": {
+    "kind": "start_session",
+    "prompt": "create hello.txt containing hi",
+    "harness": "claude-code",
+    "model": "deepseek-flash",
+    "repo": {
+      "provider": "node_local",
+      "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+      "name": "scratch"
+    }
+  }
+}

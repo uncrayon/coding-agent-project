@@ -1,0 +1,15 @@
+{
+  "name": "alethio",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test:all": "scripts/test-all.sh"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "playwright": "catalog:",
+    "typescript": "catalog:"
+  }
+}

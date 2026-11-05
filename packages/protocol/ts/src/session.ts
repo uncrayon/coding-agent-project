@@ -1,0 +1,172 @@
+// The §1.3 session reducer. The PWA folds the log with it, and the SessionDO's summary fold is
+// tested against it.
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  Checkpoint,
+  Event,
+  JsonValue,
+  RequestId,
+  Seq,
+  SessionId,
+  SessionState,
+  ToolCallId,
+  ToolCallPatch,
+  ToolStatus,
+  Usage,
+} from "./generated/index.ts";
+
+export interface ToolCallState {
+  tool_call_id: ToolCallId;
+  created: boolean;
+  title?: string;
+  kind?: string;
+  status?: ToolStatus;
+  raw_input?: JsonValue;
+  content?: JsonValue;
+  first_seq: Seq;
+}
+
+export interface ApprovalState {
+  request: ApprovalRequest;
+  decision: ApprovalDecision | null;
+  closed: "session_ended" | null;
+  seq: Seq;
+}
+
+export type Block =
+  | { kind: "prompt"; seq: Seq; text: string }
+  | { kind: "message"; channel: "answer" | "thought"; seqs: [Seq, Seq]; text: string }
+  | { kind: "tool"; tool_call_id: ToolCallId; first_seq: Seq }
+  | { kind: "approval"; request_id: RequestId; seq: Seq }
+  | { kind: "checkpoint"; seq: Seq; commit: string }
+  | { kind: "error"; seq: Seq; message: string };
+
+export interface SessionView {
+  session: SessionId;
+  state: SessionState;
+  title: string;
+  last_seq: Seq;
+  blocks: Block[];
+  tool_calls: Record<ToolCallId, ToolCallState>;
+  approvals: Record<RequestId, ApprovalState>;
+  cancel_requested: boolean;
+  usage: Usage | null;
+  checkpoints: Checkpoint[];
+  late_events: number;
+  unknown_events: number;
+}
+
+export const TERMINAL: ReadonlySet<SessionState> = new Set<SessionState>(["done", "failed", "cancelled"]);
+
+export function emptyView(session: SessionId): SessionView {
+  return {
+    session,
+    state: "queued",
+    title: "",
+    last_seq: 0 as Seq,
+    blocks: [],
+    tool_calls: {},
+    approvals: {},
+    cancel_requested: false,
+    usage: null,
+    checkpoints: [],
+    late_events: 0,
+    unknown_events: 0,
+  };
+}
+
+export function pendingApprovals(v: SessionView): ApprovalState[] {
+  return Object.values(v.approvals).filter((a) => a.decision === null && a.closed === null);
+}
+
+const TOOL_FIELDS = ["title", "kind", "status", "raw_input", "content"] as const;
+
+function toolFields(p: Pick<ToolCallState, (typeof TOOL_FIELDS)[number]>): Partial<ToolCallState> {
+  const out: Partial<Record<(typeof TOOL_FIELDS)[number], unknown>> = {};
+  for (const k of TOOL_FIELDS) if (p[k] !== undefined) out[k] = p[k];
+  return out as Partial<ToolCallState>;
+}
+
+/** A create may arrive after its patches; patches are later in intent, so their fields win. */
+function foldTool(v: SessionView, seq: Seq, p: ToolCallPatch): SessionView {
+  const prev = v.tool_calls[p.tool_call_id];
+  const fields = toolFields(p);
+  const next: ToolCallState = prev
+    ? p.op === "create"
+      ? { ...prev, ...fields, ...toolFields(prev), created: true }
+      : { ...prev, ...fields }
+    : { tool_call_id: p.tool_call_id, created: p.op === "create", first_seq: seq, ...fields };
+  return {
+    ...v,
+    tool_calls: { ...v.tool_calls, [p.tool_call_id]: next },
+    blocks: prev ? v.blocks : [...v.blocks, { kind: "tool", tool_call_id: p.tool_call_id, first_seq: seq }],
+  };
+}
+
+function closeAll(approvals: SessionView["approvals"]): SessionView["approvals"] {
+  const out: SessionView["approvals"] = {};
+  for (const [id, a] of Object.entries(approvals)) out[id as RequestId] = a.decision === null && a.closed === null ? { ...a, closed: "session_ended" } : a;
+  return out;
+}
+
+type Step = { [T in Event["type"]]: (v: SessionView, e: Extract<Event, { type: T }>) => SessionView };
+
+/** One row per event type; `state` changes only in `status`, `approval_request` and `approval`. */
+const STEP: Step = {
+  epoch: (v) => v,
+  prompt: (v, e) => ({
+    ...v,
+    title: v.title || (e.payload.text.split("\n")[0] ?? "").slice(0, 80),
+    blocks: [...v.blocks, { kind: "prompt", seq: e.seq, text: e.payload.text }],
+  }),
+  cancel_request: (v) => ({ ...v, cancel_requested: true }),
+  message_chunk: (v, e) => {
+    const last = v.blocks.at(-1);
+    if (last?.kind === "message" && last.channel === e.payload.channel) {
+      const merged: Block = { ...last, seqs: [last.seqs[0], e.seq], text: last.text + e.payload.text };
+      return { ...v, blocks: [...v.blocks.slice(0, -1), merged] };
+    }
+    return { ...v, blocks: [...v.blocks, { kind: "message", channel: e.payload.channel, seqs: [e.seq, e.seq], text: e.payload.text }] };
+  },
+  tool_call: (v, e) => foldTool(v, e.seq, e.payload),
+  tool_result: (v, e) => foldTool(v, e.seq, e.payload),
+  usage: (v, e) => ({ ...v, usage: e.payload }),
+  approval_request: (v, e) => {
+    if (v.approvals[e.payload.request_id]) return v;
+    return {
+      ...v,
+      state: v.state === "running" ? "awaiting_approval" : v.state,
+      approvals: { ...v.approvals, [e.payload.request_id]: { request: e.payload, decision: null, closed: null, seq: e.seq } },
+      blocks: [...v.blocks, { kind: "approval", request_id: e.payload.request_id, seq: e.seq }],
+    };
+  },
+  approval: (v, e) => {
+    const a = v.approvals[e.payload.request_id];
+    if (!a || a.decision) return v;
+    const next = { ...v, approvals: { ...v.approvals, [e.payload.request_id]: { ...a, decision: e.payload } } };
+    return v.state === "awaiting_approval" && pendingApprovals(next).length === 0 ? { ...next, state: "running" } : next;
+  },
+  workspace: (v, e) => ({
+    ...v,
+    checkpoints: [...v.checkpoints, e.payload],
+    blocks: [...v.blocks, { kind: "checkpoint", seq: e.seq, commit: e.payload.commit }],
+  }),
+  status: (v, e) => {
+    const to = e.payload.state;
+    if (TERMINAL.has(to)) return { ...v, state: to, approvals: closeAll(v.approvals) };
+    if (to === "running" && pendingApprovals(v).length > 0) return { ...v, state: "awaiting_approval" };
+    return { ...v, state: to };
+  },
+  harness_update: (v) => v,
+  error: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "error", seq: e.seq, message: `${e.payload.where}: ${e.payload.message}` }] }),
+  unknown: (v) => v,
+};
+
+export function reduceSession(view: SessionView, e: Event): SessionView {
+  if (e.seq <= view.last_seq) return view;
+  const v = { ...view, last_seq: e.seq };
+  if (e.type === "unknown" || e.v > 1) return { ...v, unknown_events: v.unknown_events + 1 };
+  if (TERMINAL.has(v.state)) return { ...v, late_events: v.late_events + 1 };
+  return (STEP[e.type] as (v: SessionView, e: Event) => SessionView)(v, e);
+}

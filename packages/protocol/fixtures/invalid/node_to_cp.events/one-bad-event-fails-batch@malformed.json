@@ -1,0 +1,56 @@
+{
+  "t": "events",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "events": [
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z91",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 1,
+      "type": "message_chunk",
+      "payload": {
+        "channel": "answer",
+        "text": "Creating the file.",
+        "parts": 2,
+        "meta": [
+          null,
+          {
+            "claudeCode": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z92",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 2,
+      "type": "message_chunk",
+      "payload": {
+        "channel": "answer",
+        "text": "Creating the file.",
+        "parts": "two",
+        "meta": [
+          null,
+          {
+            "claudeCode": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

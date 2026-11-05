@@ -1,0 +1,14 @@
+{
+  "t": "job",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "seq": 2,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/prompt",
+  "body": {
+    "kind": "approval_decision",
+    "decision": {
+      "request_id": "apr_01JC2G7Q8M3X9K4T5V6W7Y8Z9D",
+      "outcome": "cancelled",
+      "option_id": "allow"
+    }
+  }
+}

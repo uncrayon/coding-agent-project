@@ -1,0 +1,227 @@
+{
+  "t": "events",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "events": [
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z91",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": null,
+      "node_seq": 1,
+      "type": "status",
+      "payload": {
+        "state": "starting"
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z92",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 2,
+      "type": "message_chunk",
+      "payload": {
+        "channel": "answer",
+        "text": "Creating the file.",
+        "parts": 2,
+        "meta": [
+          null,
+          {
+            "claudeCode": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z93",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 3,
+      "type": "tool_call",
+      "payload": {
+        "tool_call_id": "toolu_01",
+        "op": "create",
+        "title": "Write hello.txt",
+        "kind": "edit",
+        "status": "pending",
+        "raw_input": {
+          "file_path": "hello.txt",
+          "content": "hi"
+        },
+        "raw": {
+          "sessionUpdate": "tool_call",
+          "_meta": {
+            "claudeCode": {}
+          }
+        }
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z94",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 4,
+      "type": "approval_request",
+      "payload": {
+        "request_id": "apr_01JC2G7Q8M3X9K4T5V6W7Y8Z9D",
+        "tool_call_id": "toolu_01",
+        "options": [
+          {
+            "option_id": "allow",
+            "kind": "allow_once",
+            "name": "Allow"
+          },
+          {
+            "option_id": "reject",
+            "kind": "reject_once",
+            "name": "Reject"
+          }
+        ],
+        "raw": {}
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z95",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 5,
+      "type": "tool_result",
+      "payload": {
+        "tool_call_id": "toolu_01",
+        "op": "patch",
+        "status": "completed",
+        "content": [
+          {
+            "type": "diff",
+            "path": "hello.txt",
+            "newText": "hi"
+          }
+        ],
+        "raw": {
+          "_meta": {
+            "claudeCode": {
+              "toolResponse": {
+                "type": "create"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z96",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 6,
+      "type": "usage",
+      "payload": {
+        "used": 34153,
+        "size": 200000,
+        "served_model": "deepseek-flash",
+        "harness_cost": {
+          "amount": 0.0123,
+          "currency": "USD"
+        },
+        "raw": {
+          "sessionUpdate": "usage_update"
+        }
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z97",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 7,
+      "type": "harness_update",
+      "payload": {
+        "acp_kind": "available_commands_update",
+        "raw": {
+          "availableCommands": []
+        }
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z98",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z99",
+      "node_seq": 8,
+      "type": "workspace",
+      "payload": {
+        "op": "checkpoint",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+        "repo": {
+          "provider": "node_local",
+          "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+          "name": "scratch"
+        },
+        "branch": "alethio/01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "parent": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "files_changed": 1,
+        "agent_commits": 0,
+        "trailers": {
+          "agent_session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+          "causation_id": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z99",
+          "harness": "claude-code",
+          "model": "deepseek-flash"
+        }
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z99",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": null,
+      "node_seq": 9,
+      "type": "status",
+      "payload": {
+        "state": "done",
+        "stop_reason": "end_turn"
+      }
+    }
+  ]
+}

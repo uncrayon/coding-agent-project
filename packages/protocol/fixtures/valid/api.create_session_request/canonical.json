@@ -1,0 +1,12 @@
+{
+  "client_request_id": "cr_1",
+  "prompt": "create hello.txt containing hi",
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "harness": "claude-code",
+  "model": "deepseek-flash",
+  "repo": {
+    "provider": "node_local",
+    "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "name": "scratch"
+  }
+}

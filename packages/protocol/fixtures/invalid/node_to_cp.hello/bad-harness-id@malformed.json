@@ -1,0 +1,19 @@
+{
+  "t": "hello",
+  "protocol": 1,
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "name": "l",
+  "version": "0",
+  "capabilities": {
+    "os": "x",
+    "harnesses": [
+      {
+        "id": "Claude Code",
+        "version": "1",
+        "adapter_version": "1",
+        "models": []
+      }
+    ]
+  },
+  "pending_events": 0
+}

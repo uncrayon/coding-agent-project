@@ -1,0 +1,22 @@
+{
+  "t": "events",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "events": [
+    {
+      "v": 2,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z91",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 1,
+      "type": "status",
+      "payload": {
+        "state": "done",
+        "stop_reason": "end_turn"
+      }
+    }
+  ]
+}

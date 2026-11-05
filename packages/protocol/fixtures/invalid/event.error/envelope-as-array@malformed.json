@@ -1,0 +1,16 @@
+[
+  1,
+  5,
+  "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z91",
+  "2026-11-05T08:00:00.123Z",
+  16,
+  "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  {
+    "kind": "agent",
+    "harness": "claude-code"
+  },
+  null,
+  3,
+  "error",
+  {}
+]

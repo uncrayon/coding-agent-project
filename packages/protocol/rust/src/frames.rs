@@ -1,0 +1,166 @@
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use ts_rs::TS;
+
+use crate::event::*;
+use crate::ids::*;
+
+/// `{ ok: true }` or `{ ok: false, reason }`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobResult {
+    Ok,
+    Failed { reason: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct JobResultWire {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl Serialize for JobResult {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Ok => JobResultWire { ok: true, reason: None },
+            Self::Failed { reason } => JobResultWire { ok: false, reason: Some(reason.clone()) },
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for JobResult {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        match serde_json::from_value::<JobResultWire>(serde_json::Value::Object(map)).map_err(D::Error::custom)? {
+            JobResultWire { ok: true, .. } => Ok(Self::Ok),
+            JobResultWire { ok: false, reason: Some(reason) } => Ok(Self::Failed { reason }),
+            JobResultWire { ok: false, reason: None } => Err(D::Error::custom("job_ack ok:false needs a reason")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export)]
+pub enum NodeToCp {
+    Hello {
+        #[ts(type = "number")]
+        protocol: u64,
+        node: NodeId,
+        name: String,
+        version: String,
+        capabilities: NodeCapabilities,
+        #[ts(type = "number")]
+        pending_events: u64,
+    },
+    /// At most 256 events and 1 MiB.
+    Events { session: SessionId, events: Vec<NodeEvent> },
+    JobAck {
+        session: SessionId,
+        seq: Seq,
+        #[ts(type = "{ ok: true } | { ok: false, reason: string }")]
+        result: JobResult,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct AckEntry {
+    pub eid: EventId,
+    pub seq: Seq,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "reason", rename_all = "snake_case")]
+#[ts(export)]
+pub enum RejectReason {
+    Gap { expected_node_seq: NodeSeq },
+    Forbidden { eid: Option<EventId> },
+    EidConflict { eid: Option<EventId> },
+    TooLarge { eid: Option<EventId> },
+    Malformed { eid: Option<EventId> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum Job {
+    StartSession { prompt: String, harness: HarnessId, model: String, repo: RepoRef },
+    ApprovalDecision { decision: ApprovalDecision },
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export)]
+pub enum CpToNode {
+    Welcome {
+        #[ts(type = "number")]
+        protocol: u64,
+        node: NodeId,
+        #[serde(deserialize_with = "rfc3339")]
+        server_time: String,
+    },
+    Ack { session: SessionId, acks: Vec<AckEntry> },
+    Reject {
+        session: SessionId,
+        #[serde(flatten)]
+        reason: RejectReason,
+    },
+    Job { session: SessionId, seq: Seq, eid: EventId, body: Job },
+}
+
+pub const PROTOCOL_VERSION: u64 = 1;
+pub const MAX_FRAME_BYTES: usize = 1 << 20;
+pub const MAX_EVENT_BYTES: usize = 256 << 10;
+pub const MAX_BATCH_EVENTS: usize = 256;
+
+/// The event types a node may write (§1.4). Everything else, `unknown` included, is forbidden.
+pub fn node_may_write(body: &EventBody) -> bool {
+    match body {
+        EventBody::Status(s) => s.state != StatusState::Queued,
+        EventBody::MessageChunk(_)
+        | EventBody::ToolCall(_)
+        | EventBody::ToolResult(_)
+        | EventBody::Usage(_)
+        | EventBody::ApprovalRequest(_)
+        | EventBody::Workspace(_)
+        | EventBody::HarnessUpdate(_)
+        | EventBody::Error(_) => true,
+        EventBody::Epoch(_)
+        | EventBody::Prompt(_)
+        | EventBody::CancelRequest(_)
+        | EventBody::Approval(_)
+        | EventBody::Unknown(_) => false,
+    }
+}
+
+/// The context-free half of the node allow-list. The control plane still checks that the
+/// node owns the session, that the `eid` prefix is the authenticated node, and the harness.
+pub fn check_node_event(e: &NodeEvent) -> Result<(), String> {
+    if !node_may_write(&e.body) {
+        return Err(format!("node may not write {}", e.body.type_name()));
+    }
+    if !matches!(e.actor, Actor::Agent { .. } | Actor::Node { .. }) {
+        return Err("node events need actor agent or node".into());
+    }
+    match (e.eid.origin(), &e.actor) {
+        (EventOrigin::ControlPlane, _) => return Err("node eid with cp prefix".into()),
+        (EventOrigin::Node(origin), Actor::Node { node }) if origin != node.as_str() => {
+            return Err("actor node differs from eid origin".into());
+        }
+        _ => {}
+    }
+    if e.node_seq.is_none() {
+        return Err("node events need node_seq".into());
+    }
+    Ok(())
+}
+
+crate::object_only!(NodeToCp, AckEntry, RejectReason, Job, CpToNode);

@@ -1,0 +1,21 @@
+{
+  "t": "hello",
+  "protocol": 1,
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "name": "laptop",
+  "version": "0.1.0",
+  "capabilities": {
+    "os": "linux-x86_64",
+    "harnesses": [
+      {
+        "id": "claude-code",
+        "version": "2.1.318",
+        "adapter_version": "0.100.0",
+        "models": [
+          "deepseek-flash"
+        ]
+      }
+    ]
+  },
+  "pending_events": "3"
+}

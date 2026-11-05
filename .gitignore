@@ -1,0 +1,10 @@
+node_modules/
+target/
+dist/
+.e2e/
+.wrangler/
+.data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+apps/control-plane/src/generated/web-assets.ts
