@@ -6,16 +6,19 @@
 // status, the served model and every usage object seen. It never writes a header value or a request
 // body. Inbound auth is dropped; the egress proxy adds the DeepSeek key (run with NODE_USE_ENV_PROXY=1).
 //
-//   record-proxy.mjs --log <file> [--port <n>] [--dry]   prints `LISTENING <port>`
+//   record-proxy.mjs --log <file> [--port <n>] [--dry] [--dump-instructions <file>]   prints `LISTENING <port>`
+//
+// --dump-instructions writes the last OpenAI Responses `instructions` text seen, or the first text
+// part of the first developer message when there is none (the harness's own system prompt, no user data) so a probe can compare a harness's prompt across configs.
 //
 // --dry answers every POST with 503 and never calls upstream: the effort sweep reads the request's
 // effort field without spending a token.
 import { createHash } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { parseArgs } from "node:util";
 
-const { values: opt } = parseArgs({ options: { log: { type: "string" }, port: { type: "string", default: "0" }, dry: { type: "boolean", default: false } } });
+const { values: opt } = parseArgs({ options: { log: { type: "string" }, port: { type: "string", default: "0" }, dry: { type: "boolean", default: false }, "dump-instructions": { type: "string" } } });
 const UPSTREAM = "https://api.deepseek.com";
 const FORWARD = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "openai-beta", "user-agent", "idempotency-key"]);
 
@@ -40,7 +43,20 @@ function describeRequest(body) {
       ...(Array.isArray(t.tools) ? flat(t.tools, `${ns}${t.name ?? ""}/`) : []),
     ]);
   const tools = flat(body.tools, "");
-  return { model: body.model ?? null, stream: body.stream === true, effort, tools, max_tokens: body.max_tokens ?? body.max_output_tokens ?? null };
+  const firstDev = Array.isArray(body.input) ? body.input.find((i) => i?.role === "developer" || i?.role === "system") : null;
+  const devText = Array.isArray(firstDev?.content) ? firstDev.content.find((c) => typeof c?.text === "string")?.text : null;
+  const instructions = typeof body.instructions === "string" ? body.instructions : (devText ?? null);
+  const keys = Object.keys(body).sort();
+  if (instructions && opt["dump-instructions"]) writeFileSync(opt["dump-instructions"], instructions);
+  return {
+    model: body.model ?? null,
+    stream: body.stream === true,
+    effort,
+    tools,
+    max_tokens: body.max_tokens ?? body.max_output_tokens ?? null,
+    instructions_sha256: instructions === null ? null : createHash("sha256").update(instructions).digest("hex"),
+    body_keys: keys,
+  };
 }
 
 /** Usage objects and the served model from a JSON body or SSE events, each tagged with where it was. */
