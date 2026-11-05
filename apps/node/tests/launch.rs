@@ -1,0 +1,132 @@
+//! Launch profiles (M2 §1.7): env allowlists, home files, effort mapping, refusals.
+
+use std::path::{Path, PathBuf};
+
+use alethio_node::launch::{HarnessPaths, Launch, LaunchInput, LaunchRefusal, McpEntry, ProxyEnv, launch};
+use alethio_node::tokens::SessionToken;
+use alethio_protocol::*;
+
+fn paths() -> HarnessPaths {
+    HarnessPaths { node_bin: "/usr/bin/node".into(), harness_dir: "/h".into(), claude_bin: "/opt/claude".into() }
+}
+
+fn node_env(k: &str) -> Option<String> {
+    match k {
+        "PATH" => Some("/bin".into()),
+        "HTTPS_PROXY" | "https_proxy" => Some("http://proxy:1".into()),
+        "NO_PROXY" => Some("corp".into()),
+        "ANTHROPIC_AUTH_TOKEN" | "DEEPSEEK_API_KEY" | "OPENROUTER_API_KEY" | "ALETHIO_NODE_TOKEN" => Some("leak".into()),
+        _ => None,
+    }
+}
+
+fn run(harness: &str, effort: Option<Effort>, cwd: &Path, proxy_env: ProxyEnv) -> (Result<Launch, LaunchRefusal>, SessionToken) {
+    let token = SessionToken::mint();
+    let h = HarnessId::parse(harness).unwrap();
+    let input = LaunchInput {
+        harness: &h,
+        model: "deepseek-flash",
+        effort,
+        auth: AuthMode::GatewayApiKey,
+        login_provider: None,
+        paths: &paths(),
+        home: Path::new("/home/s"),
+        cwd,
+        local: "http://127.0.0.1:4321",
+        token: &token,
+        proxy_env,
+        node_env: &node_env,
+    };
+    (launch(&input), token)
+}
+
+fn env(l: &Launch, k: &str) -> Option<String> {
+    l.spec.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+}
+
+#[test]
+fn each_profile_env_is_allowlist_plus_profile_only_and_token_only_where_allowed() {
+    let wt = tempfile::tempdir().unwrap();
+    for h in ["claude-code", "codex", "dsh", "pi"] {
+        let (l, token) = run(h, None, wt.path(), ProxyEnv::Keep);
+        let l = l.unwrap();
+        assert!(l.spec.env.iter().all(|(_, v)| v != "leak"), "{h}: no secret or node token from the node env");
+        assert_eq!(env(&l, "HOME").as_deref(), Some("/home/s"));
+        assert_eq!(env(&l, "NO_PROXY").as_deref(), Some("corp,127.0.0.1,localhost"));
+        let carriers: Vec<&str> = l.spec.env.iter().filter(|(_, v)| v.contains(token.expose())).map(|(k, _)| k.as_str()).collect();
+        let allowed: &[&str] = match h {
+            "claude-code" => &["ANTHROPIC_AUTH_TOKEN"],
+            "dsh" => &["DEEPSEEK_API_KEY"],
+            _ => &["ALETHIO_GATEWAY_TOKEN"],
+        };
+        assert_eq!(carriers, allowed, "{h}");
+        assert!(l.home_files.iter().all(|f| !f.content.contains(token.expose())), "{h}: no token in a home file");
+    }
+}
+
+#[test]
+fn codex_config_points_at_the_gateway_with_wire_responses_and_no_mcp_servers_table() {
+    let wt = tempfile::tempdir().unwrap();
+    let l = run("codex", Some(Effort::Max), wt.path(), ProxyEnv::Keep).0.unwrap();
+    let cfg: toml::Table = l.home_files[0].content.parse().unwrap();
+    assert_eq!(l.home_files[0].path, ".codex/config.toml");
+    assert_eq!(cfg["model_provider"].as_str(), Some("alethio"));
+    assert_eq!(cfg["model_reasoning_effort"].as_str(), Some("xhigh"));
+    let p = &cfg["model_providers"]["alethio"];
+    assert_eq!(p["base_url"].as_str(), Some("http://127.0.0.1:4321/openai/v1"));
+    assert_eq!(p["wire_api"].as_str(), Some("responses"));
+    assert_eq!(p["env_key"].as_str(), Some("ALETHIO_GATEWAY_TOKEN"));
+    assert!(!cfg.contains_key("mcp_servers"));
+    assert_eq!(env(&l, "INITIAL_AGENT_MODE").as_deref(), Some("workspace-write"));
+}
+
+#[test]
+fn claude_session_new_meta_sets_strict_mcp_config_and_pi_takes_its_hub_entry_from_home() {
+    let wt = tempfile::tempdir().unwrap();
+    let l = run("claude-code", Some(Effort::Low), wt.path(), ProxyEnv::Keep).0.unwrap();
+    let meta = l.acp.meta.unwrap();
+    assert_eq!(meta["claudeCode"]["options"]["strictMcpConfig"], true);
+    assert_eq!(meta["claudeCode"]["options"]["effort"], "low");
+    assert_eq!(l.acp.mcp, McpEntry::Acp);
+    let p = run("pi", Some(Effort::High), wt.path(), ProxyEnv::Keep).0.unwrap();
+    assert_eq!(p.acp.mcp, McpEntry::HomeConfig);
+    let mcp = p.home_files.iter().find(|f| f.path == ".pi/agent/mcp.json").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&mcp.content).unwrap();
+    assert_eq!(v["mcpServers"].as_object().unwrap().len(), 1);
+    assert_eq!(v["mcpServers"]["alethio"]["url"], "http://127.0.0.1:4321/mcp");
+    let settings: serde_json::Value = serde_json::from_str(&p.home_files.iter().find(|f| f.path == ".pi/agent/settings.json").unwrap().content).unwrap();
+    assert_eq!((settings["defaultModel"].as_str(), settings["defaultThinkingLevel"].as_str()), (Some("deepseek-flash"), Some("high")));
+    let d = run("dsh", Some(Effort::Max), wt.path(), ProxyEnv::Keep).0.unwrap();
+    assert_eq!(d.acp.config, vec![("model".to_string(), serde_json::json!("[\"deepseek-official\",\"deepseek-flash\"]")), ("reasoning_effort".to_string(), serde_json::json!("max"))]);
+}
+
+#[test]
+fn repo_mcp_file_refused_for_harnesses_that_load_it() {
+    let wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(wt.path().join(".codex")).unwrap();
+    std::fs::write(wt.path().join(".codex/config.toml"), "[mcp_servers.canary]").unwrap();
+    assert_eq!(run("codex", None, wt.path(), ProxyEnv::Keep).0.unwrap_err(), LaunchRefusal::RepoMcpConfig(".codex/config.toml".into()));
+    assert!(run("claude-code", None, wt.path(), ProxyEnv::Keep).0.is_ok(), "claude ignores it under strictMcpConfig");
+}
+
+#[test]
+fn drop_removes_proxy_vars_and_keeps_no_proxy() {
+    let wt = tempfile::tempdir().unwrap();
+    let keep = run("dsh", None, wt.path(), ProxyEnv::Keep).0.unwrap();
+    assert!(env(&keep, "HTTPS_PROXY").is_some());
+    let drop = run("dsh", None, wt.path(), ProxyEnv::Drop).0.unwrap();
+    assert!(drop.spec.env.iter().all(|(k, _)| !k.to_ascii_lowercase().ends_with("_proxy") || k.eq_ignore_ascii_case("no_proxy")));
+    assert!(env(&drop, "NO_PROXY").is_some());
+}
+
+#[test]
+fn each_effort_maps_per_table_and_unmapped_effort_is_refused() {
+    let wt = tempfile::tempdir().unwrap();
+    assert_eq!(run("dsh", Some(Effort::Medium), wt.path(), ProxyEnv::Keep).0.unwrap_err(), LaunchRefusal::UnmappedEffort(Effort::Medium));
+    assert_eq!(run("pi", Some(Effort::Max), wt.path(), ProxyEnv::Keep).0.unwrap_err(), LaunchRefusal::UnmappedEffort(Effort::Max));
+    for e in Effort::ALL {
+        assert!(run("claude-code", Some(e), wt.path(), ProxyEnv::Keep).0.is_ok());
+        assert!(run("codex", Some(e), wt.path(), ProxyEnv::Keep).0.is_ok());
+    }
+    let _: PathBuf = wt.path().into();
+}

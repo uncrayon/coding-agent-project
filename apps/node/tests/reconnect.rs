@@ -28,7 +28,7 @@ fn link(cp: &FakeCp, token: &str) -> Link {
         token: token.into(),
         name: "test-node".into(),
         version: "0.0.0".into(),
-        capabilities: NodeCapabilities { os: "linux-x86_64".into(), harnesses: vec![] },
+        capabilities: NodeCapabilities { os: "linux-x86_64".into(), harnesses: vec![], gateway: GatewayInfo { models: vec![] } },
         ping_every: Duration::from_millis(200),
     }
 }
@@ -174,7 +174,7 @@ async fn serve_streams_200_updates_through_a_cp_restart() {
     let ulid = ulid::Ulid::generate().to_string();
     let session = format!("session:{ulid}");
     let repo = json!({"provider": "node_local", "node": cp.node, "name": "scratch"});
-    let start = json!({"kind": "start_session", "prompt": "updates=200 ms=20 create hello.txt", "harness": "claude-code", "model": "deepseek-flash", "repo": repo});
+    let start = json!({"kind": "start_session", "prompt": "updates=200 ms=20 create hello.txt", "harness": "claude-code", "model": "deepseek-flash", "repo": repo, "registry": {"version": 0, "sha256": "", "items": []}});
     cp.push_job(&session, 2, &format!("cp/{ulid}/prompt"), start);
     let mut serve = tokio::process::Command::new(bin)
         .arg("serve").arg("--data").arg(&data)
@@ -253,7 +253,7 @@ async fn serve_killed_mid_turn_fails_the_session_on_restart() {
     let ulid = ulid::Ulid::generate().to_string();
     let session = format!("session:{ulid}");
     let repo = json!({"provider": "node_local", "node": cp.node, "name": "scratch"});
-    cp.push_job(&session, 2, &format!("cp/{ulid}/prompt"), json!({"kind": "start_session", "prompt": "hi", "harness": "claude-code", "model": "deepseek-flash", "repo": repo}));
+    cp.push_job(&session, 2, &format!("cp/{ulid}/prompt"), json!({"kind": "start_session", "prompt": "hi", "harness": "claude-code", "model": "deepseek-flash", "repo": repo, "registry": {"version": 0, "sha256": "", "items": []}}));
     let serve = || {
         tokio::process::Command::new(bin).arg("serve").arg("--data").arg(&data).env_clear().env("PATH", std::env::var("PATH").unwrap()).kill_on_drop(true).spawn().unwrap()
     };

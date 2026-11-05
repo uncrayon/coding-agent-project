@@ -12,9 +12,8 @@ use std::time::Instant;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId as AcpSessionId,
-    TextContent,
+    CancelNotification, ContentBlock, InitializeRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId as AcpSessionId, TextContent,
 };
 use agent_client_protocol::{Agent, Client, Lines, UntypedMessage};
 use alethio_protocol::*;
@@ -23,7 +22,12 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::launch::{HarnessPaths, launch};
+use crate::compiler;
+use crate::gateway::Gateway;
+use crate::hub::Hub;
+use crate::hub::trust::sha256_hex;
+use crate::launch::{AcpSetup, HarnessPaths, LaunchInput, McpEntry, ProxyEnv, launch};
+use crate::tokens::{Grant, SessionToken, Tokens};
 use crate::mapping::{Inbound, Mapped, Mapper, fit, truncate};
 use crate::outbox::{Draft, SessionRow, Store};
 use crate::process::{self, LaunchSpec};
@@ -42,7 +46,33 @@ pub struct Config {
     pub work_root: PathBuf,
     pub paths: HarnessPaths,
     pub policy: Policy,
+    pub local: Local,
 }
+
+/// The loopback server's services and how harnesses reach them.
+#[derive(Clone)]
+pub struct Local {
+    pub tokens: Arc<Tokens>,
+    pub gateway: Arc<Gateway>,
+    pub hub: Arc<Hub>,
+    /// `http://127.0.0.1:<port>`.
+    pub url: String,
+    pub proxy_env: ProxyEnv,
+}
+
+/// Everything a `start_session` job carries.
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub prompt: String,
+    pub harness: HarnessId,
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub repo: RepoRef,
+    pub registry: RegistrySnapshot,
+}
+
+/// End-of-turn step 2's ceiling (§1.8).
+const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 enum Command {
     Decide(ApprovalDecision, oneshot::Sender<JobResult>),
@@ -94,7 +124,7 @@ impl Supervisor {
     /// background; a decision or cancel is answered by the running session.
     pub async fn handle_job(self: &Arc<Self>, session: SessionId, job: Job) -> JobResult {
         match job {
-            Job::StartSession { prompt, harness, model, repo } => match self.start(session, prompt, harness, model, repo) {
+            Job::StartSession { prompt, harness, model, effort, repo, registry } => match self.start(session, Start { prompt, harness, model, effort, repo, registry }) {
                 Ok(_) => JobResult::Ok,
                 Err(reason) => JobResult::Failed { reason },
             },
@@ -116,14 +146,7 @@ impl Supervisor {
 
     /// Starts a session task. A start for a session this node already knows is a no-op, so a
     /// redelivered job never runs the harness twice.
-    pub fn start(
-        self: &Arc<Self>,
-        session: SessionId,
-        prompt: String,
-        harness: HarnessId,
-        model: String,
-        repo: RepoRef,
-    ) -> Result<Option<tokio::task::JoinHandle<TurnReport>>, String> {
+    pub fn start(self: &Arc<Self>, session: SessionId, start: Start) -> Result<Option<tokio::task::JoinHandle<TurnReport>>, String> {
         if self.store.session(&session).map_err(|e| e.to_string())?.is_some() {
             return Ok(None);
         }
@@ -132,8 +155,8 @@ impl Supervisor {
             session: session.to_string(),
             worktree: ws.worktree_path(ulid_of(&session)).display().to_string(),
             branch: workspace::branch_name(ulid_of(&session)),
-            harness: harness.to_string(),
-            model: model.clone(),
+            harness: start.harness.to_string(),
+            model: start.model.clone(),
             state: "starting".into(),
             ..Default::default()
         };
@@ -143,12 +166,12 @@ impl Supervisor {
         let me = self.clone();
         let turn = tokio::spawn({
             let (me, session) = (me.clone(), session.clone());
-            async move { me.run(session, prompt, harness, model, repo, rx).await }
+            async move { me.run(session, start, rx).await }
         });
         Ok(Some(tokio::spawn(async move {
             let report = match turn.await {
                 Ok(report) => report,
-                Err(e) => me.after_panic(&session, e),
+                Err(e) => me.after_panic(&session, e).await,
             };
             me.live().remove(&session);
             report
@@ -157,15 +180,24 @@ impl Supervisor {
 
     /// The session task died without ending its turn: run the end-of-turn teardown, then log
     /// the panic and the terminal `status failed`.
-    fn after_panic(&self, session: &SessionId, e: tokio::task::JoinError) -> TurnReport {
+    async fn after_panic(&self, session: &SessionId, e: tokio::task::JoinError) -> TurnReport {
         let message = match e.try_into_panic() {
             Ok(p) => p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic".into()),
             Err(e) => e.to_string(),
         };
-        self.stop_harness(session);
+        self.teardown(session).await;
         let worktree = self.workspace().worktree_path(ulid_of(session));
         self.log_one(session, self.node_actor(), EventBody::Error(ErrorPayload { location: "supervisor".into(), message: format!("session task panicked: {message}"), raw: None }));
         self.finish_failed(session, TurnReport { worktree, ..Default::default() }, "session task panicked")
+    }
+
+    /// End-of-turn steps 1 to 4 (§1.8): stop the harness group, drain the session's model
+    /// calls, revoke its token, close its hub session. Idempotent; the panic path runs it too.
+    async fn teardown(&self, session: &SessionId) {
+        self.stop_harness(session);
+        self.cfg.local.gateway.drain(session, DRAIN_WITHIN).await;
+        self.cfg.local.tokens.revoke(session);
+        self.cfg.local.hub.close(session).await;
     }
 
     /// End-of-turn step 1 (§1.8): the harness group recorded for this session is killed and
@@ -195,57 +227,142 @@ impl Supervisor {
         eid
     }
 
-    async fn run(
-        self: &Arc<Self>,
-        session: SessionId,
-        prompt: String,
-        harness: HarnessId,
-        model: String,
-        repo: RepoRef,
-        mut commands: mpsc::UnboundedReceiver<Command>,
-    ) -> TurnReport {
+    fn error(&self, session: &SessionId, location: &str, message: String) {
+        self.log_one(session, self.node_actor(), EventBody::Error(ErrorPayload { location: location.into(), message, raw: None }));
+    }
+
+    async fn run(self: &Arc<Self>, session: SessionId, start: Start, mut commands: mpsc::UnboundedReceiver<Command>) -> TurnReport {
         let ulid = ulid_of(&session).to_string();
         let status = |state, detail: Option<String>| EventBody::Status(StatusChange { state, stop_reason: None, detail });
         self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
 
         let ws = self.workspace();
         let mut report = TurnReport { worktree: ws.worktree_path(&ulid), ..Default::default() };
-        let base = match ws.prepare(&repo, &ulid) {
+        let base = match ws.prepare(&start.repo, &ulid) {
             Ok(base) => base,
             Err(e) => {
-                self.log_one(&session, self.node_actor(), EventBody::Error(ErrorPayload { location: "workspace".into(), message: e.clone(), raw: None }));
+                self.error(&session, "workspace", e.clone());
                 return self.finish_failed(&session, report, &format!("workspace: {e}"));
             }
         };
         let _ = self.store.set_last_checkpoint(&session, &base);
         let home = self.cfg.work_root.join("homes").join(&ulid);
         let wire_dir = self.cfg.data_dir.join("wire");
-        let spec = std::fs::create_dir_all(&home)
-            .and_then(|_| std::fs::create_dir_all(&wire_dir))
-            .map_err(|e| e.to_string())
-            .and_then(|_| launch(&harness, &model, &self.cfg.paths, &home, &report.worktree, |k| std::env::var(k).ok()));
-        let spec = match spec {
-            Ok(s) => s,
-            Err(e) => return self.finish_failed(&session, report, &format!("launch: {e}")),
+        if let Err(e) = std::fs::create_dir_all(&home).and_then(|_| std::fs::create_dir_all(&wire_dir)) {
+            return self.finish_failed(&session, report, &format!("launch: {e}"));
+        }
+        let local = self.cfg.local.clone();
+        let token = local.tokens.mint(Grant { session: session.clone(), harness: start.harness.clone(), model: start.model.clone() });
+        let node_env = |k: &str| std::env::var(k).ok();
+        let input = LaunchInput {
+            harness: &start.harness,
+            model: &start.model,
+            effort: start.effort,
+            auth: AuthMode::GatewayApiKey,
+            login_provider: None,
+            paths: &self.cfg.paths,
+            home: &home,
+            cwd: &report.worktree,
+            local: &local.url,
+            token: &token,
+            proxy_env: local.proxy_env,
+            node_env: &node_env,
         };
-        let result = self.drive(&session, &harness, &prompt, spec, &wire_dir.join(format!("{ulid}.jsonl")), &mut commands).await;
-        self.stop_harness(&session);
+        let launched = launch(&input);
+        drop(input);
+        let launched = match launched {
+            Ok(l) => l,
+            Err(e) => {
+                self.error(&session, "launch", e.to_string());
+                local.tokens.revoke(&session);
+                return self.finish_failed(&session, report, &format!("launch: {e}"));
+            }
+        };
+        let mut compiled = match compiler::compile(&start.harness, &start.registry, &report.worktree) {
+            Ok(c) => c,
+            Err(e) => {
+                self.error(&session, "compiler", e.to_string());
+                local.tokens.revoke(&session);
+                return self.finish_failed(&session, report, &format!("compiler: {e}"));
+            }
+        };
+        let instructions = compiler::layout(&start.harness).map(|l| l.instructions).unwrap_or("");
+        for skipped in &compiled.skipped {
+            if skipped.path == instructions {
+                self.error(&session, "compiler", format!("instructions_not_delivered {}", skipped.path));
+            }
+        }
+        let opened = local.hub.open(&session, &start.harness, &start.registry, &home).await;
+        for u in &opened.untrusted {
+            self.error(&session, "hub", format!("mcp server {} is not trusted on this node; run alethio-node mcp trust {} {}", u.server, u.server, u.launch_sha256));
+        }
+        for e in &opened.errors {
+            self.error(&session, "hub", e.clone());
+        }
+        for f in &launched.home_files {
+            let path = home.join(&f.path);
+            let written = std::fs::create_dir_all(path.parent().expect("has parent")).and_then(|_| std::fs::write(&path, &f.content));
+            if let Err(e) = written {
+                self.teardown(&session).await;
+                return self.finish_failed(&session, report, &format!("launch: {}: {e}", f.path));
+            }
+            compiled.home_files.push(CompiledHomeFile { path: f.path.clone(), sha256: sha256_hex(f.content.as_bytes()) });
+        }
+        compiled.mcp = CompiledMcp {
+            name: "alethio".into(),
+            transport: if launched.acp.mcp == McpEntry::Acp { McpTransport::Http } else { McpTransport::HomeConfig },
+            tools: opened.tools,
+            untrusted: opened.untrusted,
+            dropped: opened.dropped,
+        };
+        let generated: Vec<(String, String)> = compiled.files.iter().map(|f| (f.path.clone(), f.sha256.clone())).collect();
+        self.log_one(&session, self.node_actor(), EventBody::Compiled(compiled));
+
+        let wire_path = wire_dir.join(format!("{ulid}.jsonl"));
+        let result = self.drive(&session, &start.harness, &start.prompt, launched.spec, &launched.acp, &token, &wire_path, &mut commands).await;
+        self.teardown(&session).await;
         commands.close();
         while let Ok(cmd) = commands.try_recv() {
             let (Command::Decide(_, r) | Command::Cancel(r)) = cmd;
             let _ = r.send(JobResult::Failed { reason: "session ended".into() });
         }
+        self.bypass_check(&session);
+        let unchanged = self.generated_check(&session, &report.worktree, &generated);
         match result {
             Ok((stop, mode)) => {
                 report.mode = mode;
                 let state = if stop == "cancelled" { StatusState::Cancelled } else { StatusState::Done };
-                self.finish_turn(&session, &harness, &model, &repo, state, Some(stop), report)
+                self.finish_turn(&session, &start, state, Some(stop), unchanged, report)
             }
             Err(e) => {
-                self.log_one(&session, self.node_actor(), EventBody::Error(ErrorPayload { location: "acp".into(), message: e.clone(), raw: None }));
+                self.error(&session, "acp", e.clone());
                 self.finish_failed(&session, report, &e)
             }
         }
+    }
+
+    /// §1.2: usage reported by the harness but no `ok` model call through the gateway.
+    fn bypass_check(&self, session: &SessionId) {
+        let Ok(events) = self.store.events(session) else { return };
+        let used = events.iter().any(|e| matches!(&e.body, EventBody::Usage(u) if u.used > 0));
+        let ok_call = events.iter().any(|e| matches!(&e.body, EventBody::ModelCall(c) if c.outcome == ModelCallOutcome::Ok));
+        if used && !ok_call {
+            self.error(session, "gateway", "gateway_bypass_suspected".into());
+        }
+    }
+
+    /// Generated files still equal to what the compiler wrote are kept out of the checkpoint;
+    /// a changed one stays in it and is reported.
+    fn generated_check(&self, session: &SessionId, worktree: &Path, generated: &[(String, String)]) -> Vec<String> {
+        let mut unchanged = Vec::new();
+        for (path, sha) in generated {
+            match std::fs::read(worktree.join(path)) {
+                Ok(bytes) if &sha256_hex(&bytes) == sha => unchanged.push(path.clone()),
+                Ok(_) => self.error(session, "compiler", format!("generated_file_changed {path}")),
+                Err(_) => {}
+            }
+        }
+        unchanged
     }
 
     fn finish_failed(&self, session: &SessionId, mut report: TurnReport, detail: &str) -> TurnReport {
@@ -256,22 +373,11 @@ impl Supervisor {
         report
     }
 
-    /// The end of a turn (§1.8): a checkpoint commit and `workspace` event when the tree is
-    /// dirty, then the terminal `status`, whose `eid` the commit names as `Causation-Id`.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_turn(
-        &self,
-        session: &SessionId,
-        harness: &HarnessId,
-        model: &str,
-        repo: &RepoRef,
-        state: StatusState,
-        stop_reason: Option<String>,
-        mut report: TurnReport,
-    ) -> TurnReport {
-        let served = self.served_model(session);
-        let trailer_model = served.unwrap_or_else(|| format!("unreported:{model}"));
-        let end = workspace::TurnEnd { session: session.clone(), harness: harness.clone(), model: trailer_model, repo: repo.clone(), state, stop_reason };
+    /// The end of a turn (§1.8 step 5): a checkpoint commit and `workspace` event when the tree
+    /// is dirty, then the terminal `status`, whose `eid` the commit names as `Causation-Id`.
+    fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, unchanged_generated: Vec<String>, mut report: TurnReport) -> TurnReport {
+        let (model, models) = self.served_models(session, &start.model);
+        let end = workspace::TurnEnd { session: session.clone(), harness: start.harness.clone(), model, repo: start.repo.clone(), state, stop_reason, models, unchanged_generated };
         if let Err(e) = self.workspace().end_turn(&self.store, end) {
             eprintln!("supervisor: end of turn for {session} failed: {e}");
             return self.finish_failed(session, report, &format!("end of turn: {e}"));
@@ -283,19 +389,41 @@ impl Supervisor {
         report
     }
 
-    fn served_model(&self, session: &SessionId) -> Option<String> {
-        let events = self.store.events(session).ok()?;
-        events.iter().rev().find_map(|e| if let EventBody::Usage(u) = &e.body { u.served_model.clone() } else { None })
+    /// `Model`: the served model of the last `ok` model call, else the harness's own report,
+    /// else `unreported:<configured>`. `Models`: every served model in first-use order, when
+    /// there is more than one.
+    fn served_models(&self, session: &SessionId, configured: &str) -> (String, Option<String>) {
+        let events = self.store.events(session).unwrap_or_default();
+        let mut served: Vec<String> = Vec::new();
+        for e in &events {
+            if let EventBody::ModelCall(c) = &e.body
+                && c.outcome == ModelCallOutcome::Ok
+                && let Some(m) = &c.served_model
+                && !served.contains(m)
+            {
+                served.push(m.clone());
+            }
+        }
+        let last_ok = events.iter().rev().find_map(|e| match &e.body {
+            EventBody::ModelCall(c) if c.outcome == ModelCallOutcome::Ok => c.served_model.clone(),
+            _ => None,
+        });
+        let reported = events.iter().rev().find_map(|e| if let EventBody::Usage(u) = &e.body { u.served_model.clone() } else { None });
+        let model = last_ok.or(reported).unwrap_or_else(|| format!("unreported:{configured}"));
+        (model, (served.len() > 1).then(|| served.join(",")))
     }
 
     /// Spawns the harness and runs one prompt turn over ACP. Returns the ACP stop reason
     /// (snake case, as on the wire) and the `mode` the harness reports after it was set.
+    #[allow(clippy::too_many_arguments)]
     async fn drive(
         self: &Arc<Self>,
         session: &SessionId,
         harness: &HarnessId,
         prompt: &str,
         spec: LaunchSpec,
+        acp: &AcpSetup,
+        token: &SessionToken,
         wire_path: &Path,
         commands: &mut mpsc::UnboundedReceiver<Command>,
     ) -> Result<(String, Option<String>), String> {
@@ -358,9 +486,11 @@ impl Supervisor {
                 let harness = harness.clone();
                 let cwd = spec.cwd.clone();
                 let prompt = prompt.to_string();
+                let new_session = self.new_session_params(&cwd, acp, token);
+                let config = acp.config.clone();
                 async move |cx| {
                     let turn = Turn { sup: me, session, harness, wire, mapper: Mapper::default(), pending: HashMap::new(), cancelled: false };
-                    turn.run(cx, &cwd, &prompt, in_rx, commands).await
+                    turn.run(cx, new_session, config, &prompt, in_rx, commands).await
                 }
             })
             .await
@@ -369,6 +499,38 @@ impl Supervisor {
         let _ = spawned.child.wait().await;
         result
     }
+}
+
+impl Supervisor {
+    /// `session/new` params: the worktree, exactly one MCP entry (the hub) when the profile
+    /// takes it over ACP, and the profile's `_meta`.
+    fn new_session_params(&self, cwd: &Path, acp: &AcpSetup, token: &SessionToken) -> Value {
+        let mcp = match acp.mcp {
+            McpEntry::Acp => json!([{
+                "type": "http",
+                "name": "alethio",
+                "url": format!("{}/mcp", self.cfg.local.url),
+                "headers": [{ "name": "Authorization", "value": format!("Bearer {}", token.expose()) }],
+            }]),
+            McpEntry::HomeConfig => json!([]),
+        };
+        let mut params = json!({ "cwd": cwd, "mcpServers": mcp });
+        if let Some(meta) = &acp.meta {
+            params["_meta"] = meta.clone();
+        }
+        params
+    }
+}
+
+/// The wire log copy of an outbound message, with every header value replaced.
+fn redacted(params: &Value) -> Value {
+    let mut p = params.clone();
+    for server in p["mcpServers"].as_array_mut().into_iter().flatten() {
+        for h in server["headers"].as_array_mut().into_iter().flatten() {
+            h["value"] = json!("<redacted>");
+        }
+    }
+    p
 }
 
 struct Turn {
@@ -485,22 +647,31 @@ impl Turn {
     async fn run(
         mut self,
         cx: agent_client_protocol::v1::ConnectionTo<Agent>,
-        cwd: &Path,
+        new_session: Value,
+        config: Vec<(String, Value)>,
         prompt: &str,
         mut inbound: mpsc::UnboundedReceiver<FromAgent>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
     ) -> Result<(String, Option<String>), agent_client_protocol::Error> {
         cx.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
-        let ns = cx.send_request(NewSessionRequest::new(cwd.to_path_buf())).block_task().await?;
-        let sid: AcpSessionId = ns.session_id.clone();
+        let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/new", "params": redacted(&new_session)});
+        let _ = writeln!(self.wire, "{line}");
+        let ns_v = cx.send_request(UntypedMessage::new("session/new", new_session)?).block_task().await?;
+        let sid = AcpSessionId::new(ns_v["sessionId"].as_str().unwrap_or_default().to_string());
         let _ = self.sup.store.set_acp_session(&self.session, &sid.0);
-        let ns_v = serde_json::to_value(&ns).unwrap_or(Value::Null);
-        let offers_mode = ns_v["configOptions"].as_array().is_some_and(|a| a.iter().any(|o| o["id"] == "mode"));
+        let offered = |id: &str| ns_v["configOptions"].as_array().is_some_and(|a| a.iter().any(|o| o["id"] == id));
         let mut mode = None;
-        if offers_mode {
-            let req = UntypedMessage::new("session/set_config_option", json!({"sessionId": sid.0, "configId": "mode", "value": "default"}))?;
+        for (id, value) in config {
+            if id == "mode" && !offered("mode") {
+                continue;
+            }
+            let req = UntypedMessage::new("session/set_config_option", json!({"sessionId": sid.0, "configId": id, "value": value}))?;
             let r = cx.send_request(req).block_task().await?;
-            mode = r["configOptions"].as_array().into_iter().flatten().find(|o| o["id"] == "mode").and_then(|o| o["currentValue"].as_str().map(str::to_string));
+            let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/set_config_option", "params": {"configId": id, "value": value}});
+            let _ = writeln!(self.wire, "{line}");
+            if id == "mode" {
+                mode = r["configOptions"].as_array().into_iter().flatten().find(|o| o["id"] == "mode").and_then(|o| o["currentValue"].as_str().map(str::to_string));
+            }
         }
         let _ = self.sup.store.set_session_state(&self.session, "running");
         let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None });

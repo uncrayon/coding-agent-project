@@ -241,3 +241,17 @@ pub fn fake_harness_dir(dir: &std::path::Path) -> PathBuf {
 pub fn node_bin() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("node")).find(|p| p.is_file()).expect("node on PATH")
 }
+
+/// The gateway, hub and loopback server for a test node, with no secrets set.
+#[allow(dead_code)]
+pub async fn local(dir: &std::path::Path, store: &Arc<alethio_node::outbox::Store>) -> alethio_node::supervisor::Local {
+    use alethio_node::gateway::{Gateway, GatewayProfile, pricing::PriceTable};
+    let db = dir.join("node.sqlite");
+    let (providers, mcp) = alethio_node::secrets::open(&db).unwrap();
+    let tokens = Arc::new(alethio_node::tokens::Tokens::default());
+    let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, None, tokens.clone());
+    let hub = alethio_node::hub::Hub::new(store.clone(), mcp, alethio_node::hub::trust::TrustTable::new(&db), &db);
+    let server = alethio_node::local_http::bind(0, tokens.clone(), gateway.clone(), hub.clone()).await.unwrap();
+    alethio_node::supervisor::Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env: alethio_node::launch::ProxyEnv::Keep }
+}
+

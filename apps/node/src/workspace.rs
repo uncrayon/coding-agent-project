@@ -28,6 +28,10 @@ pub struct TurnEnd {
     pub repo: RepoRef,
     pub state: StatusState,
     pub stop_reason: Option<String>,
+    /// `Models`, when the session's calls named more than one served model.
+    pub models: Option<String>,
+    /// Compiler output still byte-equal to what was generated: never committed, never dirty.
+    pub unchanged_generated: Vec<String>,
 }
 
 /// Runs git with an env built from empty, a throwaway `HOME`, and flags that switch off
@@ -159,7 +163,7 @@ impl Workspace {
         let status_eid = store.mint_eid();
         let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None });
         let state = state_name(end.state);
-        let dirty = wt.exists() && !self.git.run(&wt, &["status", "--porcelain"])?.is_empty();
+        let dirty = wt.exists() && self.git.run(&wt, &["status", "--porcelain", "-uall"])?.lines().any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
         if !dirty {
             return finish(store, &end.session, vec![], status_eid, status, state, None);
         }
@@ -188,13 +192,23 @@ impl Workspace {
         }
         let parent = self.git.run(&wt, &["rev-parse", "HEAD"])?;
         self.git.run(&wt, &["add", "-A"])?;
+        if !end.unchanged_generated.is_empty() {
+            let mut args = vec!["rm", "-q", "--cached", "--ignore-unmatch", "--"];
+            args.extend(end.unchanged_generated.iter().map(String::as_str));
+            self.git.run(&wt, &args)?;
+        }
         let message = format!("Checkpoint {}", end.session);
-        let trailers = trailer_args(&[
+        let pairs = [
             ("Agent-Session", end.session.as_str()),
             ("Causation-Id", status_eid.as_str()),
             ("Harness", end.harness.as_str()),
-            ("Model", &end.model),
-        ]);
+            ("Model", end.model.as_str()),
+        ];
+        let mut trailers = trailer_args(&pairs);
+        if let Some(m) = &end.models {
+            let joined: Vec<String> = m.split(',').map(trailer_value).collect();
+            trailers.extend(["--trailer".to_string(), format!("Models: {}", joined.join(","))]);
+        }
         let mut args = vec!["commit", "-q", "--no-verify", "--no-gpg-sign", "-m", &message];
         args.extend(trailers.iter().map(String::as_str));
         self.git.run(&wt, &args)?;
@@ -372,7 +386,7 @@ mod tests {
             self.dir.join("work/repos/scratch")
         }
         fn end(&self) {
-            let end = TurnEnd { session: self.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()) };
+            let end = TurnEnd { session: self.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec![] };
             self.ws.end_turn(&self.store, end).unwrap();
         }
         fn events(&self) -> Vec<NodeEvent> {
@@ -676,6 +690,8 @@ mod tests {
                 repo: t.repo(),
                 state: StatusState::Done,
                 stop_reason: Some("end_turn".into()),
+                models: None,
+                unchanged_generated: vec![],
             };
             t.ws.end_turn(&t.store, end).unwrap();
             let events = t.events();
@@ -719,7 +735,24 @@ mod tests {
         t.end();
         let paths = crate::launch::HarnessPaths { node_bin: "node".into(), harness_dir: "/h".into(), claude_bin: "claude".into() };
         let home = t.dir.join("work/homes").join(&t.ulid);
-        let spec = crate::launch::launch(&HarnessId::parse("claude-code").unwrap(), "deepseek-flash", &paths, &home, &wt, |k| std::env::var(k).ok()).unwrap();
+        let session_token = crate::tokens::SessionToken::mint();
+        let node_env = |k: &str| std::env::var(k).ok();
+        let harness = HarnessId::parse("claude-code").unwrap();
+        let input = crate::launch::LaunchInput {
+            harness: &harness,
+            model: "deepseek-flash",
+            effort: None,
+            auth: AuthMode::GatewayApiKey,
+            login_provider: None,
+            paths: &paths,
+            home: &home,
+            cwd: &wt,
+            local: "http://127.0.0.1:1",
+            token: &session_token,
+            proxy_env: crate::launch::ProxyEnv::Keep,
+            node_env: &node_env,
+        };
+        let spec = crate::launch::launch(&input).unwrap().spec;
         assert!(spec.env.iter().chain(t.ws.git().env().iter()).all(|(_, v)| !v.contains(&token)), "token in a child env");
         let out = std::process::Command::new("grep").args(["-rl", &token]).arg(t.dir.join("work")).output().unwrap();
         assert!(out.stdout.is_empty(), "token found under the work root: {}", String::from_utf8_lossy(&out.stdout));
@@ -727,3 +760,68 @@ mod tests {
         assert!(db.windows(token.len()).any(|w| w == token.as_bytes()), "the token lives in node.sqlite only");
     }
 }
+
+#[cfg(test)]
+mod generated_tests {
+    use super::*;
+
+    fn end(session: &SessionId, repo: RepoRef, models: Option<&str>, unchanged: Vec<String>) -> TurnEnd {
+        TurnEnd {
+            session: session.clone(),
+            harness: HarnessId::parse("codex").unwrap(),
+            model: "deepseek-flash".into(),
+            repo,
+            state: StatusState::Done,
+            stop_reason: Some("end_turn".into()),
+            models: models.map(str::to_string),
+            unchanged_generated: unchanged,
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, Workspace, Store, SessionId, RepoRef, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+        let store = Store::open(&dir.path().join("node.sqlite"), node.clone()).unwrap();
+        let ws = Workspace::new(&dir.path().join("work"), node.clone());
+        let repo = RepoRef::NodeLocal { node, name: "scratch".into() };
+        let ulid = ulid::Ulid::generate().to_string();
+        let session = SessionId::parse(format!("session:{ulid}")).unwrap();
+        let base = ws.prepare(&repo, &ulid).unwrap();
+        store.put_session(&crate::outbox::SessionRow { session: session.to_string(), ..Default::default() }).unwrap();
+        store.set_last_checkpoint(&session, &base).unwrap();
+        let wt = ws.worktree_path(&ulid);
+        (dir, ws, store, session, repo, wt)
+    }
+
+    #[test]
+    fn unchanged_generated_files_are_not_committed() {
+        let (_d, ws, store, session, repo, wt) = setup();
+        std::fs::create_dir_all(wt.join(".agents/skills/stamp")).unwrap();
+        std::fs::write(wt.join(".agents/skills/stamp/SKILL.md"), "gen").unwrap();
+        ws.end_turn(&store, end(&session, repo.clone(), None, vec![".agents/skills/stamp/SKILL.md".into()])).unwrap();
+        let events = store.events(&session).unwrap();
+        assert!(matches!(events[0].body, EventBody::Status(_)), "only generated files: not dirty, no checkpoint");
+        std::fs::write(wt.join("stamped.txt"), "T-1 word").unwrap();
+        let (_d2, ws2, store2, session2, repo2, wt2) = setup();
+        std::fs::create_dir_all(wt2.join(".agents/skills/stamp")).unwrap();
+        std::fs::write(wt2.join(".agents/skills/stamp/SKILL.md"), "gen").unwrap();
+        std::fs::write(wt2.join("stamped.txt"), "T-1 word").unwrap();
+        ws2.end_turn(&store2, end(&session2, repo2, Some("deepseek-flash,deepseek\nx"), vec![".agents/skills/stamp/SKILL.md".into()])).unwrap();
+        let files = ws2.git().run(&wt2, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(files, "stamped.txt");
+        let models = ws2.git().run(&wt2, &["log", "-1", "--format=%(trailers:key=Models,valueonly)", "HEAD"]).unwrap();
+        assert_eq!(models, "deepseek-flash,invalid");
+        let _ = (ws, wt);
+    }
+
+    #[test]
+    fn edited_generated_file_stays_in_the_commit() {
+        let (_d, ws, store, session, repo, wt) = setup();
+        std::fs::create_dir_all(wt.join(".agents/skills/stamp")).unwrap();
+        std::fs::write(wt.join(".agents/skills/stamp/SKILL.md"), "edited by the agent").unwrap();
+        ws.end_turn(&store, end(&session, repo, None, vec![])).unwrap();
+        let files = ws.git().run(&wt, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(files, ".agents/skills/stamp/SKILL.md");
+    }
+}
+

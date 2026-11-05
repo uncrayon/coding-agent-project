@@ -1,0 +1,493 @@
+//! The model gateway (M2 §1.8): pass-through to the provider a model routes to, with the
+//! provider key added here and nowhere else, a tee that reads usage from the response, and one
+//! `model_call` event per request, priced from `pricing.json`.
+
+pub mod pricing;
+pub mod wire;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use alethio_protocol::*;
+use bytes::Bytes;
+use futures::StreamExt as _;
+use http::{HeaderMap, HeaderValue, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc, watch};
+
+use crate::local_http::{Body, full, json_response, streaming};
+use crate::mapping::fit;
+use crate::outbox::{Draft, Store, now_rfc3339};
+use crate::secrets::ProviderSecrets;
+use crate::tokens::{Grant, Tokens, lock_recover};
+use pricing::PriceTable;
+use wire::{SseReader, invariant, request_tools, spec};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyHeader {
+    Bearer,
+    XApiKey,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProviderRoute {
+    pub id: ProviderId,
+    pub base: BTreeMap<Wire, String>,
+    pub auth: KeyHeader,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ModelRoute {
+    pub id: String,
+    pub provider: ProviderId,
+    pub upstream_model: String,
+    pub price_id: Option<String>,
+}
+
+/// A model name a harness sends on its own; mapped to the session's model.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HelperRule {
+    pub harness: HarnessId,
+    /// `*` matches any run of characters.
+    pub pattern: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GatewayProfile {
+    pub providers: Vec<ProviderRoute>,
+    pub models: Vec<ModelRoute>,
+    pub helper_models: Vec<HelperRule>,
+}
+
+impl GatewayProfile {
+    pub fn bundled() -> Self {
+        serde_json::from_str(include_str!("../../data/gateway-profile.json")).expect("bundled gateway-profile.json loads")
+    }
+
+    fn provider(&self, id: &ProviderId) -> Option<&ProviderRoute> {
+        self.providers.iter().find(|p| &p.id == id)
+    }
+
+    /// A gateway model by id, or a helper name of this harness mapped to the session's model.
+    fn resolve(&self, requested: &str, grant: &Grant) -> Option<&ModelRoute> {
+        let by_id = |id: &str| self.models.iter().find(|m| m.id == id);
+        by_id(requested).or_else(|| self.helper_models.iter().any(|h| h.harness == grant.harness && glob(&h.pattern, requested)).then(|| by_id(&grant.model)).flatten())
+    }
+}
+
+fn glob(pattern: &str, s: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == s,
+        Some((head, rest)) => s.strip_prefix(head).is_some_and(|tail| (0..=tail.len()).any(|i| tail.is_char_boundary(i) && glob(rest, &tail[i..]))),
+    }
+}
+
+/// `--gateway-test-limits max_calls=<n>,max_output_tokens=<n>`. Off in product use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestLimits {
+    pub max_calls: u32,
+    pub max_output_tokens: u64,
+}
+
+impl std::str::FromStr for TestLimits {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let mut limits = TestLimits { max_calls: u32::MAX, max_output_tokens: u64::MAX };
+        for part in s.split(',') {
+            match part.split_once('=') {
+                Some(("max_calls", v)) => limits.max_calls = v.parse().map_err(|_| format!("bad max_calls {v:?}"))?,
+                Some(("max_output_tokens", v)) => limits.max_output_tokens = v.parse().map_err(|_| format!("bad max_output_tokens {v:?}"))?,
+                _ => return Err(format!("bad test limit {part:?}")),
+            }
+        }
+        Ok(limits)
+    }
+}
+
+/// Request headers forwarded upstream. Everything else is dropped, inbound auth included.
+const FORWARD: [&str; 7] = ["content-type", "accept", "anthropic-version", "anthropic-beta", "openai-beta", "user-agent", "idempotency-key"];
+const MAX_BODY_TEE: usize = 16 << 20;
+
+/// Per-session in-flight accounting for `drain`.
+struct Calls {
+    inflight: AtomicUsize,
+    count: AtomicU32,
+    idle: Notify,
+    cut: watch::Sender<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DrainReport {
+    pub waited: Duration,
+    pub cut: usize,
+}
+
+pub struct Gateway {
+    store: Arc<Store>,
+    profile: GatewayProfile,
+    prices: PriceTable,
+    secrets: ProviderSecrets,
+    limits: Option<TestLimits>,
+    tokens: Arc<Tokens>,
+    client: reqwest::Client,
+    calls: Mutex<HashMap<SessionId, Arc<Calls>>>,
+}
+
+/// What a call learned, filled in as it goes and logged once at the end.
+struct Record {
+    call_id: ModelCallId,
+    wire: Wire,
+    provider: ProviderId,
+    requested_model: String,
+    upstream_model: String,
+    price_id: Option<String>,
+    stream: bool,
+    request_effort: Option<String>,
+    request_tools: Vec<String>,
+    started: Instant,
+    started_at: time::OffsetDateTime,
+    request_bytes: u64,
+    status: u64,
+    ttfb_ms: Option<u64>,
+    response_bytes: u64,
+    served_model: Option<String>,
+    usage: Vec<UsageObject>,
+    usage_complete: bool,
+    usage_unparsed: bool,
+    sse: bool,
+    error: Option<String>,
+}
+
+fn reqwest_client() -> reqwest::Client {
+    let mut b = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
+    if let Ok(path) = std::env::var("SSL_CERT_FILE")
+        && let Ok(pem) = std::fs::read(&path)
+        && let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem)
+    {
+        b = b.tls_certs_merge(certs);
+    }
+    b.build().expect("reqwest client builds")
+}
+
+impl Gateway {
+    pub fn new(store: Arc<Store>, profile: GatewayProfile, prices: PriceTable, secrets: ProviderSecrets, limits: Option<TestLimits>, tokens: Arc<Tokens>) -> Arc<Self> {
+        Arc::new(Self { store, profile, prices, secrets, limits, tokens, client: reqwest_client(), calls: Mutex::new(HashMap::new()) })
+    }
+
+    pub fn models(&self) -> Vec<GatewayModel> {
+        self.profile
+            .models
+            .iter()
+            .map(|m| {
+                let entry = m.price_id.as_deref().and_then(|p| self.prices.entry(p));
+                GatewayModel {
+                    id: m.id.clone(),
+                    provider: m.provider.clone(),
+                    available: self.secrets.get(&m.provider).is_some(),
+                    price: entry.map(|e| {
+                        let base = e.tiers.last().expect("load checked");
+                        GatewayPrice { input_cache_miss_nanousd_per_mtok: base.input_cache_miss, output_nanousd_per_mtok: base.output, tiered: e.tiers.len() > 1 }
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    pub fn models_response(&self, anthropic: bool) -> Response<Body> {
+        let ids: Vec<&ModelRoute> = self.profile.models.iter().collect();
+        let body = if anthropic {
+            json!({
+                "data": ids.iter().map(|m| json!({"type": "model", "id": m.id, "display_name": m.id, "created_at": "1970-01-01T00:00:00Z"})).collect::<Vec<_>>(),
+                "has_more": false,
+                "first_id": ids.first().map(|m| m.id.clone()),
+                "last_id": ids.last().map(|m| m.id.clone()),
+            })
+        } else {
+            json!({"object": "list", "data": ids.iter().map(|m| json!({"id": m.id, "object": "model", "created": 0, "owned_by": m.provider})).collect::<Vec<_>>()})
+        };
+        json_response(StatusCode::OK, &body)
+    }
+
+    fn calls(&self, session: &SessionId) -> Arc<Calls> {
+        lock_recover(&self.calls)
+            .entry(session.clone())
+            .or_insert_with(|| Arc::new(Calls { inflight: AtomicUsize::new(0), count: AtomicU32::new(0), idle: Notify::new(), cut: watch::channel(false).0 }))
+            .clone()
+    }
+
+    /// Waits for `session`'s in-flight calls to finish and log; at `within`, cuts the rest
+    /// (logged `client_aborted`, partial). Then revokes the session's token.
+    pub async fn drain(&self, session: &SessionId, within: Duration) -> DrainReport {
+        let calls = self.calls(session);
+        let t0 = Instant::now();
+        let deadline = tokio::time::Instant::now() + within;
+        let mut cut = 0;
+        loop {
+            let idle = calls.idle.notified();
+            let n = calls.inflight.load(Ordering::SeqCst);
+            if n == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, idle).await.is_err() {
+                cut = n;
+                let _ = calls.cut.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while calls.inflight.load(Ordering::SeqCst) > 0 {
+                        calls.idle.notified().await;
+                    }
+                })
+                .await;
+                break;
+            }
+        }
+        self.tokens.revoke(session);
+        DrainReport { waited: t0.elapsed(), cut }
+    }
+
+    fn log(&self, grant: &Grant, call: ModelCall) {
+        let draft = Draft { eid: self.store.mint_eid(), actor: Actor::Node { node: self.store.node().clone() }, causation_id: None, body: fit(EventBody::ModelCall(call)) };
+        if let Err(e) = self.store.append(&grant.session, vec![draft]) {
+            eprintln!("gateway: outbox append failed for {}: {e}", grant.session);
+        }
+    }
+
+    fn finish(&self, grant: &Grant, r: Record, outcome: ModelCallOutcome, partial: bool) {
+        let mapped = (!r.usage.is_empty()).then(|| (spec(r.wire).map)(&r.usage));
+        let mut error = r.error.clone().or_else(|| r.usage_unparsed.then(|| "usage_unparsed".into()));
+        let cost = match (&mapped, &r.price_id, outcome) {
+            (_, _, ModelCallOutcome::RejectedRevoked | ModelCallOutcome::RejectedLimit) => None,
+            (Some(t), Some(price_id), _) => match invariant(t) {
+                Ok(()) => self.prices.cost(price_id, t, r.started_at),
+                Err(e) => {
+                    error = Some(e);
+                    None
+                }
+            },
+            _ => None,
+        };
+        let usage_raw = (!r.usage.is_empty()).then(|| UsageRaw { source: if r.sse { UsageSource::Sse } else { UsageSource::Body }, objects: r.usage.clone() });
+        let call = ModelCall {
+            call_id: r.call_id,
+            wire: r.wire,
+            provider: r.provider,
+            requested_model: r.requested_model,
+            upstream_model: r.upstream_model,
+            served_model: r.served_model,
+            stream: r.stream,
+            request_effort: r.request_effort,
+            request_tools: r.request_tools,
+            status: r.status,
+            outcome,
+            partial,
+            tokens: mapped,
+            cost,
+            usage_raw,
+            started_at: r.started_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_else(|_| now_rfc3339()),
+            ttfb_ms: r.ttfb_ms,
+            duration_ms: r.started.elapsed().as_millis() as u64,
+            request_bytes: r.request_bytes,
+            response_bytes: r.response_bytes,
+            error,
+        };
+        self.log(grant, call);
+    }
+
+    /// One request on a gateway route. `revoked` requests are logged and refused before
+    /// anything is read upstream.
+    pub async fn handle(self: &Arc<Self>, grant: &Grant, revoked: bool, w: Wire, query: Option<&str>, headers: &HeaderMap, body: Bytes) -> Response<Body> {
+        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let requested = req["model"].as_str().unwrap_or("").to_string();
+        let route = self.profile.resolve(&requested, grant).cloned();
+        let mut r = Record {
+            call_id: ModelCallId::parse(format!("mc_{}", ulid::Ulid::generate())).expect("valid"),
+            wire: w,
+            provider: route.as_ref().map(|m| m.provider.clone()).unwrap_or_else(|| ProviderId::parse("none").expect("valid")),
+            requested_model: requested.clone(),
+            upstream_model: route.as_ref().map(|m| m.upstream_model.clone()).unwrap_or_default(),
+            price_id: route.as_ref().and_then(|m| m.price_id.clone()),
+            stream: req["stream"] == true,
+            request_effort: (spec(w).effort)(&req),
+            request_tools: request_tools(&req),
+            started: Instant::now(),
+            started_at: time::OffsetDateTime::now_utc(),
+            request_bytes: body.len() as u64,
+            status: 0,
+            ttfb_ms: None,
+            response_bytes: 0,
+            served_model: None,
+            usage: vec![],
+            usage_complete: false,
+            usage_unparsed: false,
+            sse: false,
+            error: None,
+        };
+        let refuse = |me: &Self, mut r: Record, status: StatusCode, outcome, error: &str| {
+            r.status = status.as_u16() as u64;
+            r.error = Some(error.into());
+            me.finish(grant, r, outcome, false);
+            json_response(status, &json!({"type": "error", "error": {"type": error, "message": error}}))
+        };
+        if revoked {
+            return refuse(self, r, StatusCode::UNAUTHORIZED, ModelCallOutcome::RejectedRevoked, "revoked");
+        }
+        let Some(route) = route else {
+            return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "model_not_found");
+        };
+        let calls = self.calls(&grant.session);
+        let n = calls.count.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut out = req.clone();
+        if let Some(limits) = self.limits {
+            if n > limits.max_calls {
+                return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedLimit, "test_limit_max_calls");
+            }
+            let field = spec(w).max_tokens_field;
+            if out[field].as_u64().is_some_and(|m| m > limits.max_output_tokens) {
+                out[field] = json!(limits.max_output_tokens);
+            }
+        }
+        if route.upstream_model != requested {
+            out["model"] = json!(route.upstream_model);
+        }
+        let upstream_body = if out == req { body.clone() } else { Bytes::from(serde_json::to_vec(&out).expect("json")) };
+        let (Some(provider), Some(key)) = (self.profile.provider(&route.provider), self.secrets.get(&route.provider)) else {
+            return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "provider_key_missing");
+        };
+        let Some(base) = provider.base.get(&w) else {
+            return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "wire_not_served_by_provider");
+        };
+        let url = format!("{}{}{}", base.trim_end_matches('/'), spec(w).upstream_path, query.map(|q| format!("?{q}")).unwrap_or_default());
+        let mut up = self.client.post(url).body(upstream_body).header("accept-encoding", "identity");
+        for (name, value) in headers {
+            let n = name.as_str();
+            if FORWARD.contains(&n) || n.starts_with("x-stainless-") {
+                up = up.header(name, value);
+            }
+        }
+        up = match provider.auth {
+            KeyHeader::Bearer => up.bearer_auth(key),
+            KeyHeader::XApiKey => up.header("x-api-key", key),
+        };
+
+        calls.inflight.fetch_add(1, Ordering::SeqCst);
+        let done = Done { calls: calls.clone() };
+        let mut cut = calls.cut.subscribe();
+        let sent = tokio::select! {
+            r = up.send() => Some(r),
+            _ = cut.wait_for(|c| *c) => None,
+        };
+        let resp = match sent {
+            Some(Ok(resp)) => resp,
+            Some(Err(e)) => {
+                let resp = refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::UpstreamError, &format!("upstream: {e}"));
+                drop(done);
+                return resp;
+            }
+            None => {
+                let resp = refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling");
+                drop(done);
+                return resp;
+            }
+        };
+        r.ttfb_ms = Some(r.started.elapsed().as_millis() as u64);
+        r.status = resp.status().as_u16() as u64;
+        r.sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
+        let mut builder = Response::builder().status(resp.status().as_u16());
+        for (name, value) in resp.headers() {
+            if !matches!(name.as_str(), "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding") {
+                builder = builder.header(name.as_str(), HeaderValue::from_bytes(value.as_bytes()).unwrap_or(HeaderValue::from_static("")));
+            }
+        }
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        let me = self.clone();
+        let grant = grant.clone();
+        let ok_status = resp.status().is_success();
+        tokio::spawn(async move {
+            let _done = done;
+            let mut upstream = resp.bytes_stream();
+            let mut sse = SseReader::default();
+            let mut buffered = Vec::new();
+            let (outcome, partial) = loop {
+                let chunk = tokio::select! {
+                    c = upstream.next() => c,
+                    _ = cut.wait_for(|c| *c) => break (ModelCallOutcome::ClientAborted, true),
+                };
+                match chunk {
+                    None => break (if ok_status { ModelCallOutcome::Ok } else { ModelCallOutcome::UpstreamError }, r.sse && !r.usage_complete),
+                    Some(Err(e)) => {
+                        r.error = Some(format!("upstream stream: {e}"));
+                        let _ = tx.send(Err(std::io::Error::other("upstream failed"))).await;
+                        break (ModelCallOutcome::UpstreamError, true);
+                    }
+                    Some(Ok(bytes)) => {
+                        r.response_bytes += bytes.len() as u64;
+                        if r.sse {
+                            for (ty, data) in sse.push(&bytes) {
+                                if let Some(o) = (spec(r.wire).sse_usage)(&ty, &data) {
+                                    r.usage.push(o);
+                                    r.usage_complete = matches!(ty.as_str(), "message_delta" | "response.completed");
+                                }
+                                if let Some(m) = (spec(r.wire).served_sse)(&ty, &data) {
+                                    r.served_model = Some(m);
+                                }
+                            }
+                            r.usage_unparsed |= sse.abandoned;
+                        } else if buffered.len() + bytes.len() <= MAX_BODY_TEE {
+                            buffered.extend_from_slice(&bytes);
+                        } else {
+                            r.usage_unparsed = true;
+                        }
+                        if tx.send(Ok(bytes)).await.is_err() {
+                            break (ModelCallOutcome::ClientAborted, true);
+                        }
+                    }
+                }
+            };
+            if !r.sse && !r.usage_unparsed && let Ok(b) = serde_json::from_slice::<Value>(&buffered) {
+                r.usage = (spec(r.wire).body_usage)(&b);
+                r.served_model = (spec(r.wire).served_body)(&b);
+            }
+            if outcome != ModelCallOutcome::Ok && r.status < 400 {
+                r.status = 0;
+            }
+            me.finish(&grant, r, outcome, partial);
+            drop(_done);
+        });
+        builder.body(streaming(rx)).unwrap_or_else(|_| full(StatusCode::BAD_GATEWAY, Bytes::new()))
+    }
+}
+
+/// Decrements the session's in-flight count when a call has logged, whichever way it ended.
+struct Done {
+    calls: Arc<Calls>,
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.calls.inflight.fetch_sub(1, Ordering::SeqCst);
+        self.calls.idle.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_matches_runs() {
+        assert!(glob("claude-*-haiku*", "claude-3-5-haiku-latest"));
+        assert!(glob("exact", "exact"));
+        assert!(!glob("exact", "exactly"));
+        assert!(glob("*", ""));
+    }
+
+    #[test]
+    fn test_limits_parse() {
+        assert_eq!("max_calls=40,max_output_tokens=4096".parse::<TestLimits>(), Ok(TestLimits { max_calls: 40, max_output_tokens: 4096 }));
+        assert!("max_calls=x".parse::<TestLimits>().is_err());
+        assert!("other=1".parse::<TestLimits>().is_err());
+    }
+}

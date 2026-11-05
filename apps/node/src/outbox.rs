@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS jobs_seen(eid TEXT PRIMARY KEY, session TEXT, seq INT
 CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY, acp_session_id TEXT, worktree TEXT, branch TEXT,
   harness TEXT, model TEXT, state TEXT, adapter_pgid INTEGER, adapter_start_time TEXT, last_checkpoint TEXT);
 CREATE TABLE IF NOT EXISTS pending_checkpoint(session TEXT PRIMARY KEY, status_eid TEXT, stop_reason TEXT, state TEXT);
+CREATE TABLE IF NOT EXISTS secrets(name TEXT PRIMARY KEY CHECK (name GLOB 'provider/*' OR name GLOB 'mcp/*/*'), value TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS mcp_trust(server TEXT, launch_sha256 TEXT, trusted_at TEXT, PRIMARY KEY (server, launch_sha256));
+CREATE TABLE IF NOT EXISTS last_registry(id INTEGER PRIMARY KEY CHECK (id = 1), snapshot TEXT);
 ";
 
 pub fn now_rfc3339() -> String {

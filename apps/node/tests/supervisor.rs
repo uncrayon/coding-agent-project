@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use alethio_node::launch::HarnessPaths;
 use alethio_node::outbox::Store;
-use alethio_node::supervisor::{Config, Policy, Supervisor};
+use alethio_node::supervisor::{Config, Policy, Start, Supervisor};
 use alethio_protocol::*;
 use common::{fake_harness_dir, node_bin, temp_dir};
 
@@ -20,13 +20,18 @@ pub struct Rig {
     pub node: NodeId,
 }
 
-fn rig(name: &str) -> Rig {
+async fn rig(name: &str) -> Rig {
     let dir = temp_dir(name);
     let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
     let store = Arc::new(Store::open(&dir.join("node.sqlite"), node.clone()).unwrap());
     let paths = HarnessPaths { node_bin: node_bin(), harness_dir: fake_harness_dir(&dir), claude_bin: "/bin/false".into() };
-    let cfg = Config { data_dir: dir.join("data"), work_root: dir.join("work"), paths, policy: Policy::AskUser };
+    let local = common::local(&dir, &store).await;
+    let cfg = Config { data_dir: dir.join("data"), work_root: dir.join("work"), paths, policy: Policy::AskUser, local };
     Rig { sup: Supervisor::new(store.clone(), cfg), store, node, dir }
+}
+
+fn start(prompt: &str, harness: &str, repo: RepoRef) -> Start {
+    Start { prompt: prompt.into(), harness: HarnessId::parse(harness).unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty() }
 }
 
 impl Rig {
@@ -37,7 +42,7 @@ impl Rig {
     fn start_as(&self, harness: &str) -> (SessionId, tokio::task::JoinHandle<alethio_node::supervisor::TurnReport>) {
         let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
         let repo = RepoRef::NodeLocal { node: self.node.clone(), name: "scratch".into() };
-        let h = self.sup.start(session.clone(), "create hello.txt containing hi".into(), HarnessId::parse(harness).unwrap(), "deepseek-flash".into(), repo);
+        let h = self.sup.start(session.clone(), start("create hello.txt containing hi", harness, repo));
         (session, h.unwrap().unwrap())
     }
 
@@ -79,7 +84,7 @@ fn last_status(store: &Store, s: &SessionId) -> StatusChange {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn approval_gates_the_write_and_checkpoint_follows() {
-    let r = rig("sup-allow");
+    let r = rig("sup-allow").await;
     let (s, h) = r.start();
     let req = r.wait_for(&s, "approval_request").await;
     assert!(!r.worktree(&s).join("hello.txt").exists(), "no file while the approval is pending");
@@ -88,7 +93,7 @@ async fn approval_gates_the_write_and_checkpoint_follows() {
     assert_eq!(report.mode.as_deref(), Some("default"));
     assert_eq!(std::fs::read_to_string(r.worktree(&s).join("hello.txt")).unwrap(), "hi\n");
     let t = types(&r.store, &s);
-    assert_eq!(&t[..2], ["status", "status"]);
+    assert_eq!(&t[..3], ["status", "compiled", "status"]);
     assert_eq!(&t[t.len() - 2..], ["workspace", "status"]);
     for want in ["message_chunk", "tool_call", "approval_request", "tool_result", "usage"] {
         assert!(t.contains(&want), "{want} missing from {t:?}");
@@ -101,10 +106,20 @@ async fn approval_gates_the_write_and_checkpoint_follows() {
     assert_eq!(ns, (1..=events.len() as u64).collect::<Vec<_>>());
     let wire = std::fs::read_to_string(r.dir.join("data/wire").join(format!("{}.jsonl", &s.as_str()[8..]))).unwrap();
     let eids: std::collections::HashSet<String> = events.iter().map(|e| e.eid.to_string()).collect();
+    let mut outbound = vec![];
     for line in wire.lines() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["direction"] == "out" {
+            outbound.push(v);
+            continue;
+        }
         assert!(eids.contains(v["eid"].as_str().unwrap()), "wire line maps to a logged eid: {line}");
     }
+    let new_session = outbound.iter().find(|v| v["method"] == "session/new").expect("session/new logged");
+    let servers = new_session["params"]["mcpServers"].as_array().unwrap();
+    assert_eq!(servers.len(), 1, "exactly one MCP entry");
+    assert_eq!((servers[0]["name"].as_str(), servers[0]["headers"][0]["value"].as_str()), (Some("alethio"), Some("<redacted>")));
+    assert_eq!(new_session["params"]["_meta"]["claudeCode"]["options"]["strictMcpConfig"], true);
     let frame = format!(r#"{{"t":"events","session":"{s}","events":{}}}"#, serde_json::to_string(&events).unwrap());
     alethio_protocol::parse_node_to_cp(&frame).expect("every logged event passes the control plane's node parser and allow-list");
     assert!(r.store.session(&s).unwrap().unwrap().adapter_pgid.is_none(), "group cleared after the turn");
@@ -112,7 +127,7 @@ async fn approval_gates_the_write_and_checkpoint_follows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reject_leaves_no_file_and_no_checkpoint() {
-    let r = rig("sup-reject");
+    let r = rig("sup-reject").await;
     let (s, h) = r.start();
     let req = r.wait_for(&s, "approval_request").await;
     assert_eq!(r.decide(&s, request_id(&req), "reject").await, JobResult::Ok);
@@ -124,7 +139,7 @@ async fn reject_leaves_no_file_and_no_checkpoint() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_while_approval_pending_ends_cancelled() {
-    let r = rig("sup-cancel");
+    let r = rig("sup-cancel").await;
     let (s, h) = r.start();
     let req = r.wait_for(&s, "approval_request").await;
     let pgid = r.store.session(&s).unwrap().unwrap().adapter_pgid.unwrap() as i32;
@@ -139,7 +154,7 @@ async fn cancel_while_approval_pending_ends_cancelled() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_request_and_unoffered_option_are_not_ok() {
-    let r = rig("sup-bad");
+    let r = rig("sup-bad").await;
     let (s, h) = r.start();
     let req = r.wait_for(&s, "approval_request").await;
     let other = RequestId::parse(format!("apr_{}", ulid::Ulid::generate())).unwrap();
@@ -147,7 +162,7 @@ async fn unknown_request_and_unoffered_option_are_not_ok() {
     assert!(matches!(r.decide(&s, request_id(&req), "allow_always").await, JobResult::Failed { .. }));
     assert_eq!(r.decide(&s, request_id(&req), "allow").await, JobResult::Ok);
     h.await.unwrap();
-    assert!(r.sup.start(s, "again".into(), HarnessId::parse("claude-code").unwrap(), "m".into(), RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() }).unwrap().is_none(), "a redelivered start is a no-op");
+    assert!(r.sup.start(s, start("again", "claude-code", RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() })).unwrap().is_none(), "a redelivered start is a no-op");
 }
 
 #[cfg(feature = "test-auto-allow")]
@@ -165,7 +180,7 @@ mod panic {
     }
 
     async fn panicked(name: &str) -> Panicked {
-        let r = rig(name);
+        let r = rig(name).await;
         let (s, h) = r.start_as("test-panic");
         let req = request_id(&r.wait_for(&s, "approval_request").await);
         let pgid = r.store.session(&s).unwrap().unwrap().adapter_pgid.unwrap() as i32;
