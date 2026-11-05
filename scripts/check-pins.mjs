@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
 const root = resolve(process.argv[2] ?? join(import.meta.dirname, '..'));
-const SKIP = new Set(['node_modules', 'target', 'spikes', '.git', '.e2e', 'dist', '.wrangler']);
+const SKIP = new Set(['node_modules', 'target', 'spikes', '.git', '.e2e', '.probe', 'dist', '.wrangler']);
 const EXACT = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 const PACKAGE_MANAGER = 'pnpm@10.28.0';
 

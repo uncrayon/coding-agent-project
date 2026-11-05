@@ -1,0 +1,31 @@
+{
+  "unit": "nanousd_per_mtok",
+  "prices": [
+    {
+      "price_id": "deepseek-flash",
+      "source": "https://api-docs.deepseek.com/quick_start/pricing",
+      "as_of": "2026-11-05",
+      "tiers": [
+        {
+          "tier": "peak",
+          "windows_utc": [
+            { "weekdays": "mon-fri", "from": "01:00", "to": "04:00" },
+            { "weekdays": "mon-fri", "from": "06:00", "to": "10:00" }
+          ],
+          "input_cache_hit": 6000000,
+          "input_cache_miss": 300000000,
+          "input_cache_write": 300000000,
+          "output": 1200000000
+        },
+        {
+          "tier": "off_peak",
+          "windows_utc": [],
+          "input_cache_hit": 3000000,
+          "input_cache_miss": 150000000,
+          "input_cache_write": 150000000,
+          "output": 600000000
+        }
+      ]
+    }
+  ]
+}
