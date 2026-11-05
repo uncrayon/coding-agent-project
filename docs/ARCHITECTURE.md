@@ -248,9 +248,9 @@ Ideas taken from `dsh`, and how we go further:
 | Presets / profiles | Profiles compiled into *every* harness's native format (§5). |
 | Sources (`dsh-superagent`: GitHub, chat open work items) | Sources as plugins feeding the high-level mode (§9). |
 
-**[open] Our own agent loop.** Competing does not require writing our own
-harness; v0 drives existing harnesses only. Revisit after M3 if a gap appears
-that no harness fills.
+**Decided: no agent loop of our own.** We compete at the orchestration layer
+and drive existing harnesses only. Revisit after M3 only if a concrete gap
+appears that no harness fills.
 
 `dsh-superagent-prototype` (research prototype, MIT) contributes ideas, not
 code: **Sources** (GitHub, chat) that open work items, and the
@@ -615,7 +615,7 @@ docs/
 
 ## 13. Open questions
 
-1. Our own agent loop: needed at all, and if so when (§6.1).
+1. (Revisit after M3) whether any gap justifies our own agent loop (§6.1).
 2. Git library for `repo` inside a Worker: isomorphic-git (JS) or gitoxide
    compiled to Wasm (§7.2).
 3. Pi ACP adapter: which fork, or our own over `pi --mode rpc`.
