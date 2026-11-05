@@ -647,7 +647,7 @@ async function scenarioP(t, d) {
   await shot("p-alpha");
   if (d) {
     await page.goto(`/s/${ulidOf(d.root)}`);
-    await page.locator("[data-testid=block-swarm][data-kind=killed]").waitFor({ timeout: 15_000 });
+    await page.locator("[data-testid=block-swarm][data-kind=killed]").first().waitFor({ timeout: 15_000 });
     const kinds = new Set(await page.locator("[data-testid=block-swarm]").evaluateAll((els) => els.map((e) => e.dataset.kind)));
     const pings = await page.locator("[data-testid=block-ping]").evaluateAll((els) => els.map((e) => `${e.dataset.fromKind}:${e.dataset.reason}`));
     expect("p.d_root_blocks", ["deadlock", "stuck", "limit", "killed"].every((k) => kinds.has(k)) && pings.includes("swarm:stuck") && pings.includes("swarm:deadlock"), `${[...kinds]} ${pings}`);

@@ -1,8 +1,14 @@
 # M3 plan: the agent graph
 
-Status: plan, revision 2 (revised for the first review; §9 records each
-review point and what this revision did with it). Nothing in this document is
-built yet. It extends
+Status: built. The build follows this plan with the deviations recorded as
+`**M3 decision.**` lines in [`ARCHITECTURE.md`](ARCHITECTURE.md) (§8, §10,
+§12): native tool schemas and argument parsing live in the control plane and
+ship to the node in the session setup instead of Rust `schemars` types; the
+checkpoint commit stays at session end, file checks read the worktree at each
+turn end; messages and the inbox live in `SwarmDO`; P0's open floor question is
+settled as "`dsh` and Pi enforce only `none`"; the pairing gate is bounded per
+source without the ticket lane, which stays open. The acceptance script is
+`scripts/e2e-m3.sh`. Revision 2 of the plan, as reviewed, follows. It extends
 [`ARCHITECTURE.md`](ARCHITECTURE.md), [`M1-PLAN.md`](M1-PLAN.md) and
 [`M2-PLAN.md`](M2-PLAN.md). Section numbers like §8.4 point at the
 architecture doc. "M2 §1.8" points at the M2 plan.
