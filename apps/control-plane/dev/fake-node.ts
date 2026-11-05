@@ -1,0 +1,178 @@
+// A scripted execution node for tests: speaks the §1.4 node link over a real WebSocket.
+//
+// CLI (plan name scripts/fake-node.mjs):
+//   fake-node --url http://127.0.0.1:8794 --token TOKEN --node node:... --script events.json
+// connects, says hello, and for each start_session job replays the script into that session.
+// The script is a JSON array of { type, payload, actor? }. Each `approval_request` waits for
+// its approval_decision job before the replay goes on. Events get node eids and node_seq.
+import type { Actor, CpToNode, EventId, Job, NodeEvent, NodeId, Seq, SessionId } from "@alethio/protocol";
+import { parseArgs } from "node:util";
+import { ulid } from "../src/util.ts";
+
+export type Frame = CpToNode;
+type JobFrame = Extract<CpToNode, { t: "job" }>;
+
+export interface Draft {
+  type: NodeEvent["type"];
+  payload: unknown;
+  actor?: Actor;
+  causation_id?: EventId | null;
+}
+
+export class FakeNode {
+  readonly node: NodeId;
+  readonly frames: Frame[] = [];
+  readonly closed: Promise<{ code: number; reason: string }>;
+  private nodeSeq = new Map<string, number>();
+  private waiters: { match: (f: Frame) => boolean; resolve: (f: Frame) => void }[] = [];
+  private ws: WebSocket;
+  private texts: string[] = [];
+  private unclaimed: Frame[] = [];
+
+  private constructor(ws: WebSocket, node: NodeId) {
+    this.ws = ws;
+    this.node = node;
+    this.closed = new Promise((resolve) => ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason })));
+    ws.addEventListener("message", (e) => {
+      const text = String(e.data);
+      if (!text.startsWith("{")) {
+        this.texts.push(text);
+        return;
+      }
+      const frame = JSON.parse(text) as Frame;
+      this.frames.push(frame);
+      const i = this.waiters.findIndex((w) => w.match(frame));
+      if (i >= 0) this.waiters.splice(i, 1)[0]!.resolve(frame);
+      else this.unclaimed.push(frame);
+    });
+  }
+
+  static async connect(baseUrl: string, token: string, node: NodeId): Promise<FakeNode> {
+    const ws = new WebSocket(`${baseUrl.replace(/^http/, "ws")}/node/connect`, { headers: { authorization: `Bearer ${token}` } } as never);
+    const fake = new FakeNode(ws, node);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error("node link failed to open")));
+    });
+    return fake;
+  }
+
+  send(frame: unknown): void {
+    this.ws.send(typeof frame === "string" ? frame : JSON.stringify(frame));
+  }
+
+  /**
+   * Resolves with the first frame matching `match`: one already received that no earlier call
+   * claimed, or else the next to arrive. With `fresh`, only frames arriving from now on count.
+   */
+  next<T extends Frame>(match: (f: Frame) => boolean, ms = 10_000, fresh = false): Promise<T> {
+    const i = fresh ? -1 : this.unclaimed.findIndex(match);
+    if (i >= 0) return Promise.resolve(this.unclaimed.splice(i, 1)[0] as T);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no matching frame in ${ms} ms; got ${JSON.stringify(this.frames.slice(-5))}`)), ms);
+      this.waiters.push({
+        match,
+        resolve: (f) => {
+          clearTimeout(timer);
+          resolve(f as T);
+        },
+      });
+    });
+  }
+
+  async hello(name = "fake"): Promise<Frame> {
+    const welcome = this.next((f) => f.t === "welcome", 10_000, true);
+    this.send({
+      t: "hello",
+      protocol: 1,
+      node: this.node,
+      name,
+      version: "fake-0",
+      capabilities: { os: "linux-x86_64", harnesses: [{ id: "claude-code", version: "2.1.318", adapter_version: "0.100.0", models: ["deepseek-flash"] }] },
+      pending_events: 0,
+    });
+    return welcome;
+  }
+
+  /** A node event for `session` with the next node_seq and a fresh node eid. */
+  event(session: SessionId, d: Draft): NodeEvent {
+    const n = (this.nodeSeq.get(session) ?? 0) + 1;
+    this.nodeSeq.set(session, n);
+    return {
+      v: 1,
+      eid: `${this.node}/ev_${ulid()}` as EventId,
+      ts: new Date().toISOString(),
+      actor: d.actor ?? { kind: "node", node: this.node },
+      causation_id: d.causation_id ?? null,
+      node_seq: n,
+      type: d.type,
+      payload: d.payload,
+    } as NodeEvent;
+  }
+
+  /** Sends one batch and waits for its ack or reject. */
+  async batch(session: SessionId, events: NodeEvent[]): Promise<Extract<Frame, { t: "ack" | "reject" }>> {
+    const reply = this.next<Extract<Frame, { t: "ack" | "reject" }>>((f) => (f.t === "ack" || f.t === "reject") && f.session === session, 10_000, true);
+    this.send({ t: "events", session, events });
+    return reply;
+  }
+
+  job(session?: SessionId, ms?: number): Promise<JobFrame> {
+    return this.next<JobFrame>((f) => f.t === "job" && (session === undefined || f.session === session), ms);
+  }
+
+  ack(job: JobFrame, ok = true): void {
+    this.send({ t: "job_ack", session: job.session, seq: job.seq, result: ok ? { ok: true } : { ok: false, reason: "fake" } });
+  }
+
+  async ping(): Promise<string> {
+    const before = this.texts.length;
+    this.ws.send("ping");
+    const end = Date.now() + 5000;
+    while (this.texts.length === before) {
+      if (Date.now() > end) throw new Error("no pong");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return this.texts[before]!;
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}
+
+/** Replays `script` into each started session. Runs until the socket closes. */
+export async function replay(fake: FakeNode, script: Draft[], log: (s: string) => void = console.log): Promise<void> {
+  for (;;) {
+    const job = await fake.job(undefined, 24 * 3600_000);
+    fake.ack(job);
+    if (job.body.kind !== "start_session") continue;
+    const session = job.session;
+    log(`START ${session}`);
+    for (const d of [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running" } }, ...script] as Draft[]) {
+      const r = await fake.batch(session, [fake.event(session, d)]);
+      if (r.t === "reject") throw new Error(`rejected: ${JSON.stringify(r)}`);
+      if (d.type === "approval_request") {
+        const want = (d.payload as { request_id: string }).request_id;
+        for (;;) {
+          const decision = await fake.job(session, 24 * 3600_000);
+          fake.ack(decision);
+          const body: Job = decision.body;
+          if (body.kind === "approval_decision" && body.decision.request_id === want) break;
+          if (body.kind === "cancel") return log(`CANCELLED ${session}`);
+        }
+      }
+    }
+    log(`DONE ${session} seq ${(fake.frames.at(-1) as { acks?: { seq: Seq }[] }).acks?.at(-1)?.seq}`);
+  }
+}
+
+export async function main(args: string[]): Promise<void> {
+  const { values } = parseArgs({ args, options: { url: { type: "string" }, token: { type: "string" }, node: { type: "string" }, script: { type: "string" } } });
+  const { readFileSync } = await import("node:fs");
+  const fake = await FakeNode.connect(values.url!, values.token!, values.node as NodeId);
+  await fake.hello();
+  setInterval(() => fake.send("ping"), 15_000).unref();
+  console.log(`CONNECTED ${values.node}`);
+  await replay(fake, JSON.parse(readFileSync(values.script!, "utf8")) as Draft[]);
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@alethio/control-plane",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node test/run.ts"
+  },
+  "dependencies": {
+    "@alethio/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@alethio/web": "workspace:*",
+    "@types/node": "catalog:",
+    "esbuild": "catalog:",
+    "typescript": "catalog:",
+    "workerd": "catalog:",
+    "wrangler": "catalog:"
+  }
+}

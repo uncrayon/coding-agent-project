@@ -1,0 +1,82 @@
+// Starts the real workerd binary on apps/control-plane/workerd.capnp. Used by dev-local.ts and
+// by the tests, so both run the exact config and bundle that ships.
+import { spawn, type ChildProcess } from "node:child_process";
+import { createInterface } from "node:readline";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+export const appDir = join(import.meta.dirname, "..");
+export const capnp = join(appDir, "workerd.capnp");
+/** The binary itself: pnpm's .bin/workerd is a shell shim, and killing the shim leaves workerd holding the port. */
+export const workerdBin = process.env.WORKERD_BIN ?? join(appDir, "node_modules/workerd/bin/workerd");
+
+/** workerd waits for open WebSockets to close on SIGTERM; after this it gets SIGKILL. */
+const GRACE_MS = 2000;
+
+export interface WorkerdOptions {
+  data: string;
+  port: number;
+  /** Second socket, `host:port`, for a LAN or Tailscale address. */
+  listen?: string;
+  env?: Record<string, string>;
+  quiet?: boolean;
+}
+
+export interface Workerd {
+  proc: ChildProcess;
+  port: number;
+  lanPort: number;
+  url: string;
+  stderr: string[];
+  exited: Promise<number | null>;
+  kill(signal?: NodeJS.Signals): Promise<void>;
+}
+
+export async function startWorkerd(o: WorkerdOptions): Promise<Workerd> {
+  mkdirSync(o.data, { recursive: true });
+  const args = ["serve", capnp, "--control-fd=3", "-s", `http=127.0.0.1:${o.port}`, "-s", `lan=${o.listen ?? "127.0.0.1:0"}`, "-d", `do-disk=${o.data}`];
+  const proc = spawn(workerdBin, args, {
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...o.env },
+    stdio: ["ignore", "inherit", "pipe", "pipe"],
+  });
+  const stderr: string[] = [];
+  createInterface({ input: proc.stderr! }).on("line", (l) => {
+    stderr.push(l);
+    if (!o.quiet) process.stderr.write(`[workerd] ${l}\n`);
+  });
+  const exited = new Promise<number | null>((resolve) => proc.on("exit", (code) => resolve(code)));
+  const ports = new Map<string, number>();
+  const control = createInterface({ input: proc.stdio[3] as NodeJS.ReadableStream });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`workerd did not listen in 10 s: ${stderr.join("\n")}`)), 10_000);
+    control.on("line", (line) => {
+      const ev = JSON.parse(line) as { event: string; socket: string; port: number };
+      if (ev.event === "listen") ports.set(ev.socket, ev.port);
+      if (ports.has("http") && ports.has("lan")) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    void exited.then((code) => {
+      clearTimeout(timer);
+      reject(new Error(`workerd exited ${code} before listening: ${stderr.join("\n")}`));
+    });
+  });
+  return {
+    proc,
+    port: ports.get("http")!,
+    lanPort: ports.get("lan")!,
+    url: `http://127.0.0.1:${ports.get("http")}`,
+    stderr,
+    exited,
+    async kill(signal = "SIGTERM") {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      proc.kill(signal);
+      const drained = await Promise.race([exited.then(() => true), new Promise((r) => setTimeout(() => r(false), GRACE_MS))]);
+      if (!drained) {
+        proc.kill("SIGKILL");
+        await exited;
+      }
+    },
+  };
+}
