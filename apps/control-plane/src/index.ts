@@ -1,10 +1,13 @@
 import { parseApi, type ApiBody, type DeviceId, type NodeId, type NodeSummary, type SessionId } from "@alethio/protocol";
 import { ASSETS } from "alethio:web-assets";
-import { config, node, session, user, type Env } from "./env.ts";
+import { config, node, registry, session, user, type Env } from "./env.ts";
 import { CLOSE } from "./node-do.ts";
-import { fail, failure, json, sha256Hex, type Failure } from "./util.ts";
+import { effortOf, parseRegistryItem, REGISTRY_KINDS, ShapeError, type Effort, type RegistryItem, type RegistryKind } from "./pending-protocol.ts";
+import { MAX_SNAPSHOT_BYTES } from "./registry-do.ts";
+import { closedSocket, fail, failure, json, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
 
 export { NodeDO } from "./node-do.ts";
+export { RegistryDO } from "./registry-do.ts";
 export { SessionDO } from "./session-do.ts";
 export { UserDO } from "./user-do.ts";
 
@@ -33,6 +36,32 @@ async function body<K extends ApiBody>(c: Ctx, name: K) {
 }
 
 const badRequest = () => failure(fail(400, { error: "bad_request" }));
+const notFound = () => failure(fail(404, { error: "not_found" }));
+
+/** A PUT body as a registry item for `kind`/`name`, or the 400/413 the route answers. */
+function registryItem(text: string, kind: string, name: string): RegistryItem | Response {
+  if (new TextEncoder().encode(text).length > MAX_SNAPSHOT_BYTES) return failure(fail(413, { error: "too_large" }));
+  let item: RegistryItem;
+  try {
+    item = parseRegistryItem(JSON.parse(text));
+  } catch (e) {
+    if (!(e instanceof ShapeError || e instanceof SyntaxError)) throw e;
+    return failure(fail(400, { error: "bad_item", message: e.message }));
+  }
+  if (item.kind !== kind || item.name !== name) return failure(fail(400, { error: "bad_item", message: `body is ${item.kind}/${item.name}, path is ${kind}/${name}` }));
+  if (item.kind === "tool_policy" && item.rules.some((r) => r.verdict === "ask")) return failure(fail(400, { error: "unsupported_verdict" }));
+  return item;
+}
+
+function decoded(s: string): string | null {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return null;
+  }
+}
+
+const isKind = (k: string): k is RegistryKind => (REGISTRY_KINDS as readonly string[]).includes(k);
 
 function isLoopback(host: string): boolean {
   return host === "localhost" || host === "[::1]" || host.startsWith("127.");
@@ -40,13 +69,6 @@ function isLoopback(host: string): boolean {
 
 function upgrade(req: Request): boolean {
   return req.headers.get("upgrade")?.toLowerCase() === "websocket";
-}
-
-function closedSocket(code: number, reason: string): Response {
-  const pair = new WebSocketPair();
-  pair[1].accept();
-  pair[1].close(code, reason);
-  return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit);
 }
 
 const ROUTES: Route[] = [
@@ -59,8 +81,7 @@ const ROUTES: Route[] = [
     async (c) => {
       const req = await body(c, "pair_claim_request");
       if (!req) return badRequest();
-      const ip = c.req.headers.get("cf-connecting-ip") ?? "local";
-      const r = await user(c.env).claim(await sha256Hex(req.code.replace(/\D/g, "")), req.kind, req.name, ip);
+      const r = await user(c.env).claim(req.code, req.kind, req.name);
       if (!r.ok) return failure(r);
       if (r.kind === "node") return json({ node: r.id, token: r.token });
       const secure = c.url.protocol === "https:" || isLoopback(c.url.hostname) ? "; Secure" : "";
@@ -75,7 +96,7 @@ const ROUTES: Route[] = [
     "device",
     async (c) => {
       const req = await body(c, "pair_codes_request");
-      return req ? json(await user(c.env).mintCode(c.who as DeviceId, req.kind)) : badRequest();
+      return req ? reply(await user(c.env).mintCode(c.who as DeviceId, req.kind)) : badRequest();
     },
   ],
 
@@ -95,7 +116,7 @@ const ROUTES: Route[] = [
             name: n.name,
             online: s.online,
             last_seen: s.last_seen ?? n.last_seen,
-            capabilities: s.capabilities ?? { os: "", harnesses: [] },
+            capabilities: s.capabilities ?? { os: "", harnesses: [], gateway: { models: [] } },
           };
         }),
       );
@@ -110,8 +131,15 @@ const ROUTES: Route[] = [
     /^\/api\/sessions$/,
     "device",
     async (c) => {
-      const req = await body(c, "create_session_request");
-      return req ? reply(await user(c.env).createSession(c.who as DeviceId, req)) : badRequest();
+      const text = await c.req.text();
+      const req = parseApi("create_session_request", text);
+      let effort: Effort | null;
+      try {
+        effort = effortOf(JSON.parse(text));
+      } catch {
+        return badRequest();
+      }
+      return req.ok ? reply(await user(c.env).createSession(c.who as DeviceId, { ...req.value, effort })) : badRequest();
     },
   ],
 
@@ -169,6 +197,41 @@ const ROUTES: Route[] = [
     },
   ],
 
+  ["GET", /^\/api\/registry$/, "device", async (c) => json(await registry(c.env).snapshot())],
+
+  [
+    "GET",
+    /^\/api\/registry\/versions\/(\d{1,15})$/,
+    "device",
+    async (c) => {
+      const snap = await registry(c.env).snapshot(Number(c.params[0]));
+      return snap ? json(snap) : notFound();
+    },
+  ],
+
+  [
+    "PUT",
+    /^\/api\/registry\/items\/([^/]+)\/([^/]+)$/,
+    "device",
+    async (c) => {
+      const name = decoded(c.params[1]!);
+      if (name === null) return failure(fail(400, { error: "bad_item", message: "path name is not valid percent-encoding" }));
+      const item = registryItem(await c.req.text(), c.params[0]!, name);
+      return item instanceof Response ? item : reply(await registry(c.env).put(item, c.who as DeviceId));
+    },
+  ],
+
+  [
+    "DELETE",
+    /^\/api\/registry\/items\/([^/]+)\/([^/]+)$/,
+    "device",
+    async (c) => {
+      const kind = c.params[0]!;
+      const name = decoded(c.params[1]!);
+      return isKind(kind) && name !== null ? reply(await registry(c.env).remove(kind, name, c.who as DeviceId)) : notFound();
+    },
+  ],
+
   [
     "GET",
     /^\/node\/connect$/,
@@ -219,9 +282,11 @@ export default {
       if (!m) continue;
       pathMatched = true;
       if (req.method !== method) continue;
-      if (!originAllowed(req, auth, env)) return failure(fail(403, { error: "forbidden" }));
+      const stream = auth === "device" && upgrade(req);
+      if (!originAllowed(req, auth, env)) return stream ? closedSocket(STREAM_CLOSE.forbidden, "origin not allowed") : failure(fail(403, { error: "forbidden" }));
       const who = await authenticate(req, auth, env);
       if (who === null) {
+        if (stream) return closedSocket(STREAM_CLOSE.unauthorized, "no valid device cookie");
         return auth === "node" && upgrade(req) ? closedSocket(CLOSE.badToken, "bad or revoked token") : failure(fail(401, { error: "unauthorized" }));
       }
       return run({ req, env, url, params: m.slice(1), who });

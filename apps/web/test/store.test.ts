@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionId } from "@alethio/protocol";
-import { ingest, initialStream, openStream, streamUrl, type SocketLike, type StreamState } from "../src/store.ts";
+import { backoffMs, endedReason, ingest, initialStream, MAX_ATTEMPTS, openStream, streamUrl, type SocketLike, type StreamState } from "../src/store.ts";
 import { chunk, opening, SESSION, wire } from "../../../packages/protocol/ts/test/events.ts";
 
 const frame = (events: unknown[]) => JSON.stringify({ t: "events", events });
@@ -21,7 +21,7 @@ class FakeSocket implements SocketLike {
   }
 }
 
-function harness() {
+function harness(backoff: (n: number) => number = () => 0) {
   const sockets: FakeSocket[] = [];
   const states: StreamState[] = [];
   const stream = openStream(SESSION as SessionId, (s) => states.push(s), {
@@ -31,7 +31,7 @@ function harness() {
       sockets.push(s);
       return s;
     },
-    backoff: () => 0,
+    backoff,
   });
   return { sockets, states, stream, last: () => states.at(-1)! };
 }
@@ -81,4 +81,78 @@ test("reconnect resumes after the last applied seq and counts one reconnect", as
   h.stream.close();
   assert.equal(h.sockets[2]!.closed, true);
   assert.equal(h.last().conn, "closed");
+});
+
+test("close 4404 ends without retry", async () => {
+  const h = harness();
+  h.sockets[0]!.onopen!({});
+  h.sockets[0]!.onclose!({ code: 4404 });
+  await tick();
+  assert.equal(endedReason(h.last().conn), "not_found");
+  assert.equal(h.sockets.length, 1);
+  h.stream.retry();
+  await tick();
+  assert.equal(h.sockets.length, 1, "retry does nothing for not_found");
+});
+
+test("close 4401 routes to pairing", async () => {
+  const h = harness();
+  h.sockets[0]!.onclose!({ code: 4401 });
+  await tick();
+  assert.equal(endedReason(h.last().conn), "unauthorized", "the app routes unauthorized to the pairing screen");
+  assert.equal(h.sockets.length, 1);
+});
+
+test("close 4403 ends forbidden", async () => {
+  const h = harness();
+  h.sockets[0]!.onclose!({ code: 4403 });
+  await tick();
+  assert.equal(endedReason(h.last().conn), "forbidden");
+});
+
+test("close 1006 retries with backoff capped at 30 s", async () => {
+  const delays: number[] = [];
+  const h = harness((n) => {
+    delays.push(backoffMs(n, () => 0.5));
+    return 0;
+  });
+  for (let i = 0; i < 8; i++) {
+    h.sockets[i]!.onclose!({ code: 1006 });
+    assert.equal(h.last().conn, "reconnecting");
+    await tick();
+  }
+  assert.deepEqual(delays, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  for (let n = 0; n < 40; n++) {
+    assert.ok(backoffMs(n, () => 0) >= 0.8 * Math.min(30000, 1000 * 2 ** n));
+    assert.ok(backoffMs(n, () => 1) <= 1.2 * 30000, "jitter stays within 20 % of the 30 s cap");
+  }
+  h.sockets[8]!.onopen!({});
+  h.sockets[8]!.onclose!({ code: 1006 });
+  await tick();
+  assert.equal(delays.at(-1), 1000, "a live socket resets the backoff");
+});
+
+test("ten failed attempts end unreachable", async () => {
+  const h = harness();
+  for (let i = 0; i < MAX_ATTEMPTS; i++) {
+    h.sockets[i]!.onclose!({ code: 1006 });
+    await tick();
+  }
+  assert.equal(MAX_ATTEMPTS, 10);
+  assert.equal(endedReason(h.last().conn), "unreachable");
+  assert.equal(h.sockets.length, 10, "no eleventh attempt");
+});
+
+test("retry button restarts", async () => {
+  const h = harness();
+  for (let i = 0; i < MAX_ATTEMPTS; i++) {
+    h.sockets[i]!.onclose!({ code: 1006 });
+    await tick();
+  }
+  h.stream.retry();
+  assert.equal(h.last().conn, "connecting");
+  assert.equal(h.sockets.length, 11);
+  h.sockets[10]!.onopen!({});
+  assert.equal(h.last().conn, "live");
+  assert.equal(h.last().attempts, 0);
 });

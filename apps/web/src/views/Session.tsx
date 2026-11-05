@@ -1,9 +1,11 @@
-import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonValue, type SessionId, type SessionSummary, type SessionView, type ToolCallState } from "@alethio/protocol";
+import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonValue, type SessionId, type SessionView, type ToolCallState } from "@alethio/protocol";
+import type { SummaryM2 } from "../../../control-plane/src/pending-protocol.ts";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, requestId, type Failure } from "../api.ts";
 import { tokens } from "../format.ts";
 import type { Navigate } from "../main.tsx";
-import { initialStream, openStream, streamUrl, type RawRow, type StreamState } from "../store.ts";
+import { usd } from "../spend.ts";
+import { endedReason, initialStream, openStream, streamUrl, type Ended, type RawRow, type Stream, type StreamState } from "../store.ts";
 import { StatePill } from "./SessionList.tsx";
 
 type Obj = { [k: string]: JsonValue };
@@ -98,7 +100,7 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
   );
 }
 
-function BlockView({ b, v, ulid }: { b: Block; v: SessionView; ulid: string }) {
+function BlockView({ b, v, ulid, warnings }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string> }) {
   switch (b.kind) {
     case "prompt":
       return <div class="bubble">{b.text}</div>;
@@ -135,12 +137,18 @@ function BlockView({ b, v, ulid }: { b: Block; v: SessionView; ulid: string }) {
         </div>
       );
     }
-    case "error":
-      return (
+    case "error": {
+      const where = warnings[b.seq];
+      return where ? (
+        <p class="warning-block" data-testid="warning-block" data-where={where}>
+          {b.message}
+        </p>
+      ) : (
         <p class="error-block" data-testid="error-block">
           {b.message}
         </p>
       );
+    }
   }
 }
 
@@ -158,18 +166,30 @@ function RawEvents({ rows, open }: { rows: RawRow[]; open: boolean }) {
   );
 }
 
-export function SessionScreen({ ulid, nav }: { ulid: string; nav: Navigate }) {
+const ENDED: Record<Exclude<Ended, "unauthorized">, string> = {
+  not_found: "Session not found",
+  forbidden: "Not allowed",
+  unreachable: "Can't reach the control plane",
+};
+
+export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav: Navigate; onUnauthorized: () => void }) {
   const session = `session:${ulid}` as SessionId;
   const [s, setS] = useState<StreamState>(() => initialStream(session));
-  const [summary, setSummary] = useState<SessionSummary | null>(null);
+  const [summary, setSummary] = useState<SummaryM2 | null>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [stopId, setStopId] = useState<string | null>(null);
+  const stream = useRef<Stream | null>(null);
+  const ended = endedReason(s.conn);
 
   useEffect(() => {
-    const stream = openStream(session, setS, { url: streamUrl(ulid) });
+    stream.current = openStream(session, setS, { url: streamUrl(ulid) });
     void api.sessions().then((r) => r.ok && setSummary(r.value.find((x) => x.session === session) ?? null));
-    return () => stream.close();
+    return () => stream.current?.close();
   }, [ulid]);
+
+  useEffect(() => {
+    if (ended === "unauthorized") onUnauthorized();
+  }, [ended]);
 
   const nearBottom = useRef(true);
   useEffect(() => {
@@ -197,7 +217,7 @@ export function SessionScreen({ ulid, nav }: { ulid: string; nav: Navigate }) {
       class={`session ${pending.length ? "has-tray" : ""}`}
       data-testid="session"
       data-session-ulid={ulid}
-      data-conn={s.conn}
+      data-conn={ended ? "ended" : (s.conn as string)}
       data-reconnects={s.reconnects}
       data-last-seq={v.last_seq}
     >
@@ -215,9 +235,23 @@ export function SessionScreen({ ulid, nav }: { ulid: string; nav: Navigate }) {
         )}
         <div class="session-sub">
           <StatePill state={v.state} />
-          <span class="mono muted">{v.usage?.served_model ?? summary?.model ?? ""}</span>
+          {summary && (
+            <span class="mono muted run-spec" data-testid="run-spec">
+              {summary.harness} · {v.usage?.served_model ?? summary.model} · {summary.effort ?? "default"}
+            </span>
+          )}
         </div>
       </header>
+      {ended && ended !== "unauthorized" && (
+        <div class="stream-ended" data-testid="stream-ended" data-reason={ended} role="alert">
+          <span>{ENDED[ended]}</span>
+          {ended === "unreachable" && (
+            <button class="btn secondary" data-testid="stream-retry" onClick={() => stream.current?.retry()}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
       {s.conn === "reconnecting" && (
         <div class="reconnecting" data-testid="reconnecting" role="status">
           Reconnecting
@@ -226,12 +260,18 @@ export function SessionScreen({ ulid, nav }: { ulid: string; nav: Navigate }) {
       {s.error && <p class="stream-error">{s.error}</p>}
       <section class="timeline" aria-live="polite">
         {v.blocks.map((b) => (
-          <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} />
+          <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} />
         ))}
       </section>
-      {v.usage && (
+      {(v.usage || s.spend.calls > 0) && (
         <p class="usage" data-testid="usage">
-          {tokens(v.usage.used)} / {tokens(v.usage.size)} tokens
+          {v.usage && `${tokens(v.usage.used)} / ${tokens(v.usage.size)} tokens`}
+          {v.usage && s.spend.calls > 0 && " · "}
+          {s.spend.calls > 0 && (
+            <span data-testid="spend" data-nanousd={s.spend.nanousd} title={`${s.spend.priced_calls} of ${s.spend.calls} calls priced`}>
+              {usd(s.spend.nanousd)} gateway
+            </span>
+          )}
         </p>
       )}
       <section class="raw">

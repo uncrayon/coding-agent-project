@@ -4,12 +4,14 @@ import { api } from "./api.ts";
 import { Pair } from "./views/Pair.tsx";
 import { SessionList } from "./views/SessionList.tsx";
 import { SessionScreen } from "./views/Session.tsx";
+import { Settings } from "./views/Settings.tsx";
 
-export type Route = { name: "sessions" } | { name: "new" } | { name: "session"; ulid: string };
+export type Route = { name: "sessions" } | { name: "new" } | { name: "settings" } | { name: "session"; ulid: string };
 export type Navigate = (path: string) => void;
 
 const ROUTES: [RegExp, (m: RegExpMatchArray) => Route][] = [
   [/^\/new$/, () => ({ name: "new" })],
+  [/^\/settings$/, () => ({ name: "settings" })],
   [/^\/s\/([0-9A-HJKMNP-TV-Z]{26})$/, (m) => ({ name: "session", ulid: m[1]! })],
 ];
 
@@ -54,7 +56,9 @@ function App() {
   if (auth === "unpaired") return <Pair onPaired={() => setAuth("paired")} />;
   switch (route.name) {
     case "session":
-      return <SessionScreen ulid={route.ulid} nav={nav} />;
+      return <SessionScreen ulid={route.ulid} nav={nav} onUnauthorized={() => setAuth("unpaired")} />;
+    case "settings":
+      return <Settings nav={nav} />;
     case "new":
     case "sessions":
       return <SessionList nav={nav} sheet={route.name === "new"} />;

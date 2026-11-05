@@ -9,7 +9,6 @@ import type {
   EventId,
   EventsPage,
   HarnessId,
-  Job,
   NodeEvent,
   NodeId,
   NodeSeq,
@@ -17,13 +16,14 @@ import type {
   RepoRef,
   Seq,
   SessionId,
-  SessionSummary,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { nodeBatchViolation, originOf } from "./allow.ts";
 import { node, user, type Env } from "./env.ts";
+import type { Effort, JobM2, RegistrySnapshot, SummaryM2 } from "./pending-protocol.ts";
+import { snapshotOf } from "./registry-do.ts";
 import { EMPTY, isTerminal, step, type Fold } from "./summary.ts";
-import { fail, iso, Meta, migrate, sha256Hex, type Failure } from "./util.ts";
+import { closedSocket, fail, iso, Meta, migrate, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
 
 const SCHEMA = [
   [
@@ -31,6 +31,8 @@ const SCHEMA = [
        actor TEXT, origin TEXT, type TEXT, payload TEXT, body_sha256 TEXT, causation_id TEXT, node_seq INTEGER)`,
     "CREATE INDEX events_origin_node_seq ON events(origin, node_seq)",
   ],
+  // M2 keeps `effort` and `registry_version` in meta.info and the snapshot in meta.registry; an M1 session reads as effort null, registry 0.
+  [],
 ];
 
 const EPOCH = 16 as Epoch;
@@ -45,16 +47,19 @@ export interface InitArgs {
   node: NodeId;
   harness: HarnessId;
   model: string;
+  /** Absent in a create request an M1 build stored and an M2 build retries. */
+  effort?: Effort | null;
+  registry?: RegistrySnapshot;
   repo: RepoRef;
   prompt: string;
   device: DeviceId;
   created_at: string;
 }
 
-type Info = Omit<InitArgs, "prompt" | "device">;
+type Info = Omit<InitArgs, "prompt" | "device" | "registry"> & { registry_version: number };
 
 export type AppendResult = { ok: true; acks: AckEntry[] } | { ok: false; reject: RejectReason };
-export type JobFrame = { seq: Seq; eid: EventId; body: Job };
+export type JobFrame = { seq: Seq; eid: EventId; body: JobM2 };
 
 /** An event before the log places it: everything but `seq`, `epoch` and `session`. */
 type Draft = Omit<NodeEvent, "v"> & { sha: string };
@@ -120,7 +125,13 @@ export class SessionDO extends DurableObject<Env> {
 
   private fold(): Fold {
     const raw = this.meta.get("view");
-    return raw ? (JSON.parse(raw) as Fold) : EMPTY;
+    return raw ? { ...EMPTY, ...(JSON.parse(raw) as Partial<Fold>) } : EMPTY;
+  }
+
+  /** The registry as it was when the session was created; an M1 session ran with none. */
+  private async registry(): Promise<RegistrySnapshot> {
+    const raw = this.meta.get("registry");
+    return raw ? (JSON.parse(raw) as RegistrySnapshot) : snapshotOf(0, []);
   }
 
   private toEvent(r: Row, session: SessionId): Event {
@@ -195,7 +206,7 @@ export class SessionDO extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now());
   }
 
-  async init(a: InitArgs): Promise<SessionSummary> {
+  async init(a: InitArgs): Promise<SummaryM2> {
     const drafts = await Promise.all([
       cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }),
       cpEvent(a.session, "prompt", { kind: "user", device: a.device }, { type: "prompt", payload: { text: a.prompt } }),
@@ -203,8 +214,10 @@ export class SessionDO extends DurableObject<Env> {
     ] as Promise<Draft>[]);
     const { fresh } = this.ctx.storage.transactionSync(() => {
       if (!this.info()) {
-        const { prompt: _p, device: _d, ...info } = a;
+        const { prompt: _p, device: _d, registry, ...rest } = a;
+        const info: Info = { ...rest, effort: rest.effort ?? null, registry_version: registry?.version ?? 0 };
         this.meta.set("info", JSON.stringify(info));
+        if (registry) this.meta.set("registry", JSON.stringify(registry));
         this.meta.set("epoch", EPOCH);
       }
       return this.write(a.session, drafts);
@@ -213,7 +226,7 @@ export class SessionDO extends DurableObject<Env> {
     return this.summary()!;
   }
 
-  summary(): SessionSummary | null {
+  summary(): SummaryM2 | null {
     const info = this.info();
     if (!info) return null;
     const f = this.fold();
@@ -228,6 +241,9 @@ export class SessionDO extends DurableObject<Env> {
       updated_at: f.updated_at || info.created_at,
       last_seq: f.last_seq as Seq,
       pending_approvals: f.pending.length,
+      effort: info.effort ?? null,
+      registry_version: info.registry_version ?? 0,
+      spend_nanousd: f.spend_nanousd,
     };
   }
 
@@ -273,17 +289,25 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   /** The first command after `after`, as the job the node runs. */
-  nextCommand(after: number): JobFrame | null {
+  async nextCommand(after: number): Promise<JobFrame | null> {
     const info = this.info();
     const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, after).toArray()[0];
     if (!info || !r) return null;
     const payload = JSON.parse(r.payload);
-    const jobs: Record<string, () => Job> = {
-      prompt: () => ({ kind: "start_session", prompt: payload.text, harness: info.harness, model: info.model, repo: info.repo }),
-      approval: () => ({ kind: "approval_decision", decision: payload }),
-      cancel_request: () => ({ kind: "cancel" }),
+    const jobs: Record<string, () => Promise<JobM2>> = {
+      prompt: async () => ({
+        kind: "start_session",
+        prompt: payload.text,
+        harness: info.harness,
+        model: info.model,
+        effort: info.effort ?? null,
+        repo: info.repo,
+        registry: await this.registry(),
+      }),
+      approval: async () => ({ kind: "approval_decision", decision: payload }),
+      cancel_request: async () => ({ kind: "cancel" }),
     };
-    return { seq: r.seq as Seq, eid: r.eid as EventId, body: jobs[r.type]!() };
+    return { seq: r.seq as Seq, eid: r.eid as EventId, body: await jobs[r.type]!() };
   }
 
   private eventsAfter(after: number, limit = Number.MAX_SAFE_INTEGER): Event[] {
@@ -359,7 +383,7 @@ export class SessionDO extends DurableObject<Env> {
 
   /** The stream: the backlog after `after`, then every new event. */
   async fetch(req: Request): Promise<Response> {
-    if (!this.info()) return new Response("not found", { status: 404 });
+    if (!this.info()) return closedSocket(STREAM_CLOSE.notFound, "unknown session");
     const after = Number(new URL(req.url).searchParams.get("after") ?? 0);
     const pair = new WebSocketPair();
     const server = pair[1];

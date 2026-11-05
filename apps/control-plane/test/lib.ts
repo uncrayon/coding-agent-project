@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mintCode } from "../dev/codes.ts";
+import { bootstrapCodes } from "../dev/codes.ts";
 import { startWorkerd, type Workerd } from "../dev/workerd.ts";
 
 export interface Stack {
@@ -36,10 +36,9 @@ export interface Res {
 /** A real workerd on a fresh data dir, with bootstrap codes for one node and one device. */
 export async function stack(port: number, env: Record<string, string> = {}): Promise<Stack> {
   const data = mkdtempSync(join(tmpdir(), "cp-test-"));
-  const node = mintCode();
-  const device = mintCode();
+  const { node, device, env: bootstrap } = bootstrapCodes();
   const origin = `http://127.0.0.1:${port}`;
-  const fullEnv = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: `${node.hash}:node,${device.hash}:device`, ...env };
+  const fullEnv = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: bootstrap, ...env };
   const s: Stack = {
     data,
     port,

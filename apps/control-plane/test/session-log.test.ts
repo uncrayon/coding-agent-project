@@ -138,11 +138,10 @@ describe("session-log", () => {
     assert.deepEqual(seen, [2, 3, 4]);
     ws.close();
     const foreign = new WebSocket(`${s.url.replace("http", "ws")}/api/sessions/${session.slice(8)}/stream`, { headers: { cookie: p.cookie, origin: "http://evil.example" } } as never);
-    const opened = await new Promise((r) => {
-      foreign.addEventListener("open", () => r(true));
-      foreign.addEventListener("error", () => r(false));
-    });
-    assert.equal(opened, false, "stream upgrade with a foreign Origin is refused");
+    let frames = 0;
+    foreign.addEventListener("message", () => frames++);
+    const code = await new Promise((r) => foreign.addEventListener("close", (e) => r(e.code)));
+    assert.deepEqual([code, frames], [4403, 0], "a foreign Origin gets no events and close code 4403");
   });
 
   test("resend after kill -9 loses and duplicates nothing", async () => {

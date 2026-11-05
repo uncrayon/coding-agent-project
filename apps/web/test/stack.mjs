@@ -1,63 +1,24 @@
-// A private control plane for the web checks: the control plane's Worker source bundled with
-// this build of apps/web/dist, next to a copy of its workerd.capnp, under apps/web/.e2e/. The
-// control plane's own dist/ is never written, so its builder's tests and these never share a file.
+// A private control plane for the web checks: the control plane's Worker, built by its own
+// build.mjs with this build of apps/web/dist, next to a copy of its workerd.capnp, under
+// apps/web/.e2e/. The control plane's own dist/ is never written, so its tests and these never share a file.
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { copyFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { build } from "esbuild";
-import { mintCode } from "../../control-plane/dev/codes.ts";
+import { bootstrapCodes } from "../../control-plane/dev/codes.ts";
 
 const web = join(import.meta.dirname, "..");
 const cp = join(web, "../control-plane");
 const workerdBin = process.env.WORKERD_BIN ?? join(web, "node_modules/workerd/bin/workerd");
 
-const TYPES = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".webmanifest": "application/manifest+json",
-  ".svg": "image/svg+xml",
-  ".woff2": "font/woff2",
-};
-
-function walk(dir) {
-  return readdirSync(dir).flatMap((n) => (statSync(join(dir, n)).isDirectory() ? walk(join(dir, n)) : [join(dir, n)]));
-}
-
-function webAssets(dist) {
-  const out = {};
-  for (const f of walk(dist)) out[`/${relative(dist, f)}`] = [TYPES[f.slice(f.lastIndexOf("."))] ?? "application/octet-stream", readFileSync(f).toString("base64")];
-  return out;
-}
-
-/** Builds apps/web, then the Worker with those assets into `<dir>/cp/`. */
+/** Builds apps/web, then the Worker with those assets into `<dir>/cp/` through the control plane's own build. */
 export async function bundle(dir) {
   execFileSync(process.execPath, [join(web, "build.mjs")], { stdio: "inherit" });
   const out = join(dir, "cp");
   mkdirSync(join(out, "dist"), { recursive: true });
   copyFileSync(join(cp, "workerd.capnp"), join(out, "workerd.capnp"));
-  const assets = webAssets(join(web, "dist"));
-  await build({
-    entryPoints: [join(cp, "src/index.ts")],
-    outfile: join(out, "dist/worker.js"),
-    bundle: true,
-    format: "esm",
-    platform: "neutral",
-    target: "es2022",
-    external: ["cloudflare:workers"],
-    logLevel: "warning",
-    plugins: [
-      {
-        name: "web-assets",
-        setup(b) {
-          b.onResolve({ filter: /^alethio:web-assets$/ }, (a) => ({ path: a.path, namespace: "web-assets" }));
-          b.onLoad({ filter: /.*/, namespace: "web-assets" }, () => ({ contents: `export const ASSETS = ${JSON.stringify(assets)};`, loader: "js" }));
-        },
-      },
-    ],
-  });
-  return { capnp: join(out, "workerd.capnp"), assets: Object.keys(assets).length };
+  execFileSync(process.execPath, [join(cp, "build.mjs"), "--out", join(out, "dist")], { stdio: ["ignore", "ignore", "inherit"] });
+  return { capnp: join(out, "workerd.capnp") };
 }
 
 function startWorkerd(capnp, data, port, env) {
@@ -86,9 +47,9 @@ export async function stack(dir, port) {
   const { capnp } = await bundle(dir);
   const data = join(dir, "data");
   mkdirSync(data, { recursive: true });
-  const codes = { node: mintCode(), device: mintCode() };
+  const codes = bootstrapCodes();
   const origin = `http://127.0.0.1:${port}`;
-  const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: `${codes.node.hash}:node,${codes.device.hash}:device` };
+  const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: codes.env };
   let wd = startWorkerd(capnp, data, port, env);
   await wd.listening;
   const s = {

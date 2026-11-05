@@ -1,11 +1,15 @@
-// Bundles the Worker into dist/worker.js with the PWA from apps/web/dist inlined as the
-// `alethio:web-assets` module, then fails if the gzipped bundle is over the budget.
+// Bundles the Worker into dist/worker.js (or <dir>/worker.js with --out <dir>) with the PWA from
+// apps/web/dist inlined as the `alethio:web-assets` module, then fails if the gzipped bundle is
+// over the budget. The only esbuild setup for the Worker: apps/web/test/stack.mjs calls this too.
 import { build } from "esbuild";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
 const here = import.meta.dirname;
+const { values: opt } = parseArgs({ options: { out: { type: "string", default: join(here, "dist") } } });
+const outfile = join(resolve(opt.out), "worker.js");
 const webDist = join(here, "../web/dist");
 const BUDGET = 1 << 20;
 
@@ -42,7 +46,7 @@ function assets() {
 const webAssets = assets();
 await build({
   entryPoints: [join(here, "src/index.ts")],
-  outfile: join(here, "dist/worker.js"),
+  outfile,
   bundle: true,
   format: "esm",
   platform: "neutral",
@@ -63,7 +67,7 @@ await build({
   ],
 });
 
-const gz = gzipSync(readFileSync(join(here, "dist/worker.js"))).length;
+const gz = gzipSync(readFileSync(outfile)).length;
 console.log(`OBSERVE web_assets: ${Object.keys(webAssets).length} files${existsSync(webDist) ? "" : " (apps/web/dist absent)"}`);
 console.log(`OBSERVE bundle_gzip_bytes: ${gz} budget ${BUDGET}`);
 if (gz > BUDGET) {

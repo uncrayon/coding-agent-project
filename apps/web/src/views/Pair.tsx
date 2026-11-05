@@ -7,7 +7,10 @@ const MESSAGES: Partial<Record<Failure["error"], string>> = {
   network: "Can't reach the control plane.",
 };
 
-const format = (digits: string) => (digits.length > 5 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : digits);
+const DIGITS = 16;
+
+/** Grouped 4-6-6 as the code is read out: the 4-digit id, then the secret in two halves. */
+const format = (d: string) => [d.slice(0, 4), d.slice(4, 10), d.slice(10)].filter(Boolean).join(" ");
 
 function deviceName(): string {
   const ua = navigator.userAgent;
@@ -23,7 +26,7 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
 
   const submit = async (e: Event) => {
     e.preventDefault();
-    if (busy || digits.length !== 10) return;
+    if (busy || digits.length !== DIGITS) return;
     setBusy(true);
     setError(null);
     const r = await api.claim(digits, deviceName());
@@ -33,26 +36,26 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
   };
 
   return (
-    <main class="pair">
+    <main class="pair" data-testid="pair">
       <form class="pair-form" onSubmit={submit}>
         <h1>Pair this device</h1>
-        <p class="muted">Enter the 10-digit code that the control plane printed.</p>
+        <p class="muted">Enter the 16-digit code that the control plane printed.</p>
         <input
           data-testid="pair-code"
           class="code-input"
           inputMode="numeric"
           autocomplete="one-time-code"
           aria-label="Pairing code"
-          placeholder="00000-00000"
+          placeholder="0000 000000 000000"
           value={format(digits)}
-          onInput={(e) => setDigits(e.currentTarget.value.replace(/\D/g, "").slice(0, 10))}
+          onInput={(e) => setDigits(e.currentTarget.value.replace(/\D/g, "").slice(0, DIGITS))}
         />
         {error && (
           <p class="form-error" role="alert" data-testid="pair-error">
             {error}
           </p>
         )}
-        <button data-testid="pair-submit" class="btn primary wide" type="submit" disabled={busy || digits.length !== 10}>
+        <button data-testid="pair-submit" class="btn primary wide" type="submit" disabled={busy || digits.length !== DIGITS}>
           {busy ? "Pairing" : "Pair"}
         </button>
       </form>

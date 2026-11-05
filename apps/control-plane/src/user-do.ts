@@ -6,11 +6,12 @@ import type {
   PairCodesResponse,
   PairKind,
   SessionId,
-  SessionSummary,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
-import { config, session, type Env } from "./env.ts";
+import { config, registry, session, type Env } from "./env.ts";
+import type { Effort, SummaryM2 } from "./pending-protocol.ts";
 import type { InitArgs } from "./session-do.ts";
+import { formatCode, ID_DIGITS, isLive, MAX_FAILURES, MAX_LIVE_PER_KIND, newSalt, pbkdf2, randomDigits, SECRET_DIGITS, verify, type CodeRow } from "./pairing.ts";
 import { fail, iso, Meta, migrate, randomToken, sha256Hex, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
@@ -26,11 +27,15 @@ const SCHEMA = [
     "CREATE TABLE create_requests(client_request_id TEXT PRIMARY KEY, session TEXT, init_done INTEGER, request TEXT)",
     "CREATE TABLE objects(name TEXT PRIMARY KEY, class TEXT, created_at TEXT)",
   ],
-];
-
-const CLAIM_LIMITS: [bucket: (ip: string) => string, limit: number][] = [
-  [(ip) => `ip:${ip}`, 5],
-  [() => "global", 20],
+  [
+    "DROP TABLE claim_attempts",
+    "DROP TABLE pairing_codes",
+    `CREATE TABLE pairing_codes(id TEXT PRIMARY KEY, kind TEXT CHECK (kind IN ('node','device')), salt TEXT, hash TEXT,
+       created_by TEXT, expires_at INTEGER, failures INTEGER NOT NULL DEFAULT 0, closed_by TEXT)`,
+    "ALTER TABLE sessions ADD COLUMN effort TEXT",
+    "ALTER TABLE sessions ADD COLUMN registry_version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN spend_nanousd INTEGER NOT NULL DEFAULT 0",
+  ],
 ];
 
 const TERMINAL = "('done','failed','cancelled')";
@@ -40,10 +45,6 @@ const INIT_RETRY_MS = 1_000;
 export type ClaimResult = { ok: true; kind: PairKind; id: string; token: string } | ({ ok: false } & Failure);
 
 type Row = Record<string, SqlValue>;
-
-function formatCode(digits: string): string {
-  return `${digits.slice(0, 5)}-${digits.slice(5)}`;
-}
 
 /** The single user's registry: credentials, pairing codes, session list and object names. */
 export class UserDO extends DurableObject<Env> {
@@ -64,14 +65,16 @@ export class UserDO extends DurableObject<Env> {
     return this.sql.exec(query, ...b).toArray()[0];
   }
 
-  /** Records each bootstrap hash the first time this object sees it; the hour runs from then. */
+  /** Records each bootstrap code the first time this object sees it; the hour runs from then. */
   private seeBootstrap(now: number): void {
     const cfg = config(this.env);
-    for (const [hash, kind] of cfg.bootstrap) {
+    for (const b of cfg.bootstrap) {
       this.sql.exec(
-        "INSERT OR IGNORE INTO pairing_codes(code_sha256, kind, created_by, expires_at, claimed_by) VALUES (?, ?, 'bootstrap', ?, NULL)",
-        hash,
-        kind,
+        "INSERT OR IGNORE INTO pairing_codes(id, kind, salt, hash, created_by, expires_at) VALUES (?, ?, ?, ?, 'bootstrap', ?)",
+        b.id,
+        b.kind,
+        b.salt,
+        b.hash,
         now + cfg.bootstrapTtlMs,
       );
     }
@@ -82,74 +85,63 @@ export class UserDO extends DurableObject<Env> {
     return !this.one("SELECT 1 FROM devices WHERE kind = ? AND revoked_at IS NULL", kind);
   }
 
-  private retryAfter(ip: string, now: number): number | null {
-    const window = config(this.env).claimWindowMs;
-    for (const [bucket, limit] of CLAIM_LIMITS) {
-      const row = this.one("SELECT window_start, failures FROM claim_attempts WHERE bucket = ?", bucket(ip));
-      const start = Number(row?.window_start ?? 0);
-      if (row && now - start < window && Number(row.failures) >= limit) return Math.ceil((start + window - now) / 1000);
-    }
-    return null;
+  private code(id: string): CodeRow | undefined {
+    const r = this.one("SELECT * FROM pairing_codes WHERE id = ?", id);
+    return r && ({ ...r, expires_at: Number(r.expires_at), failures: Number(r.failures) } as unknown as CodeRow);
   }
 
-  private recordFailure(ip: string, now: number): void {
-    const window = config(this.env).claimWindowMs;
-    for (const [bucket] of CLAIM_LIMITS) {
-      const row = this.one("SELECT window_start, failures FROM claim_attempts WHERE bucket = ?", bucket(ip));
-      const fresh = !row || now - Number(row.window_start) >= window;
-      this.sql.exec(
-        "INSERT OR REPLACE INTO claim_attempts(bucket, window_start, failures) VALUES (?, ?, ?)",
-        bucket(ip),
-        fresh ? now : Number(row.window_start),
-        fresh ? 1 : Number(row.failures) + 1,
-      );
-    }
-  }
-
-  async claim(codeSha256: string, kind: PairKind, name: string, ip: string): Promise<ClaimResult> {
+  /**
+   * One claim costs at most one PBKDF2, run outside the transaction; the transaction then
+   * re-reads the row, so a code burned or claimed meanwhile is not claimed twice.
+   */
+  async claim(code: string, kind: PairKind, name: string): Promise<ClaimResult> {
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => this.seeBootstrap(now));
+    const verdict = await verify((id) => this.code(id), pbkdf2, code, kind, now, (k) => this.bootstrapAlive(k));
     const token = randomToken();
     const credential = await sha256Hex(token);
-    const now = Date.now();
+    const unauthorized: ClaimResult = { ok: false, ...fail(401, { error: "unauthorized" }) };
+    if (verdict.kind === "no_code") return unauthorized;
     return this.ctx.storage.transactionSync((): ClaimResult => {
-      this.seeBootstrap(now);
-      const wait = this.retryAfter(ip, now);
-      if (wait !== null) return { ok: false, ...fail(429, { error: "rate_limited" }, { "retry-after": String(wait) }) };
-      const code = this.one("SELECT kind, created_by, expires_at, claimed_by FROM pairing_codes WHERE code_sha256 = ?", codeSha256);
-      const valid =
-        code !== undefined &&
-        code.kind === kind &&
-        code.claimed_by === null &&
-        Number(code.expires_at) > now &&
-        (code.created_by !== "bootstrap" || this.bootstrapAlive(kind));
-      if (!valid) {
-        this.recordFailure(ip, now);
-        return { ok: false, ...fail(401, { error: "unauthorized" }) };
+      const row = this.code(verdict.row.id);
+      if (!row || !isLive(row, now)) return unauthorized;
+      if (verdict.kind === "wrong_secret") {
+        const failures = row.failures + 1;
+        this.sql.exec("UPDATE pairing_codes SET failures = ?, closed_by = ? WHERE id = ?", failures, failures >= MAX_FAILURES ? "burned" : null, row.id);
+        return unauthorized;
       }
       const id = `${kind}:${ulid(now)}`;
-      this.sql.exec(
-        "INSERT INTO devices VALUES (?, ?, ?, 'token_sha256', ?, ?, ?, NULL)",
-        id,
-        kind,
-        name,
-        credential,
-        iso(now),
-        iso(now),
-      );
-      this.sql.exec("UPDATE pairing_codes SET claimed_by = ? WHERE code_sha256 = ?", id, codeSha256);
+      this.sql.exec("INSERT INTO devices VALUES (?, ?, ?, 'token_sha256', ?, ?, ?, NULL)", id, kind, name, credential, iso(now), iso(now));
+      this.sql.exec("UPDATE pairing_codes SET closed_by = ? WHERE id = ?", id, row.id);
       this.meta.set(`bootstrap_dead_${kind}`, 1);
       if (kind === "node") this.sql.exec("INSERT OR IGNORE INTO objects VALUES (?, 'NodeDO', ?)", id, iso(now));
       return { ok: true, kind, id, token };
     });
   }
 
-  async mintCode(by: DeviceId, kind: PairKind): Promise<PairCodesResponse> {
-    const random = crypto.getRandomValues(new BigUint64Array(1))[0]!;
-    const digits = String(random % 10_000_000_000n).padStart(10, "0");
-    const hash = await sha256Hex(digits);
-    const expires = Date.now() + config(this.env).codeTtlMs;
-    this.sql.exec("INSERT INTO pairing_codes VALUES (?, ?, ?, ?, NULL)", hash, kind, by, expires);
+  /** A fresh code with an id no row holds. At most MAX_LIVE_PER_KIND minted codes of a kind are live at once. */
+  async mintCode(by: DeviceId, kind: PairKind): Promise<PairCodesResponse | Failure> {
+    const secret = randomDigits(SECRET_DIGITS);
+    const salt = newSalt();
+    const hash = await pbkdf2(secret, salt);
+    const now = Date.now();
+    const expires = now + config(this.env).codeTtlMs;
+    const result = this.ctx.storage.transactionSync((): PairCodesResponse | Failure => {
+      this.seeBootstrap(now);
+      const live = this.one(
+        "SELECT count(*) AS n FROM pairing_codes WHERE kind = ? AND created_by != 'bootstrap' AND closed_by IS NULL AND expires_at > ?",
+        kind,
+        now,
+      )!;
+      if (Number(live.n) >= MAX_LIVE_PER_KIND) return fail(429, { error: "rate_limited" });
+      let id: string;
+      do id = randomDigits(ID_DIGITS);
+      while (this.one("SELECT 1 FROM pairing_codes WHERE id = ?", id));
+      this.sql.exec("INSERT INTO pairing_codes(id, kind, salt, hash, created_by, expires_at) VALUES (?, ?, ?, ?, ?, ?)", id, kind, salt, hash, by, expires);
+      return { code: formatCode(id, secret), expires_at: iso(expires) };
+    });
     await this.scheduleAlarm();
-    return { code: formatCode(digits), expires_at: iso(expires) };
+    return result;
   }
 
   /** The credential's owner when it is an unrevoked token of `kind`, else null. */
@@ -181,7 +173,7 @@ export class UserDO extends DurableObject<Env> {
       .map((r) => ({ node: r.device_id as NodeId, name: r.name, last_seen: r.last_seen }));
   }
 
-  async createSession(device: DeviceId, req: CreateSessionRequest): Promise<{ session: SessionId } | Failure> {
+  async createSession(device: DeviceId, req: CreateSessionRequest & { effort: Effort | null }): Promise<{ session: SessionId } | Failure> {
     const existing = this.one("SELECT session, init_done, request FROM create_requests WHERE client_request_id = ?", req.client_request_id);
     if (existing) {
       if (!existing.init_done) await this.initSession(JSON.parse(String(existing.request)) as InitArgs);
@@ -189,12 +181,15 @@ export class UserDO extends DurableObject<Env> {
     }
     const nodeOk = this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", req.node);
     if (!nodeOk || req.repo.node !== req.node) return fail(400, { error: "bad_request" });
+    const snapshot = (await registry(this.env).snapshot())!;
     const now = Date.now();
     const args: InitArgs = {
       session: `session:${ulid(now)}` as SessionId,
       node: req.node,
       harness: req.harness,
       model: req.model,
+      effort: req.effort,
+      registry: snapshot,
       repo: req.repo,
       prompt: req.prompt,
       device,
@@ -220,11 +215,12 @@ export class UserDO extends DurableObject<Env> {
   }
 
   /** Idempotent; a summary older than the stored one is ignored. */
-  upsertSummary(s: SessionSummary): void {
+  upsertSummary(s: SummaryM2): void {
     const cur = this.one("SELECT last_seq FROM sessions WHERE session = ?", s.session);
     if (cur && Number(cur.last_seq) > s.last_seq) return;
     this.sql.exec(
-      "INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      `INSERT OR REPLACE INTO sessions(session, title, state, node, harness, model, created_at, updated_at, last_seq, pending_approvals,
+         effort, registry_version, spend_nanousd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       s.session,
       s.title,
       s.state,
@@ -235,14 +231,26 @@ export class UserDO extends DurableObject<Env> {
       s.updated_at,
       s.last_seq,
       s.pending_approvals,
+      s.effort,
+      s.registry_version,
+      s.spend_nanousd,
     );
   }
 
-  listSessions(): SessionSummary[] {
+  listSessions(): SummaryM2[] {
     return this.sql
       .exec("SELECT * FROM sessions ORDER BY created_at DESC, session DESC")
       .toArray()
-      .map((r) => ({ ...r, last_seq: Number(r.last_seq), pending_approvals: Number(r.pending_approvals) }) as unknown as SessionSummary);
+      .map(
+        (r) =>
+          ({
+            ...r,
+            last_seq: Number(r.last_seq),
+            pending_approvals: Number(r.pending_approvals),
+            registry_version: Number(r.registry_version),
+            spend_nanousd: Number(r.spend_nanousd),
+          }) as unknown as SummaryM2,
+      );
   }
 
   nodeSessions(node: NodeId): SessionId[] {
@@ -262,7 +270,7 @@ export class UserDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
-    this.sql.exec("DELETE FROM pairing_codes WHERE created_by != 'bootstrap' AND expires_at <= ?", Date.now());
+    this.sql.exec("DELETE FROM pairing_codes WHERE created_by != 'bootstrap' AND (expires_at <= ? OR closed_by IS NOT NULL)", Date.now());
     const pending = this.sql.exec<{ request: string }>("SELECT request FROM create_requests WHERE init_done = 0").toArray();
     for (const row of pending) {
       try {

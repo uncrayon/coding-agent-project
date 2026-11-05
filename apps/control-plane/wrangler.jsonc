@@ -9,8 +9,12 @@
     "bindings": [
       { "name": "USER", "class_name": "UserDO" },
       { "name": "SESSION", "class_name": "SessionDO" },
-      { "name": "NODE", "class_name": "NodeDO" }
+      { "name": "NODE", "class_name": "NodeDO" },
+      { "name": "REGISTRY", "class_name": "RegistryDO" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserDO", "SessionDO", "NodeDO"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["UserDO", "SessionDO", "NodeDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["RegistryDO"] }
+  ]
 }

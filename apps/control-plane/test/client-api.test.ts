@@ -183,4 +183,20 @@ describe("client-api", () => {
     assert.deepEqual((await s.api("/api/sessions", { cookie: p.cookie, body: bad })).body, { error: "bad_request" });
     assert.equal((await s.api("/api/sessions", { cookie: p.cookie, body: "[]" })).status, 400);
   });
+
+  test("stream ends with a close code instead of an unreadable upgrade status", async () => {
+    const closeCode = (path: string, headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`${s.url.replace(/^http/, "ws")}${path}`, { headers } as never);
+        ws.addEventListener("close", (e) => resolve(e.code));
+        ws.addEventListener("error", () => {});
+        setTimeout(() => reject(new Error(`no close on ${path}`)), 5000);
+      });
+    const session = await createSession(s, p);
+    const live = `${uri(session)}/stream?after=0`;
+    assert.equal(await closeCode(live, { origin: s.origin }), 4401, "no cookie");
+    assert.equal(await closeCode(live, { origin: s.origin, cookie: "alethio_device=forged" }), 4401, "unknown cookie");
+    assert.equal(await closeCode(live, { origin: "http://evil.example", cookie: p.cookie }), 4403, "foreign Origin");
+    assert.equal(await closeCode(`/api/sessions/${ulid()}/stream?after=0`, { origin: s.origin, cookie: p.cookie }), 4404, "unknown session");
+  });
 });

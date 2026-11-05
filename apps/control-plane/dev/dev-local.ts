@@ -4,13 +4,13 @@
 //   dev-local --check
 //
 // On a data dir it creates, it mints one node and one device bootstrap code. workerd only gets
-// their SHA-256. The node code goes to CMD on stdin when given, otherwise it is printed.
+// their salted PBKDF2. The node code goes to CMD on stdin when given, otherwise it is printed.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { mintCode } from "./codes.ts";
+import { bootstrapCodes } from "./codes.ts";
 import { appDir, capnp, startWorkerd, workerdBin } from "./workerd.ts";
 
 const { values: opt } = parseArgs({
@@ -66,7 +66,7 @@ function lintWrangler(): string {
   } finally {
     rmSync(outdir, { recursive: true, force: true });
   }
-  return "ok, same classes, no cloudflare-only keys";
+  return `ok, same classes (${capnpClasses.split(",").length}), no cloudflare-only keys`;
 }
 
 const userFiles = (data: string) => {
@@ -78,9 +78,8 @@ async function check(): Promise<boolean> {
   build();
   const port = Number(opt.port);
   const data = mkdtempSync(join(tmpdir(), "cp-check-"));
-  const node = mintCode();
-  const device = mintCode();
-  const env = { ALETHIO_ORIGINS: origins(port), ALETHIO_BOOTSTRAP_CODES: `${node.hash}:node,${device.hash}:device` };
+  const { device, env: bootstrap } = bootstrapCodes();
+  const env = { ALETHIO_ORIGINS: origins(port), ALETHIO_BOOTSTRAP_CODES: bootstrap };
   const results: boolean[] = [];
   const expect = (k: string, v: string, ok: boolean) => {
     observe(k, v);
@@ -125,9 +124,8 @@ async function serve(): Promise<void> {
   const env: Record<string, string> = { ALETHIO_ORIGINS: origins(port, opt.listen) };
   let nodeCode: string | null = null;
   if (fresh) {
-    const node = mintCode();
-    const device = mintCode();
-    env.ALETHIO_BOOTSTRAP_CODES = `${node.hash}:node,${device.hash}:device`;
+    const { node, device, env: bootstrap } = bootstrapCodes();
+    env.ALETHIO_BOOTSTRAP_CODES = bootstrap;
     nodeCode = node.code;
     console.log(`PAIRING_CODE ${device.code} kind=device expires_in=3600s`);
   }

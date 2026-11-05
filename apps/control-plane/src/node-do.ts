@@ -10,6 +10,7 @@ import {
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { config, session, user, type Env } from "./env.ts";
+import { capabilitiesOf, type NodeCapabilities as CapabilitiesM2 } from "./pending-protocol.ts";
 import { iso, Meta, migrate, ulid } from "./util.ts";
 
 const SCHEMA = [["CREATE TABLE delivery(session TEXT PRIMARY KEY, acked_seq INTEGER, in_flight_seq INTEGER)"]];
@@ -19,7 +20,7 @@ export const CLOSE = { badToken: 4001, badProtocol: 4002, replaced: 4003 } as co
 export interface NodeStatus {
   online: boolean;
   last_seen: string | null;
-  capabilities: NodeCapabilities | null;
+  capabilities: CapabilitiesM2 | null;
 }
 
 type Frame<T extends NodeToCp["t"]> = Extract<NodeToCp, { t: T }>;
@@ -80,7 +81,7 @@ export class NodeDO extends DurableObject<Env> {
     const frame = parsed.value;
     switch (frame.t) {
       case "hello":
-        return this.hello(ws, frame);
+        return this.hello(ws, frame, (JSON.parse(message) as { capabilities?: unknown }).capabilities);
       case "events":
         return this.forward(ws, frame);
       case "job_ack":
@@ -88,11 +89,11 @@ export class NodeDO extends DurableObject<Env> {
     }
   }
 
-  private async hello(ws: CfWebSocket, f: Frame<"hello">): Promise<void> {
+  private async hello(ws: CfWebSocket, f: Frame<"hello">, rawCapabilities: unknown): Promise<void> {
     if (f.protocol !== PROTOCOL_VERSION) return ws.close(CLOSE.badProtocol, `protocol ${f.protocol} not supported`);
     if (f.node !== this.meta.get("node")) return ws.close(CLOSE.badToken, "hello names another node");
     this.meta.set("name", f.name);
-    this.meta.set("capabilities", JSON.stringify(f.capabilities));
+    this.meta.set("capabilities", JSON.stringify(capabilitiesOf(rawCapabilities, f.capabilities)));
     this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso() });
     this.meta.set("welcomed", this.meta.get("socket")!);
     this.sql.exec("UPDATE delivery SET in_flight_seq = NULL");
@@ -157,7 +158,7 @@ export class NodeDO extends DurableObject<Env> {
     return {
       online: ws !== null && Date.now() - seen < config(this.env).livenessMs,
       last_seen: seen ? iso(seen) : null,
-      capabilities: caps ? (JSON.parse(caps) as NodeCapabilities) : null,
+      capabilities: caps ? capabilitiesOf(JSON.parse(caps), JSON.parse(caps) as NodeCapabilities) : null,
     };
   }
 

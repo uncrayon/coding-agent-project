@@ -1,14 +1,18 @@
 // The PWA check on a phone-sized Chromium against a real control plane on workerd.
 //
-//   node apps/web/test/view.mjs [--screens] [--session]     (no flag runs both)
+//   node apps/web/test/view.mjs [--screens] [--settings] [--session]     (no flag runs all)
 //
-// --screens  U12: pairing, the session list and the New task sheet; tokens, fonts, overflow,
-//            no third-party requests, no service worker, and a double tap that starts one session.
-// --session  U13: the session view driven by a scripted node with two approval requests, a
-//            workerd kill while the second waits, and an event type this reader does not know.
+// --screens   pairing, the session list and the New task sheet with its harness, model and effort
+//             pickers; tokens, fonts, overflow, no third-party requests, no service worker, a double
+//             tap that starts one session, and one esbuild setup for the Worker bundle.
+// --settings  the Harnesses & models view against a node with four harnesses and two gateway models.
+// --session   the session view driven by a scripted node with two approval requests, a workerd kill
+//             while the second waits, an event type this reader does not know, gateway spend from
+//             model_call events, an inline gateway warning, and the stream's close codes.
 // Prints OBSERVE lines, then RESULT PASS or RESULT FAIL; exits non-zero unless PASS.
-import { mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { EVENT_TYPES } from "@alethio/protocol";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
@@ -16,8 +20,9 @@ import { FakeNode } from "../../control-plane/dev/fake-node.ts";
 import { stack } from "./stack.mjs";
 
 const PORT = 8794;
-const { values: flags } = parseArgs({ options: { screens: { type: "boolean" }, session: { type: "boolean" } } });
-const runAll = !flags.screens && !flags.session;
+const { values: flags } = parseArgs({ options: { screens: { type: "boolean" }, settings: { type: "boolean" }, session: { type: "boolean" } } });
+const runAll = !flags.screens && !flags.settings && !flags.session;
+const repo = join(import.meta.dirname, "../../..");
 const root = join(import.meta.dirname, "..", ".e2e");
 const shots = join(root, "screens");
 
@@ -61,6 +66,23 @@ async function nodeOnline(s) {
   return { node, token, fake };
 }
 
+/** Files that set up esbuild for the Worker bundle (they import esbuild and name its entry). */
+function workerEsbuildSetups() {
+  const walk = (dir) =>
+    readdirSync(dir).flatMap((n) => {
+      if (["node_modules", "dist", ".e2e", ".probe", ".data"].includes(n)) return [];
+      const p = join(dir, n);
+      return statSync(p).isDirectory() ? walk(p) : /\.(m?js|ts)$/.test(n) ? [p] : [];
+    });
+  return ["apps/control-plane", "apps/web", "scripts"]
+    .flatMap((d) => walk(join(repo, d)))
+    .filter((f) => {
+      const text = readFileSync(f, "utf8");
+      return /^import [^\n]* from "esbuild";$/m.test(text) && text.includes("src/index.ts");
+    })
+    .map((f) => relative(repo, f));
+}
+
 async function cookieHeader(context) {
   return (await context.cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
 }
@@ -80,7 +102,7 @@ async function screens(browser) {
     await page.goto("/");
     await page.getByTestId("pair-code").waitFor();
     await shot("01-pair");
-    await page.getByTestId("pair-code").fill("1234512345");
+    await page.getByTestId("pair-code").fill("1234-567890123456");
     await page.getByTestId("pair-submit").click();
     await page.getByTestId("pair-error").waitFor();
     await shot("02-pair-error");
@@ -89,9 +111,30 @@ async function screens(browser) {
     await page.getByTestId("empty-sessions").waitFor();
     await shot("03-sessions-empty");
 
+    const createBodies = [];
+    page.on("request", (r) => {
+      if (r.method() === "POST" && new URL(r.url()).pathname === "/api/sessions") createBodies.push(JSON.parse(r.postData() ?? "{}"));
+    });
     await page.getByTestId("new-task").click();
     await page.getByTestId("prompt").fill("create hello.txt containing hi");
     await page.locator("[data-testid=chip-node] .dot.on").waitFor();
+    const chip = (group, value) => page.locator(`[data-testid=${group}] [data-value="${value}"]`);
+    await chip("pick-harness", "claude-code").waitFor();
+    await chip("pick-harness", "pi").click({ force: true, timeout: 2000 }).catch(() => {});
+    const piDisabled = await chip("pick-harness", "pi").isDisabled();
+    const piChecked = await chip("pick-harness", "pi").getAttribute("aria-checked");
+    const notPickable = piDisabled && piChecked === "false" && (await chip("pick-harness", "claude-code").getAttribute("aria-checked")) === "true";
+    await chip("pick-harness", "codex").click();
+    const unavailableModelDisabled = await chip("pick-model", "openrouter/qwen3-coder").isDisabled();
+    await chip("pick-model", "deepseek-flash").click();
+    await chip("pick-effort", "low").click();
+    const dshEfforts = await (async () => {
+      await chip("pick-harness", "dsh").click();
+      const list = await page.locator("[data-testid=pick-effort] [data-value]").evaluateAll((els) => els.map((e) => e.dataset.value));
+      await chip("pick-harness", "codex").click();
+      await chip("pick-effort", "low").click();
+      return list;
+    })();
     await shot("04-new-task");
     await page.evaluate(() => {
       const form = document.querySelector("[data-testid=new-task-sheet]");
@@ -119,7 +162,20 @@ async function screens(browser) {
     observe("service_workers", workers);
     observe("manifest", `${manifest.name} display=${manifest.display} start_url=${manifest.start_url}`);
     observe("double_tap", `${seen.sessionPosts} posts, ${sessions.length} session`);
+    const body = createBodies[0] ?? {};
+    const setups = workerEsbuildSetups();
+    observe("disabled_harness_not_pickable", notPickable);
+    observe("unavailable_model_disabled", unavailableModelDisabled);
+    observe("effort_choices_dsh", dshEfforts.join(","));
+    observe("create_body", `harness=${body.harness} model=${body.model} effort=${body.effort}`);
+    observe("esbuild_imports", `${setups.length} (${setups.join(", ")})`);
     observe("screens", `${Object.keys(overflows).length} PNGs in ${shots}`);
+    expect("disabled_harness_not_pickable", notPickable);
+    expect("unavailable_model_disabled", unavailableModelDisabled);
+    expect("effort_choices_dsh", dshEfforts.join(",") === "default,low,high,max", dshEfforts.join(","));
+    expect("create_body", body.harness === "codex" && body.model === "deepseek-flash" && body.effort === "low", JSON.stringify(body));
+    expect("create_bodies_agree", createBodies.every((b) => JSON.stringify(b) === JSON.stringify(body)));
+    expect("esbuild_imports", setups.length === 1 && setups[0] === "apps/control-plane/build.mjs", setups.join(","));
 
     expect("body_bg", bodyBg === "rgb(9, 16, 16)", bodyBg);
     expect("fonts_loaded", fonts.includes("Instrument Sans") && fonts.includes("IBM Plex Mono"), fonts.join(","));
@@ -133,6 +189,46 @@ async function screens(browser) {
     await s.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+async function settings(browser) {
+  const dir = join(root, `view-settings-${Date.now()}`);
+  const s = await stack(dir, PORT);
+  try {
+    const { fake } = await nodeOnline(s);
+    const { context, page } = await phone(browser, s);
+    await pair(page, s.codes.device);
+    await page.getByTestId("open-settings").click();
+    await page.waitForURL(/\/settings$/);
+    await page.locator("[data-testid=harness-row]").nth(3).waitFor();
+    await page.locator("[data-testid=model-row]").nth(1).waitFor();
+    const rows = await page.locator("[data-testid=harness-row]").evaluateAll((els) => els.map((e) => `${e.dataset.harness}=${e.dataset.state}`));
+    const models = await page.locator("[data-testid=model-row]").evaluateAll((els) => els.map((e) => `${e.dataset.model}=${e.dataset.available}`));
+    const piDetail = await page.locator("[data-testid=harness-row][data-harness=pi] .detail").textContent();
+    const prices = await page.locator("[data-testid=model-row]").evaluateAll((els) => els.map((e) => e.textContent));
+    await page.screenshot({ path: join(shots, "08-settings.png"), fullPage: true });
+    const over = await overflow(page);
+
+    observe("harness_rows", rows.join(" "));
+    observe("model_rows", models.join(" "));
+    observe("settings_overflow", over > 0 ? `${over}px` : "none");
+    expect("harness_rows", rows.join(" ") === "claude-code=ready codex=ready dsh=ready pi=not_installed", rows.join(" "));
+    expect("model_rows", models.join(" ") === "deepseek-flash=true openrouter/qwen3-coder=false", models.join(" "));
+    expect("pi_detail", Boolean(piDetail?.includes("not installed")), piDetail ?? "");
+    expect("prices", prices[0].includes("$0.15 in, $0.6 out per 1M, peak/off-peak") && prices[1].includes("no price"), prices.join(" | "));
+    expect("settings_overflow", over <= 0, `${over}px`);
+    fake.close();
+    await context.close();
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** USD to 4 decimals from integer nano-USD with BigInt, independent of the app's formatter. */
+function usdOf(nanousd) {
+  const t = (BigInt(nanousd) + 50_000n) / 100_000n;
+  return `$${t / 10_000n}.${String(t % 10_000n).padStart(4, "0")}`;
 }
 
 /** A scripted node: its own eids and node_seq, so they continue across a reconnect. */
@@ -157,6 +253,8 @@ const OPTIONS = [
   { option_id: "allow", kind: "allow_once", name: "Yes" },
   { option_id: "reject", kind: "reject_once", name: "No" },
 ];
+
+const modelCalls = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/model-calls.json"), "utf8"));
 
 async function session(browser) {
   const dir = join(root, `view-session-${Date.now()}`);
@@ -216,9 +314,22 @@ async function session(browser) {
     await send(ev("approval_request", { request_id: req2, tool_call_id: "toolu_2", options: OPTIONS, raw: {} }));
     await page.locator(`[data-testid=approval-card][data-request-id="${req2}"] [data-option-kind=allow_once]`).waitFor();
 
+    const nodeWritesModelCall = EVENT_TYPES.includes("model_call");
+    if (nodeWritesModelCall) for (const call of modelCalls) await send(ev("model_call", call, { actor: "node" }));
+    const sqlText = (v) => `'${JSON.stringify(v).replaceAll("'", "''")}'`;
+    const injectedCalls = nodeWritesModelCall
+      ? []
+      : modelCalls.map(
+          (call, i) =>
+            `INSERT INTO events SELECT max(seq) + 1, 'cp/${ulidOfSession}/fixture/model_call/${i}', 1, '${new Date().toISOString()}', 16, ${sqlText({ kind: "node", node: link.node })}, 'cp', 'model_call', ${sqlText(call)}, 'test', NULL, NULL FROM events`,
+        );
+    await send(ev("error", { where: "gateway", message: "gateway_bypass_suspected", raw: null }, { actor: "node" }));
+    await page.locator("[data-testid=warning-block][data-where=gateway]").waitFor();
+
     await s.kill("SIGKILL");
     const injected = s.writeSessionDO(`SELECT 1 FROM events WHERE eid = 'cp/${ulidOfSession}/prompt'`, [
       `INSERT INTO events SELECT max(seq) + 1, 'cp/${ulidOfSession}/future/1', 1, '${new Date().toISOString()}', 16, '{"kind":"control_plane"}', 'cp', 'spawn', '{"child":"session:01JC0000000000000000000009"}', 'test', NULL, NULL FROM events`,
+      ...injectedCalls,
       `UPDATE meta SET value = json_set(value, '$.last_seq', (SELECT max(seq) FROM events)) WHERE key = 'view'`,
     ]);
     await page.locator("[data-testid=session][data-conn=reconnecting]").waitFor();
@@ -286,6 +397,16 @@ async function session(browser) {
     observe("reconnecting_bar_shown", dom.reconnectingSeen > 0);
     observe("decision_over_new_node_socket", decisionOverNewSocket);
 
+    const spendEl = page.getByTestId("spend");
+    const rendered = { nanousd: Number(await spendEl.getAttribute("data-nanousd")), text: (await spendEl.textContent()).trim() };
+    const logSum = log.filter((e) => e.type === "model_call").reduce((n, e) => n + (e.payload.cost?.nanousd ?? 0), 0);
+    const fixtureSum = modelCalls.reduce((n, c) => n + (c.cost?.nanousd ?? 0), 0);
+    const spendOk = rendered.nanousd === logSum && logSum === fixtureSum && rendered.text === `${usdOf(fixtureSum)} gateway`;
+    observe("model_call_path", nodeWritesModelCall ? "node" : "injected (the protocol has no model_call until U1, so the node allow-list refuses it)");
+    observe("spend_rendered_equals_sum", `${spendOk} (rendered ${rendered.nanousd} "${rendered.text}", log ${logSum}, fixture ${fixtureSum})`);
+    observe("warning_inline", await page.locator("[data-testid=warning-block]").evaluateAll((els) => els.map((e) => e.dataset.where).join(",")));
+    expect("spend_rendered_equals_sum", spendOk, JSON.stringify({ rendered, logSum, fixtureSum }));
+
     expect("approval_cards", perRequest.every((n) => n === 1) && dom.approvals.length === logRequests.length && logRequests.length === 2);
     expect("rendered_equals_log", renderedEqualsLog, JSON.stringify({ domRows, logRows }));
     expect("unknown_event_injected", injected === 1);
@@ -294,6 +415,24 @@ async function session(browser) {
     expect("reconnects", dom.reconnects === 1, String(dom.reconnects));
     expect("reconnecting_bar_shown", dom.reconnectingSeen > 0);
     expect("decision_over_new_node_socket", decisionOverNewSocket);
+
+    const unknownSockets = seen.sockets.length;
+    await page.goto(`/s/${ulid()}`);
+    await page.locator("[data-testid=stream-ended][data-reason=not_found]").waitFor();
+    await new Promise((r) => setTimeout(r, 1500));
+    const notFoundAttempts = seen.sockets.length - unknownSockets;
+    await page.screenshot({ path: join(shots, "09-session-not-found.png") });
+    observe("stream_unknown_session", `ended not_found after ${notFoundAttempts} attempt${notFoundAttempts === 1 ? "" : "s"}`);
+    expect("stream_unknown_session", notFoundAttempts === 1, String(notFoundAttempts));
+
+    await page.goto(`/s/${ulidOfSession}`);
+    await page.locator("[data-testid=session][data-conn=live]").waitFor();
+    await context.clearCookies();
+    await s.kill("SIGKILL");
+    await s.start();
+    const toPairing = await page.getByTestId("pair").waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    observe("stream_unauthorized", toPairing ? "routed to pairing" : "stayed");
+    expect("stream_unauthorized", toPairing);
     fake.close();
     await context.close();
   } finally {
@@ -306,6 +445,7 @@ mkdirSync(shots, { recursive: true });
 const browser = await chromium.launch();
 try {
   if (runAll || flags.screens) await screens(browser);
+  if (runAll || flags.settings) await settings(browser);
   if (runAll || flags.session) await session(browser);
 } catch (e) {
   failures.push(`crashed: ${e.stack ?? e}`);

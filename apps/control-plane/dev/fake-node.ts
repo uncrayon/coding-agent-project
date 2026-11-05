@@ -5,11 +5,31 @@
 // connects, says hello, and for each start_session job replays the script into that session.
 // The script is a JSON array of { type, payload, actor? }. Each `approval_request` waits for
 // its approval_decision job before the replay goes on. Events get node eids and node_seq.
-import type { Actor, CpToNode, EventId, Job, NodeEvent, NodeId, Seq, SessionId } from "@alethio/protocol";
+import type { Actor, CpToNode, EventId, HarnessId, Job, NodeEvent, NodeId, Seq, SessionId } from "@alethio/protocol";
+import type { NodeCapabilities } from "../src/pending-protocol.ts";
 import { parseArgs } from "node:util";
 import { ulid } from "../src/util.ts";
 
 export type Frame = CpToNode;
+
+const gateway = { state: "ready", detail: null, auth: "gateway_api_key" } as const;
+
+/** What a node with every M2 harness but Pi reports: efforts per docs/M2-P0.md, OpenRouter configured without a key. */
+export const FAKE_CAPABILITIES: NodeCapabilities = {
+  os: "linux-x86_64",
+  harnesses: [
+    { id: "claude-code" as HarnessId, version: "2.1.318", adapter_version: "0.100.0", models: ["deepseek-flash"], efforts: ["low", "medium", "high", "max"], approval_model: "per_tool", ...gateway },
+    { id: "codex" as HarnessId, version: "0.165.0", adapter_version: "2.5.0", models: ["deepseek-flash", "openrouter/qwen3-coder"], efforts: ["low", "medium", "high", "max"], approval_model: "escalation_only", ...gateway },
+    { id: "dsh" as HarnessId, version: "0.2.1-rc.5", adapter_version: "0.2.1-rc.5", models: ["deepseek-flash"], efforts: ["low", "high", "max"], approval_model: "escalation_only", ...gateway },
+    { id: "pi" as HarnessId, version: "missing", adapter_version: "missing", models: [], efforts: [], approval_model: "none", ...gateway, state: "not_installed", detail: "pi is not installed under apps/node/harness/pi" },
+  ],
+  gateway: {
+    models: [
+      { id: "deepseek-flash", provider: "deepseek", available: true, price: { input_cache_miss_nanousd_per_mtok: 150_000_000, output_nanousd_per_mtok: 600_000_000, tiered: true } },
+      { id: "openrouter/qwen3-coder", provider: "openrouter", available: false, price: null },
+    ],
+  },
+};
 type JobFrame = Extract<CpToNode, { t: "job" }>;
 
 export interface Draft {
@@ -88,7 +108,7 @@ export class FakeNode {
       node: this.node,
       name,
       version: "fake-0",
-      capabilities: { os: "linux-x86_64", harnesses: [{ id: "claude-code", version: "2.1.318", adapter_version: "0.100.0", models: ["deepseek-flash"] }] },
+      capabilities: FAKE_CAPABILITIES,
       pending_events: 0,
     });
     return welcome;
