@@ -1,12 +1,16 @@
-# Architecture (draft v0.3)
+# Architecture (draft v0.4)
 
 Status: proposal. Nothing here is implemented yet. Items marked **[verify]** are
 assumptions to confirm with a spike before we build on them. Items marked
 **[open]** are undecided.
 
+Changes in v0.4: OpenAI's Pando incorporated (§7.1); "baby Pando" `repo`
+remote in the control plane replaces `changeset-log`; provenance and rewind
+via plain git commits with trailers (§7.2); git remote URL as the seam for
+future source-control systems; spike M0.5.
+
 Changes in v0.3: we compete with `dsh` at the orchestration layer (§6.1);
-lessons from Anthropic's Scion and Zed's DeltaDB (§7.1); portable
-`changeset-log` with provenance and rewind replaces `RepoDO` (§7.2).
+lessons from Anthropic's Scion and Zed's DeltaDB (§7.1).
 
 Changes in v0.2: high-level mode redefined; new promise "adapts as the tech
 moves"; desktop node generalised to N execution nodes; replication replaces
@@ -285,12 +289,17 @@ merge(ws → target) · discard(ws) · describe(ws)
 | `container` | Whole environment: container + worktree + credentials per agent (the pattern of Google's open-source Scion testbed) | Docker/Podman/Apple containers. |
 | `vm` | Whole desktop (cua) | For computer use. |
 | `delta` [verify] | Zed's DeltaDB: CRDT history where every edit is tied to the conversation that produced it | Beta; licence and embeddability not stated. Candidate provider, not a dependency. |
-| `changeset-log` [open] | Our own, see §7.2 | Portable to all three backends. |
+| `repo` | A standard git remote hosted **in the control plane** ("baby Pando", §7.2) | Any git client works. Shared by all nodes; survives a sleeping laptop; replicates. |
 
-**Where the state lives.** Repositories and databases live on execution nodes
-(or GitHub). The control plane stores **metadata as events** in `WorkspaceDO`:
-provider, branch, commit SHA, Dolt commit, diffstat, checkpoints, PR URL. That
-metadata replicates like everything else.
+**The seam that keeps us ready.** Every git-based provider talks to *a git
+remote URL*. Whether that remote is our `repo`, GitHub, or a future hosted
+Pando/Scion-class service is configuration, not code. When those systems
+become available, adopting one means pointing the URL elsewhere.
+
+**Where the state lives.** Working copies and databases live on execution
+nodes. Shared git history lives in the `repo` remote (and optionally mirrors to
+GitHub). The control plane stores **metadata as events** in `WorkspaceDO`:
+provider, branch, commit SHA, Dolt commit, diffstat, checkpoints, PR URL.
 
 ### 7.1 Lessons from source control built for agents
 
@@ -302,8 +311,18 @@ Three systems redesign source control for agent workloads:
 - **Zed's DeltaDB** (beta). Records every edit as a delta tied to the
   conversation behind it, built on CRDTs; git stays for commits, branches
   and remotes.
-- **OpenAI's Pando** ("Scaling git at OpenAI"). [open] The article could not be
-  fetched from this environment (HTTP 403); not yet incorporated.
+- **OpenAI's Pando** (Nov 2026, internal; OpenAI says it is exploring ways to
+  share it). A new **backend** for git that keeps the git protocol and client
+  unchanged. Each push's packfile is stored as an immutable blob; each branch
+  move records a *ref version* (new tip, the pack, the earlier ref versions it
+  depends on); the ref pointer is updated with compare-and-swap. Consistency
+  is per-ref (causal), not repository-wide, so pushes to unrelated branches
+  never wait on each other. The server advertises only trunk on push, so a
+  branch's pack can be reused verbatim for later fetches; fetches are planned
+  by selecting stored packs and served via `packfile-uri`; background
+  compaction groups packs into levels (L0…L4) like an LSM tree. ~5x lower
+  median push latency, ~1 PB/day served. Built in 10 weeks with agents, using
+  a git conformance suite, deterministic simulation testing and TLA+/Lean.
 
 What we take from them:
 
@@ -311,38 +330,70 @@ What we take from them:
    not need a full checkout; where an API can answer (read a file, apply an
    edit, query history), use the API. Our MCP hub exposes `workspace.read`,
    `workspace.edit`, `workspace.history` for this.
-2. **Cheap, lock-free changes; no global merge lock** (Scion). Changes are
-   entries in a write-ahead log; conflicts are caught by tests after merge and
-   fixed by agents, not prevented by a human-scale queue.
+2. **No global ordering; no global merge lock** (Pando, Scion). Each branch is
+   updated by its own compare-and-swap; unrelated branches never wait on each
+   other. Conflicts are caught by tests after merge and fixed by agents, not
+   prevented by a human-scale queue.
 3. **Content-addressed immutable blobs + a minimal primary log, everything
-   else derived lazily** (Scion). This is the same shape as our event log
-   (§3.1), applied to code.
-4. **Provenance at edit granularity** (DeltaDB). Every file change links to the
+   else derived lazily** (Scion, Pando). This is the same shape as our event
+   log (§3.1), applied to code.
+4. **Change the backend, keep the protocol** (Pando). Agents and humans keep
+   using plain `git`; we do not invent a new client format. (This reverses
+   v0.3's `changeset-log`.)
+5. **Provenance at edit granularity** (DeltaDB). Every file change links to the
    event (model message / tool call) that produced it.
-5. **Rewind** (DeltaDB). Rewinding a session to an earlier event restores the
+6. **Rewind** (DeltaDB). Rewinding a session to an earlier event restores the
    workspace to match.
-6. **Review intent, not every line** (Scion). Validators and the high-level
+7. **Review intent, not every line** (Scion). Validators and the high-level
    mode present *what was intended and whether it was achieved*; line diffs are
    one click down.
 
-### 7.2 `changeset-log`: our portable workspace history [open]
+### 7.2 `repo`: a baby Pando in the control plane
 
-Replaces the earlier "git server inside a DO" idea (`RepoDO`), which was the
-shape of Cloudflare's Artifacts (Cloudflare-only).
+**Why we need it at all.** Not for scale: one person with 10–20 agents does
+not stress plain git. We need it because agent trees span nodes (§2): a
+sub-agent on EC2 and the main agent on the laptop need a **shared remote that
+is always up**. A bare repo on the laptop disappears when the laptop sleeps;
+GitHub works but puts every agent checkpoint on a third-party service. A
+remote inside the control plane is always reachable, replicates with
+everything else, and runs on all three backends.
 
-- `WorkspaceDO` holds a **changeset log**: each changeset = parent + list of
-  changed paths + content hashes + the `causation_id` of the event that made
-  it. Blobs are content-addressed in the backend's object storage (local
-  disk, the Celld bucket, or R2).
-- Every edit an agent makes, through the API or detected in a checkout, becomes
-  a changeset. Provenance (4) and rewind (5) fall out of this for free.
-- **Git stays the interchange format**: a workspace exports to a git branch or
-  PR on *accept*, and imports from git on create. We do not replace git; we
-  add a fine-grained, provenance-carrying log in front of it.
-- Runs on all three backends; replicates with everything else.
+**What we copy from Pando, scaled down:**
 
-Effort is significant. v0 uses `git-worktree` plus checkpoint events; the
-changeset log comes in M4.
+| Pando | Baby version |
+|---|---|
+| Packfile stored as an immutable blob per push | Same. Blob store = R2 binding (Cloudflare, Celld); local workerd [verify R2 or a disk service; fallback: chunked rows in a `BlobDO`, as Cloudflare Artifacts does]. |
+| Ref version = new tip + pack + dependencies, in a metadata store | `RepoDO` (`repo:<user>:<name>`) SQLite tables `refs`, `ref_versions`, `commit_index`. |
+| Ref pointer updated by compare-and-swap | Free: a DO handles one request at a time. One `RepoDO` per repo is plenty at our scale; shard to one DO per ref later if needed. |
+| Per-ref causal consistency | Same. No repository-wide snapshot. |
+| Advertise only trunk on push, reuse packs on fetch | Same; it is what keeps the Worker cheap. |
+| Fetch = select stored packs, send `packfile-uri` links | Same when the client enables `fetch.uriProtocols`; otherwise repack on the server with a git library [verify CPU/memory limits]. Agents' git config is ours to set. |
+| LSM-style compaction of packs into levels | A DO alarm compacts L0 packs into covers. |
+| Ran first as a read/write-through proxy to the old system | `repo` can mirror trunk (and accepted branches) to GitHub, so GitHub stays the human-facing remote. |
+
+**Provenance and rewind in plain git** (replaces v0.3's `changeset-log`):
+
+- Agents checkpoint as **ordinary commits** on their own branch, at least once
+  per turn that changed files.
+- Each commit carries trailers linking it to our event log:
+  `Agent-Session: <id>`, `Causation-Id: <event>`, `Harness:`, `Model:`.
+- **Provenance** = read the trailers. **Rewind to event N** = reset the
+  workspace to the last commit whose `Causation-Id` ≤ N.
+- *Accept* squashes or merges into trunk; the per-turn history stays in
+  `repo` for audit.
+
+**Engineering practice borrowed from Pando** (applies beyond `repo`):
+
+- A **conformance suite** run against real `git` (clone, fetch, push,
+  force-with-lease, shallow) so agents can change `repo` safely.
+- **Deterministic simulation tests** for `repo`, log replication and lease
+  fencing (§3.1), and the swarm limits (§8.4).
+- A TLA+ model of replication + leases before M4.
+
+**Risk:** implementing git's smart-HTTP protocol and pack validation inside a
+Worker is the hard part. It is spike M0.5; if it fails, `repo` runs as a
+small service on a node (with the same DO metadata), and loses only the
+"always up" property when that node is down.
 
 **High-level presentation** (no git vocabulary unless asked):
 
@@ -546,6 +597,8 @@ docs/
   3. Drive Claude Code (with DeepSeek via `ANTHROPIC_BASE_URL`) and `dsh` over
      ACP from Rust.
   4. Log replication between two local workerd instances with lease fencing.
+  5. Baby Pando: `git push` and `git clone` against a `RepoDO` on workerd,
+     packs in blob storage, ref CAS; same bundle on Cloudflare.
 - **M1, vertical slice:** start a session from the phone PWA, it runs on the
   laptop, events stream live; the git-worktree workspace with versions.
 - **M2, one config, every harness:** Codex, Pi, `dsh`; model gateway, auth
@@ -553,8 +606,8 @@ docs/
 - **M3, agent graph:** cross-harness spawn with profiles and briefs, task
   board, topics, ping, validators, budgets; A2A in and out.
 - **M4, run anywhere:** second node (EC2), cross-node trees, replication to
-  cloud, promote/migrate; GitHub as a Source; Dolt and container workspaces; `changeset-log` with
-  provenance and rewind.
+  cloud, promote/migrate; `repo` remote shared by nodes (with GitHub mirror);
+  GitHub as a Source; Dolt and container workspaces.
 - **M5, CUA** in a VM, host opt-in.
 - **M6, high-level mode** with recipes.
 
@@ -563,12 +616,13 @@ docs/
 ## 13. Open questions
 
 1. Our own agent loop: needed at all, and if so when (§6.1).
-2. OpenAI's Pando: article not readable from here; incorporate once read (§7.1).
+2. Git library for `repo` inside a Worker: isomorphic-git (JS) or gitoxide
+   compiled to Wasm (§7.2).
 3. Pi ACP adapter: which fork, or our own over `pi --mode rpc`.
 4. OpenAI terms for ChatGPT login in third-party harnesses: confirm before
    shipping the broker (§6.2).
-5. `changeset-log` (§7.2): build our own, or adopt DeltaDB if it turns out to
-   be open and embeddable.
+5. Commit granularity for checkpoints: per turn (default) or per tool call
+   (finer rewind, noisier history).
 6. Phone reachability in local-only mode: Tailscale vs Cloudflare Tunnel vs
    cloud replica as the default.
 7. Multi-user: single-user only, or design `UserDO` for teams now.
