@@ -90,7 +90,16 @@ pub enum RejectReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum Job {
-    StartSession { prompt: String, harness: HarnessId, model: String, repo: RepoRef },
+    StartSession {
+        prompt: String,
+        harness: HarnessId,
+        model: String,
+        /// Null is the harness's default.
+        effort: Option<Effort>,
+        repo: RepoRef,
+        /// The registry as it was when the session was created.
+        registry: crate::registry::RegistrySnapshot,
+    },
     ApprovalDecision { decision: ApprovalDecision },
     Cancel,
 }
@@ -132,7 +141,10 @@ pub fn node_may_write(body: &EventBody) -> bool {
         | EventBody::ApprovalRequest(_)
         | EventBody::Workspace(_)
         | EventBody::HarnessUpdate(_)
-        | EventBody::Error(_) => true,
+        | EventBody::Error(_)
+        | EventBody::ModelCall(_)
+        | EventBody::McpCall(_)
+        | EventBody::Compiled(_) => true,
         EventBody::Epoch(_)
         | EventBody::Prompt(_)
         | EventBody::CancelRequest(_)

@@ -43,6 +43,44 @@ fn is_harness_id(s: &str) -> bool {
     !b.is_empty() && b.len() <= 64 && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+/// `^[first][rest]{0,max-1}$` over ASCII.
+fn ascii_name(s: &str, max: usize, first: fn(u8) -> bool, rest: fn(u8) -> bool) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= max && first(b[0]) && b[1..].iter().all(|c| rest(*c))
+}
+
+fn lower_digit_dash(c: u8) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'
+}
+
+fn is_provider_id(s: &str) -> bool {
+    ascii_name(s, 32, |c| c.is_ascii_lowercase(), lower_digit_dash)
+}
+
+fn is_skill_name(s: &str) -> bool {
+    ascii_name(s, 64, |c| c.is_ascii_lowercase() || c.is_ascii_digit(), lower_digit_dash)
+}
+
+fn is_rule_id(s: &str) -> bool {
+    ascii_name(s, 32, |c| c.is_ascii_lowercase() || c.is_ascii_digit(), lower_digit_dash)
+}
+
+fn is_mcp_server_name(s: &str) -> bool {
+    ascii_name(s, 16, |c| c.is_ascii_lowercase(), |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') && !s.contains("__")
+}
+
+fn is_env_name(s: &str) -> bool {
+    ascii_name(s, 64, |c| c.is_ascii_uppercase(), |c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn is_model_call_id(s: &str) -> bool {
+    prefixed_ulid(s, "mc_")
+}
+
+fn is_hub_call_id(s: &str) -> bool {
+    prefixed_ulid(s, "hc_")
+}
+
 fn is_nonempty(s: &str) -> bool {
     !s.is_empty()
 }
@@ -113,6 +151,35 @@ string_id!(
     HarnessId, is_harness_id
 );
 
+string_id!(
+    /// `^[a-z][a-z0-9-]{0,31}$`, open set: `deepseek`, `openrouter`.
+    ProviderId, is_provider_id
+);
+string_id!(
+    /// `^[a-z0-9][a-z0-9-]{0,63}$` (the Agent Skills rule).
+    SkillName, is_skill_name
+);
+string_id!(
+    /// `^[a-z][a-z0-9_]{0,15}$` without `__`, so `mcp__alethio__<server>__<tool>` fits 64.
+    McpServerName, is_mcp_server_name
+);
+string_id!(
+    /// `^[A-Z][A-Z0-9_]{0,63}$`: names a variable, never holds a secret.
+    EnvName, is_env_name
+);
+string_id!(
+    /// `^[a-z0-9][a-z0-9-]{0,31}$`, unique within a tool policy.
+    RuleId, is_rule_id
+);
+string_id!(
+    /// `mc_<ulid>`, minted by the gateway per model call.
+    ModelCallId, is_model_call_id
+);
+string_id!(
+    /// `hc_<ulid>`, minted by the hub per tool call.
+    HubCallId, is_hub_call_id
+);
+
 pub enum EventOrigin<'a> {
     ControlPlane,
     Node(&'a str),
@@ -149,6 +216,10 @@ uint_id!(
 uint_id!(
     /// Dense per (node, session), from 1.
     NodeSeq
+);
+uint_id!(
+    /// Registry revision: 0 is empty, +1 per write.
+    RegistryVersion
 );
 
 /// RFC 3339 with a `T` separator and an explicit offset, e.g. `2026-11-05T07:58:00.123Z`.

@@ -19,7 +19,17 @@ const SHA = 'a'.repeat(40);
 const SHA2 = 'b'.repeat(40);
 const AGENT = { kind: 'agent', harness: 'claude-code' };
 const REPO = { provider: 'node_local', node: NODE, name: 'scratch' };
-const CAPS = { os: 'linux-x86_64', harnesses: [{ id: 'claude-code', version: '2.1.318', adapter_version: '0.100.0', models: ['deepseek-flash'] }] };
+const HARNESS = { id: 'claude-code', version: '2.1.318', adapter_version: '0.100.0', models: ['deepseek-flash'], efforts: ['low', 'medium', 'high', 'max'], state: 'ready', detail: null, approval_model: 'per_tool', auth: 'gateway_api_key' };
+const GATEWAY = { models: [
+  { id: 'deepseek-flash', provider: 'deepseek', available: true, price: { input_cache_miss_nanousd_per_mtok: 150000000, output_nanousd_per_mtok: 600000000, tiered: true } },
+  { id: 'openrouter/deepseek-v4.1-flash', provider: 'openrouter', available: false, price: null },
+] };
+const CAPS = { os: 'linux-x86_64', harnesses: [HARNESS], gateway: GATEWAY };
+const SKILL = { kind: 'skill', name: 'stamp', description: 'Stamp a nonce.', body: 'Call the ticket tool.', files: [{ path: 'ref/notes.md', content: 'x' }] };
+const INSTRUCTION = { kind: 'instruction', name: 'house-rules', body: 'Keep answers short.', harnesses: null };
+const MCP_SERVER = { kind: 'mcp_server', name: 'tickets', command: '/usr/bin/node', args: ['/x/mcp-ticket.mjs'], env: [['TICKET_LOG', '/tmp/log.jsonl']], secret_env: ['TICKET_SECRET'] };
+const POLICY = { kind: 'tool_policy', name: 'default', rules: [{ id: 'allow-ticket', server: 'tickets', tool: 'ticket', harnesses: null, verdict: 'allow' }], default_verdict: 'deny' };
+const SNAPSHOT = { version: 4, sha256: 'c'.repeat(64), items: [INSTRUCTION, MCP_SERVER, SKILL, POLICY] };
 
 const RAW = Symbol('raw');
 const raw = (text) => ({ [RAW]: text });
@@ -53,6 +63,26 @@ const P = {
   status: { state: 'done', stop_reason: 'end_turn' },
   harness_update: { acp_kind: 'available_commands_update', raw: { availableCommands: [] } },
   error: { where: 'workspace', message: 'git config audit failed', raw: null },
+  model_call: {
+    call_id: `mc_${U('G')}`, wire: 'anthropic_messages', provider: 'deepseek', requested_model: 'deepseek-flash', upstream_model: 'deepseek-flash',
+    served_model: 'deepseek-flash', stream: true, request_effort: 'low', request_tools: ['Bash', 'mcp__alethio__tickets__ticket'], status: 200, outcome: 'ok',
+    partial: false, tokens: { input_total: 37, input_cache_hit: 0, input_cache_miss: 37, input_cache_write: 0, output: 12, reasoning: null },
+    cost: { nanousd: 12750, price_id: 'deepseek-flash', tier: 'off_peak' },
+    usage_raw: { source: 'sse', objects: [{ at: 'message_start.message.usage', usage: { input_tokens: 37 } }, { at: 'message_delta.usage', usage: { output_tokens: 12 } }] },
+    started_at: TS, ttfb_ms: 210, duration_ms: 900, request_bytes: 1200, response_bytes: 3400, error: null,
+  },
+  mcp_call: {
+    call_id: `hc_${U('H')}`, server: 'tickets', tool: 'ticket', exposed_as: 'tickets__ticket', arguments: { nonce: 'n1' }, verdict: 'allow',
+    policy: { registry_version: 4, rule_id: 'allow-ticket' }, outcome: 'ok', result: { content: [{ type: 'text', text: 'T-0011aabb' }] },
+    server_pid: 4242, duration_ms: 12, error: null,
+  },
+  compiled: {
+    harness: 'claude-code', registry_version: 4, registry_sha256: 'c'.repeat(64),
+    files: [{ path: '.claude/skills/stamp/SKILL.md', sha256: 'd'.repeat(64), item: 'skill:stamp' }],
+    home_files: [{ path: '.codex/config.toml', sha256: 'e'.repeat(64) }],
+    skipped: [{ path: 'CLAUDE.md', reason: 'exists_not_generated' }],
+    mcp: { name: 'alethio', transport: 'http', tools: ['tickets__ticket'], untrusted: [], dropped: [{ server: 'tickets', tool: 'x'.repeat(60), reason: 'name_too_long' }] },
+  },
 };
 
 const nodeEvent = (n, type, payload = P[type], extra) => nodeEnv(n, type, payload, extra);
@@ -150,6 +180,27 @@ add('event.error', { canonical: ev('error'), 'raw-missing-reads-null': ev('error
   'missing-where': ev('error', { message: 'y', raw: null }),
   'envelope-as-array': [1, 5, NODE_EID(1), TS, 16, SESSION, AGENT, null, 3, 'error', {}],
 });
+add('event.model_call', {
+  canonical: ev('model_call', P.model_call),
+  'rejected-unpriced': ev('model_call', set(P.model_call, { outcome: 'rejected_revoked', status: 401, served_model: null, tokens: null, cost: null, usage_raw: null, ttfb_ms: null })),
+}, {
+  'float-nanousd': ev('model_call', set(P.model_call, { cost: { nanousd: 12.5, price_id: 'deepseek-flash', tier: 'off_peak' } })),
+  'openai-chat-wire': ev('model_call', set(P.model_call, { wire: 'openai_chat' })),
+  'bad-call-id': ev('model_call', set(P.model_call, { call_id: 'mc_1' })),
+});
+add('event.mcp_call', {
+  canonical: ev('mcp_call', P.mcp_call),
+  'unresolved-revoked': ev('mcp_call', set(P.mcp_call, { server: null, verdict: null, policy: null, outcome: 'server_error', result: null, server_pid: null, error: 'revoked' })),
+}, {
+  'unknown-outcome': ev('mcp_call', set(P.mcp_call, { outcome: 'exploded' })),
+  'server-with-double-underscore': ev('mcp_call', set(P.mcp_call, { server: 'tic__kets' })),
+  'missing-result': ev('mcp_call', without(P.mcp_call, 'result')),
+});
+add('event.compiled', { canonical: ev('compiled', P.compiled) }, {
+  'absolute-path': ev('compiled', set(P.compiled, { files: [{ path: '/etc/passwd', sha256: 'd', item: 'skill:x' }] })),
+  'dotdot-path': ev('compiled', set(P.compiled, { skipped: [{ path: '../x', reason: 'symlink_in_path' }] })),
+  'bad-transport': ev('compiled', set(P.compiled, { mcp: set(P.compiled.mcp, { transport: 'carrier_pigeon' }) })),
+});
 add('event.unknown', {
   'future-type': ev('spawn', { child: SESSION }),
   'envelope-v2': set(ev('status'), { v: 2, new_envelope_field: 'x' }),
@@ -233,8 +284,11 @@ add('cp_to_node.reject', {
 });
 const jobFrame = (body) => ({ t: 'job', session: SESSION, seq: 2, eid: CP_EID('prompt'), body });
 add('cp_to_node.job.start_session', {
-  canonical: jobFrame({ kind: 'start_session', prompt: P.prompt.text, harness: 'claude-code', model: 'deepseek-flash', repo: REPO }),
+  canonical: jobFrame({ kind: 'start_session', prompt: P.prompt.text, harness: 'claude-code', model: 'deepseek-flash', effort: 'low', repo: REPO, registry: SNAPSHOT }),
+  'effort-absent-reads-null': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'codex', model: 'm', repo: REPO, registry: { version: 0, sha256: '', items: [] } }),
 }, {
+  'effort-ultra': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'claude-code', model: 'm', effort: 'ultra', repo: REPO, registry: SNAPSHOT }),
+  'missing-registry': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'claude-code', model: 'm', effort: null, repo: REPO }),
   'repo-github': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'claude-code', model: 'm', repo: { provider: 'github' } }),
   'unknown-job-kind': jobFrame({ kind: 'reboot' }),
 });
@@ -249,7 +303,7 @@ add('cp_to_node.job.cancel', { canonical: jobFrame({ kind: 'cancel' }) }, {
 });
 
 // API bodies.
-const summary = { session: SESSION, title: 'create hello.txt containing hi', state: 'awaiting_approval', node: NODE, harness: 'claude-code', model: 'deepseek-flash', created_at: TS, updated_at: TS, last_seq: 6, pending_approvals: 1 };
+const summary = { session: SESSION, title: 'create hello.txt containing hi', state: 'awaiting_approval', node: NODE, harness: 'claude-code', model: 'deepseek-flash', created_at: TS, updated_at: TS, last_seq: 6, pending_approvals: 1, effort: 'low', registry_version: 4, spend_nanousd: 32466222 };
 const nodeSummary = { node: NODE, name: 'laptop', online: true, last_seen: TS, capabilities: CAPS };
 const events = [cpEnv(1, 'epoch/16', 'epoch', P.epoch), cpEnv(2, 'prompt', 'prompt', P.prompt, { kind: 'user', device: DEVICE }), ev('spawn', {})];
 add('api.pair_claim_request', { device: { code: 'ABCD-1234', kind: 'device', name: 'phone' } }, {
@@ -269,6 +323,9 @@ add('api.pair_codes_response', { canonical: { code: 'WXYZ-9876', expires_at: TS 
 add('api.me_response', { canonical: { device: DEVICE, name: 'phone' } }, { 'node-id-as-device': { device: NODE, name: 'phone' } });
 add('api.node_list', { one: [nodeSummary], empty: [] }, {
   'online-string': [set(nodeSummary, { online: 'yes' })],
+  'effort-ultra': [set(nodeSummary, { capabilities: set(CAPS, { harnesses: [set(HARNESS, { efforts: ['ultra'] })] }) })],
+  'missing-gateway': [set(nodeSummary, { capabilities: without(CAPS, 'gateway') })],
+  'float-price': [set(nodeSummary, { capabilities: set(CAPS, { gateway: { models: [set(GATEWAY.models[0], { price: { input_cache_miss_nanousd_per_mtok: 0.15, output_nanousd_per_mtok: 1, tiered: false } })] } }) })],
   'not-an-array': nodeSummary,
 });
 add('api.session_list', { one: [summary] }, {
@@ -276,8 +333,10 @@ add('api.session_list', { one: [summary] }, {
   'missing-last-seq': [without(summary, 'last_seq')],
 });
 add('api.create_session_request', {
-  canonical: { client_request_id: 'cr_1', prompt: P.prompt.text, node: NODE, harness: 'claude-code', model: 'deepseek-flash', repo: REPO },
+  canonical: { client_request_id: 'cr_1', prompt: P.prompt.text, node: NODE, harness: 'claude-code', model: 'deepseek-flash', repo: REPO, effort: 'high' },
+  'm1-body-effort-null': { client_request_id: 'cr_1', prompt: P.prompt.text, node: NODE, harness: 'claude-code', model: 'deepseek-flash', repo: REPO },
 }, {
+  'effort-ultra': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'claude-code', model: 'm', repo: REPO, effort: 'ultra' },
   'missing-repo': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'claude-code', model: 'm' },
   'harness-uppercase': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'Claude', model: 'm', repo: REPO },
 });
@@ -296,10 +355,44 @@ add('api.api_error', {
   'already-decided': { error: 'already_decided', decision: P.approval },
   'session-ended': { error: 'session_ended' },
   'rate-limited': { error: 'rate_limited' },
+  'bad-item': { error: 'bad_item', message: '$.secret_env[0]: invalid EnvName' },
+  'unsupported-verdict': { error: 'unsupported_verdict' },
+  'too-large': { error: 'too_large' },
 }, {
+  'bad-item-without-message': { error: 'bad_item' },
   'already-decided-without-decision': { error: 'already_decided' },
   'unknown-error': { error: 'teapot' },
 });
+
+add('api.registry_item', {
+  skill: SKILL,
+  'skill-files-absent-reads-empty': without(SKILL, 'files'),
+  instruction: set(INSTRUCTION, { harnesses: ['codex', 'dsh'] }),
+  'mcp-server': MCP_SERVER,
+  'tool-policy-ask-parses': set(POLICY, { rules: [{ id: 'ask-all', server: '*', tool: '*', harnesses: ['codex'], verdict: 'ask' }] }),
+}, {
+  'skill-name-dotdot': set(SKILL, { name: '../x' }),
+  'server-name-double-underscore': set(MCP_SERVER, { name: 'tic__kets' }),
+  'server-name-17-chars': set(MCP_SERVER, { name: 'a'.repeat(17) }),
+  'secret-env-deepseek': set(MCP_SERVER, { secret_env: ['deepseek'] }),
+  'secret-env-provider-path': set(MCP_SERVER, { secret_env: ['provider/deepseek'] }),
+  'relative-command': set(MCP_SERVER, { command: 'node' }),
+  'skill-path-backslash': set(SKILL, { files: [{ path: 'a\\b.md', content: '' }] }),
+  'skill-path-dotdot': set(SKILL, { files: [{ path: 'a/../b.md', content: '' }] }),
+  'skill-path-alethio': set(SKILL, { files: [{ path: '.alethio/generated.json', content: '' }] }),
+  'skill-path-nul': set(SKILL, { files: [{ path: 'a\u0000b', content: '' }] }),
+  'skill-path-case-collision': set(SKILL, { files: [{ path: 'Notes.md', content: '' }, { path: 'NOTES.md', content: '' }] }),
+  'skill-path-shadows-skill-md': set(SKILL, { files: [{ path: 'Skill.MD', content: '' }] }),
+  'duplicate-env': set(MCP_SERVER, { env: [['A', '1']], secret_env: ['A'] }),
+  'duplicate-rule-id': set(POLICY, { rules: [POLICY.rules[0], POLICY.rules[0]] }),
+  'policy-not-default': set(POLICY, { name: 'mine' }),
+  'unknown-kind': { kind: 'agent', name: 'x' },
+});
+add('api.registry_snapshot', { canonical: SNAPSHOT, empty: { version: 0, sha256: '', items: [] } }, {
+  'bad-item-inside': set(SNAPSHOT, { items: [set(SKILL, { name: 'Bad' })] }),
+  'version-negative': set(SNAPSHOT, { version: -1 }),
+});
+add('api.registry_write_response', { canonical: { version: 5 } }, { 'version-string': { version: '5' } });
 
 rmSync(join(root, 'valid'), { recursive: true, force: true });
 rmSync(join(root, 'invalid'), { recursive: true, force: true });

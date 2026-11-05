@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Event, SessionId } from "../src/index.ts";
 import { emptyView, pendingApprovals, reduceSession, type SessionView } from "../src/index.ts";
-import { approval, approvalRequest, checkpoint, chunk, ev, opening, REQ1, REQ2, SESSION, status, tool, toolResult } from "./events.ts";
+import { approval, approvalRequest, checkpoint, chunk, ev, mcpCall, modelCall, opening, REQ1, REQ2, SESSION, status, tool, toolResult } from "./events.ts";
 
 const fold = (events: Event[], from: SessionView = emptyView(SESSION as SessionId)) => events.reduce(reduceSession, from);
 
@@ -96,4 +96,35 @@ test("usage keeps the latest report", () => {
   const usage = (seq: number, used: number) => ev(seq, "usage", { used, size: 200000, served_model: "deepseek-flash", harness_cost: null, raw: {} }, { actor: "agent" });
   const v = fold([...opening(), usage(6, 10), usage(7, 20)]);
   assert.equal(v.usage?.used, 20);
+});
+
+test("spend sums nanousd and tokens", () => {
+  const v = fold([...opening(), modelCall(6, { nanousd: 100, input: 10, output: 2 }), modelCall(7, { nanousd: 50, input: 5, output: 1 })]);
+  assert.deepEqual(v.spend, { source: "gateway", calls: 2, priced_calls: 2, partial_calls: 0, nanousd: 150, input_tokens: 15, output_tokens: 3 });
+});
+
+test("unpriced call counts in calls not priced_calls", () => {
+  const v = fold([...opening(), modelCall(6, { nanousd: null, input: 10, output: 2 }), modelCall(7, { nanousd: 7, input: 1, output: 1, partial: true })]);
+  assert.equal(v.spend.calls, 2);
+  assert.equal(v.spend.priced_calls, 1);
+  assert.equal(v.spend.partial_calls, 1);
+  assert.equal(v.spend.nanousd, 7);
+});
+
+test("rejected calls count zero nanousd", () => {
+  const v = fold([...opening(), modelCall(6, { outcome: "rejected_revoked" })]);
+  assert.equal(v.spend.calls, 1);
+  assert.equal(v.spend.nanousd, 0);
+});
+
+test("model_call after terminal is counted in spend and late_events", () => {
+  const v = fold([...opening(), status(6, "done"), modelCall(7, { nanousd: 9, input: 1, output: 1 })]);
+  assert.equal(v.state, "done");
+  assert.equal(v.late_events, 1);
+  assert.equal(v.spend.nanousd, 9);
+});
+
+test("mcp_call outcomes fold into ok denied failed", () => {
+  const v = fold([...opening(), mcpCall(6, "ok"), mcpCall(7, "denied"), mcpCall(8, "timeout"), mcpCall(9, "ok")]);
+  assert.deepEqual(v.mcp_calls, { ok: 2, denied: 1, failed: 1 });
 });

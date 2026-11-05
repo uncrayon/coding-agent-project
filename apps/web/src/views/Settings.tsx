@@ -1,4 +1,4 @@
-import type { ApprovalModel, AuthMode, GatewayModel, HarnessInfo, NodeSummaryM2 } from "../../../control-plane/src/pending-protocol.ts";
+import type { ApprovalModel, AuthMode, GatewayModel, HarnessInfo, NodeSummary } from "@alethio/protocol";
 import type { Navigate } from "../main.tsx";
 import { useDirectory } from "./SessionList.tsx";
 
@@ -60,7 +60,7 @@ function ModelRow({ m }: { m: GatewayModel }) {
   );
 }
 
-function NodeSection({ n }: { n: NodeSummaryM2 }) {
+function NodeSection({ n }: { n: NodeSummary }) {
   return (
     <section class="settings-node" data-testid="settings-node" data-node={n.node}>
       <h2 class="settings-node-head">

@@ -1,0 +1,45 @@
+[
+  {
+    "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "name": "laptop",
+    "online": true,
+    "last_seen": "2026-11-05T08:00:00.123Z",
+    "capabilities": {
+      "os": "linux-x86_64",
+      "harnesses": [
+        {
+          "id": "claude-code",
+          "version": "2.1.318",
+          "adapter_version": "0.100.0",
+          "models": [
+            "deepseek-flash"
+          ],
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "state": "ready",
+          "detail": null,
+          "approval_model": "per_tool",
+          "auth": "gateway_api_key"
+        }
+      ],
+      "gateway": {
+        "models": [
+          {
+            "id": "deepseek-flash",
+            "provider": "deepseek",
+            "available": true,
+            "price": {
+              "input_cache_miss_nanousd_per_mtok": 0.15,
+              "output_nanousd_per_mtok": 1,
+              "tiered": false
+            }
+          }
+        ]
+      }
+    }
+  }
+]

@@ -16,11 +16,15 @@ import type {
   RepoRef,
   Seq,
   SessionId,
+  Effort,
+  Job,
+  RegistrySnapshot,
+  RegistryVersion,
+  SessionSummary,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { nodeBatchViolation, originOf } from "./allow.ts";
 import { node, user, type Env } from "./env.ts";
-import type { Effort, JobM2, RegistrySnapshot, SummaryM2 } from "./pending-protocol.ts";
 import { snapshotOf } from "./registry-do.ts";
 import { EMPTY, isTerminal, step, type Fold } from "./summary.ts";
 import { closedSocket, fail, iso, Meta, migrate, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
@@ -59,7 +63,7 @@ export interface InitArgs {
 type Info = Omit<InitArgs, "prompt" | "device" | "registry"> & { registry_version: number };
 
 export type AppendResult = { ok: true; acks: AckEntry[] } | { ok: false; reject: RejectReason };
-export type JobFrame = { seq: Seq; eid: EventId; body: JobM2 };
+export type JobFrame = { seq: Seq; eid: EventId; body: Job };
 
 /** An event before the log places it: everything but `seq`, `epoch` and `session`. */
 type Draft = Omit<NodeEvent, "v"> & { sha: string };
@@ -131,7 +135,7 @@ export class SessionDO extends DurableObject<Env> {
   /** The registry as it was when the session was created; an M1 session ran with none. */
   private async registry(): Promise<RegistrySnapshot> {
     const raw = this.meta.get("registry");
-    return raw ? (JSON.parse(raw) as RegistrySnapshot) : snapshotOf(0, []);
+    return raw ? (JSON.parse(raw) as RegistrySnapshot) : snapshotOf(0 as RegistryVersion, []);
   }
 
   private toEvent(r: Row, session: SessionId): Event {
@@ -206,7 +210,7 @@ export class SessionDO extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now());
   }
 
-  async init(a: InitArgs): Promise<SummaryM2> {
+  async init(a: InitArgs): Promise<SessionSummary> {
     const drafts = await Promise.all([
       cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }),
       cpEvent(a.session, "prompt", { kind: "user", device: a.device }, { type: "prompt", payload: { text: a.prompt } }),
@@ -226,7 +230,7 @@ export class SessionDO extends DurableObject<Env> {
     return this.summary()!;
   }
 
-  summary(): SummaryM2 | null {
+  summary(): SessionSummary | null {
     const info = this.info();
     if (!info) return null;
     const f = this.fold();
@@ -242,7 +246,7 @@ export class SessionDO extends DurableObject<Env> {
       last_seq: f.last_seq as Seq,
       pending_approvals: f.pending.length,
       effort: info.effort ?? null,
-      registry_version: info.registry_version ?? 0,
+      registry_version: (info.registry_version ?? 0) as RegistryVersion,
       spend_nanousd: f.spend_nanousd,
     };
   }
@@ -294,7 +298,7 @@ export class SessionDO extends DurableObject<Env> {
     const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, after).toArray()[0];
     if (!info || !r) return null;
     const payload = JSON.parse(r.payload);
-    const jobs: Record<string, () => Promise<JobM2>> = {
+    const jobs: Record<string, () => Promise<Job>> = {
       prompt: async () => ({
         kind: "start_session",
         prompt: payload.text,

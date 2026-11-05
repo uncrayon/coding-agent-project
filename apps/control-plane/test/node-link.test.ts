@@ -63,7 +63,7 @@ describe("node-link", () => {
     const bad = await FakeNode.connect(s.url, "not-a-token", p.node as NodeId);
     assert.equal((await bad.closed).code, 4001);
     const old = await connect(false);
-    old.send({ t: "hello", protocol: 2, node: p.node, name: "x", version: "x", capabilities: { os: "x", harnesses: [] }, pending_events: 0 });
+    old.send({ t: "hello", protocol: 2, node: p.node, name: "x", version: "x", capabilities: { os: "x", harnesses: [], gateway: { models: [] } }, pending_events: 0 });
     assert.equal((await old.closed).code, 4002);
     const first = await connect();
     const second = await connect();

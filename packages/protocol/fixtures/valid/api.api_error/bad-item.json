@@ -1,0 +1,4 @@
+{
+  "error": "bad_item",
+  "message": "$.secret_env[0]: invalid EnvName"
+}

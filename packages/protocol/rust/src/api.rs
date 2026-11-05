@@ -83,6 +83,11 @@ pub struct SessionSummary {
     pub last_seq: Seq,
     #[ts(type = "number")]
     pub pending_approvals: u64,
+    pub effort: Option<Effort>,
+    pub registry_version: RegistryVersion,
+    /// Gateway cost so far, from `model_call` events.
+    #[ts(type = "number")]
+    pub spend_nanousd: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -95,6 +100,8 @@ pub struct CreateSessionRequest {
     pub harness: HarnessId,
     pub model: String,
     pub repo: RepoRef,
+    /// Absent (an M1 body) parses as null: the harness's default.
+    pub effort: Option<Effort>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -157,6 +164,9 @@ pub enum ApiError {
     Forbidden,
     NotFound,
     RateLimited,
+    BadItem { message: String },
+    UnsupportedVerdict,
+    TooLarge,
 }
 
 crate::object_only!(PairClaimRequest, PairClaimResponse, PairCodesRequest, PairCodesResponse, MeResponse, NodeSummary, SessionSummary, CreateSessionRequest, CreateSessionResponse, EventsPage, SeqResponse, StreamFrame, DecideRequest, CancelSessionRequest, ApiError);

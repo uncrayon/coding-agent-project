@@ -1,7 +1,9 @@
 import type { DeviceId } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env.ts";
-import type { RegistryItem, RegistryKind, RegistrySnapshot, RegistryVersion } from "./pending-protocol.ts";
+import type { RegistryItem, RegistrySnapshot, RegistryVersion } from "@alethio/protocol";
+
+type RegistryKind = RegistryItem["kind"];
 import { fail, iso, migrate, sha256Hex, type Failure } from "./util.ts";
 
 const SCHEMA = [
@@ -60,7 +62,7 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   private current(): RegistryVersion {
-    return this.sql.exec<{ v: number | null }>("SELECT max(version) AS v FROM revisions").one().v ?? 0;
+    return (this.sql.exec<{ v: number | null }>("SELECT max(version) AS v FROM revisions").one().v ?? 0) as RegistryVersion;
   }
 
   private itemsAt(version: RegistryVersion): RegistryItem[] {
@@ -111,7 +113,7 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   private append(kind: RegistryKind, name: string, op: "put" | "delete", body: string | null, sha: string | null, device: DeviceId): RegistryVersion {
-    const version = this.current() + 1;
+    const version = (this.current() + 1) as RegistryVersion;
     this.sql.exec("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", version, kind, name, op, body, sha, iso(), device);
     return version;
   }

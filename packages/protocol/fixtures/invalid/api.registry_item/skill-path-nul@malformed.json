@@ -1,0 +1,12 @@
+{
+  "kind": "skill",
+  "name": "stamp",
+  "description": "Stamp a nonce.",
+  "body": "Call the ticket tool.",
+  "files": [
+    {
+      "path": "a\u0000b",
+      "content": ""
+    }
+  ]
+}

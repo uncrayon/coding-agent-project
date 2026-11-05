@@ -1,6 +1,6 @@
 import type { HarnessId } from "@alethio/protocol";
 import { useState } from "preact/hooks";
-import type { Effort, HarnessInfo, NodeSummaryM2 } from "../../../control-plane/src/pending-protocol.ts";
+import type { Effort, HarnessInfo, NodeSummary } from "@alethio/protocol";
 import { api, requestId, ulidOf } from "../api.ts";
 import type { Navigate } from "../main.tsx";
 
@@ -11,7 +11,7 @@ interface Picks {
 }
 
 interface Choice {
-  node: NodeSummaryM2 | undefined;
+  node: NodeSummary | undefined;
   harness: HarnessInfo | null;
   model: string | null;
   effort: Effort | null;
@@ -23,7 +23,7 @@ interface Choice {
  * What the user picked, corrected against what the node offers: a harness that is ready, a model
  * that harness speaks and the gateway can call, and an effort the harness maps (null = its default).
  */
-function choose(nodes: NodeSummaryM2[], want: Picks): Choice {
+function choose(nodes: NodeSummary[], want: Picks): Choice {
   const node = nodes.find((n) => n.online) ?? nodes[0];
   const unavailable = new Set(node?.capabilities.gateway.models.filter((m) => !m.available).map((m) => m.id));
   const ready = node?.capabilities.harnesses.filter((h) => h.state === "ready") ?? [];
@@ -66,7 +66,7 @@ function Picker({ testid, label, options, value, onPick }: { testid: string; lab
 
 const DEFAULT_EFFORT = "default";
 
-export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeSummaryM2[] | null }) {
+export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeSummary[] | null }) {
   const [prompt, setPrompt] = useState("");
   const [clientRequestId] = useState(requestId);
   const [busy, setBusy] = useState(false);

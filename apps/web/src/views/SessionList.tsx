@@ -1,5 +1,5 @@
 import type { SessionState } from "@alethio/protocol";
-import type { NodeSummaryM2, SummaryM2 } from "../../../control-plane/src/pending-protocol.ts";
+import type { NodeSummary, SessionSummary } from "@alethio/protocol";
 import { useEffect, useState } from "preact/hooks";
 import { api, ulidOf } from "../api.ts";
 import { relTime, stateLabel } from "../format.ts";
@@ -17,9 +17,9 @@ export function StatePill({ state }: { state: SessionState }) {
 }
 
 /** Polls sessions and nodes every 3 s while the page is visible. */
-export function useDirectory(): { sessions: SummaryM2[] | null; nodes: NodeSummaryM2[] | null } {
-  const [sessions, setSessions] = useState<SummaryM2[] | null>(null);
-  const [nodes, setNodes] = useState<NodeSummaryM2[] | null>(null);
+export function useDirectory(): { sessions: SessionSummary[] | null; nodes: NodeSummary[] | null } {
+  const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
+  const [nodes, setNodes] = useState<NodeSummary[] | null>(null);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let live = true;

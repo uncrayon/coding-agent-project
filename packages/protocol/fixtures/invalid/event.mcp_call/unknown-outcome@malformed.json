@@ -1,0 +1,41 @@
+{
+  "seq": 5,
+  "epoch": 16,
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "v": 1,
+  "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z93",
+  "ts": "2026-11-05T08:00:00.123Z",
+  "actor": {
+    "kind": "agent",
+    "harness": "claude-code"
+  },
+  "causation_id": null,
+  "node_seq": 3,
+  "type": "mcp_call",
+  "payload": {
+    "call_id": "hc_01JC2G7Q8M3X9K4T5V6W7Y8Z9H",
+    "server": "tickets",
+    "tool": "ticket",
+    "exposed_as": "tickets__ticket",
+    "arguments": {
+      "nonce": "n1"
+    },
+    "verdict": "allow",
+    "policy": {
+      "registry_version": 4,
+      "rule_id": "allow-ticket"
+    },
+    "outcome": "exploded",
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "T-0011aabb"
+        }
+      ]
+    },
+    "server_pid": 4242,
+    "duration_ms": 12,
+    "error": null
+  }
+}

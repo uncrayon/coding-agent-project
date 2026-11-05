@@ -1,0 +1,16 @@
+{
+  "kind": "skill",
+  "name": "stamp",
+  "description": "Stamp a nonce.",
+  "body": "Call the ticket tool.",
+  "files": [
+    {
+      "path": "Notes.md",
+      "content": ""
+    },
+    {
+      "path": "NOTES.md",
+      "content": ""
+    }
+  ]
+}

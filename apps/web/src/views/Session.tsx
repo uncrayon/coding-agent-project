@@ -1,5 +1,5 @@
 import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonValue, type SessionId, type SessionView, type ToolCallState } from "@alethio/protocol";
-import type { SummaryM2 } from "../../../control-plane/src/pending-protocol.ts";
+import type { SessionSummary } from "@alethio/protocol";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, requestId, type Failure } from "../api.ts";
 import { tokens } from "../format.ts";
@@ -175,7 +175,7 @@ const ENDED: Record<Exclude<Ended, "unauthorized">, string> = {
 export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav: Navigate; onUnauthorized: () => void }) {
   const session = `session:${ulid}` as SessionId;
   const [s, setS] = useState<StreamState>(() => initialStream(session));
-  const [summary, setSummary] = useState<SummaryM2 | null>(null);
+  const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [stopId, setStopId] = useState<string | null>(null);
   const stream = useRef<Stream | null>(null);
@@ -263,13 +263,13 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} />
         ))}
       </section>
-      {(v.usage || s.spend.calls > 0) && (
+      {(v.usage || v.spend.calls > 0) && (
         <p class="usage" data-testid="usage">
           {v.usage && `${tokens(v.usage.used)} / ${tokens(v.usage.size)} tokens`}
-          {v.usage && s.spend.calls > 0 && " · "}
-          {s.spend.calls > 0 && (
-            <span data-testid="spend" data-nanousd={s.spend.nanousd} title={`${s.spend.priced_calls} of ${s.spend.calls} calls priced`}>
-              {usd(s.spend.nanousd)} gateway
+          {v.usage && v.spend.calls > 0 && " · "}
+          {v.spend.calls > 0 && (
+            <span data-testid="spend" data-nanousd={v.spend.nanousd} title={`${v.spend.priced_calls} of ${v.spend.calls} calls priced`}>
+              {usd(v.spend.nanousd)} gateway
             </span>
           )}
         </p>

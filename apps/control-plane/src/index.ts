@@ -1,8 +1,7 @@
-import { parseApi, type ApiBody, type DeviceId, type NodeId, type NodeSummary, type SessionId } from "@alethio/protocol";
+import { parseApi, REGISTRY_KINDS, type ApiBody, type DeviceId, type NodeId, type NodeSummary, type RegistryItem, type RegistryVersion, type SessionId } from "@alethio/protocol";
 import { ASSETS } from "alethio:web-assets";
 import { config, node, registry, session, user, type Env } from "./env.ts";
 import { CLOSE } from "./node-do.ts";
-import { effortOf, parseRegistryItem, REGISTRY_KINDS, ShapeError, type Effort, type RegistryItem, type RegistryKind } from "./pending-protocol.ts";
 import { MAX_SNAPSHOT_BYTES } from "./registry-do.ts";
 import { closedSocket, fail, failure, json, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
 
@@ -41,13 +40,9 @@ const notFound = () => failure(fail(404, { error: "not_found" }));
 /** A PUT body as a registry item for `kind`/`name`, or the 400/413 the route answers. */
 function registryItem(text: string, kind: string, name: string): RegistryItem | Response {
   if (new TextEncoder().encode(text).length > MAX_SNAPSHOT_BYTES) return failure(fail(413, { error: "too_large" }));
-  let item: RegistryItem;
-  try {
-    item = parseRegistryItem(JSON.parse(text));
-  } catch (e) {
-    if (!(e instanceof ShapeError || e instanceof SyntaxError)) throw e;
-    return failure(fail(400, { error: "bad_item", message: e.message }));
-  }
+  const parsed = parseApi("registry_item", text);
+  if (!parsed.ok) return failure(fail(400, { error: "bad_item", message: parsed.message }));
+  const item = parsed.value;
   if (item.kind !== kind || item.name !== name) return failure(fail(400, { error: "bad_item", message: `body is ${item.kind}/${item.name}, path is ${kind}/${name}` }));
   if (item.kind === "tool_policy" && item.rules.some((r) => r.verdict === "ask")) return failure(fail(400, { error: "unsupported_verdict" }));
   return item;
@@ -61,7 +56,7 @@ function decoded(s: string): string | null {
   }
 }
 
-const isKind = (k: string): k is RegistryKind => (REGISTRY_KINDS as readonly string[]).includes(k);
+const isKind = (k: string): k is RegistryItem["kind"] => (REGISTRY_KINDS as readonly string[]).includes(k);
 
 function isLoopback(host: string): boolean {
   return host === "localhost" || host === "[::1]" || host.startsWith("127.");
@@ -133,13 +128,7 @@ const ROUTES: Route[] = [
     async (c) => {
       const text = await c.req.text();
       const req = parseApi("create_session_request", text);
-      let effort: Effort | null;
-      try {
-        effort = effortOf(JSON.parse(text));
-      } catch {
-        return badRequest();
-      }
-      return req.ok ? reply(await user(c.env).createSession(c.who as DeviceId, { ...req.value, effort })) : badRequest();
+      return req.ok ? reply(await user(c.env).createSession(c.who as DeviceId, req.value)) : badRequest();
     },
   ],
 
@@ -204,7 +193,7 @@ const ROUTES: Route[] = [
     /^\/api\/registry\/versions\/(\d{1,15})$/,
     "device",
     async (c) => {
-      const snap = await registry(c.env).snapshot(Number(c.params[0]));
+      const snap = await registry(c.env).snapshot(Number(c.params[0]) as RegistryVersion);
       return snap ? json(snap) : notFound();
     },
   ],

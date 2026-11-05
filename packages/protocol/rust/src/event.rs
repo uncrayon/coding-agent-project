@@ -37,14 +37,112 @@ pub enum RepoRef {
     NodeLocal { node: NodeId, name: String },
 }
 
+/// Ours, not a harness's: each launch profile maps it to the harness's own setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// The request formats the gateway passes through. P0 found no harness on `openai_chat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Wire {
+    AnthropicMessages,
+    OpenaiResponses,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApprovalModel {
+    PerTool,
+    EscalationOnly,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HarnessState {
+    Ready,
+    NotInstalled,
+    Broken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AuthMode {
+    /// The harness's API key is its session token; every call goes through the gateway.
+    GatewayApiKey,
+    /// The harness's own login. Not launched in M2.
+    HarnessLogin,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(remote = "Self")]
 #[ts(export)]
 pub struct HarnessInfo {
     pub id: HarnessId,
+    /// `missing` when not installed.
     pub version: String,
     pub adapter_version: String,
+    /// Gateway models whose wire this harness speaks.
     pub models: Vec<String>,
+    /// Efforts whose wire field P0 observed.
+    pub efforts: Vec<Effort>,
+    /// `ready`: installed and an ACP `initialize` succeeded at node start.
+    pub state: HarnessState,
+    pub detail: Option<String>,
+    pub approval_model: ApprovalModel,
+    pub auth: AuthMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct GatewayPrice {
+    #[ts(type = "number")]
+    pub input_cache_miss_nanousd_per_mtok: u64,
+    #[ts(type = "number")]
+    pub output_nanousd_per_mtok: u64,
+    pub tiered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct GatewayModel {
+    pub id: String,
+    pub provider: ProviderId,
+    /// The provider's key is in the node's secrets.
+    pub available: bool,
+    pub price: Option<GatewayPrice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct GatewayInfo {
+    pub models: Vec<GatewayModel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -53,6 +151,7 @@ pub struct HarnessInfo {
 pub struct NodeCapabilities {
     pub os: String,
     pub harnesses: Vec<HarnessInfo>,
+    pub gateway: GatewayInfo,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -324,6 +423,278 @@ pub struct ErrorPayload {
     pub raw: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ModelCallOutcome {
+    Ok,
+    UpstreamError,
+    ClientAborted,
+    GatewayError,
+    /// Never sent upstream, so never billed.
+    RejectedRevoked,
+    RejectedLimit,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct TokenCounts {
+    #[ts(type = "number")]
+    pub input_total: u64,
+    #[ts(type = "number")]
+    pub input_cache_hit: u64,
+    #[ts(type = "number")]
+    pub input_cache_miss: u64,
+    /// Anthropic `cache_creation_input_tokens`; 0 elsewhere.
+    #[ts(type = "number")]
+    pub input_cache_write: u64,
+    /// Reasoning included, as billed.
+    #[ts(type = "number")]
+    pub output: u64,
+    #[ts(type = "number | null")]
+    pub reasoning: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PriceTier {
+    Peak,
+    OffPeak,
+    Flat,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct Cost {
+    /// Integer nano-USD, rounded half up once per call.
+    #[ts(type = "number")]
+    pub nanousd: u64,
+    pub price_id: String,
+    pub tier: PriceTier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum UsageSource {
+    Body,
+    Sse,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct UsageObject {
+    /// JSON path or SSE event type, e.g. `message_start.message.usage`.
+    pub at: String,
+    pub usage: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct UsageRaw {
+    pub source: UsageSource,
+    pub objects: Vec<UsageObject>,
+}
+
+/// One request that reached the gateway with a known session token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct ModelCall {
+    pub call_id: ModelCallId,
+    pub wire: Wire,
+    pub provider: ProviderId,
+    pub requested_model: String,
+    pub upstream_model: String,
+    pub served_model: Option<String>,
+    pub stream: bool,
+    pub request_effort: Option<String>,
+    /// Names from the request's tools array, at most 256.
+    pub request_tools: Vec<String>,
+    /// HTTP status the harness got; 0 when the gateway closed the connection.
+    #[ts(type = "number")]
+    pub status: u64,
+    pub outcome: ModelCallOutcome,
+    /// The stream ended before its final usage.
+    pub partial: bool,
+    pub tokens: Option<TokenCounts>,
+    pub cost: Option<Cost>,
+    pub usage_raw: Option<UsageRaw>,
+    #[serde(deserialize_with = "rfc3339")]
+    pub started_at: String,
+    #[ts(type = "number | null")]
+    pub ttfb_ms: Option<u64>,
+    #[ts(type = "number")]
+    pub duration_ms: u64,
+    #[ts(type = "number")]
+    pub request_bytes: u64,
+    #[ts(type = "number")]
+    pub response_bytes: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum McpCallOutcome {
+    Ok,
+    ToolError,
+    Denied,
+    /// For `ask` in M3; M2 never emits it.
+    Declined,
+    ServerError,
+    UnknownTool,
+    Timeout,
+    Cancelled,
+    ResultTooLarge,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct McpPolicy {
+    pub registry_version: RegistryVersion,
+    /// Null when the policy's `default_verdict` decided.
+    pub rule_id: Option<RuleId>,
+}
+
+/// One `tools/call` the hub received.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct McpCall {
+    pub call_id: HubCallId,
+    /// Null when the call never resolved to a server (unknown tool, revoked token).
+    pub server: Option<McpServerName>,
+    /// The downstream tool name, or the requested name when it did not resolve.
+    pub tool: String,
+    pub exposed_as: String,
+    pub arguments: Value,
+    /// Null when no policy check ran.
+    pub verdict: Option<crate::registry::Verdict>,
+    pub policy: Option<McpPolicy>,
+    pub outcome: McpCallOutcome,
+    pub result: Value,
+    #[ts(type = "number | null")]
+    pub server_pid: Option<u64>,
+    #[ts(type = "number")]
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+fn relative_path<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.is_empty() || s.starts_with('/') || s.split('/').any(|c| c.is_empty() || c == "..") {
+        Err(D::Error::custom(format!("expected a relative path: {s:?}")))
+    } else {
+        Ok(s)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct CompiledFile {
+    #[serde(deserialize_with = "relative_path")]
+    pub path: String,
+    pub sha256: String,
+    /// `<kind>:<name>`, e.g. `skill:stamp`.
+    pub item: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct CompiledHomeFile {
+    #[serde(deserialize_with = "relative_path")]
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SkipReason {
+    ExistsNotGenerated,
+    SymlinkInPath,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct SkippedFile {
+    #[serde(deserialize_with = "relative_path")]
+    pub path: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum McpTransport {
+    /// ACP `session/new` `mcpServers`, type `http`.
+    Http,
+    StdioBridge,
+    /// One entry in the harness's home MCP config (Pi's `~/.pi/agent/mcp.json`).
+    HomeConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct UntrustedServer {
+    pub server: McpServerName,
+    pub launch_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum DropReason {
+    NameTooLong,
+    BadName,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct DroppedTool {
+    pub server: McpServerName,
+    pub tool: String,
+    pub reason: DropReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct CompiledMcp {
+    /// Always `alethio`: the one entry each harness gets.
+    pub name: String,
+    pub transport: McpTransport,
+    pub tools: Vec<String>,
+    pub untrusted: Vec<UntrustedServer>,
+    pub dropped: Vec<DroppedTool>,
+}
+
+/// What the node rendered for one session before the harness started.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct Compiled {
+    pub harness: HarnessId,
+    pub registry_version: RegistryVersion,
+    pub registry_sha256: String,
+    pub files: Vec<CompiledFile>,
+    pub home_files: Vec<CompiledHomeFile>,
+    pub skipped: Vec<SkippedFile>,
+    pub mcp: CompiledMcp,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(remote = "Self")]
 #[ts(export)]
@@ -350,6 +721,9 @@ pub enum EventBody {
     Status(StatusChange),
     HarnessUpdate(HarnessUpdate),
     Error(ErrorPayload),
+    ModelCall(ModelCall),
+    McpCall(McpCall),
+    Compiled(Compiled),
     /// A type this reader does not know, or an envelope version above 1. Kept verbatim.
     Unknown(UnknownPayload),
 }
@@ -387,6 +761,9 @@ impl EventBody {
             "status" => Self::Status(decode(payload)?),
             "harness_update" => Self::HarnessUpdate(decode(payload)?),
             "error" => Self::Error(decode(payload)?),
+            "model_call" => Self::ModelCall(decode(payload)?),
+            "mcp_call" => Self::McpCall(decode(payload)?),
+            "compiled" => Self::Compiled(decode(payload)?),
             _ => Self::Unknown(UnknownPayload { original_type: ty, original_payload: payload }),
         })
     }
@@ -406,11 +783,14 @@ impl EventBody {
             Self::Status(_) => "status",
             Self::HarnessUpdate(_) => "harness_update",
             Self::Error(_) => "error",
+            Self::ModelCall(_) => "model_call",
+            Self::McpCall(_) => "mcp_call",
+            Self::Compiled(_) => "compiled",
             Self::Unknown(_) => "unknown",
         }
     }
 
-    pub const TYPE_NAMES: [&'static str; 14] = [
+    pub const TYPE_NAMES: [&'static str; 17] = [
         "epoch",
         "prompt",
         "cancel_request",
@@ -424,6 +804,9 @@ impl EventBody {
         "status",
         "harness_update",
         "error",
+        "model_call",
+        "mcp_call",
+        "compiled",
         "unknown",
     ];
 }
@@ -517,4 +900,5 @@ impl<'de> Deserialize<'de> for NodeEvent {
     }
 }
 
+crate::object_only!(GatewayPrice, GatewayModel, GatewayInfo, TokenCounts, Cost, UsageObject, UsageRaw, ModelCall, McpPolicy, McpCall, CompiledFile, CompiledHomeFile, SkippedFile, UntrustedServer, DroppedTool, CompiledMcp, Compiled);
 crate::object_only!(Actor, RepoRef, HarnessInfo, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, Checkpoint, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);

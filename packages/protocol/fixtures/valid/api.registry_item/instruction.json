@@ -1,0 +1,9 @@
+{
+  "kind": "instruction",
+  "name": "house-rules",
+  "body": "Keep answers short.",
+  "harnesses": [
+    "codex",
+    "dsh"
+  ]
+}

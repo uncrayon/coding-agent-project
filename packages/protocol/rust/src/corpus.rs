@@ -38,6 +38,9 @@ api_bodies! {
     "decide_request" => DecideRequest,
     "cancel_session_request" => CancelSessionRequest,
     "api_error" => ApiError,
+    "registry_item" => crate::registry::RegistryItem,
+    "registry_snapshot" => crate::registry::RegistrySnapshot,
+    "registry_write_response" => crate::registry::RegistryWriteResponse,
 }
 
 const NODE_TO_CP: &[&str] = &["hello", "events", "job_ack"];

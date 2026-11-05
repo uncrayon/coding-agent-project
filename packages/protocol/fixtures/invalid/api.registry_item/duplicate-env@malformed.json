@@ -1,0 +1,17 @@
+{
+  "kind": "mcp_server",
+  "name": "tickets",
+  "command": "/usr/bin/node",
+  "args": [
+    "/x/mcp-ticket.mjs"
+  ],
+  "env": [
+    [
+      "A",
+      "1"
+    ]
+  ],
+  "secret_env": [
+    "A"
+  ]
+}

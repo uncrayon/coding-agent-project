@@ -4,7 +4,10 @@ import type {
   ApprovalDecision,
   ApprovalRequest,
   Checkpoint,
+  Compiled,
   Event,
+  McpCall,
+  ModelCall,
   JsonValue,
   RequestId,
   Seq,
@@ -55,6 +58,40 @@ export interface SessionView {
   checkpoints: Checkpoint[];
   late_events: number;
   unknown_events: number;
+  spend: Spend;
+  mcp_calls: { ok: number; denied: number; failed: number };
+  compiled: Compiled | null;
+}
+
+/** Gateway truth, folded from `model_call`. A `harness_login` session (M3) reports `harness_reported`. */
+export interface Spend {
+  source: "gateway" | "harness_reported";
+  calls: number;
+  priced_calls: number;
+  partial_calls: number;
+  nanousd: number;
+  input_tokens: number;
+  output_tokens: number;
+}
+
+export const NO_SPEND: Spend = { source: "gateway", calls: 0, priced_calls: 0, partial_calls: 0, nanousd: 0, input_tokens: 0, output_tokens: 0 };
+
+export function addModelCall(s: Spend, c: ModelCall): Spend {
+  return {
+    ...s,
+    calls: s.calls + 1,
+    priced_calls: s.priced_calls + (c.cost ? 1 : 0),
+    partial_calls: s.partial_calls + (c.partial ? 1 : 0),
+    nanousd: s.nanousd + (c.cost?.nanousd ?? 0),
+    input_tokens: s.input_tokens + (c.tokens?.input_total ?? 0),
+    output_tokens: s.output_tokens + (c.tokens?.output ?? 0),
+  };
+}
+
+function addMcpCall(m: SessionView["mcp_calls"], c: McpCall): SessionView["mcp_calls"] {
+  if (c.outcome === "ok") return { ...m, ok: m.ok + 1 };
+  if (c.outcome === "denied" || c.outcome === "declined") return { ...m, denied: m.denied + 1 };
+  return { ...m, failed: m.failed + 1 };
 }
 
 export const TERMINAL: ReadonlySet<SessionState> = new Set<SessionState>(["done", "failed", "cancelled"]);
@@ -73,6 +110,9 @@ export function emptyView(session: SessionId): SessionView {
     checkpoints: [],
     late_events: 0,
     unknown_events: 0,
+    spend: NO_SPEND,
+    mcp_calls: { ok: 0, denied: 0, failed: 0 },
+    compiled: null,
   };
 }
 
@@ -160,6 +200,9 @@ const STEP: Step = {
   },
   harness_update: (v) => v,
   error: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "error", seq: e.seq, message: `${e.payload.where}: ${e.payload.message}` }] }),
+  model_call: (v, e) => ({ ...v, spend: addModelCall(v.spend, e.payload) }),
+  mcp_call: (v, e) => ({ ...v, mcp_calls: addMcpCall(v.mcp_calls, e.payload) }),
+  compiled: (v, e) => ({ ...v, compiled: e.payload }),
   unknown: (v) => v,
 };
 
@@ -167,6 +210,11 @@ export function reduceSession(view: SessionView, e: Event): SessionView {
   if (e.seq <= view.last_seq) return view;
   const v = { ...view, last_seq: e.seq };
   if (e.type === "unknown" || e.v > 1) return { ...v, unknown_events: v.unknown_events + 1 };
-  if (TERMINAL.has(v.state)) return { ...v, late_events: v.late_events + 1 };
+  if (TERMINAL.has(v.state)) {
+    const late = { ...v, late_events: v.late_events + 1 };
+    if (e.type === "model_call") return { ...late, spend: addModelCall(late.spend, e.payload) };
+    if (e.type === "mcp_call") return { ...late, mcp_calls: addMcpCall(late.mcp_calls, e.payload) };
+    return late;
+  }
   return (STEP[e.type] as (v: SessionView, e: Event) => SessionView)(v, e);
 }

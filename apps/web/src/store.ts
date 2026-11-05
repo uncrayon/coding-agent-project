@@ -2,7 +2,6 @@
 // reads a session only here, never through GET .../events. A reconnect resumes with
 // `after = last_seq`, and the reducer drops any overlap.
 import { emptyView, parseApi, reduceSession, type Actor, type Event, type EventId, type Seq, type SessionId, type SessionView } from "@alethio/protocol";
-import { foldSpend, NO_SPEND, type Spend } from "./spend.ts";
 
 /** Why a stream stopped for good. Only `unreachable` offers a retry. */
 export type Ended = "unauthorized" | "forbidden" | "not_found" | "unreachable";
@@ -43,7 +42,6 @@ export interface StreamState {
   error: string | null;
   /** `error` events from the hub, compiler or gateway, by seq, so the timeline shows them as warnings. */
   warnings: Record<number, string>;
-  spend: Spend;
 }
 
 export const initialStream = (session: SessionId): StreamState => ({
@@ -54,7 +52,6 @@ export const initialStream = (session: SessionId): StreamState => ({
   attempts: 0,
   error: null,
   warnings: {},
-  spend: NO_SPEND,
 });
 
 export const endedReason = (c: Conn): Ended | null => (typeof c === "object" ? c.ended : null);
@@ -77,15 +74,14 @@ function row(e: Event): RawRow {
 export function ingest(s: StreamState, text: string): StreamState {
   const frame = parseApi("stream_frame", text);
   if (!frame.ok) return { ...s, error: `bad stream frame: ${frame.message}` };
-  let { view, raw, warnings, spend } = s;
+  let { view, raw, warnings } = s;
   for (const e of frame.value.events) {
     if (e.seq <= view.last_seq) continue;
     raw = [...raw, row(e)];
     view = reduceSession(view, e);
-    spend = foldSpend(spend, e);
     if (e.type === "error" && WARNING_SOURCES.has(e.payload.where)) warnings = { ...warnings, [e.seq]: e.payload.where };
   }
-  return view === s.view ? s : { ...s, view, raw, warnings, spend };
+  return view === s.view ? s : { ...s, view, raw, warnings };
 }
 
 export interface SocketLike {

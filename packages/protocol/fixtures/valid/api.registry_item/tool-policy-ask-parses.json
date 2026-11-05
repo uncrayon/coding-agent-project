@@ -1,0 +1,16 @@
+{
+  "kind": "tool_policy",
+  "name": "default",
+  "rules": [
+    {
+      "id": "ask-all",
+      "server": "*",
+      "tool": "*",
+      "harnesses": [
+        "codex"
+      ],
+      "verdict": "ask"
+    }
+  ],
+  "default_verdict": "deny"
+}

@@ -5,8 +5,8 @@
 // connects, says hello, and for each start_session job replays the script into that session.
 // The script is a JSON array of { type, payload, actor? }. Each `approval_request` waits for
 // its approval_decision job before the replay goes on. Events get node eids and node_seq.
-import type { Actor, CpToNode, EventId, HarnessId, Job, NodeEvent, NodeId, Seq, SessionId } from "@alethio/protocol";
-import type { NodeCapabilities } from "../src/pending-protocol.ts";
+import type { Actor, CpToNode, EventId, HarnessId, Job, NodeCapabilities, NodeEvent, ProviderId, NodeId, Seq, SessionId } from "@alethio/protocol";
+
 import { parseArgs } from "node:util";
 import { ulid } from "../src/util.ts";
 
@@ -25,8 +25,8 @@ export const FAKE_CAPABILITIES: NodeCapabilities = {
   ],
   gateway: {
     models: [
-      { id: "deepseek-flash", provider: "deepseek", available: true, price: { input_cache_miss_nanousd_per_mtok: 150_000_000, output_nanousd_per_mtok: 600_000_000, tiered: true } },
-      { id: "openrouter/qwen3-coder", provider: "openrouter", available: false, price: null },
+      { id: "deepseek-flash", provider: "deepseek" as ProviderId, available: true, price: { input_cache_miss_nanousd_per_mtok: 150_000_000, output_nanousd_per_mtok: 600_000_000, tiered: true } },
+      { id: "openrouter/qwen3-coder", provider: "openrouter" as ProviderId, available: false, price: null },
     ],
   },
 };

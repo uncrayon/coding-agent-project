@@ -128,6 +128,15 @@ const seq = (v: unknown, p: string) => uint(v, p) as P.Seq;
 const epoch = (v: unknown, p: string) => uint(v, p) as P.Epoch;
 const nodeSeq = (v: unknown, p: string) => uint(v, p) as P.NodeSeq;
 const timestamp = branded<string>("timestamp", (s) => RFC3339.test(s));
+const ascii = (re: RegExp) => (s: string) => re.test(s);
+const providerId = branded<P.ProviderId>("ProviderId", ascii(/^[a-z][a-z0-9-]{0,31}$/));
+const skillName = branded<P.SkillName>("SkillName", ascii(/^[a-z0-9][a-z0-9-]{0,63}$/));
+const mcpServerName = branded<P.McpServerName>("McpServerName", (s) => /^[a-z][a-z0-9_]{0,15}$/.test(s) && !s.includes("__"));
+const envName = branded<P.EnvName>("EnvName", ascii(/^[A-Z][A-Z0-9_]{0,63}$/));
+const ruleId = branded<P.RuleId>("RuleId", ascii(/^[a-z0-9][a-z0-9-]{0,31}$/));
+const modelCallId = branded<P.ModelCallId>("ModelCallId", prefixedUlid("mc_"));
+const hubCallId = branded<P.HubCallId>("HubCallId", prefixedUlid("hc_"));
+const registryVersion = (v: unknown, p: string) => uint(v, p) as P.RegistryVersion;
 const gitSha = branded<string>("git sha", (s) => GIT_SHA.test(s));
 
 function asId<T>(parse: (v: unknown, p: string) => T) {
@@ -143,6 +152,11 @@ export const ids = {
   toolCall: asId(toolCallId),
   request: asId(requestId),
   harness: asId(harnessId),
+  provider: asId(providerId),
+  skill: asId(skillName),
+  mcpServer: asId(mcpServerName),
+  env: asId(envName),
+  rule: asId(ruleId),
 };
 
 function actor(v: unknown, path: string): P.Actor {
@@ -169,8 +183,13 @@ function repoRef(v: unknown, path: string): P.RepoRef {
   return { provider, node: nodeId(o.node, `${path}.node`), name: str(o.name, `${path}.name`) };
 }
 
+export const EFFORTS: readonly P.Effort[] = ["low", "medium", "high", "max"];
+const effort = oneOf<P.Effort>(EFFORTS);
+const verdict = oneOf<P.Verdict>(["allow", "deny", "ask"]);
+
 function capabilities(v: unknown, path: string): P.NodeCapabilities {
   const o = obj(v, path);
+  const g = obj(o.gateway, `${path}.gateway`);
   return {
     os: str(o.os, `${path}.os`),
     harnesses: arr(o.harnesses, `${path}.harnesses`, (h, p): P.HarnessInfo => {
@@ -180,10 +199,138 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
         version: str(x.version, `${p}.version`),
         adapter_version: str(x.adapter_version, `${p}.adapter_version`),
         models: arr(x.models, `${p}.models`, str),
+        efforts: arr(x.efforts, `${p}.efforts`, effort),
+        state: oneOf<P.HarnessState>(["ready", "not_installed", "broken"])(x.state, `${p}.state`),
+        detail: nullable(x.detail, `${p}.detail`, str),
+        approval_model: oneOf<P.ApprovalModel>(["per_tool", "escalation_only", "none"])(x.approval_model, `${p}.approval_model`),
+        auth: oneOf<P.AuthMode>(["gateway_api_key", "harness_login"])(x.auth, `${p}.auth`),
       };
     }),
+    gateway: {
+      models: arr(g.models, `${path}.gateway.models`, (m, p): P.GatewayModel => {
+        const x = obj(m, p);
+        return {
+          id: str(x.id, `${p}.id`),
+          provider: providerId(x.provider, `${p}.provider`),
+          available: bool(x.available, `${p}.available`),
+          price: nullable(x.price, `${p}.price`, (q, qp) => {
+            const y = obj(q, qp);
+            return {
+              input_cache_miss_nanousd_per_mtok: uint(y.input_cache_miss_nanousd_per_mtok, `${qp}.input_cache_miss_nanousd_per_mtok`),
+              output_nanousd_per_mtok: uint(y.output_nanousd_per_mtok, `${qp}.output_nanousd_per_mtok`),
+              tiered: bool(y.tiered, `${qp}.tiered`),
+            };
+          }),
+        };
+      }),
+    },
   };
 }
+
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const utf8Len = (s: string) => new TextEncoder().encode(s).length;
+export const MAX_SKILL_FILE_BYTES = 64 << 10;
+
+/** §1.9 path rules; mirrors `skill_path_problem` in registry.rs. */
+export function skillPathProblem(s: string): string | null {
+  if (s.includes("\\") || CONTROL.test(s)) return "backslash or control character";
+  if (s.startsWith("/")) return "absolute path";
+  const parts = s.split("/");
+  if (parts.some((c) => c === "" || c === "." || c === "..")) return "empty, . or .. component";
+  if (parts.some((c) => utf8Len(c) > 255)) return "component over 255 bytes";
+  if (parts[0] === ".alethio") return "under .alethio/";
+  return null;
+}
+
+/** Case folding for path collisions; mirrors `fold_path`. */
+export const foldPath = (s: string) => s.toUpperCase().toLowerCase();
+
+function unique(names: string[], path: string, what: string): void {
+  const seen = new Set<string>();
+  for (const n of names) {
+    if (seen.has(n)) fail(path, `duplicate ${what} ${n}`);
+    seen.add(n);
+  }
+}
+
+function strArg(check: (s: string) => string | null) {
+  return (v: unknown, path: string): string => {
+    const s = str(v, path);
+    const why = check(s);
+    if (why) fail(path, why);
+    return s;
+  };
+}
+
+const skillPath = strArg(skillPathProblem);
+const instructionName = strArg((s) => {
+  const n = [...s].length;
+  return n >= 1 && n <= 64 && !CONTROL.test(s) && !s.includes("/") ? null : "invalid instruction name";
+});
+const absoluteCommand = strArg((s) => (s.startsWith("/") && !s.includes("\u0000") ? null : "command must be an absolute path"));
+const nonEmpty = strArg((s) => (s ? null : "empty"));
+const harnessList = (v: unknown, p: string) => nullable(v, p, (x, xp) => arr(x, xp, harnessId));
+
+const REGISTRY_ITEMS: Record<string, (o: Obj, p: string) => P.RegistryItem> = {
+  skill: (o, p) => {
+    const files = o.files === undefined ? [] : arr(o.files, `${p}.files`, (f, fp): P.SkillFile => {
+      const x = obj(f, fp);
+      const content = str(x.content, `${fp}.content`);
+      if (utf8Len(content) > MAX_SKILL_FILE_BYTES) fail(`${fp}.content`, "skill file over 64 KiB");
+      return { path: skillPath(x.path, `${fp}.path`), content };
+    });
+    unique(["skill.md", ...files.map((f) => foldPath(f.path))], p, "skill file path after case folding");
+    return { kind: "skill", name: skillName(o.name, `${p}.name`), description: str(o.description, `${p}.description`), body: str(o.body, `${p}.body`), files };
+  },
+  instruction: (o, p) => ({ kind: "instruction", name: instructionName(o.name, `${p}.name`), body: str(o.body, `${p}.body`), harnesses: harnessList(o.harnesses, `${p}.harnesses`) }),
+  mcp_server: (o, p) => {
+    const env = o.env === undefined ? [] : arr(o.env, `${p}.env`, (x, xp): [P.EnvName, string] => {
+      if (!Array.isArray(x) || x.length !== 2) fail(xp, "expected [name, value]");
+      return [envName(x[0], `${xp}[0]`), str(x[1], `${xp}[1]`)];
+    });
+    const secret_env = o.secret_env === undefined ? [] : arr(o.secret_env, `${p}.secret_env`, envName);
+    const item: P.RegistryItem = {
+      kind: "mcp_server",
+      name: mcpServerName(o.name, `${p}.name`),
+      command: absoluteCommand(o.command, `${p}.command`),
+      args: o.args === undefined ? [] : arr(o.args, `${p}.args`, str),
+      env,
+      secret_env,
+    };
+    unique([...env.map(([n]) => n), ...secret_env], p, "env name");
+    return item;
+  },
+  tool_policy: (o, p) => {
+    if (o.name !== "default") fail(`${p}.name`, 'tool_policy name must be "default"');
+    const rules = arr(o.rules, `${p}.rules`, (r, rp): P.ToolRule => {
+      const x = obj(r, rp);
+      const server = str(x.server, `${rp}.server`);
+      if (server !== "*") mcpServerName(server, `${rp}.server`);
+      return { id: ruleId(x.id, `${rp}.id`), server, tool: nonEmpty(x.tool, `${rp}.tool`), harnesses: harnessList(x.harnesses, `${rp}.harnesses`), verdict: verdict(x.verdict, `${rp}.verdict`) };
+    });
+    const item: P.RegistryItem = { kind: "tool_policy", name: "default", rules, default_verdict: oneOf<P.DefaultVerdict>(["allow", "deny"])(o.default_verdict, `${p}.default_verdict`) };
+    unique(rules.map((r) => r.id), p, "rule id");
+    return item;
+  },
+};
+
+export const REGISTRY_KINDS = Object.keys(REGISTRY_ITEMS) as P.RegistryItem["kind"][];
+
+function registryItem(v: unknown, path: string): P.RegistryItem {
+  const o = obj(v, path);
+  const kind = str(o.kind, `${path}.kind`);
+  const parse = REGISTRY_ITEMS[kind];
+  if (!parse) fail(`${path}.kind`, `unknown registry kind ${JSON.stringify(kind)}`);
+  return parse(o, path);
+}
+
+function registrySnapshot(v: unknown, path: string): P.RegistrySnapshot {
+  const o = obj(v, path);
+  return { version: registryVersion(o.version, `${path}.version`), sha256: str(o.sha256, `${path}.sha256`), items: arr(o.items, `${path}.items`, registryItem) };
+}
+
+const relativePath = strArg((s) => (s === "" || s.startsWith("/") || s.split("/").some((c) => c === "" || c === "..") ? `expected a relative path: ${JSON.stringify(s)}` : null));
+const nullableUint = (v: unknown, p: string) => nullable(v, p, uint);
 
 const channel = oneOf<P.Channel>(["answer", "thought"]);
 const toolOp = oneOf<P.ToolOp>(["create", "patch"]);
@@ -313,6 +460,108 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
     const o = obj(v, p);
     return { where: str(o.where, `${p}.where`), message: str(o.message, `${p}.message`), raw: json(o.raw) };
   }],
+  ["model_call", (v, p): P.ModelCall => {
+    const o = obj(v, p);
+    return {
+      call_id: modelCallId(o.call_id, `${p}.call_id`),
+      wire: oneOf<P.Wire>(["anthropic_messages", "openai_responses"])(o.wire, `${p}.wire`),
+      provider: providerId(o.provider, `${p}.provider`),
+      requested_model: str(o.requested_model, `${p}.requested_model`),
+      upstream_model: str(o.upstream_model, `${p}.upstream_model`),
+      served_model: nullable(o.served_model, `${p}.served_model`, str),
+      stream: bool(o.stream, `${p}.stream`),
+      request_effort: nullable(o.request_effort, `${p}.request_effort`, str),
+      request_tools: arr(o.request_tools, `${p}.request_tools`, str),
+      status: uint(o.status, `${p}.status`),
+      outcome: oneOf<P.ModelCallOutcome>(["ok", "upstream_error", "client_aborted", "gateway_error", "rejected_revoked", "rejected_limit"])(o.outcome, `${p}.outcome`),
+      partial: bool(o.partial, `${p}.partial`),
+      tokens: nullable(o.tokens, `${p}.tokens`, (t, tp): P.TokenCounts => {
+        const x = obj(t, tp);
+        return {
+          input_total: uint(x.input_total, `${tp}.input_total`),
+          input_cache_hit: uint(x.input_cache_hit, `${tp}.input_cache_hit`),
+          input_cache_miss: uint(x.input_cache_miss, `${tp}.input_cache_miss`),
+          input_cache_write: uint(x.input_cache_write, `${tp}.input_cache_write`),
+          output: uint(x.output, `${tp}.output`),
+          reasoning: nullableUint(x.reasoning, `${tp}.reasoning`),
+        };
+      }),
+      cost: nullable(o.cost, `${p}.cost`, (c, cp): P.Cost => {
+        const x = obj(c, cp);
+        return { nanousd: uint(x.nanousd, `${cp}.nanousd`), price_id: str(x.price_id, `${cp}.price_id`), tier: oneOf<P.PriceTier>(["peak", "off_peak", "flat"])(x.tier, `${cp}.tier`) };
+      }),
+      usage_raw: nullable(o.usage_raw, `${p}.usage_raw`, (u, up): P.UsageRaw => {
+        const x = obj(u, up);
+        return {
+          source: oneOf<P.UsageSource>(["body", "sse"])(x.source, `${up}.source`),
+          objects: arr(x.objects, `${up}.objects`, (a, ap) => {
+            const y = obj(a, ap);
+            return { at: str(y.at, `${ap}.at`), usage: present(y.usage, `${ap}.usage`) };
+          }),
+        };
+      }),
+      started_at: timestamp(o.started_at, `${p}.started_at`),
+      ttfb_ms: nullableUint(o.ttfb_ms, `${p}.ttfb_ms`),
+      duration_ms: uint(o.duration_ms, `${p}.duration_ms`),
+      request_bytes: uint(o.request_bytes, `${p}.request_bytes`),
+      response_bytes: uint(o.response_bytes, `${p}.response_bytes`),
+      error: nullable(o.error, `${p}.error`, str),
+    };
+  }],
+  ["mcp_call", (v, p): P.McpCall => {
+    const o = obj(v, p);
+    return {
+      call_id: hubCallId(o.call_id, `${p}.call_id`),
+      server: nullable(o.server, `${p}.server`, mcpServerName),
+      tool: str(o.tool, `${p}.tool`),
+      exposed_as: str(o.exposed_as, `${p}.exposed_as`),
+      arguments: present(o.arguments, `${p}.arguments`),
+      verdict: nullable(o.verdict, `${p}.verdict`, verdict),
+      policy: nullable(o.policy, `${p}.policy`, (x, xp) => {
+        const y = obj(x, xp);
+        return { registry_version: registryVersion(y.registry_version, `${xp}.registry_version`), rule_id: nullable(y.rule_id, `${xp}.rule_id`, ruleId) };
+      }),
+      outcome: oneOf<P.McpCallOutcome>(["ok", "tool_error", "denied", "declined", "server_error", "unknown_tool", "timeout", "cancelled", "result_too_large"])(o.outcome, `${p}.outcome`),
+      result: present(o.result, `${p}.result`),
+      server_pid: nullableUint(o.server_pid, `${p}.server_pid`),
+      duration_ms: uint(o.duration_ms, `${p}.duration_ms`),
+      error: nullable(o.error, `${p}.error`, str),
+    };
+  }],
+  ["compiled", (v, p): P.Compiled => {
+    const o = obj(v, p);
+    const m = obj(o.mcp, `${p}.mcp`);
+    return {
+      harness: harnessId(o.harness, `${p}.harness`),
+      registry_version: registryVersion(o.registry_version, `${p}.registry_version`),
+      registry_sha256: str(o.registry_sha256, `${p}.registry_sha256`),
+      files: arr(o.files, `${p}.files`, (f, fp) => {
+        const x = obj(f, fp);
+        return { path: relativePath(x.path, `${fp}.path`), sha256: str(x.sha256, `${fp}.sha256`), item: str(x.item, `${fp}.item`) };
+      }),
+      home_files: arr(o.home_files, `${p}.home_files`, (f, fp) => {
+        const x = obj(f, fp);
+        return { path: relativePath(x.path, `${fp}.path`), sha256: str(x.sha256, `${fp}.sha256`) };
+      }),
+      skipped: arr(o.skipped, `${p}.skipped`, (f, fp) => {
+        const x = obj(f, fp);
+        return { path: relativePath(x.path, `${fp}.path`), reason: oneOf<P.SkipReason>(["exists_not_generated", "symlink_in_path"])(x.reason, `${fp}.reason`) };
+      }),
+      mcp: {
+        name: str(m.name, `${p}.mcp.name`),
+        transport: oneOf<P.McpTransport>(["http", "stdio_bridge", "home_config"])(m.transport, `${p}.mcp.transport`),
+        tools: arr(m.tools, `${p}.mcp.tools`, str),
+        untrusted: arr(m.untrusted, `${p}.mcp.untrusted`, (u, up) => {
+          const x = obj(u, up);
+          return { server: mcpServerName(x.server, `${up}.server`), launch_sha256: str(x.launch_sha256, `${up}.launch_sha256`) };
+        }),
+        dropped: arr(m.dropped, `${p}.mcp.dropped`, (d, dp) => {
+          const x = obj(d, dp);
+          return { server: mcpServerName(x.server, `${dp}.server`), tool: str(x.tool, `${dp}.tool`), reason: oneOf<P.DropReason>(["name_too_long", "bad_name"])(x.reason, `${dp}.reason`) };
+        }),
+      },
+    };
+  }],
 ]);
 
 function body(v: number, type: string, payload: unknown, path: string): P.EventBody {
@@ -361,6 +610,9 @@ export function nodeMayWrite(b: P.EventBody): boolean {
     case "workspace":
     case "harness_update":
     case "error":
+    case "model_call":
+    case "mcp_call":
+    case "compiled":
       return true;
     default:
       return false;
@@ -464,7 +716,9 @@ function job(v: unknown, path: string): P.Job {
         prompt: str(o.prompt, `${path}.prompt`),
         harness: harnessId(o.harness, `${path}.harness`),
         model: str(o.model, `${path}.model`),
+        effort: nullable(o.effort, `${path}.effort`, effort),
         repo: repoRef(o.repo, `${path}.repo`),
+        registry: registrySnapshot(o.registry, `${path}.registry`),
       };
     case "approval_decision":
       return { kind, decision: approvalDecision(o.decision, `${path}.decision`) };
@@ -523,6 +777,9 @@ function sessionSummary(v: unknown, p: string): P.SessionSummary {
     updated_at: timestamp(o.updated_at, `${p}.updated_at`),
     last_seq: seq(o.last_seq, `${p}.last_seq`),
     pending_approvals: uint(o.pending_approvals, `${p}.pending_approvals`),
+    effort: nullable(o.effort, `${p}.effort`, effort),
+    registry_version: registryVersion(o.registry_version, `${p}.registry_version`),
+    spend_nanousd: uint(o.spend_nanousd, `${p}.spend_nanousd`),
   };
 }
 
@@ -540,7 +797,11 @@ function apiError(v: unknown): P.ApiError {
     case "forbidden":
     case "not_found":
     case "rate_limited":
+    case "unsupported_verdict":
+    case "too_large":
       return { error };
+    case "bad_item":
+      return { error, message: str(o.message, "$.message") };
     default:
       return fail("$.error", `unknown error ${JSON.stringify(error)}`);
   }
@@ -581,6 +842,7 @@ const API = {
       harness: harnessId(o.harness, "$.harness"),
       model: str(o.model, "$.model"),
       repo: repoRef(o.repo, "$.repo"),
+      effort: nullable(o.effort, "$.effort", effort),
     };
   },
   create_session_response: (v: unknown): P.CreateSessionResponse => ({ session: sessionId(obj(v, "$").session, "$.session") }),
@@ -603,6 +865,9 @@ const API = {
     client_request_id: str(obj(v, "$").client_request_id, "$.client_request_id"),
   }),
   api_error: apiError,
+  registry_item: (v: unknown): P.RegistryItem => registryItem(v, "$"),
+  registry_snapshot: (v: unknown): P.RegistrySnapshot => registrySnapshot(v, "$"),
+  registry_write_response: (v: unknown): P.RegistryWriteResponse => ({ version: registryVersion(obj(v, "$").version, "$.version") }),
 };
 
 export type ApiBody = keyof typeof API;

@@ -1,5 +1,4 @@
 import type { ApiError } from "@alethio/protocol";
-import type { PendingApiError } from "./pending-protocol.ts";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -29,8 +28,8 @@ export function json(body: unknown, status = 200, headers: Record<string, string
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 }
 
-export type Failure = { status: number; error: ApiError | PendingApiError; headers?: Record<string, string> };
-export const fail = (status: number, error: ApiError | PendingApiError, headers?: Record<string, string>): Failure =>
+export type Failure = { status: number; error: ApiError; headers?: Record<string, string> };
+export const fail = (status: number, error: ApiError, headers?: Record<string, string>): Failure =>
   headers ? { status, error, headers } : { status, error };
 export const failure = (f: Failure) => json(f.error, f.status, f.headers);
 

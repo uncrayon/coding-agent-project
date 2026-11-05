@@ -1,0 +1,14 @@
+{
+  "kind": "tool_policy",
+  "name": "mine",
+  "rules": [
+    {
+      "id": "allow-ticket",
+      "server": "tickets",
+      "tool": "ticket",
+      "harnesses": null,
+      "verdict": "allow"
+    }
+  ],
+  "default_verdict": "deny"
+}

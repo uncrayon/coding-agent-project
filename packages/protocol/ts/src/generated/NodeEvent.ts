@@ -4,11 +4,14 @@ import type { ApprovalDecision } from "./ApprovalDecision.ts";
 import type { ApprovalRequest } from "./ApprovalRequest.ts";
 import type { CancelRequestPayload } from "./CancelRequestPayload.ts";
 import type { Checkpoint } from "./Checkpoint.ts";
+import type { Compiled } from "./Compiled.ts";
 import type { EpochMarker } from "./EpochMarker.ts";
 import type { ErrorPayload } from "./ErrorPayload.ts";
 import type { EventId } from "./EventId.ts";
 import type { HarnessUpdate } from "./HarnessUpdate.ts";
+import type { McpCall } from "./McpCall.ts";
 import type { MessageChunk } from "./MessageChunk.ts";
+import type { ModelCall } from "./ModelCall.ts";
 import type { NodeSeq } from "./NodeSeq.ts";
 import type { PromptPayload } from "./PromptPayload.ts";
 import type { StatusChange } from "./StatusChange.ts";
@@ -20,4 +23,4 @@ import type { Usage } from "./Usage.ts";
 /**
  * An event as a node sends it: the SessionDO assigns `seq`, `epoch` and `session`.
  */
-export type NodeEvent = { v: number, eid: EventId, ts: string, actor: Actor, causation_id: EventId | null, node_seq: NodeSeq | null, } & ({ "type": "epoch", "payload": EpochMarker } | { "type": "prompt", "payload": PromptPayload } | { "type": "cancel_request", "payload": CancelRequestPayload } | { "type": "message_chunk", "payload": MessageChunk } | { "type": "tool_call", "payload": ToolCallPatch } | { "type": "tool_result", "payload": ToolResult } | { "type": "usage", "payload": Usage } | { "type": "approval_request", "payload": ApprovalRequest } | { "type": "approval", "payload": ApprovalDecision } | { "type": "workspace", "payload": Checkpoint } | { "type": "status", "payload": StatusChange } | { "type": "harness_update", "payload": HarnessUpdate } | { "type": "error", "payload": ErrorPayload } | { "type": "unknown", "payload": UnknownPayload });
+export type NodeEvent = { v: number, eid: EventId, ts: string, actor: Actor, causation_id: EventId | null, node_seq: NodeSeq | null, } & ({ "type": "epoch", "payload": EpochMarker } | { "type": "prompt", "payload": PromptPayload } | { "type": "cancel_request", "payload": CancelRequestPayload } | { "type": "message_chunk", "payload": MessageChunk } | { "type": "tool_call", "payload": ToolCallPatch } | { "type": "tool_result", "payload": ToolResult } | { "type": "usage", "payload": Usage } | { "type": "approval_request", "payload": ApprovalRequest } | { "type": "approval", "payload": ApprovalDecision } | { "type": "workspace", "payload": Checkpoint } | { "type": "status", "payload": StatusChange } | { "type": "harness_update", "payload": HarnessUpdate } | { "type": "error", "payload": ErrorPayload } | { "type": "model_call", "payload": ModelCall } | { "type": "mcp_call", "payload": McpCall } | { "type": "compiled", "payload": Compiled } | { "type": "unknown", "payload": UnknownPayload });

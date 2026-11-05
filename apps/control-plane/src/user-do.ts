@@ -6,10 +6,11 @@ import type {
   PairCodesResponse,
   PairKind,
   SessionId,
+  Effort,
+  SessionSummary,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { config, registry, session, type Env } from "./env.ts";
-import type { Effort, SummaryM2 } from "./pending-protocol.ts";
 import type { InitArgs } from "./session-do.ts";
 import { formatCode, ID_DIGITS, isLive, MAX_FAILURES, MAX_LIVE_PER_KIND, newSalt, pbkdf2, randomDigits, SECRET_DIGITS, verify, type CodeRow } from "./pairing.ts";
 import { fail, iso, Meta, migrate, randomToken, sha256Hex, ulid, type Failure } from "./util.ts";
@@ -215,7 +216,7 @@ export class UserDO extends DurableObject<Env> {
   }
 
   /** Idempotent; a summary older than the stored one is ignored. */
-  upsertSummary(s: SummaryM2): void {
+  upsertSummary(s: SessionSummary): void {
     const cur = this.one("SELECT last_seq FROM sessions WHERE session = ?", s.session);
     if (cur && Number(cur.last_seq) > s.last_seq) return;
     this.sql.exec(
@@ -237,7 +238,7 @@ export class UserDO extends DurableObject<Env> {
     );
   }
 
-  listSessions(): SummaryM2[] {
+  listSessions(): SessionSummary[] {
     return this.sql
       .exec("SELECT * FROM sessions ORDER BY created_at DESC, session DESC")
       .toArray()
@@ -249,7 +250,7 @@ export class UserDO extends DurableObject<Env> {
             pending_approvals: Number(r.pending_approvals),
             registry_version: Number(r.registry_version),
             spend_nanousd: Number(r.spend_nanousd),
-          }) as unknown as SummaryM2,
+          }) as unknown as SessionSummary,
       );
   }
 

@@ -2,7 +2,6 @@
 // this fold in meta instead of the full SessionView, whose tool payloads grow with the session.
 // test/summary.test.ts holds it equal to reduceSession on state, title and pending approvals.
 import type { Event, RequestId, SessionState } from "@alethio/protocol";
-import type { ModelCallCost } from "./pending-protocol.ts";
 
 export interface Fold {
   state: SessionState | null;
@@ -38,9 +37,7 @@ const STEPS: Step = {
 export function step(f: Fold, e: Event): Fold {
   if (e.seq <= f.last_seq) return f;
   const placed = { ...f, last_seq: e.seq, updated_at: e.ts };
-  if ((e.type as string) === "model_call" && e.v === 1) {
-    return { ...placed, spend_nanousd: f.spend_nanousd + ((e.payload as unknown as ModelCallCost).cost?.nanousd ?? 0) };
-  }
+  if (e.type === "model_call") return { ...placed, spend_nanousd: f.spend_nanousd + (e.payload.cost?.nanousd ?? 0) };
   if (isTerminal(f.state) || e.v > 1) return placed;
   const fn = STEPS[e.type] as ((f: Fold, e: Event) => Partial<Fold>) | undefined;
   return fn ? { ...placed, ...fn(f, e) } : placed;
