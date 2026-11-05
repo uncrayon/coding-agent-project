@@ -1,0 +1,243 @@
+//! A fake control plane for node tests. It plays the NodeDO + SessionDO side of §1.4:
+//! token check, hello/welcome, eid dedupe, the node_seq gap check, ack after "commit", and
+//! job delivery with job_ack. Its log lives in memory shared across restarts, standing in for
+//! the SessionDO's disk; `kill` drops the listener and every socket at once.
+#![allow(dead_code, clippy::result_large_err)]
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+#[derive(Default)]
+pub struct CpLog {
+    /// Per session, the log in seq order.
+    pub events: HashMap<String, Vec<Value>>,
+    pub seq_by_eid: HashMap<String, u64>,
+    pub deduped: usize,
+    pub gaps_rejected: usize,
+    pub hellos: usize,
+    /// Jobs to deliver, per session, in order: (seq, eid, body).
+    pub jobs: HashMap<String, VecDeque<(u64, String, Value)>>,
+    pub job_acks: Vec<Value>,
+    pub claims: Vec<Value>,
+    /// Wakes every connection to deliver newly pushed jobs, as the SessionDO's kick does.
+    pub kick: Arc<tokio::sync::Notify>,
+}
+
+pub struct FakeCp {
+    pub addr: SocketAddr,
+    pub token: String,
+    /// What `POST /api/pair/claim` hands out.
+    pub node: String,
+    pub log: Arc<Mutex<CpLog>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl FakeCp {
+    pub async fn start(token: &str) -> FakeCp {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = format!("node:{}", ulid::Ulid::generate());
+        let mut cp = FakeCp { addr, token: token.into(), node, log: Arc::default(), task: None };
+        cp.task = Some(tokio::spawn(serve(listener, cp.token.clone(), cp.node.clone(), cp.log.clone())));
+        cp
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn kill(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+
+    pub async fn restart(&mut self) {
+        self.kill();
+        let listener = TcpListener::bind(self.addr).await.unwrap();
+        self.task = Some(tokio::spawn(serve(listener, self.token.clone(), self.node.clone(), self.log.clone())));
+    }
+
+    /// Forgets the newest `n` events of `session`, as a log restored from an older snapshot would.
+    pub fn lose_tail(&self, session: &str, n: usize) {
+        let mut l = self.log.lock().unwrap();
+        let events = l.events.get_mut(session).unwrap();
+        let lost: Vec<Value> = events.split_off(events.len() - n);
+        for e in lost {
+            l.seq_by_eid.remove(e["eid"].as_str().unwrap());
+        }
+    }
+
+    pub fn push_job(&self, session: &str, seq: u64, eid: &str, body: Value) {
+        let mut l = self.log.lock().unwrap();
+        l.jobs.entry(session.into()).or_default().push_back((seq, eid.into(), body));
+        l.kick.notify_waiters();
+    }
+}
+
+impl Drop for FakeCp {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+async fn serve(listener: TcpListener, token: String, node: String, log: Arc<Mutex<CpLog>>) {
+    let mut conns = JoinSet::new();
+    loop {
+        let Ok((stream, _)) = listener.accept().await else { return };
+        conns.spawn(connection(stream, token.clone(), node.clone(), log.clone()));
+    }
+}
+
+/// `POST /api/pair/claim` for a node code: any code works and gets the fixed node and token.
+async fn claim(mut stream: tokio::net::TcpStream, token: String, node: String, log: Arc<Mutex<CpLog>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await.unwrap();
+        buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        if let Some(i) = text.find("\r\n\r\n") {
+            let len: usize = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+            if buf.len() >= i + 4 + len || n == 0 {
+                log.lock().unwrap().claims.push(serde_json::from_str(&text[i + 4..]).unwrap());
+                break;
+            }
+        }
+    }
+    let body = json!({"node": node, "token": token}).to_string();
+    let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    stream.write_all(resp.as_bytes()).await.unwrap();
+}
+
+async fn connection(stream: tokio::net::TcpStream, token: String, node: String, log: Arc<Mutex<CpLog>>) {
+    let mut head = [0u8; 32];
+    let n = stream.peek(&mut head).await.unwrap_or(0);
+    if head[..n].starts_with(b"POST /api/pair/claim") {
+        return claim(stream, token, node, log).await;
+    }
+    let want = format!("Bearer {token}");
+    let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let ok = req.uri().path() == "/node/connect"
+            && req.headers().get("authorization").and_then(|h| h.to_str().ok()) == Some(want.as_str());
+        if ok {
+            Ok(resp)
+        } else {
+            let mut e = ErrorResponse::new(Some("unauthorized".into()));
+            *e.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
+            Err(e)
+        }
+    };
+    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, check).await else { return };
+    let mut in_flight_job: HashMap<String, u64> = HashMap::new();
+    let kick = log.lock().unwrap().kick.clone();
+    let mut welcomed = false;
+    loop {
+        let msg = tokio::select! {
+            m = ws.next() => match m { Some(Ok(m)) => Some(m), _ => return },
+            _ = kick.notified() => None,
+        };
+        let mut replies = Vec::new();
+        let frame: Value = match msg {
+            None => json!({"t": "kick"}),
+            Some(Message::Text(text)) if text.as_str() == "ping" => {
+                let _ = ws.send(Message::text("pong")).await;
+                continue;
+            }
+            Some(Message::Text(text)) => serde_json::from_str(text.as_str()).unwrap(),
+            Some(_) => continue,
+        };
+        match frame["t"].as_str().unwrap() {
+            "kick" => {}
+            "hello" => {
+                welcomed = true;
+                log.lock().unwrap().hellos += 1;
+                replies.push(json!({"t": "welcome", "protocol": 1, "node": frame["node"], "server_time": "2026-11-05T00:00:00Z"}));
+            }
+            "events" => replies.push(append(&log, frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap())),
+            "job_ack" => {
+                let s = frame["session"].as_str().unwrap().to_string();
+                in_flight_job.remove(&s);
+                let mut l = log.lock().unwrap();
+                l.job_acks.push(frame.clone());
+                if let Some(q) = l.jobs.get_mut(&s) {
+                    q.pop_front();
+                }
+            }
+            other => panic!("unexpected frame {other}"),
+        }
+        if welcomed {
+            let l = log.lock().unwrap();
+            for (s, q) in &l.jobs {
+                if let Some((seq, eid, body)) = q.front()
+                    && !in_flight_job.contains_key(s)
+                {
+                    in_flight_job.insert(s.clone(), *seq);
+                    replies.push(json!({"t": "job", "session": s, "seq": seq, "eid": eid, "body": body}));
+                }
+            }
+        }
+        for r in replies {
+            if ws.send(Message::text(r.to_string())).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn append(log: &Mutex<CpLog>, session: &str, events: &[Value]) -> Value {
+    let mut l = log.lock().unwrap();
+    let last = l.events.get(session).map(|v| v.len() as u64).unwrap_or(0);
+    let mut acks = Vec::new();
+    let mut next = last + 1;
+    for e in events {
+        let eid = e["eid"].as_str().unwrap().to_string();
+        if let Some(seq) = l.seq_by_eid.get(&eid) {
+            acks.push(json!({"eid": eid, "seq": seq}));
+            l.deduped += 1;
+            continue;
+        }
+        let ns = e["node_seq"].as_u64().unwrap();
+        let expected = l.events.get(session).map(|v| v.len() as u64).unwrap_or(0) + 1;
+        if ns != expected {
+            l.gaps_rejected += 1;
+            return json!({"t": "reject", "session": session, "reason": "gap", "expected_node_seq": expected});
+        }
+        l.seq_by_eid.insert(eid.clone(), next);
+        let mut placed = e.clone();
+        placed["seq"] = json!(next);
+        l.events.entry(session.into()).or_default().push(placed);
+        acks.push(json!({"eid": eid, "seq": next}));
+        next += 1;
+    }
+    json!({"t": "ack", "session": session, "acks": acks})
+}
+
+pub fn temp_dir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A harness dir whose Claude adapter entry point is the scripted fake agent.
+pub fn fake_harness_dir(dir: &std::path::Path) -> PathBuf {
+    let adapter = dir.join("harness/claude-code/node_modules/@agentclientprotocol/claude-agent-acp");
+    std::fs::create_dir_all(adapter.join("dist")).unwrap();
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-agent.mjs"), adapter.join("dist/index.js")).unwrap();
+    std::fs::write(adapter.join("package.json"), r#"{"version":"0.0.0-fake","type":"module"}"#).unwrap();
+    dir.join("harness")
+}
+
+pub fn node_bin() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("node")).find(|p| p.is_file()).expect("node on PATH")
+}

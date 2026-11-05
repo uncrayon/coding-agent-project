@@ -1,0 +1,7 @@
+{
+  "name": "@alethio/harness-claude-code",
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "catalog:"
+  }
+}
