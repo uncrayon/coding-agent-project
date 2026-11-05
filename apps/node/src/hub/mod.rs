@@ -160,7 +160,7 @@ fn random_id() -> String {
 
 impl Hub {
     pub fn new(store: Arc<Store>, secrets: McpSecrets, trust: TrustTable) -> Arc<Self> {
-        Arc::new(Self { store, secrets, trust, coord: Mutex::default(), a2a: Mutex::default(), client: reqwest::Client::new(), sessions: Mutex::default(), mcp_ids: Mutex::default() })
+        Arc::new(Self { store, secrets, trust, coord: Mutex::default(), a2a: Mutex::default(), client: crate::a2a::client(), sessions: Mutex::default(), mcp_ids: Mutex::default() })
     }
 
     /// Connects native tools to the control plane, and outbound A2A to its secrets.
