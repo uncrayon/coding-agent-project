@@ -5,7 +5,8 @@
 //   node scripts/e2e/m1.mjs --run <dir> --node-bin <path> [--only a,a2,r,s,b] [--log]
 //
 // Prints OBSERVE lines and ends with `VERDICT: PASS|FAIL|INCONCLUSIVE <reason>`.
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
@@ -288,6 +289,13 @@ function checkWire(c, t, log) {
     JSON.stringify({ updates: updates.length, orphan: orphan.length, badChunks: badChunks.map((e) => e.seq), partSum, chunkUpdates }));
 }
 
+/** The phone at the end of each scenario, kept on every run, pass or fail. */
+async function screen(name, page = device.page) {
+  mkdirSync(join(RUN, "screens"), { recursive: true });
+  await page.screenshot({ path: join(RUN, "screens", `${name}.png`) }).catch(() => {});
+  writeFileSync(join(RUN, "screens", `${name}.html`), await page.content().catch(() => ""));
+}
+
 /** A screenshot and the layout facts behind it, saved in the run dir when a scenario crashes. */
 async function evidence(tag, page = device.page) {
   try {
@@ -324,6 +332,7 @@ async function scenario(name, fn) {
       await fn(c);
       verdict = c.failures.length ? "FAIL" : "PASS";
       reason = c.failures.join("; ");
+      await screen(name);
     } catch (e) {
       if (e instanceof Inconclusive) {
         observe(`${name}.inconclusive`, e.message);
@@ -514,6 +523,7 @@ let storageOk = false;
 try {
   await cp.start();
   observe("pairing_code", cp.deviceCode ? "printed" : "missing");
+  execFileSync(opt["node-bin"], ["secrets", "set", "provider/deepseek", "--stdin", "--data", dirs.node], { input: "proxy-injected", env: { PATH: process.env.PATH } });
   node.start();
   for (let i = 0; i < 100 && !node.welcomes().length; i++) await sleep(100);
   observe("node_welcomed", node.welcomes().length > 0);
@@ -526,6 +536,7 @@ try {
   me = await device.page.evaluate(async () => (await fetch("/api/me")).json());
   for (const name of only) results.push(await scenario(name, (c) => SCENARIOS[name](c, browser)));
   observe("page_errors", device.seen.errors);
+  observe("screens", `${existsSync(join(RUN, "screens")) ? readdirSync(join(RUN, "screens")).filter((f) => f.endsWith(".png")).length : 0} PNGs in ${join(RUN, "screens")}`);
   storageOk = await checkStorage(browser);
 } catch (e) {
   results.push({ name: "setup", verdict: "FAIL", reason: String(e.stack ?? e) });

@@ -100,7 +100,7 @@ export class ControlPlane {
   }
 }
 
-/** The env the node runs under: the M0-3 allowlist and the model endpoint, which defaults to DeepSeek through the injecting proxy. */
+/** The env the node runs under: the M0-3 allowlist. Provider keys live in the node's secrets, not its env. */
 export function nodeEnv(home) {
   const pass = ["PATH", "LANG", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"];
   const env = Object.fromEntries(pass.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]]));
@@ -109,8 +109,6 @@ export function nodeEnv(home) {
     LANG: env.LANG ?? "C.UTF-8",
     HOME: home,
     CLAUDE_CONFIG_DIR: join(home, ".claude"),
-    ANTHROPIC_BASE_URL: process.env.ALETHIO_E2E_BASE_URL ?? "https://api.deepseek.com/anthropic",
-    ANTHROPIC_AUTH_TOKEN: process.env.ALETHIO_E2E_AUTH_TOKEN ?? "proxy-injected",
   };
 }
 
@@ -120,8 +118,8 @@ export class Node {
     this.lines = [];
   }
 
-  start() {
-    this.proc = spawn(this.bin, ["serve", "--data", this.data], { env: nodeEnv(this.home), stdio: ["ignore", "inherit", "pipe"] });
+  start(extraArgs = []) {
+    this.proc = spawn(this.bin, ["serve", "--data", this.data, ...extraArgs], { env: nodeEnv(this.home), stdio: ["ignore", "inherit", "pipe"] });
     collect(this.proc.stderr, this.lines, this.log && "[node]");
     this.exited = new Promise((r) => this.proc.on("exit", (code, signal) => r(code ?? signal)));
   }

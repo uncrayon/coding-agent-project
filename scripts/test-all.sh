@@ -20,13 +20,14 @@ run() {
 }
 
 run pins node scripts/check-pins.mjs
+run secret-scan scripts/secret-scan.sh --self-test
 run script-tests node --test scripts/*.test.mjs
 run typecheck pnpm -r --if-present typecheck
 run protocol scripts/protocol-check.sh
 run cargo cargo test --workspace --locked -q
 run pnpm-test pnpm -r --if-present test
 [ -x scripts/dev-local.sh ] && run dev-local scripts/dev-local.sh --check
-[ -f scripts/e2e/view.mjs ] && run web-view node scripts/e2e/view.mjs
+[ -f scripts/e2e/view.mjs ] && run web-view node scripts/e2e/view.mjs --screens --settings --session
 
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILED ${failed[*]}"
