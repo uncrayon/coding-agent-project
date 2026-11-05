@@ -1,4 +1,4 @@
-import type { HarnessId } from "@alethio/protocol";
+import type { ApprovalFloor, HarnessId } from "@alethio/protocol";
 import { useState } from "preact/hooks";
 import type { Effort, HarnessInfo, NodeSummary } from "@alethio/protocol";
 import { api, requestId, ulidOf } from "../api.ts";
@@ -66,15 +66,22 @@ function Picker({ testid, label, options, value, onPick }: { testid: string; lab
 
 const DEFAULT_EFFORT = "default";
 
+/** Which floors each harness's launch config can enforce (M3 P0); the control plane checks again. */
+const FLOORS: Record<string, ApprovalFloor[]> = { "claude-code": ["per_tool", "escalation", "none"], codex: ["escalation", "none"], dsh: ["none"], pi: ["none"] };
+const FLOOR_LABEL: Record<ApprovalFloor, string> = { per_tool: "ask for every tool", escalation: "ask outside the sandbox", none: "never ask" };
+
 export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeSummary[] | null }) {
   const [prompt, setPrompt] = useState("");
   const [clientRequestId] = useState(requestId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [want, setWant] = useState<Picks>({ harness: null, model: null, effort: null });
+  const [floor, setFloor] = useState<ApprovalFloor>("escalation");
   const pick = nodes ? choose(nodes, want) : null;
   const ready = pick?.node && pick.harness && pick.model ? { node: pick.node, harness: pick.harness, model: pick.model } : null;
   const notReady = pick?.node?.capabilities.harnesses.filter((h) => h.state !== "ready") ?? [];
+  const enforceable = pick?.harness ? (FLOORS[pick.harness.id] ?? ["none"]) : [];
+  const effectiveFloor: ApprovalFloor = enforceable.includes(floor) ? floor : (enforceable[0] ?? "none");
 
   const start = async (e: Event) => {
     e.preventDefault();
@@ -89,6 +96,7 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeSummary[] | 
       model: ready.model,
       effort: pick!.effort,
       repo: { provider: "node_local", node: ready.node.node, name: "scratch" },
+      approval_floor: effectiveFloor,
     });
     if (r.ok) return nav(`/s/${ulidOf(r.value.session)}`);
     setBusy(false);
@@ -158,6 +166,13 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeSummary[] | 
                   value={pick.model}
                   options={pick.harness.models.map((m) => ({ value: m, label: m, disabled: pick.unavailable.has(m) }))}
                   onPick={(v) => setWant({ ...want, model: v })}
+                />
+                <Picker
+                  testid="pick-floor"
+                  label="Approvals for the whole agent tree"
+                  value={effectiveFloor}
+                  options={(["per_tool", "escalation", "none"] as const).map((f) => ({ value: f, label: FLOOR_LABEL[f], disabled: !FLOORS[pick.harness!.id]?.includes(f) }))}
+                  onPick={(v) => setFloor(v as ApprovalFloor)}
                 />
                 <Picker
                   testid="pick-effort"

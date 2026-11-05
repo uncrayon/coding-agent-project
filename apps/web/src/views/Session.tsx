@@ -1,7 +1,7 @@
-import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonValue, type SessionId, type SessionView, type ToolCallState } from "@alethio/protocol";
+import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonValue, type Party, type SessionId, type SessionView, type SwarmNotice, type ToolCallState } from "@alethio/protocol";
 import type { SessionSummary } from "@alethio/protocol";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, requestId, type Failure } from "../api.ts";
+import { api, requestId, ulidOf, type Failure } from "../api.ts";
 import { tokens } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { usd } from "../spend.ts";
@@ -100,10 +100,162 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
   );
 }
 
-function BlockView({ b, v, ulid, warnings }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string> }) {
+function partyLabel(p: Party): string {
+  switch (p.kind) {
+    case "agent":
+      return `agent ${p.name}`;
+    case "swarm":
+      return "swarm supervisor";
+    case "validator":
+      return `${p.validator} validator`;
+    case "a2a_client":
+      return `A2A client (${p.endpoint})`;
+    case "a2a_agent":
+      return `A2A agent ${p.agent}`;
+    case "user":
+      return "you";
+  }
+}
+
+const ORIGIN_LABEL: Record<string, string> = { brief: "Brief from the parent agent", send_back: "Sent back by the response validator", wake: "Coordination digest", a2a: "Inbound A2A message" };
+
+function messageText(m: unknown): string {
+  const parts = (m as { parts?: { kind: string; text?: string; path?: string }[] }).parts ?? [];
+  return parts.map((p) => (p.kind === "text" ? p.text : p.kind === "file_ref" ? `[file ${p.path}]` : "[data]")).join("\n");
+}
+
+function swarmText(n: SwarmNotice): string {
+  switch (n.kind) {
+    case "limit":
+      return `${n.limit} limit ${n.action}: ${n.spent} of ${n.cap}`;
+    case "deadlock":
+      return `deadlock: ${n.cycle.join(" → ")} were waiting on each other`;
+    case "stuck":
+      return `${n.agent} made no progress for ${Math.round(n.idle_ms / 1000)} s${n.pinged ? `; pinged ${n.pinged}` : ""}`;
+    case "killed":
+      return `killed by ${partyLabel(n.by as unknown as Party)}: ${n.subtree.length} session(s), ${n.reason}`;
+  }
+}
+
+function BlockView({ b, v, ulid, warnings, nav }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string>; nav: Navigate }) {
   switch (b.kind) {
     case "prompt":
-      return <div class="bubble">{b.text}</div>;
+      return b.origin.kind === "human" ? (
+        <div class="bubble" data-testid="block-prompt" data-origin="human">
+          {b.text}
+        </div>
+      ) : (
+        <details class="card note" data-testid="block-prompt" data-origin={b.origin.kind}>
+          <summary class="card-head">
+            <span class="card-title">{ORIGIN_LABEL[b.origin.kind] ?? b.origin.kind}</span>
+            <span class="tag">not from you</span>
+          </summary>
+          <pre>{b.text}</pre>
+        </details>
+      );
+    case "spawn":
+      return (
+        <a
+          class="card"
+          data-testid="block-spawn"
+          data-child={b.spawn.child}
+          href={`/s/${ulidOf(b.spawn.child)}`}
+          onClick={(e) => {
+            e.preventDefault();
+            nav(`/s/${ulidOf(b.spawn.child)}`);
+          }}
+        >
+          <div class="card-head">
+            <span class="card-title">Spawned {b.spawn.name}</span>
+            <span class="tag">{b.spawn.workspace}</span>
+          </div>
+          <span class="mono muted">
+            {b.spawn.harness} · {b.spawn.model}
+            {b.spawn.budget.nanousd !== null ? ` · budget ${usd(b.spawn.budget.nanousd)}` : ""}
+          </span>
+        </a>
+      );
+    case "result":
+      return (
+        <div class="card" data-testid="block-result" data-turn={b.result.turn}>
+          <div class="card-head">
+            <span class="card-title">Result, turn {b.result.turn}</span>
+            <span class="tag">{b.result.stop_reason}</span>
+          </div>
+          <pre>{b.result.text || "(no answer)"}</pre>
+          {b.result.checks.map((c) => (
+            <span key={c.criterion} class={`check ${c.ok ? "ok" : "bad"}`}>
+              {c.ok ? "✓" : "✗"} {c.criterion}
+              {c.detail ? `: ${c.detail}` : ""}
+            </span>
+          ))}
+        </div>
+      );
+    case "agent_message": {
+      const m = b.message;
+      const from = m.from as unknown as Party;
+      const kind = (m.message as unknown as { metadata?: { kind?: string } }).metadata?.kind ?? "";
+      return (
+        <div class={`card msg ${m.direction}`} data-testid="block-agent-message" data-direction={m.direction} data-from={from.kind === "agent" ? from.name : from.kind} data-kind={kind} data-label={m.label ?? ""}>
+          <div class="card-head">
+            <span class="card-title">{m.direction === "out" ? `To ${m.to}` : `From ${partyLabel(from)}`}</span>
+            <span class="tag">{kind}</span>
+            {m.label && <span class="tag warn">flagged</span>}
+          </div>
+          <pre>{messageText(m.message)}</pre>
+        </div>
+      );
+    }
+    case "ping": {
+      const from = b.ping.from as unknown as Party;
+      return (
+        <div class="card note" data-testid="block-ping" data-from-kind={from.kind} data-reason={b.ping.reason}>
+          <div class="card-head">
+            <span class="card-title">Ping from {partyLabel(from)}</span>
+            <span class="tag">{b.ping.reason}</span>
+          </div>
+          <span>{b.ping.note}</span>
+        </div>
+      );
+    }
+    case "validation": {
+      const x = b.validation;
+      return (
+        <div class={`card validation ${x.verdict}`} data-testid="block-validation" data-validator={x.validator} data-verdict={x.verdict} data-round={x.round ?? ""}>
+          <div class="card-head">
+            <span class="card-title">{x.validator === "response" ? "Response validator" : "Communication validator"}</span>
+            <span class="tag verdict-tag">{x.verdict === "accept_unchecked" ? "accepted, nothing checked" : x.verdict.replace("_", " ")}</span>
+            {x.round !== null && <span class="tag">round {x.round}</span>}
+          </div>
+          {x.checks
+            .filter((c) => x.validator === "response" || !c.ok)
+            .map((c) => (
+              <span key={c.name} class={`check ${c.ok ? "ok" : "bad"}`}>
+                {c.ok ? "✓" : "✗"} {c.name}
+                {c.detail ? `: ${c.detail}` : ""}
+              </span>
+            ))}
+        </div>
+      );
+    }
+    case "board":
+      return (
+        <p class="event-line mono" data-testid="block-board" data-op={b.op.op} data-ok={String(b.op.ok)}>
+          board {b.op.op} {b.op.key}: {b.op.ok ? `ok, v${b.op.version}` : `refused${b.op.refusal ? `, ${b.op.refusal}` : ""}`}
+        </p>
+      );
+    case "swarm":
+      return (
+        <p class="event-line swarm" data-testid="block-swarm" data-kind={b.notice.kind}>
+          {swarmText(b.notice)}
+        </p>
+      );
+    case "close_request":
+      return (
+        <p class="event-line" data-testid="block-close" data-reason={b.close.reason}>
+          Close requested: {b.close.reason} (by {partyLabel(b.close.by as unknown as Party)})
+        </p>
+      );
     case "message":
       return b.channel === "answer" ? (
         <div class="answer">{b.text}</div>
@@ -234,7 +386,20 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           <span />
         )}
         <div class="session-sub">
-          <StatePill state={v.state} />
+          <StatePill state={v.killing && live ? "killing" : v.state} />
+          {summary?.tree && (
+            <a
+              class="tag"
+              data-testid="open-tree"
+              href={`/trees/${ulidOf(summary.tree.root)}`}
+              onClick={(e) => {
+                e.preventDefault();
+                nav(`/trees/${ulidOf(summary.tree!.root)}`);
+              }}
+            >
+              {summary.tree.name} · tree
+            </a>
+          )}
           {summary && (
             <span class="mono muted run-spec" data-testid="run-spec">
               {summary.harness} · {v.usage?.served_model ?? summary.model} · {summary.effort ?? "default"}
@@ -260,7 +425,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
       {s.error && <p class="stream-error">{s.error}</p>}
       <section class="timeline" aria-live="polite">
         {v.blocks.map((b) => (
-          <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} />
+          <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} />
         ))}
       </section>
       {(v.usage || v.spend.calls > 0) && (

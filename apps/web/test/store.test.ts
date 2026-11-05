@@ -52,8 +52,8 @@ test("overlapping frames after a reconnect add no duplicate rows", () => {
 });
 
 test("an unknown event type shows its original type in the raw rows", () => {
-  const s = ingest(initialStream(SESSION as SessionId), frame([wire(1, "spawn", { child: "c" }, { actor: "node" })]));
-  assert.deepEqual(s.raw.map((r) => [r.type, r.unknown]), [["spawn", true]]);
+  const s = ingest(initialStream(SESSION as SessionId), frame([wire(1, "teleport", { child: "c" }, { actor: "node" })]));
+  assert.deepEqual(s.raw.map((r) => [r.type, r.unknown]), [["teleport", true]]);
   assert.equal(s.view.unknown_events, 1);
 });
 

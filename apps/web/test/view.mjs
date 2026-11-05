@@ -328,7 +328,7 @@ async function session(browser) {
 
     await s.kill("SIGKILL");
     const injected = s.writeSessionDO(`SELECT 1 FROM events WHERE eid = 'cp/${ulidOfSession}/prompt'`, [
-      `INSERT INTO events SELECT max(seq) + 1, 'cp/${ulidOfSession}/future/1', 1, '${new Date().toISOString()}', 16, '{"kind":"control_plane"}', 'cp', 'spawn', '{"child":"session:01JC0000000000000000000009"}', 'test', NULL, NULL FROM events`,
+      `INSERT INTO events SELECT max(seq) + 1, 'cp/${ulidOfSession}/future/1', 1, '${new Date().toISOString()}', 16, '{"kind":"control_plane"}', 'cp', 'teleport', '{"child":"session:01JC0000000000000000000009"}', 'test', NULL, NULL FROM events`,
       ...injectedCalls,
       `UPDATE meta SET value = json_set(value, '$.last_seq', (SELECT max(seq) FROM events)) WHERE key = 'view'`,
     ]);
@@ -339,7 +339,7 @@ async function session(browser) {
     fake = await FakeNode.connect(s.url, link.token, link.node);
     await fake.hello("laptop");
     await page.locator("[data-testid=session][data-conn=live]").waitFor({ timeout: 15_000 });
-    await page.locator('[data-testid=raw-event][data-type="spawn"]').waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
+    await page.locator('[data-testid=raw-event][data-type="teleport"]').waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
     await allow(req2);
     const d2 = await decision(req2);
     const decisionOverNewSocket = fake !== link.fake && fake.frames.some((f) => f === d2);
@@ -384,7 +384,7 @@ async function session(browser) {
     const sorted = (a) => [...a].sort();
     const perRequest = logRequests.map((id) => dom.approvals.filter((x) => x === id).length);
     const renderedEqualsLog = same(domRows, logRows) && same(sorted(dom.tools), sorted(logTools)) && same(sorted(dom.approvals), sorted(logRequests));
-    const unknownRow = dom.raw.find(([, , type]) => type === "spawn");
+    const unknownRow = dom.raw.find(([, , type]) => type === "teleport");
 
     observe("session_events", log.length);
     observe("approval_cards", perRequest.every((n) => n === 1) && dom.approvals.length === logRequests.length ? "one per request_id" : `per request ${perRequest.join(",")}, total ${dom.approvals.length}`);

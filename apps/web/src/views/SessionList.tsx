@@ -8,7 +8,7 @@ import { NewTask } from "./NewTask.tsx";
 
 const POLL_MS = 3000;
 
-export function StatePill({ state }: { state: SessionState }) {
+export function StatePill({ state }: { state: SessionState | "killing" }) {
   return (
     <span class="pill" data-testid="state-pill" data-state={state}>
       {stateLabel(state)}
@@ -48,6 +48,17 @@ export function useDirectory(): { sessions: SessionSummary[] | null; nodes: Node
   return { sessions, nodes };
 }
 
+/** One row per tree: its root, how many agents it has, and the approvals waiting anywhere in it. */
+function roots(sessions: SessionSummary[]): { s: SessionSummary; agents: number; approvals: number }[] {
+  const rootOf = (x: SessionSummary) => x.tree?.root ?? x.session;
+  return sessions
+    .filter((x) => rootOf(x) === x.session)
+    .map((s) => {
+      const members = sessions.filter((x) => rootOf(x) === s.session);
+      return { s, agents: members.length, approvals: members.reduce((n, x) => n + x.pending_approvals, 0) };
+    });
+}
+
 export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
   const { sessions, nodes } = useDirectory();
   const nodeName = new Map(nodes?.map((n) => [n.node, n.name]) ?? []);
@@ -67,26 +78,31 @@ export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
         </p>
       ) : (
         <ul class="rows">
-          {sessions.map((s) => (
+          {roots(sessions).map(({ s, agents, approvals }) => (
             <li key={s.session}>
               <a
                 class="row"
-                href={`/s/${ulidOf(s.session)}`}
-                data-testid="session-row"
+                href={agents > 1 ? `/trees/${ulidOf(s.session)}` : `/s/${ulidOf(s.session)}`}
+                data-testid={agents > 1 ? "tree-row" : "session-row"}
                 data-session={s.session}
+                data-root={s.session}
+                data-agents={agents}
+                data-approvals={approvals}
                 onClick={(e) => {
                   e.preventDefault();
-                  nav(`/s/${ulidOf(s.session)}`);
+                  nav(agents > 1 ? `/trees/${ulidOf(s.session)}` : `/s/${ulidOf(s.session)}`);
                 }}
               >
-                <span class="row-title">{s.title || "Untitled"}</span>
+                <span class="row-title">{s.title || (s.tree?.origin === "a2a" ? "Inbound A2A task" : "Untitled")}</span>
                 <span class="row-meta">
                   <StatePill state={s.state} />
+                  {agents > 1 && <span class="tag">{agents} agents</span>}
+                  {s.tree?.origin === "a2a" && <span class="tag">A2A</span>}
                   <span class="mono muted">{nodeName.get(s.node) ?? "node"}</span>
                   <span class="mono muted">{relTime(s.updated_at)}</span>
-                  {s.pending_approvals > 0 && (
-                    <span class="badge" data-testid="approval-badge" aria-label={`${s.pending_approvals} pending approvals`}>
-                      {s.pending_approvals}
+                  {approvals > 0 && (
+                    <span class="badge" data-testid="approval-badge" aria-label={`${approvals} pending approvals`}>
+                      {approvals}
                     </span>
                   )}
                 </span>
