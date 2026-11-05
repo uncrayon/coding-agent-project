@@ -596,7 +596,8 @@ try {
   await cp.start();
   nodeCliIn(SENTINEL, "secrets", "set", "provider/deepseek", "--stdin");
   nodeCliIn(TICKET_SECRET, "secrets", "set", "mcp/tickets/TICKET_SECRET", "--stdin");
-  node.start(["--harness-proxy-env", "drop", "--gateway-test-limits", "max_calls=40,max_output_tokens=4096"]);
+  // Scenario D presents session tokens from this process; M3 binds tokens to their session's process group.
+  node.start(["--harness-proxy-env", "drop", "--gateway-test-limits", "max_calls=40,max_output_tokens=4096", "--unsafe-trust-peer-pid", String(process.pid)]);
   for (let i = 0; i < 300 && !node.welcomes().length; i++) await sleep(100);
   loopback = node.lines.map((l) => l.line.match(/^serve: loopback gateway and hub on (\S+)/)?.[1]).find(Boolean);
   loopback = loopback && `http://${loopback}`;

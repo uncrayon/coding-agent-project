@@ -1267,7 +1267,7 @@ type Op = (s: SwarmDO, me: Row, call: string, args: never) => Promise<Reply>;
 const board_ = (op: BoardWrite["op"]): Op => async (s, me, call, a: never) => {
   const args = a as Record<string, unknown>;
   const w = { op, ...args, files: (args.files as string[] | null) ?? [], expect_version: (args.expect_version as number | null) ?? null } as unknown as BoardWrite;
-  const texts = [args.title, args.note, args.text, args.body].filter((x): x is string => typeof x === "string" && x.length > 0);
+  const texts = [args.title, args.note, args.text, args.body].filter((x): x is string => typeof x === "string");
   return s.boardWrite(me, call, w, texts);
 };
 

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@a2a-js/sdk": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:"
   }
 }

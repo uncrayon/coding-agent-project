@@ -326,7 +326,7 @@ function asset(url: URL): Response | null {
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
-    const a2a = url.pathname.match(/^\/a2a\/([a-z][a-z0-9-]{0,31})(\/\.well-known\/agent-card\.json)?$/);
+    const a2a = url.pathname.match(/^\/a2a\/([a-z][a-z0-9-]{0,31})(\/\.well-known\/agent-card\.json)?\/?$/);
     if (a2a) return a2aRoute(req, env, a2a[1]!, Boolean(a2a[2]));
     let pathMatched = false;
     for (const [method, path, auth, run] of ROUTES) {

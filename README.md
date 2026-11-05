@@ -13,14 +13,24 @@ the call's cost. Every MCP tool call goes through the hub, which enforces your
 tool policy. The skills, instructions and MCP servers in the registry are
 rendered into each harness's native layout for each session.
 
+Since M3 every session is the root of an agent tree. Any agent, on any
+harness, starts children on other harnesses through the hub's native tools
+(`agents__spawn`, `agents__wait`, `board__claim`, `agents__send`, …). The
+control plane runs one `SwarmDO` per tree that enforces budgets and caps,
+detects deadlocks and stuck agents, validates every message and every child's
+result, and kills subtrees. Profiles can be published as A2A endpoints, and
+agents can call registered external A2A agents. The phone shows the tree, the
+task board and every coordination event.
+
 The design is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The build
-plans are [`docs/M1-PLAN.md`](docs/M1-PLAN.md) and
-[`docs/M2-PLAN.md`](docs/M2-PLAN.md), with the harness probe results in
-[`docs/M2-P0.md`](docs/M2-P0.md).
+plans are [`docs/M1-PLAN.md`](docs/M1-PLAN.md),
+[`docs/M2-PLAN.md`](docs/M2-PLAN.md) and [`docs/M3-PLAN.md`](docs/M3-PLAN.md),
+with the harness probe results in [`docs/M2-P0.md`](docs/M2-P0.md) and
+[`docs/M3-P0.md`](docs/M3-P0.md).
 
 | Path | What it is |
 |---|---|
-| `apps/control-plane` | The Worker and its four Durable Objects (`UserDO`, `SessionDO`, `NodeDO`, `RegistryDO`), run locally on workerd |
+| `apps/control-plane` | The Worker and its Durable Objects (`UserDO`, `SessionDO`, `NodeDO`, `RegistryDO`, and per tree `SwarmDO`, `TaskBoardDO`, `TopicDO`), run locally on workerd |
 | `apps/node` | `alethio-node`, the Rust execution node: node link, outbox, harness supervisor, git worktrees, model gateway, MCP hub, skills compiler |
 | `apps/node/harness` | The pinned harness packages: Claude Code's ACP adapter, Codex (`codex-acp`), `dsh`, Pi with `pi-acp` |
 | `apps/web` | The phone PWA (Preact), served by the Worker |
@@ -112,6 +122,59 @@ printf %s "$SECRET" | target/release/alethio-node secrets set mcp/tickets/TICKET
 `mcp list` shows the servers of the last session the node started. A server's
 `secret_env` names resolve only from `mcp/<server>/<VAR>` secrets.
 
+### Agent trees
+
+A session's agent can start children with `agents__spawn`, giving a harness
+and model (or a registry `profile`), `workspace: "fork"` (its own worktree from
+a snapshot of the spawner's files) or `"share"` (the spawner's worktree), and a
+brief with a goal, at least one acceptance criterion and a report format. The
+brief is the child's first prompt and is written to `.agent/brief.md`. Each
+child also gets the generated `alethio-coordination` skill. A criterion may be
+checked (`result_contains`, `file_exists`, `file_contains`); a child whose
+result fails a check is sent back up to `send_back_rounds` times, then
+escalated. A brief that checks nothing is reported as "accepted, nothing
+checked".
+
+New task picks the tree's approval floor. `escalation` (the default) lets an
+agent work inside its sandbox and asks the phone for anything outside it;
+`per_tool` asks before every shell command, edit and fetch; `none` asks
+nothing. A child's harness must enforce the floor, so a tree with a `dsh` or Pi
+child needs `none` (only Claude Code and Codex enforce `escalation`). Profile
+tool rules can only deny; the denies of every ancestor apply to a child.
+Outbound A2A calls need an explicit `tool_policy` rule allowing `a2a`/`call`.
+The server names `agents`, `board`, `topic` and `a2a`, and the skill name
+`alethio-coordination`, are reserved.
+
+Limits are per tree, set in the create request (`limits`): a budget (tokens,
+nano-USD, wall time) for the whole tree and per child, depth, fan-out, agents,
+messages per pair, turns, send-back rounds and the stuck threshold. The tree
+view on the phone shows every agent with its spend and budget bars, open
+waits, native sub-agents (partly visible) and a Kill per subtree; its Board tab
+shows tasks, decisions and contracts.
+
+### A2A
+
+Publish a profile with an `a2a_endpoint` registry item, then mint a bearer
+token with `POST /api/a2a/endpoints/<name>/tokens` (shown once; revoke all with
+`DELETE`). The card is at `/a2a/<name>/.well-known/agent-card.json` and the
+JSON-RPC endpoint at `/a2a/<name>`, both behind the bearer, speaking A2A v1.0
+and v0.3. An inbound message runs at floor `per_tool` with no native tools,
+one agent, at most 2 live trees per endpoint and 10 sends a minute per token,
+unless the endpoint item says otherwise. To call an external agent, register an
+`a2a_agent` with its card URL and store its token on the node:
+
+```sh
+target/debug/alethio-node secrets set a2a/echo/token --stdin --data .data/node
+```
+
+### Session tokens
+
+A harness's session token is accepted only from a process in its own session's
+process group (Linux), so one agent's shell cannot use another's token.
+`alethio-node serve --unsafe-trust-peer-pid <pid>` admits one extra pid, for
+tests; the node prints a warning when it is set. Every event the node sends is
+scrubbed of registered secret values and key-shaped strings first.
+
 ### Pairing a phone on your LAN
 
 To pair a phone on your LAN, add `--listen <lan address>:8791` to
@@ -126,6 +189,7 @@ over, stop both processes and delete `.data/`.
 | `scripts/test-all.sh` | Pins, typecheck, protocol drift, every unit suite, `dev-local.sh --check` and the PWA checks. Ends with `ALL GREEN <n> suites`. | none |
 | `scripts/smoke-acp.sh --harness <h>` | One real turn of one harness (`claude-code`, `codex`, `dsh`, `pi`) through the node's supervisor, gateway and hub, with no control plane. | one turn |
 | `scripts/e2e-m1.sh` | The M1 acceptance run: real workerd, the release node, Claude Code on `deepseek-flash`, and a phone-sized Chromium. Ends with `VERDICT: PASS`. | four turns |
+| `scripts/e2e-m3.sh` | The M3 acceptance run: a Claude Code parent with Codex and `dsh` children coordinating through the board and a message, a send-back, caps, a deadlock, a budget kill, stuck and wall-time limits, stolen tokens and secrets, inbound and outbound A2A, and the tree on the phone. Ends with `VERDICT: PASS`. | several trees, at most $0.15 |
 | `scripts/e2e-m2.sh` | The M2 acceptance run: the same task, skill and MCP server on every harness from the phone, through the gateway and the hub, plus isolation, denial and revocation checks. Ends with `VERDICT: PASS`. | one turn per harness, at most $0.02 |
 | `scripts/secret-scan.sh <paths>` | Looks for provider keys, session tokens and given literals in files; `--cached` scans staged files. | none |
 
@@ -133,8 +197,8 @@ The acceptance scripts store the provider key the node uses as a node secret.
 In a session whose egress proxy adds the real DeepSeek key, any value works
 (`e2e-m1.sh` uses `proxy-injected`, `e2e-m2.sh` a random sentinel it then
 looks for in every log and file). Each run writes its logs, data and
-screenshots to `.e2e/run-<timestamp>/` or `.e2e/m2-<timestamp>/`, on a pass
-too. To run some scenarios only, pass `--only` (`a,a2,r,s,b` for M1, `s,h,d`
-for M2). `e2e-m2.sh` also takes `--harnesses`, uses port `E2E_M2_PORT`
+screenshots to `.e2e/run-<timestamp>/`, `.e2e/m2-<timestamp>/` or
+`.e2e/m3-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
+(`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3). `e2e-m2.sh` also takes `--harnesses`, uses port `E2E_M2_PORT`
 (default 8805), and refuses a second concurrent run. To see the control plane
 and node logs, pass `--log`.

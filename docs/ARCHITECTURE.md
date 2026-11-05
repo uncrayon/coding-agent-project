@@ -582,6 +582,16 @@ verdict is a `validation` event.
   Agent Card, behind auth; inbound messages pass the communication validator.
 - Target A2A v1.0 [verify final status; some implementations are on 0.3].
 
+**M3 decision.** Every session is the root of a tree; one `SwarmDO` per tree is the only writer of its coordination state and enforces every limit (budgets per subtree with spend charged once per `model_call` through a watermark, depth, fan-out, agents per tree, sessions per node, pair rounds, turns, wall time), the waits-for graph with deadlock detection, stuck detection on its alarm, and subtree kills. Each event it causes goes through a durable outbox to the `SessionDO`s. `TaskBoardDO` (compare-and-set claims, decisions, contracts) and `TopicDO` (subscribers) are per tree. Messages and the inbox live in `SwarmDO`.
+
+**M3 decision.** Sessions in a tree are multi-turn: the harness process and its token live across turns; a turn ends with a `result` event and `status idle`; the control plane ends a session with a `close` job. The checkpoint commit stays at session end, so M1 and M2 sessions keep their shape; the brief's `file_*` checks read the worktree at each turn end and are node-reported (trusted, §10).
+
+**M3 decision.** Native tools are named `agents__spawn`, `board__claim`, … (harness tool names allow no dots). `agents.wait`, `status` and `cancel` take agent names; `workspace` is `fork` (a snapshot of the spawner's worktree, uncommitted and untracked files included, generated and secret-looking files excluded, on branch `alethio/<child ulid>`) or `share` (the spawner's worktree; generated files go to the child's session home). The control plane owns each tool's schema and argument parser (`tools.ts`) and ships them to the node in the session's setup; the node lists them, applies the tool policy and forwards each call as a `coord` frame on its link.
+
+**M3 decision.** Pings reach the target at its next turn (as an attributed coordination digest) and also at the head of its next native tool result, so a lead blocked in `agents__wait` still sees a stuck ping. The response validator is deterministic (`result_contains`, `file_exists`, `file_contains`) and checks child-to-parent results only: the root's answer to the human has no brief. A brief with no checked criterion is `accept_unchecked`, never `accept`. LLM-judged checks are left for later.
+
+**M3 decision.** A2A v1.0 and v0.3 are served on one URL (disjoint method names, one card satisfies both SDK clients). An inbound message starts a root at floor `per_tool` with no native servers, `max_depth 0`, at most 2 live trees per endpoint and 10 sends a minute per token, unless the endpoint opts out; a rejected message becomes a failed session that never reaches a node. Outbound calls go only to registered agents, need an explicit registry allow rule, and the bearer is a node secret (`a2a/<name>/token`).
+
 ---
 
 ## 9. High-level mode
@@ -615,6 +625,12 @@ a hurry.
   localhost.
 
 **M2 decision.** Pairing codes are `<4-digit id>-<12-digit secret>`, the secret stored as salted PBKDF2. A wrong secret changes no stored state, so sweeping ids cannot close a code (the bootstrap code included). Guessing is bounded by one PBKDF2 at a time, at least 50 ms apart, per `UserDO`: under 10⁻⁷ odds per code lifetime. A flood slows a claim; it cannot refuse one.
+
+**M3 decision.** Session tokens now carry authority (spawn, cancel, ping, claim), so the loopback server accepts a token only from a process in its own session's process group (peer binding through `/proc`, Linux only; a macOS node will not advertise trees until M4). `--unsafe-trust-peer-pid` admits one pid, for tests. Every event is scrubbed on the node for registered secret values and the patterns in `packages/protocol/data/secret-patterns.json` before it is stored or sent; a native call carrying a secret value is refused before it leaves the node. A session token reaches only its own session's model.
+
+**M3 decision.** Each tree has an approval floor (`per_tool`, `escalation`, `none`), fixed at the root and enforced by every child's launch config; a spawn of a harness that cannot enforce it is refused, and profile tool rules can only deny, inherited down the tree. Measured in M3 P0: Claude Code enforces all three, Codex `escalation` and `none`, `dsh` and Pi only `none` (`dsh` has no network sandbox), so a tree with a `dsh` or Pi child is created with floor `none` explicitly.
+
+**M3 decision.** The pairing hash gate keeps one PBKDF2 at a time but bounds who waits: per source (the listener on local workerd, the client address behind Cloudflare) at most 2 queued, 32 in all, one per (code id, source), served round-robin; anything more is refused 429 without a hash. A flood cannot grow memory or push a claim from another source back by more than one round. A typed claim on the same listener as a flood can be refused while the flood lasts; a link with a ticket that skips the queue is left open (§13).
 
 ---
 
@@ -662,6 +678,8 @@ docs/
 - **M2, one config, every harness:** Codex, Pi, `dsh`; model gateway, auth
   broker, MCP hub, skills compiler.
   **M2 decision.** Done when `scripts/e2e-m2.sh` passed twice in a row on all four harnesses (Claude Code, Codex, `dsh`, Pi): every model call priced by the gateway, every tool call through the hub, generated skills in each native path.
+
+  **M3 decision.** Done when `scripts/e2e-m3.sh` passes on real harnesses: a Claude Code parent spawns Codex and `dsh` children that coordinate through the board and a message, one result is sent back once and then accepted, caps, a deadlock, a budget kill, stuck and wall-time limits, stolen tokens and secrets are exercised through the hub, an external A2A client calls a published agent, and the tree is checked in the PWA. The protocol version stays 1; trees ride an optional `agent` field on `start_session`, gated by the node's `agents` feature in `hello`.
 - **M3, agent graph:** cross-harness spawn with profiles and briefs, task
   board, topics, ping, validators, budgets; A2A in and out.
 - **M4, run anywhere:** second node (EC2), cross-node trees, replication to
