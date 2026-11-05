@@ -39,10 +39,46 @@ struct Exposed {
     def: Value,
 }
 
+/// A call's cancel handle, keyed in `HubSession::calls` by the harness's JSON-RPC id. The reason
+/// is forwarded downstream in `notifications/cancelled`.
 struct InFlight {
-    downstream: Arc<Downstream>,
-    downstream_id: u64,
-    cancel: oneshot::Sender<()>,
+    call: HubCallId,
+    cancel: oneshot::Sender<Value>,
+}
+
+/// One of a session's `MAX_INFLIGHT` call slots, released when the call task ends however it ends.
+struct Slot(Arc<HubSession>);
+
+impl Slot {
+    fn take(hs: &Arc<HubSession>) -> Option<Self> {
+        if hs.inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
+            hs.inflight.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(hs.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Held by the request future. If the harness drops the request before the call task finishes,
+/// dropping this cancels the call; the task still logs it and frees its slot.
+struct CancelOnDrop {
+    hs: Arc<HubSession>,
+    key: String,
+    call: HubCallId,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(c) = self.hs.take_call(&self.key, Some(&self.call)) {
+            let _ = c.cancel.send(json!("client disconnected"));
+        }
+    }
 }
 
 struct HubSession {
@@ -52,6 +88,17 @@ struct HubSession {
     exposed: BTreeMap<String, Exposed>,
     inflight: AtomicUsize,
     calls: Mutex<HashMap<String, InFlight>>,
+}
+
+impl HubSession {
+    /// Removes the call registered under `key`, only if it is `call` when one is given.
+    fn take_call(&self, key: &str, call: Option<&HubCallId>) -> Option<InFlight> {
+        let mut calls = lock_recover(&self.calls);
+        if call.is_some_and(|c| calls.get(key).is_some_and(|f| &f.call != c)) {
+            return None;
+        }
+        calls.remove(key)
+    }
 }
 
 /// What `open` did, for the `compiled` event and the session's error events.
@@ -174,10 +221,7 @@ impl Hub {
     }
 
     fn log(&self, session: &SessionId, call: McpCall) {
-        let draft = Draft { eid: self.store.mint_eid(), actor: Actor::Node { node: self.store.node().clone() }, causation_id: None, body: fit(EventBody::McpCall(call)) };
-        if let Err(e) = self.store.append(session, vec![draft]) {
-            eprintln!("hub: outbox append failed for {session}: {e}");
-        }
+        log_call(&self.store, session, call);
     }
 
     pub async fn handle(&self, state: &TokenState, token: &str, method: &Method, headers: &HeaderMap, body: Bytes) -> Response<Body> {
@@ -236,13 +280,9 @@ impl Hub {
         let Some(id) = id else {
             if rpc_method == "notifications/cancelled"
                 && let Some(hs) = &hs
+                && let Some(c) = hs.take_call(&msg["params"]["requestId"].to_string(), None)
             {
-                let key = msg["params"]["requestId"].to_string();
-                let found = lock_recover(&hs.calls).remove(&key);
-                if let Some(c) = found {
-                    c.downstream.notify("notifications/cancelled", json!({"requestId": c.downstream_id, "reason": msg["params"]["reason"]})).await;
-                    let _ = c.cancel.send(());
-                }
+                let _ = c.cancel.send(msg["params"]["reason"].clone());
             }
             return full(StatusCode::ACCEPTED, Bytes::new());
         };
@@ -300,54 +340,88 @@ impl Hub {
             self.log(&grant.session, record);
             return rpc_result(id, tool_error(&text));
         }
-        if hs.inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
-            hs.inflight.fetch_sub(1, Ordering::SeqCst);
+        let Some(slot) = Slot::take(hs) else {
             return rpc_error(id, -32000, "busy");
-        }
+        };
+        let key = id.to_string();
+        let (cancel, cancelled) = oneshot::channel();
+        lock_recover(&hs.calls).insert(key.clone(), InFlight { call: record.call_id.clone(), cancel });
+        let guard = CancelOnDrop { hs: hs.clone(), key, call: record.call_id.clone() };
         let d = hs.servers[&x.server].clone();
-        record.server_pid = Some(d.pid as u64);
         let mut forwarded = params.clone();
         forwarded["name"] = json!(x.tool);
-        let (outcome, reply) = match d.send("tools/call", forwarded).await {
-            Err(_) => (McpCallOutcome::ServerError, rpc_result(id, tool_error("the MCP server is not running"))),
-            Ok((downstream_id, rx)) => {
-                let (cancel, cancelled) = oneshot::channel();
-                let key = id.to_string();
-                lock_recover(&hs.calls).insert(key.clone(), InFlight { downstream: d.clone(), downstream_id, cancel });
-                let r = tokio::select! {
-                    r = tokio::time::timeout(CALL_TIMEOUT, rx) => match r {
-                        Ok(Ok(v)) => Ok(Some(v)),
-                        Ok(Err(_)) => Err(CallError::Closed),
-                        Err(_) => Err(CallError::Timeout),
-                    },
-                    _ = cancelled => Ok(None),
-                };
-                lock_recover(&hs.calls).remove(&key);
-                match r {
-                    Ok(None) => (McpCallOutcome::Cancelled, rpc_result(id, tool_error("cancelled"))),
-                    Ok(Some(v)) if v.get("error").is_some() => {
-                        record.result = truncate(v["error"].clone());
-                        (McpCallOutcome::ToolError, json!({"jsonrpc": "2.0", "id": id, "error": v["error"]}))
-                    }
-                    Ok(Some(v)) => {
-                        let result = v["result"].clone();
-                        if serde_json::to_vec(&result).map(|b| b.len()).unwrap_or(0) > MAX_RESULT {
-                            (McpCallOutcome::ResultTooLarge, rpc_result(id, tool_error("result too large")))
-                        } else {
-                            record.result = truncate(result.clone());
-                            (if result["isError"] == true { McpCallOutcome::ToolError } else { McpCallOutcome::Ok }, rpc_result(id, result))
-                        }
-                    }
-                    Err(CallError::Timeout) => (McpCallOutcome::Timeout, rpc_result(id, tool_error("timed out"))),
-                    Err(CallError::Closed) => (McpCallOutcome::ServerError, rpc_result(id, tool_error("the MCP server closed"))),
-                }
-            }
-        };
-        hs.inflight.fetch_sub(1, Ordering::SeqCst);
-        record.outcome = outcome;
-        record.duration_ms = started.elapsed().as_millis() as u64;
-        self.log(&grant.session, record);
+        let task = tokio::spawn(run_call(slot, self.store.clone(), grant.session.clone(), d, forwarded, record, id.clone(), started, cancelled));
+        let reply = task.await.unwrap_or_else(|_| rpc_error(id, -32603, "internal error"));
+        drop(guard);
         reply
+    }
+}
+
+/// Runs one allowed call to the end and logs it, detached from the request so a harness that
+/// drops the connection cannot skip the log or leak the slot.
+#[allow(clippy::too_many_arguments)]
+async fn run_call(
+    slot: Slot,
+    store: Arc<Store>,
+    session: SessionId,
+    d: Arc<Downstream>,
+    forwarded: Value,
+    mut record: McpCall,
+    id: Value,
+    started: Instant,
+    cancelled: oneshot::Receiver<Value>,
+) -> Value {
+    let key = id.to_string();
+    record.server_pid = Some(d.pid as u64);
+    let (outcome, reply) = match d.send("tools/call", forwarded).await {
+        Err(_) => (McpCallOutcome::ServerError, rpc_result(&id, tool_error("the MCP server is not running"))),
+        Ok((downstream_id, rx)) => {
+            let r = tokio::select! {
+                r = tokio::time::timeout(CALL_TIMEOUT, rx) => match r {
+                    Ok(Ok(v)) => Ok(v),
+                    Ok(Err(_)) => Err(CallError::Closed),
+                    Err(_) => Err(CallError::Timeout),
+                },
+                Ok(reason) = cancelled => {
+                    record.error = reason.as_str().map(str::to_string);
+                    d.notify("notifications/cancelled", json!({"requestId": downstream_id, "reason": reason})).await;
+                    Err(CallError::Cancelled)
+                }
+            };
+            if r.is_err() {
+                d.forget(downstream_id);
+            }
+            match r {
+                Ok(v) if v.get("error").is_some() => {
+                    record.result = truncate(v["error"].clone());
+                    (McpCallOutcome::ToolError, json!({"jsonrpc": "2.0", "id": id, "error": v["error"]}))
+                }
+                Ok(v) => {
+                    let result = v["result"].clone();
+                    if serde_json::to_vec(&result).map(|b| b.len()).unwrap_or(0) > MAX_RESULT {
+                        (McpCallOutcome::ResultTooLarge, rpc_result(&id, tool_error("result too large")))
+                    } else {
+                        record.result = truncate(result.clone());
+                        (if result["isError"] == true { McpCallOutcome::ToolError } else { McpCallOutcome::Ok }, rpc_result(&id, result))
+                    }
+                }
+                Err(CallError::Cancelled) => (McpCallOutcome::Cancelled, rpc_result(&id, tool_error("cancelled"))),
+                Err(CallError::Timeout) => (McpCallOutcome::Timeout, rpc_result(&id, tool_error("timed out"))),
+                Err(CallError::Closed) => (McpCallOutcome::ServerError, rpc_result(&id, tool_error("the MCP server closed"))),
+            }
+        }
+    };
+    slot.0.take_call(&key, Some(&record.call_id));
+    record.outcome = outcome;
+    record.duration_ms = started.elapsed().as_millis() as u64;
+    log_call(&store, &session, record);
+    reply
+}
+
+fn log_call(store: &Store, session: &SessionId, call: McpCall) {
+    let draft = Draft { eid: store.mint_eid(), actor: Actor::Node { node: store.node().clone() }, causation_id: None, body: fit(EventBody::McpCall(call)) };
+    if let Err(e) = store.append(session, vec![draft]) {
+        eprintln!("hub: outbox append failed for {session}: {e}");
     }
 }
 

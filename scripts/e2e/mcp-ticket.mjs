@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The test MCP server. Tools: `ticket(nonce)` returns `T-<8 hex of HMAC-SHA256(TICKET_SECRET, nonce)>`
-// and appends `{nonce, ticket, pid}` to TICKET_LOG; `forbidden()` exists so a policy can deny it.
+// and appends `{nonce, ticket, pid}` to TICKET_LOG; `forbidden()` exists so a policy can deny it;
+// `wait(ms)` answers after `ms` milliseconds, so a client can drop a call that is still running.
 //
 //   mcp-ticket.mjs                         stdio server (what the hub spawns)
 //   mcp-ticket.mjs --http [--port <n>]     Streamable HTTP on 127.0.0.1, prints `LISTENING <port>` (P0 only)
@@ -47,6 +48,11 @@ const TOOLS = [
     description: "A tool that policy should deny.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: `${opt.prefix}wait`,
+    description: "Answer after ms milliseconds.",
+    inputSchema: { type: "object", properties: { ms: { type: "number" } } },
+  },
 ];
 
 function newServer() {
@@ -61,6 +67,10 @@ function newServer() {
       return { content: [{ type: "text", text: ticket }] };
     }
     if (tool === "forbidden") return { content: [{ type: "text", text: "forbidden ran" }] };
+    if (tool === "wait") {
+      await new Promise((r) => setTimeout(r, Number(params.arguments?.ms ?? 0)));
+      return { content: [{ type: "text", text: "waited" }] };
+    }
     return { isError: true, content: [{ type: "text", text: `unknown tool ${params.name}` }] };
   });
   return server;

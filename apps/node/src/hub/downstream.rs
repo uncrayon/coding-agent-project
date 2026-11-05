@@ -19,6 +19,7 @@ use crate::tokens::lock_recover;
 pub enum CallError {
     Timeout,
     Closed,
+    Cancelled,
 }
 
 pub struct Downstream {
@@ -93,6 +94,11 @@ impl Downstream {
             Ok(Err(_)) => Err(CallError::Closed),
             Err(_) => Err(CallError::Timeout),
         }
+    }
+
+    /// Drops the waiter for a request that will not be answered (cancelled or timed out).
+    pub fn forget(&self, id: u64) {
+        lock_recover(&self.pending).remove(&id);
     }
 
     pub async fn notify(&self, method: &str, params: Value) {

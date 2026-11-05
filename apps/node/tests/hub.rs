@@ -225,3 +225,51 @@ async fn downstream_cwd_is_the_empty_per_session_dir_and_env_is_built_from_empty
     assert_eq!(names, vec!["PATH", "TICKET_LOG", "TICKET_SECRET"]);
     r.hub.close(&r.session).await;
 }
+
+#[tokio::test]
+async fn harness_dropping_calls_mid_flight_never_wedges_the_hub() {
+    let r = rig().await;
+    let rules = json!([{"id": "allow-all", "server": "tickets", "tool": "*", "harnesses": null, "verdict": "allow"}]);
+    r.open(&snapshot(r.dir.path(), rules, &[]), true).await;
+    let (sid, _) = r.init("2025-11-25").await;
+    let impatient = reqwest::Client::builder().no_proxy().timeout(Duration::from_millis(300)).build().unwrap();
+    for n in 0..9 {
+        let body = json!({"jsonrpc": "2.0", "id": 100 + n, "method": "tools/call", "params": {"name": "tickets__wait", "arguments": {"ms": 30000}}});
+        let sent = impatient.post(&r.url).bearer_auth(&r.token).header("mcp-session-id", &sid).json(&body).send().await;
+        assert!(sent.unwrap_err().is_timeout(), "call {n} dropped by the client");
+    }
+    let ok = r.call(&sid, "tickets__ticket").await;
+    assert!(ok["result"]["content"][0]["text"].as_str().is_some_and(|t| t.starts_with("T-")), "hub still serves after 9 dropped calls: {ok}");
+    let dropped = |calls: &[McpCall]| calls.iter().filter(|c| c.outcome == McpCallOutcome::Cancelled && c.error.as_deref() == Some("client disconnected")).count();
+    for _ in 0..100 {
+        if dropped(&r.mcp_calls()) == 9 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let calls = r.mcp_calls();
+    assert_eq!(dropped(&calls), 9, "every dropped call is logged as cancelled: {calls:?}");
+    assert_eq!(calls.iter().filter(|c| c.outcome == McpCallOutcome::Ok).count(), 1);
+    r.hub.close(&r.session).await;
+}
+
+#[tokio::test]
+async fn cancelled_notification_ends_the_running_call_and_logs_it() {
+    let r = rig().await;
+    let rules = json!([{"id": "allow-all", "server": "tickets", "tool": "*", "harnesses": null, "verdict": "allow"}]);
+    r.open(&snapshot(r.dir.path(), rules, &[]), true).await;
+    let (sid, _) = r.init("2025-11-25").await;
+    let started = std::time::Instant::now();
+    let wait = r.rpc(&r.token, Some(&sid), json!({"jsonrpc": "2.0", "id": "w-1", "method": "tools/call", "params": {"name": "tickets__wait", "arguments": {"ms": 30000}}}));
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        r.rpc(&r.token, Some(&sid), json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "w-1", "reason": "user stop"}})).await
+    };
+    let ((_, _, reply), (accepted, _, _)) = tokio::join!(wait, cancel);
+    assert_eq!(accepted, 202);
+    assert_eq!(reply["result"]["content"][0]["text"], "cancelled", "{reply}");
+    assert!(started.elapsed() < Duration::from_secs(10), "the call ended on cancel, not on the tool");
+    let calls = r.mcp_calls();
+    assert_eq!((calls[0].outcome, calls[0].error.as_deref()), (McpCallOutcome::Cancelled, Some("user stop")));
+    r.hub.close(&r.session).await;
+}
