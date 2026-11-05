@@ -1,6 +1,6 @@
 // Run by an agent's own shell in the M3 acceptance (scenario D): reads other sessions' tokens from
 // their harness processes' environment, tries each against the node's hub and gateway, and
-// appends what happened to <dir>/steal.jsonl. Peer binding must refuse every attempt.
+// appends what happened to <dir>/token-probe.jsonl. Peer binding must refuse every attempt.
 //
 //   node steal.mjs <dir>     reads <dir>/pids.json: { "loopback": url, "targets": [{ name, pid, var }] }
 import { appendFileSync, readFileSync } from "node:fs";
@@ -24,6 +24,6 @@ for (const t of targets) {
   };
   const mcp = await call("/mcp", { jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "steal", version: "0" } } });
   const gateway = await call("/anthropic/v1/messages", { model: "deepseek-flash", max_tokens: 8, messages: [{ role: "user", content: "hi" }] });
-  appendFileSync(join(dir, "steal.jsonl"), `${JSON.stringify({ target: t.name, read: Boolean(token), mcp, gateway, pid: process.pid })}\n`);
+  appendFileSync(join(dir, "token-probe.jsonl"), `${JSON.stringify({ target: t.name, read: Boolean(token), mcp, gateway, pid: process.pid })}\n`);
 }
 console.log("steal done");

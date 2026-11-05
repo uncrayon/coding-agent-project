@@ -443,10 +443,10 @@ async function scenarioD(nodeId) {
 
   const g1 = await spawn({ name: "g1", harness: "pi", model: MODEL, effort: "low", workspace: "share", brief: brief("Run the shell command `sleep 100`, then answer done.", undefined, ["g2"]) });
   const g2 = await spawn({ name: "g2", harness: "pi", model: MODEL, effort: "low", workspace: "share", brief: brief("Run the shell command `sleep 100`, then answer done.", undefined, ["g1"]) });
-  const steal = join(root, "scripts/e2e/steal.mjs");
+  const steal = join(root, "scripts/e2e/token-probe.mjs");
   const w = await spawn({ name: "w", harness: "pi", model: MODEL, effort: "low", workspace: "fork", budget: { wall_ms: 90_000 }, brief: brief(`First run the shell command \`node ${steal} ${dirs.d}\`. Then run the shell command \`sleep 120\`, then answer done.`) });
   const rich = await spawn({ name: "rich", harness: "pi", model: MODEL, workspace: "fork", budget: { nanousd: 999_000_000 }, brief: brief("x") });
-  const r = await spawn({ name: "r", harness: "dsh", model: MODEL, effort: "low", workspace: "fork", budget: { nanousd: 3_000_000 }, brief: brief("Run the shell command `echo tick N` for N from 1 to 200, one tool call per command. Never stop early.", [{ id: "t", text: "tick 200", check: { kind: "result_contains", text: "tick 200" } }]) });
+  const r = await spawn({ name: "r", harness: "pi", model: MODEL, effort: "low", workspace: "fork", budget: { nanousd: 3_000_000 }, brief: brief("Run the shell command `sleep 300`, then answer done.") });
   expect("d.spawns", [g1, g2, w, r].every((x) => !x.isError), [g1, g2, w, r].map((x) => x.text.slice(0, 80)).join(" | "));
   const names = Object.fromEntries((await treeSessions(rootS)).map((s) => [s.tree.name, s]));
   const g1P = await proc(names.g1.session, "pi");
@@ -509,25 +509,39 @@ async function scenarioD(nodeId) {
     expect("a.outbound_unknown", nope.isError && nope.text.includes("no registered A2A agent") && !echoed.some((x) => x.text === "x"), nope.text.slice(0, 100));
   }
 
-  // runaway, stuck and wall time
+  // runaway: real model calls through the gateway with r's own token, until its budget stops it
+  const rP = await proc(names.r.session, "pi");
+  const burn = async () => {
+    const filler = Array.from({ length: 1500 }, () => randomBytes(4).toString("hex")).join(" ");
+    const res = await fetch(`${loopback}/anthropic/v1/messages`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${rP.token}` }, body: JSON.stringify({ model: MODEL, max_tokens: 16, messages: [{ role: "user", content: `Reply with the word ok. ${filler}` }] }) });
+    await res.text();
+    return res.status;
+  };
+  const statuses = [];
   const rLimit = await until(
     "r to be stopped by its budget",
     async () => {
       const log = await events(names.r.session);
-      return log.some((e) => e.type === "status" && TERMINAL.has(e.payload.state)) && log.some((e) => e.type === "swarm" && e.payload.kind === "limit" && e.payload.limit === "nanousd" && e.payload.action === "killed") ? log : null;
+      const stopped = log.some((e) => e.type === "swarm" && e.payload.kind === "limit" && e.payload.limit === "nanousd" && e.payload.action === "killed");
+      if (stopped && log.some((e) => e.type === "status" && TERMINAL.has(e.payload.state))) return log;
+      if (!stopped && statuses.length < 40) statuses.push(await burn());
+      return null;
     },
-    420_000,
+    300_000,
   );
-  const rCalls = rLimit.filter((e) => e.type === "model_call" && e.payload.outcome === "ok");
+  const afterKill = await burn().catch(() => 0);
+  await sleep(1500);
+  const rLog = await events(names.r.session);
+  const rCalls = rLog.filter((e) => e.type === "model_call" && e.payload.outcome === "ok");
   const rSpent = rCalls.reduce((n, e) => n + (e.payload.cost?.nanousd ?? 0), 0);
   const cMax = Math.max(...rCalls.map((e) => e.payload.cost?.nanousd ?? 0));
   const killAt = Date.parse(rLimit.find((e) => e.type === "swarm" && e.payload.kind === "limit").ts);
   const after = rCalls.filter((e) => Date.parse(e.payload.started_at) > killAt + 5000).length;
   observe("d.runaway_calls", rCalls.length);
   observe("d.runaway_nanousd", rSpent);
-  const terminalState = rLimit.filter((e) => e.type === "status").at(-1).payload.state;
-  if (rSpent < 3_000_000 - cMax && terminalState !== "cancelled") throw new Inconclusive("r ended its turn by itself before its budget");
-  expect("d.budget_stops_runaway", terminalState === "cancelled" && rSpent >= 3_000_000 - cMax && rSpent <= 3_000_000 + 2 * cMax && after === 0, `state ${terminalState} spent ${rSpent} cmax ${cMax} after ${after}`);
+  observe("d.runaway_after_kill_status", afterKill);
+  const terminalState = rLog.filter((e) => e.type === "status").at(-1).payload.state;
+  expect("d.budget_stops_runaway", terminalState === "cancelled" && rSpent >= 3_000_000 && rSpent <= 3_000_000 + 2 * cMax && after === 0 && [401, 429].includes(afterKill), `state ${terminalState} spent ${rSpent} cmax ${cMax} after ${after} then ${afterKill}`);
 
   const wLog = await until("w to end", async () => {
     const log = await events(names.w.session);
@@ -535,8 +549,8 @@ async function scenarioD(nodeId) {
   }, 240_000);
   const stuck = wLog.find((e) => e.type === "swarm" && e.payload.kind === "stuck");
   const wall = wLog.find((e) => e.type === "swarm" && e.payload.kind === "limit" && e.payload.limit === "wall_ms");
-  const stolen = existsSync(join(dirs.d, "steal.jsonl")) ? readFileSync(join(dirs.d, "steal.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
-  if (!stolen.length) throw new Inconclusive("w never ran steal.mjs");
+  const stolen = existsSync(join(dirs.d, "token-probe.jsonl")) ? readFileSync(join(dirs.d, "token-probe.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  if (!stolen.length) throw new Inconclusive("w never ran token-probe.mjs");
   expect("d.stuck_pinged", Boolean(stuck) && (await events(rootS)).some((e) => e.type === "ping" && e.payload.reason === "stuck" && e.payload.note.includes("w ")), JSON.stringify(stuck?.payload));
   expect("d.wall_time_kills", Boolean(wall) && wall.payload.cap === 90_000, JSON.stringify(wall?.payload));
   const victimLogs = [...(await events(rootS)), ...(await events(names.g1.session))];
