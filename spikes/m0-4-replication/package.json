@@ -1,0 +1,8 @@
+{
+  "name": "m0-4-replication",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "workerd": "1.20261104.1"
+  }
+}
