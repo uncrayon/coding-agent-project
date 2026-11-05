@@ -382,6 +382,21 @@ everything else, and runs on all three backends.
 - *Accept* squashes or merges into trunk; the per-turn history stays in
   `repo` for audit.
 
+**Conflicts are resolved later, by a model, with the logs as evidence.**
+Agents never coordinate on git. Merges into trunk are optimistic; when a merge
+conflicts, or the merge succeeds but post-merge tests fail, a **resolver**
+agent is spawned (its own profile; may be a different model from the
+authors). Its brief includes, for each side, the commit trailers → events →
+the authoring agent's brief and messages, so it resolves by *intent*, not
+just by text. This is the payoff of provenance.
+
+- The resolver's result goes through the response validator and the tests.
+- The real risk is the **semantic** conflict: both sides merge cleanly and
+  compile, but behaviour is wrong. Only tests catch it. If the repository has
+  no meaningful tests for the touched area, the merge is not auto-accepted; it
+  is shown to the human as "needs your review", with the two intents side by
+  side.
+
 **Engineering practice borrowed from Pando** (applies beyond `repo`):
 
 - A **conformance suite** run against real `git` (clone, fetch, push,
