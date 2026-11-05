@@ -183,6 +183,9 @@ fn codex_config(i: &LaunchInput, effort: Option<&str>) -> String {
     let mut providers = toml::Table::new();
     providers.insert("alethio".into(), provider.into());
     t.insert("model_providers".into(), providers.into());
+    let mut features = toml::Table::new();
+    features.insert("shell_snapshot".into(), false.into());
+    t.insert("features".into(), features.into());
     toml::to_string(&t).expect("toml")
 }
 

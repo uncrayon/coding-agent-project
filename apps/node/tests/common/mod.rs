@@ -250,7 +250,7 @@ pub async fn local(dir: &std::path::Path, store: &Arc<alethio_node::outbox::Stor
     let (providers, mcp) = alethio_node::secrets::open(&db).unwrap();
     let tokens = Arc::new(alethio_node::tokens::Tokens::default());
     let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, None, tokens.clone());
-    let hub = alethio_node::hub::Hub::new(store.clone(), mcp, alethio_node::hub::trust::TrustTable::new(&db), &db);
+    let hub = alethio_node::hub::Hub::new(store.clone(), mcp, alethio_node::hub::trust::TrustTable::new(&db));
     let server = alethio_node::local_http::bind(0, tokens.clone(), gateway.clone(), hub.clone()).await.unwrap();
     alethio_node::supervisor::Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env: alethio_node::launch::ProxyEnv::Keep }
 }

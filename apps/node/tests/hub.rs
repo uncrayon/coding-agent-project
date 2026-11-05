@@ -54,7 +54,7 @@ async fn rig() -> Rig {
     let tokens = Arc::new(Tokens::default());
     let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, None, tokens.clone());
     let trust = TrustTable::new(&db);
-    let hub = Hub::new(store.clone(), mcp, trust.clone(), &db);
+    let hub = Hub::new(store.clone(), mcp, trust.clone());
     let server = local_http::bind(0, tokens.clone(), gateway, hub.clone()).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
     let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "m".into() }).expose().to_string();

@@ -123,7 +123,7 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>) -> Result<
     };
     let tokens = Arc::new(Tokens::default());
     let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, limits, tokens.clone());
-    let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db), &db);
+    let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
     let port: u16 = args.opt("--local-port").map(|p| p.parse()).transpose()?.unwrap_or(0);
     let server = local_http::bind(port, tokens.clone(), gateway.clone(), hub.clone()).await?;
     eprintln!("serve: loopback gateway and hub on {}", server.addr);

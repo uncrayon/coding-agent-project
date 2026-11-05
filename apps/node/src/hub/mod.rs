@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use crate::local_http::{Body, full, json_response};
 use crate::mapping::{fit, truncate};
-use crate::outbox::{Draft, Store, open_db};
+use crate::outbox::{Draft, Store};
 use crate::secrets::McpSecrets;
 use crate::tokens::{Grant, TokenState, lock_recover};
 use downstream::{CallError, Downstream};
@@ -67,7 +67,6 @@ pub struct Hub {
     store: Arc<Store>,
     secrets: McpSecrets,
     trust: TrustTable,
-    db: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<HubSession>>>,
     /// MCP session id to (bearer token, Alethio session).
     mcp_ids: Mutex<HashMap<String, (String, SessionId)>>,
@@ -103,16 +102,13 @@ fn random_id() -> String {
 }
 
 impl Hub {
-    pub fn new(store: Arc<Store>, secrets: McpSecrets, trust: TrustTable, db: &Path) -> Arc<Self> {
-        Arc::new(Self { store, secrets, trust, db: db.to_path_buf(), sessions: Mutex::default(), mcp_ids: Mutex::default() })
+    pub fn new(store: Arc<Store>, secrets: McpSecrets, trust: TrustTable) -> Arc<Self> {
+        Arc::new(Self { store, secrets, trust, sessions: Mutex::default(), mcp_ids: Mutex::default() })
     }
 
     /// Spawns the session's trusted servers and builds its exposed tool map. Untrusted servers
-    /// are listed, not spawned. Also records the snapshot for `alethio-node mcp list`.
+    /// are listed, not spawned.
     pub async fn open(&self, session: &SessionId, harness: &HarnessId, snapshot: &RegistrySnapshot, session_home: &Path) -> HubOpened {
-        if let Ok(c) = open_db(&self.db) {
-            let _ = c.execute("INSERT OR REPLACE INTO last_registry(id, snapshot) VALUES (1, ?)", [serde_json::to_string(snapshot).expect("json")]);
-        }
         let mut out = HubOpened::default();
         let mut servers = HashMap::new();
         let mut exposed = BTreeMap::new();

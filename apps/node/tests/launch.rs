@@ -77,6 +77,7 @@ fn codex_config_points_at_the_gateway_with_wire_responses_and_no_mcp_servers_tab
     assert_eq!(p["wire_api"].as_str(), Some("responses"));
     assert_eq!(p["env_key"].as_str(), Some("ALETHIO_GATEWAY_TOKEN"));
     assert!(!cfg.contains_key("mcp_servers"));
+    assert_eq!(cfg["features"]["shell_snapshot"].as_bool(), Some(false), "no env snapshot (with the token) written to CODEX_HOME");
     assert_eq!(env(&l, "INITIAL_AGENT_MODE").as_deref(), Some("workspace-write"));
 }
 

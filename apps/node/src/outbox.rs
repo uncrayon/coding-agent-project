@@ -139,6 +139,12 @@ impl Store {
         &self.node
     }
 
+    /// The registry snapshot of the last `start_session` job, for `alethio-node mcp list`.
+    pub fn put_last_registry(&self, snapshot_json: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO last_registry(id, snapshot) VALUES (1, ?)", [snapshot_json])?;
+        Ok(())
+    }
+
     pub fn mint_eid(&self) -> EventId {
         EventId::parse(format!("{}/ev_{}", self.node, ulid::Ulid::generate())).expect("node id prefix is valid")
     }

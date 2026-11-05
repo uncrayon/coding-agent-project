@@ -115,7 +115,7 @@ async fn rig(c: Canned, limits: Option<TestLimits>) -> Rig {
     };
     let tokens = Arc::new(Tokens::default());
     let gateway = Gateway::new(store.clone(), profile, PriceTable::bundled(), providers, limits, tokens.clone());
-    let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db), &db);
+    let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
     let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
     let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into() }).expose().to_string();

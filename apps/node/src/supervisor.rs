@@ -150,6 +150,7 @@ impl Supervisor {
         if self.store.session(&session).map_err(|e| e.to_string())?.is_some() {
             return Ok(None);
         }
+        let _ = self.store.put_last_registry(&serde_json::to_string(&start.registry).expect("json"));
         let ws = self.workspace();
         let row = SessionRow {
             session: session.to_string(),
