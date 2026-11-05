@@ -8,7 +8,7 @@ Status:
 |---|---|---|
 | Alethio | Don't use as-is (Alethe Agents conflict, crowded Aletheia root) | below |
 | Iorek | Go with care (US clear; New Line holds IOREK in Australia; EU/UK unchecked; iorek.com $4,795) | below |
-| Cittàgazze | Check running | pending |
+| Cittàgazze | Go with care (US clear; .com held by a fan site since 2003; .org registered Sep 2026 by an unknown business; bands use the name) | below |
 
 ---
 
@@ -265,3 +265,132 @@ None of these were checked.
 - **Variants of Iorek:** "Iorek HQ" or "Iorek App" as a product name, keeping the bare name for domains and handles. Several of these already have free domains and handles (see above).
 - **Other franchise names:** BYRNISON returned 0 USPTO hits, but it is the same character and carries the same franchise risk. PANSERBJORNE has dead New Line filings and the same problem. Neither is a real escape.
 - **Names that keep the "durable, loyal, nothing is lost" idea without the franchise** are the better fallback, for example coined words built on Norse or Arctic words for keeping and guarding. Any candidate needs a fresh run of this same check: USPTO, EUIPO, UK IPO, RDAP, registries and handles.
+
+---
+
+## Cittàgazze
+
+Prepared 2026-11-05 from the sweep, verification and completeness passes. **This is not legal advice. A trademark lawyer should confirm clearance before you file or launch.**
+
+### Verdict: go with care, and settle two questions before spending money
+
+The name has no recorded trademark at the USPTO. That holds for the exact spelling, the accented spelling and about 15 close variants. None of the package registries checked has it either, and no software product or company uses it. Three problems keep this from being a clean go:
+
+1. **cittagazze.org may be a third party setting up a business.** It was registered on 2026-09-06 and has Google mail. A GoDaddy payments subdomain on it had its certificate reissued today. Unless you registered it, someone is building a business on this exact name.
+2. **The exact .com is held by someone else.** It has been held since 2003 and is renewed to 2027. Other people already use the name: two bands (Leeds, UK and Mobile, Alabama) and a His Dark Materials fan community.
+3. **The EU, UK, Italy, France and WIPO trademark registers could not be searched.** Our automated queries were blocked. The UK matters most, because both the franchise and one of the bands are British.
+
+If cittagazze.org and the GitHub user "cittagazze" are both yours, the risk is moderate and the name can work on .dev, .app or .co. If cittagazze.org belongs to someone else and turns out to be software or AI, choose a different name.
+
+### Trademarks
+
+| Target | Status | Evidence (URL / command → result) | Observed / inferred |
+|---|---|---|---|
+| USPTO: CITTAGAZZE, CITTÀGAZZE | Clear | POST `https://tmsearch.uspto.gov/prod-stage-v1-0-0/tmsearch`, wordmark plus full-text fields → 0 hits for each. Control queries worked: "subtle knife" 6, "golden compass" 15 | Observed |
+| USPTO: ~15 close spellings, wildcard and fuzzy (citagazze, cittagaze, cittagazz*, citt*gaz*, cittagazze~2 …) | Clear | Same endpoint → 0 hits for every query | Observed |
+| USPTO: CITTA* / *GAZZE / GAZZA | Low risk | Marks in classes 9/42 are all dead: CITTANOVA (99371293, 99371291, abandoned), CITTA (77520820, abandoned), CITTANDO (85800090, cancelled). Live marks are outside software, e.g. POGGIO ALLE GAZZE (reg 1608441, class 33 wine). Not confusingly close to the full word | Observed; "not close" is inferred |
+| USPTO: His Dark Materials franchise marks (New Line Productions) | No Cittagazze filing | Owner query for New Line, 2005-09 → 277 records. No CITTAGAZZE among them. Every class 9 filing on franchise terms is abandoned. Only GOLDEN COMPASS is live, in classes 6, 16, 20, 28 and 41. HIS DARK MATERIALS → 0 | Observed. That the owners have a habit of filing on in-world names is inferred |
+| BBC Studios / HBO / Bad Wolf / Scholastic rights | Unclear | licensingsource.net/bbc-studios-welcomes-his-dark-materials/ says BBC Studios holds merchandise licensing rights. No Cittagazze registration found. UK/EU registers not searchable | Observed (partly) |
+| EUIPO eSearch / TMview | **Not checked** | `curl https://euipo.europa.eu/eSearch/` → empty reply. TMview API → WAF block, 503 on retry | Observed as unreachable |
+| UK IPO | **Not checked** | `https://trademarks.ipo.gov.uk/ipo-tmtext` → 403 (twice) | Observed as unreachable |
+| WIPO Global Brand DB / Madrid Monitor | **Not checked** | branddb.wipo.int → CAPTCHA. `www3.wipo.int/madrid/monitor` → 403 | Observed as unreachable |
+| INPI (France) | **Not checked** | `data.inpi.fr/search?q=cittagazze` → 403 | Observed as unreachable |
+| UIBM (Italy) | **Not checked** | Search form needs a reCAPTCHA; we stopped there rather than get around it | Observed as unreachable |
+| Web search for any Cittagazze trademark | None found | WebSearch "\"Cittagazze\" trademark" and "…EUIPO OR UK00 OR marchio" → no record | Observed |
+| SEC EDGAR full text | 0 hits | `efts.sec.gov/LATEST/search-index?q="cittagazze"` → total 0 | Observed |
+
+### Domains
+
+| Target | Status | Evidence | Observed / inferred |
+|---|---|---|---|
+| cittagazze.com | **Taken** | `curl https://rdap.org/domain/cittagazze.com` → OVH. Registered 2003-05-03, expires 2027-05-03, transfer-locked. Site is the French HDM fan site "A la Croisée des Mondes" (Douguet Thomas), now showing "Sorry, we're closed". New certificate 2026-09-30 and live OVH mail | Observed. That it won't lapse soon, and the owner is an unlikely seller (his notice blames AI scraper bots), is inferred |
+| cittagazze.org | **Taken, unknown owner** | RDAP → GoDaddy, registered 2026-09-06, all locks set. MX `smtp.google.com`. Page: GoDaddy "Launching Soon". Cert Spotter: `pay.cittagazze.org` (CNAME paylinks.commerce.godaddy.com) certificate reissued 2026-11-05 | Observed. That this is a commercial venture is inferred |
+| cittagazze.co.uk, cittagazze.uk | **Taken** | rdap.nominet.uk → Fasthosts, registered 2020-03-11, expires 2028-03-11. Both redirect 301 to cittagazzemusic.bandcamp.com (band "Cittagazze", Leeds, UK) | Observed |
+| cittagazze.dev, .app | Available | RDAP (pubapi.registry.google) → 404. DoH → NXDOMAIN | Observed |
+| cittagazze.ai | Available | RDAP (identitydigital) → 404. DoH → NXDOMAIN | Observed |
+| cittagazze.io, .sh | Available | `rdap.identitydigital.services/rdap/domain/…` → 404. Control google.io → 200. DoH → NXDOMAIN | Observed |
+| cittagazze.co | Available | `rdap.registry.co/co/domain/cittagazze.co` → 404. Control google.co → 200 | Observed |
+| cittagazze.net, .xyz | Available | Verisign / CentralNic RDAP → 404 | Observed |
+| .it .eu .de .fr .tech .cloud .run .agency .studio | Available | RDAP → 404 and DoH → NXDOMAIN for each | Observed |
+| getcittagazze.com, usecittagazze.com, trycittagazze.com, cittagazzehq.com | Available | `rdap.verisign.com/com` → 404. DoH → NXDOMAIN | Observed |
+| cittagazze.so | Probably available | DoH → NXDOMAIN. No RDAP service exists for .so, and whois timed out (also for the control) | Inferred |
+
+Prices and premium-name status were not checked for any domain.
+
+### Package registries and handles
+
+| Target | Status | Evidence | Observed / inferred |
+|---|---|---|---|
+| npm `cittagazze` and `@cittagazze` scope | Available | `registry.npmjs.org/cittagazze` → 404. `/-/org/cittagazze/package` → 404 "Scope not found" | Observed |
+| crates.io | Available | `crates.io/api/v1/crates/cittagazze` → 404 | Observed |
+| PyPI | Available | `pypi.org/pypi/cittagazze/json` → 404 | Observed |
+| Homebrew formula and cask | Available | formulae.brew.sh API → 404. No "citta" in the full lists | Observed |
+| RubyGems, NuGet, Packagist, Go proxy, JSR, conda-forge, Open VSX, VS Code Marketplace, Snapcraft, Flathub, winget-pkgs, Codeberg | Available | 404 or 0 hits on each (detailed in the completeness pass) | Observed |
+| GitHub user `cittagazze` | **Taken** | `api.github.com/search/users?q=cittagazze` → id 342112394, type User. github.com/cittagazze → joined 2026-10-13, 0 repos. Direct /users and /orgs calls were blocked by the proxy (403) | Observed. Whether you own it is unknown |
+| GitHub org `cittagazze` | Unavailable while that user exists | Org search → 0. GitHub users and orgs share one login namespace | Inferred (platform rule) |
+| GitHub repositories named cittagazze | None | `search/repositories?q=cittagazze` → 0 | Observed |
+| Docker Hub `cittagazze` | Taken | `hub.docker.com/v2/users/cittagazze` → joined 2020-02-11. One repo, `kubia` (a tutorial image), dormant | Observed |
+| Hugging Face `Cittagazze` | Taken | `huggingface.co/api/users/Cittagazze/overview` → "Eugene Green", 2025-01-03, empty. No org of that name (404) | Observed |
+| Bluesky cittagazze.bsky.social | Taken | resolveHandle → did:plc:hkm3bni6…. Created 2024-11-10, 0 posts | Observed |
+| YouTube @Cittagazze | Taken | `youtube.com/@cittagazze` → 200, 1 video, owner unknown | Observed |
+| X @cittagazze | Not checked | x.com → 402 / JS shell only | Observed as unreachable |
+| GitLab, Reddit | Not checked | GitLab → 429 rate limit (no group match). Reddit → 403 | Observed as unreachable |
+
+### Products, companies and other uses of the name
+
+| Target | Status | Evidence | Observed / inferred |
+|---|---|---|---|
+| Software, AI or dev-tool product named Cittagazze | None found | WebSearch (several queries). HN Algolia → 1 literary comment. Product Hunt → "No products found". App Store US/GB/IT/FR, including the accented spelling and macOS → none. Google Play → none | Observed |
+| UK Companies House | No results | find-and-update.company-information.service.gov.uk search → "No results found" | Observed |
+| OpenCorporates; US state, EU and Italian company registries | Not checked | OpenCorporates → CAPTCHA, and the API needs a token. Others not attempted | Observed as unreachable |
+| Cittàgazze (band, Mobile, Alabama) | In use (music) | wewriteaboutmusic.com, iamtunedup.com/?p=29387 | Observed. Whether it is still active is unknown |
+| Cittagazze (band, Leeds, UK) | In use (music) | cittagazzemusic.bandcamp.com; holds the .co.uk and .uk domains | Observed |
+| Cittàgazze Discord (HDM fans) | In use (fandom) | `discord.com/api/v10/invites/HjBBrY3kc5?with_counts=true` → about 21 members | Observed |
+| @Twittagazze on X (fan account) | Not checked | Only a WebSearch snippet; x.com → 402 | Inferred |
+
+**Correction:** the products pass said cittagazze.com showed a Cloudflare "iorek.net" block page. Two later re-checks both returned the "closed" notice instead.
+
+### Competitor: Alethe Agents
+
+| Target | Status | Evidence | Observed / inferred |
+|---|---|---|---|
+| Name similarity, Alethe vs Cittagazze | No conflict | The two names share nothing in sound, spelling or meaning. USPTO "alethe" → 0, so Alethe has no US registration. TRADEMARK.md claims the "Alethe" name only and cites no registration | Observed. No confusion risk is inferred |
+| His Dark Materials link (alethiometer) | Not supported | grep of README.md and TRADEMARK.md (raw.githubusercontent.com) for alethio, pullman, dark materials and similar terms → no hits. More likely from Greek *aletheia* | Observed (absence). The origin is inferred |
+| Product overlap | Direct competitor | `git ls-remote` → HEAD 907269ad (2026-11-01), tags up to v1.7.0. README: Tauri desktop app, an orchestration board for Claude and Codex workers, and a QR-paired LAN "Remote Control" phone view (local-first, no cloud control plane) | Observed |
+
+### Real risks, ranked
+
+1. **cittagazze.org may be a live third-party venture under the exact name** (high, unless it is yours). It has Google mail, a GoDaddy payments subdomain set up today, and a "Launching Soon" page. The owner and their market are unknown. If it turns out to be software, AI or SaaS, the name is not worth the fight.
+2. **The EU, UK, Italy, France and WIPO registers are unknown** (medium, and could become high). The USPTO being clear says nothing about these. The UK matters most: BBC Studios and Bad Wolf, the franchise's UK rights holders, plus a UK band holding the .uk domains.
+3. **The name comes from Pullman's books** (low to medium, inferred). New Line filed US marks on many in-world terms in 2006-07 and let the class 9 ones lapse. It never filed Cittagazze. A rights holder could still object, or file later. The former owner of cittagazze.com credits New Line, Gallimard, Bad Wolf and Pullman, so the fan community is visible to them.
+4. **The exact .com is unavailable** (medium). It is held for 23 years, renewed to 2027-05, maintained, and the owner is unlikely to sell to an AI product (inferred).
+5. **Others already use the name, outside software** (low to medium). Two bands (recordings fall in class 9 but are different goods), a fan Discord, and empty Hugging Face, YouTube, Docker Hub and Bluesky accounts. These dilute search results and social handles, but they are not a software-class conflict (inferred).
+6. **GitHub user "cittagazze" created 2026-10-13** (low, or none if it is yours). It blocks the bare org name, but suffixed names work.
+7. **Alethe Agents** (low for naming). It is a competitive threat, not a naming one, and it already ships a phone companion.
+
+### Next steps
+
+1. **Today: confirm whether you registered cittagazze.org (2026-09-06) or the GitHub user cittagazze (2026-10-13).** The verdict depends on this.
+2. If cittagazze.org is not yours, look at it once more after it launches. If it is in software, AI or SaaS, switch names. Do not contact the owner in a way that reveals your plans before you have counsel.
+3. **Register these now (cheap, all observed available):** cittagazze.dev, cittagazze.app and cittagazze.co. Optionally also cittagazze.ai, cittagazze.io and getcittagazze.com. Check premium pricing at the registrar first, because that was not checked.
+4. **Reserve these handles now:** the npm org `@cittagazze`, plus crates.io, PyPI, Snap, Flathub and winget names only when you have a real first release. Publishing empty placeholder packages can breach registry squatting policies. For GitHub, use your own account if the user is yours, or else an org such as `cittagazze-app` or `cittagazzehq`. Those org names were **not checked**, so verify them on github.com. Use a custom-domain Bluesky handle (e.g. cittagazze.dev).
+5. **Hire a trademark lawyer for a full clearance search** in classes 9 and 42 (and 35/38 if relevant). It must cover EUIPO, the UK IPO, WIPO/Madrid, UIBM (Italy) and INPI (France), plus common-law and franchise use. Ask specifically about the risk of using a His Dark Materials place name. Do this before filing your own application or spending on branding.
+6. If the search comes back clear, file a US application early (USPTO is clear today), then file in the UK and EU based on the lawyer's advice.
+
+### Fallback names worth checking
+
+None of these were checked in this sweep, except where a USPTO result is noted.
+
+- **Composite forms of the same name:** "Cittagazze Agents" or "Cittagazze HQ". These do not fix the .org or franchise risks, but they do help with handles.
+- **Altered spellings:** citagazze, cittagaze. The USPTO has 0 wordmark hits for these (observed), but domains and handles were not checked. They are close enough to inherit the franchise and band issues (inferred).
+- **New coined names on the same "windows between worlds" idea, without the franchise word.** Examples: a coined word built around window, gate, threshold or crossing (Latin/Italian roots such as *soglia* or *varco*). Run each one through the same full sweep: USPTO, EUIPO, UK IPO, domains, GitHub, npm and app stores.
+- **Avoid other His Dark Materials terms** (Alethiometer, Daemon, Subtle Knife, Dust and so on). New Line has filed on these before, and they are hard to tell apart from Alethe in positioning.
+
+Supporting scratch data:
+- /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/nl.json
+- /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/alethe_README.md
+- /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/alethe_TRADEMARK.md
+- /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/uibm_tm.html
+- /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/yt.html
+
+Nothing was registered, created or posted.
