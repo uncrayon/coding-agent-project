@@ -1,0 +1,8 @@
+{
+  "name": "@alethio/harness-pi",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "catalog:",
+    "pi-acp": "catalog:"
+  }
+}

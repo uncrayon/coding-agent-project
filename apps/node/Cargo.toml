@@ -9,6 +9,16 @@ test-auto-allow = []
 
 [dependencies]
 agent-client-protocol.workspace = true
+base64.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+toml.workspace = true
 alethio-protocol = { path = "../../packages/protocol/rust" }
 futures.workspace = true
 nix = { workspace = true, features = ["process", "signal"] }
@@ -20,3 +30,6 @@ time.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "fs"] }
 tokio-tungstenite.workspace = true
 ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

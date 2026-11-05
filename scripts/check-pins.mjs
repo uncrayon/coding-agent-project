@@ -71,8 +71,31 @@ for (const lock of ['pnpm-lock.yaml', 'Cargo.lock']) {
   if (!existsSync(join(root, lock))) problems.push(`MISSING ${lock}`);
 }
 
+const HARNESS_PACKAGES = ['@agentclientprotocol/claude-agent-acp', '@agentclientprotocol/codex-acp', '@deepseek-ai/dsh', '@earendil-works/pi-coding-agent', 'pi-acp'];
+const CODEX_RANGE = /^0\.165\.\d+(-(darwin|linux|win32)-(arm64|x64))?$/;
+let harnessWithSha = 0;
+let codex = 'none';
+const lockFile = join(root, 'pnpm-lock.yaml');
+if (existsSync(lockFile) && existsSync(workspace)) {
+  const lock = readFileSync(lockFile, 'utf8');
+  const resolution = (name) => {
+    const at = lock.search(new RegExp(`^  '?${name.replace(/[/.]/g, (c) => `\\${c}`)}@[^:\\s(]+'?:\\n    resolution: \\{integrity: (sha\\d+)-`, 'm'));
+    return at < 0 ? null : lock.slice(at).match(/integrity: (sha\d+)-/)[1];
+  };
+  for (const name of HARNESS_PACKAGES) {
+    const algo = resolution(name);
+    if (algo === 'sha512') harnessWithSha++;
+    else problems.push(`INTEGRITY ${name} ${algo ?? 'missing'} (want sha512)`);
+  }
+  const built = readFileSync(workspace, 'utf8').split(/^onlyBuiltDependencies:\n/m)[1]?.split(/^\S/m)[0] ?? '';
+  for (const name of HARNESS_PACKAGES) if (built.includes(name)) problems.push(`BUILD_SCRIPT ${name} is in onlyBuiltDependencies`);
+  const versions = [...lock.matchAll(/^  '@openai\/codex@([^':(]+)'?:$/gm)].map((m) => m[1]);
+  codex = [...new Set(versions.map((v) => v.replace(/-(darwin|linux|win32)-.*$/, '')))].join(',') || 'none';
+  if (!versions.length || !versions.every((v) => CODEX_RANGE.test(v))) problems.push(`CODEX resolved @openai/codex ${codex} not in ^0.165.0`);
+}
+
 if (problems.length > 0) {
   for (const p of problems) console.log(p);
   process.exit(1);
 }
-console.log(`OK pins: ${npmExact} npm exact, ${cargoExact} cargo "=", 0 ranges, packageManager ${PACKAGE_MANAGER}`);
+console.log(`OK pins: ${npmExact} npm exact, ${cargoExact} cargo "=", 0 ranges, 0 overrides, ${harnessWithSha} harness packages with sha512, 0 harness build scripts, resolved @openai/codex ${codex} in ^0.165.0, packageManager ${PACKAGE_MANAGER}`);

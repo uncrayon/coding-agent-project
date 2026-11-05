@@ -1,0 +1,7 @@
+{
+  "name": "@alethio/harness-dsh",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh": "catalog:"
+  }
+}
