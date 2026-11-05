@@ -18,7 +18,9 @@
     }
   ],
   "models": [
-    { "id": "deepseek-flash", "provider": "deepseek", "upstream_model": "deepseek-flash", "price_id": "deepseek-flash" },
+    { "id": "deepseek-flash", "provider": "deepseek", "upstream_model": "deepseek-flash", "price_id": "deepseek-flash",
+      "context_window": 1000000, "max_output_tokens": 384000,
+      "source": "https://api-docs.deepseek.com/quick_start/pricing/", "as_of": "2026-11-05" },
     { "id": "openrouter/deepseek-v4.1-flash", "provider": "openrouter", "upstream_model": "deepseek/deepseek-v4.1-flash", "price_id": null }
   ],
   "helper_models": []

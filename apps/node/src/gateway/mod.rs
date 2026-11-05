@@ -2,6 +2,7 @@
 //! provider key added here and nowhere else, a tee that reads usage from the response, and one
 //! `model_call` event per request, priced from `pricing.json`.
 
+pub mod limits;
 pub mod pricing;
 pub mod wire;
 
@@ -46,6 +47,11 @@ pub struct ModelRoute {
     pub provider: ProviderId,
     pub upstream_model: String,
     pub price_id: Option<String>,
+    /// From the provider's documentation (`source`, `as_of` in the JSON); carry-over d.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// A model name a harness sends on its own; mapped to the session's model.
@@ -359,7 +365,7 @@ impl Gateway {
         let Some(base) = provider.base.get(&w) else {
             return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "wire_not_served_by_provider");
         };
-        let url = format!("{}{}{}", base.trim_end_matches('/'), spec(w).upstream_path, query.map(|q| format!("?{q}")).unwrap_or_default());
+        let url = format!("{}{}{}", base.trim_end_matches('/'), spec(w).upstream_path, limits::allowed_query(query).map(|q| format!("?{q}")).unwrap_or_default());
         let mut up = self.client.post(url).body(upstream_body).header("accept-encoding", "identity");
         for (name, value) in headers {
             let n = name.as_str();

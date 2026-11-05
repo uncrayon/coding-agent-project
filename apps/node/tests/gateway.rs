@@ -108,8 +108,8 @@ async fn rig(c: Canned, limits: Option<TestLimits>) -> Rig {
     let profile = GatewayProfile {
         providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: KeyHeader::Bearer }],
         models: vec![
-            ModelRoute { id: "deepseek-flash".into(), provider: deepseek.clone(), upstream_model: "deepseek-flash".into(), price_id: Some("deepseek-flash".into()) },
-            ModelRoute { id: "alias".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None },
+            ModelRoute { id: "deepseek-flash".into(), provider: deepseek.clone(), upstream_model: "deepseek-flash".into(), price_id: Some("deepseek-flash".into()), context_window: Some(1_000_000), max_output_tokens: Some(384_000) },
+            ModelRoute { id: "alias".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: None, max_output_tokens: None },
         ],
         helper_models: vec![alethio_node::gateway::HelperRule { harness: HarnessId::parse("claude-code").unwrap(), pattern: "claude-*-haiku*".into() }],
     };
@@ -239,6 +239,26 @@ async fn wire_identity_body_untouched_and_only_allowlisted_headers_forwarded() {
     assert!(head.contains("accept-encoding: identity"));
     assert!(head.contains("anthropic-version: 2023-06-01") && head.contains("x-stainless-lang: js"));
     assert!(!head.contains("cookie") && !head.contains("x-forwarded-for"));
+}
+
+#[tokio::test]
+async fn upstream_sees_beta_true_and_no_other_query_parameter() {
+    let r = rig(canned("anthropic_messages-json.json"), None).await;
+    let send = |q: &'static str| Rig::client().post(format!("{}/anthropic/v1/messages?{q}", r.url)).bearer_auth(&r.token).json(&anthropic_req(false)).send();
+    send("beta=true&api_key=sk-leak&beta=false&redirect=http://evil").await.unwrap();
+    send("api_key=sk-leak").await.unwrap();
+    r.calls(2).await;
+    let seen = r.seen.lock().unwrap().clone();
+    let request_line = |i: usize| seen[i].head.lines().next().unwrap().to_string();
+    assert!(request_line(0).starts_with("POST /anthropic/v1/messages?beta=true HTTP/1.1"), "{}", request_line(0));
+    assert!(request_line(1).starts_with("POST /anthropic/v1/messages HTTP/1.1"), "{}", request_line(1));
+}
+
+#[test]
+fn bundled_profile_carries_model_metadata_for_deepseek_flash() {
+    let p = GatewayProfile::bundled();
+    let m = p.models.iter().find(|m| m.id == "deepseek-flash").unwrap();
+    assert_eq!((m.context_window, m.max_output_tokens), (Some(1_000_000), Some(384_000)));
 }
 
 #[tokio::test]
