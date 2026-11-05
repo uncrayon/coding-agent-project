@@ -7,7 +7,7 @@ Status:
 | Name | Verdict | Section |
 |---|---|---|
 | Alethio | Don't use as-is (Alethe Agents conflict, crowded Aletheia root) | below |
-| Iorek | Check running | pending |
+| Iorek | Go with care (US clear; New Line holds IOREK in Australia; EU/UK unchecked; iorek.com $4,795) | below |
 | Cittàgazze | Check running | pending |
 
 ---
@@ -143,3 +143,125 @@ Evidence files (RDAP JSON and page captures) are in /tmp/claude-0/-home-user-cod
 ### Follow-up: alethio.io and alethio.ai (checked 2026-11-05)
 
 Neither is listed for sale. Afternic returns 404 for both; Sedo and Dan show only generic pages with no listing or price. Both are registered at 101domain with privacy protection (alethio.io since 2017-12, expires 2027-12; alethio.ai since 2018-07, expires 2028-07) and share one server. alethio.ai redirects to `alethio.career.greetinghr.com` (now 404), which points to the Korean company 주식회사 알레시오 (inferred, not confirmed). Getting either means a private approach to the owner.
+
+---
+
+## Iorek
+
+> **This is not legal advice.** It records what public registers and websites returned during this check. A trademark lawyer must confirm clearance before you rely on the name, especially outside the US.
+
+### Verdict: go, but carefully
+
+You can use "Iorek" in the US. Before you spend money on branding, settle the questions outside the US.
+
+- **US is clear.** No live IOREK mark exists at the USPTO in any class. All 10 IOREK filings were made by New Line Productions in 2006–2007, and all were abandoned without registering. None covered software services (class 42). Package registries and app stores are free. Most domain endings are free.
+- **The studio still owns IOREK in Australia.** It holds a live IOREK registration there (IP Australia No. 1174453). It renewed it in 2017 and updated its service address in 2025. It covers merchandise, not software.
+- **Several registers could not be checked.** EUIPO, UK IPO, WIPO and Canada's office all blocked automated access. A live IOREK mark in the EU or UK is plausible.
+- **A UK company trades as "Iorek Cloud".** It is a Salesforce consultancy that advertises AI-agent services.
+- **The domains cost money.** iorek.com is parked and for sale at $4,795.
+- **The name is a famous character's.** That carries a complaint risk if your branding leans on the bear or on His Dark Materials.
+
+None of this blocks the name today. The remaining risk is a lawyer's question, not one this check can settle.
+
+### Trademarks
+
+| Target | Status | Evidence | Basis |
+|---|---|---|---|
+| USPTO: IOREK, exact, all classes | Available | POST `https://tmsearch.uspto.gov/prod-stage-v1-0-0/tmsearch`, query `iorek`. 10 hits, all dead, all New Line Productions, filed 2006–2007, abandoned 2007–2009. Classes 6, 9 (films), 16, 18/21, 20, 25, 28, 38, 41. None in class 42. | Observed |
+| USPTO: spelling variants (YOREK, IOREX, IORAK, IORIK, IOREC, IORREK, JOREK, IORECK, BYRNISON, wildcards) | Available for software | Same API. YOREK (87449097, class 9) is dead. IOREX (Reg. 5034937) is live but covers water purifiers (class 11). BYRNISON, IORECK and IORECH: 0 hits. Wildcard search: no live IOREK-family mark in class 9 or 42. | Observed |
+| USPTO: YOREKA and YOREKAMIND | Live in classes 9/42 | YOREKA: Reg. 7889954 (classes 9/41/42) plus applications 90743031, 90743040 and 90743038, owned by Hangzhou Yoka Network. YOREKAMIND: application 99809988, BizCard Ltd, filed 2026-05-07. Low similarity to IOREK: they sound like "Eureka" and have different endings. | Marks observed; similarity inferred |
+| His Dark Materials franchise marks | Some still live | New Line's USPTO filings for IOREK, PANSERBJORNE and DAEMON are all dead. 5 of 10 GOLDEN COMPASS filings are live (e.g. Reg. 3699341). | Observed |
+| IP Australia: IOREK | **Live (New Line)** | `search.ipaustralia.gov.au/trademarks/search/view/1174453`. Word mark, classes 16/18/25/28. Registered 2008, renewed 2017, next renewal 2027-05-01. Service address amended 2025-04-24. | Observed |
+| EUIPO eSearch / TMview | Unreachable | TMview API: "Request Rejected" (WAF). eSearch: `curl: (52) Empty reply`. WebFetch: HTTP 503. | Not observed |
+| UK IPO | Unreachable | `trademarks.ipo.gov.uk ... wordSearchPhrase=IOREK`: HTTP 403, Cloudflare challenge. | Not observed |
+| WIPO Global Brand Database / Madrid | Unreachable | branddb.wipo.int served an ALTCHA proof-of-work page, not results. | Not observed |
+| Canada CIPO | Unreachable | Search page is a JavaScript shell; the results table came back empty. | Not observed |
+
+### Domains
+
+"Available" below means the registry has no record (RDAP 404 and DNS NXDOMAIN). Registrar premium or reserved pricing was not checked.
+
+| Target | Status | Evidence | Basis |
+|---|---|---|---|
+| iorek.com | Taken, for sale | `rdap.verisign.com/com/v1/domain/iorek.com`: GoDaddy, registered 2006-05-04, nameservers at Afternic. `afternic.com/domain/iorek.com`: "Buy it now for $4,795.00, or select Make an offer". Confirmed again by the verifier. | Observed. That it was bought in April 2026 is unverified. |
+| iorek.net | Taken | Verisign RDAP: Namecheap, registered 2016-04-27. The site returns a Cloudflare 403. certspotter shows certificates for `*.iorek.net` and `ratrig.local.iorek.net` (Aug–Oct 2026); email is routed through Cloudflare. | Registration observed. "Personal homelab, not for sale" is inferred. |
+| iorek.co.uk | Taken | RDAP 200: GoDaddy, registered 2020-02-02. GoDaddy parking page. No Afternic listing. | Observed |
+| iorek.de | Taken | DNS NS cns1.cloudpit.de. The site says "under construction". | Observed |
+| iorek.dev, .app | Available | `pubapi.registry.google/rdap/domain/iorek.{dev,app}`: 404. NXDOMAIN. | Observed |
+| iorek.ai, .io, .sh | Available | `rdap.identitydigital.services/rdap/domain/...`: 404. Known-registered control domains returned 200 on the same endpoint. NXDOMAIN. | Observed |
+| iorek.so | Available | `rdap.nic.so`: 404. Control google.so returned 200. | Observed |
+| iorek.co | Available | `rdap.registry.co/co/domain/iorek.co`: 404. Control github.co returned 200. | Observed |
+| iorek.org | Available | PIR RDAP: 404. NXDOMAIN. | Observed |
+| iorek.eu, .uk, .tech, .cloud, .run, .xyz, .agency, .tools | Available | rdap.org: 404, plus NXDOMAIN on DNS-over-HTTPS. | Observed |
+| getiorek.com, useiorek.com, tryiorek.com, iorekhq.com | Available | Verisign RDAP: 404. NXDOMAIN. | Observed |
+| iorekcloud.com | Taken | Registered 2017-02-17. Used by Iorek Cloud Technologies Ltd (see Products). | Observed |
+
+### Package registries and handles
+
+| Target | Status | Evidence | Basis |
+|---|---|---|---|
+| npm `iorek` | Available | `registry.npmjs.org/iorek`: 404. Search total: 0. | Observed |
+| npm `@iorek` scope | Probably free | No packages published under it. Whether an account holds it cannot be seen without logging in; npmjs.com returned 403. | Partly observed |
+| crates.io, PyPI, Homebrew (formula and cask) | Available | All 404. No Homebrew token contains "iorek". | Observed |
+| RubyGems, NuGet, Packagist, Open VSX, AUR, Snapcraft, Microsoft Store, winget.run, Go proxy, VS Code Marketplace, Flathub | Available | All 404 or zero results. | Observed. The winget-pkgs code search is unreliable (its control also returned 0). |
+| GitHub `iorek` | Taken, dormant | `gh api 'search/users?q=user:iorek'`: id 652398, a personal user account. The profile page shows 0 public repos, 1 follower and no bio. The commit, issue and PR searches all returned 0. | Observed |
+| GitHub `iorekhq`, `iorek-app`, `iorek-dev`, `iorekapp`, `getiorek` | Probably free | `search/users` returned 422. A nonexistent control name also returned 422. | Inferred. The direct endpoint is blocked by the session proxy. |
+| Docker Hub `iorek` | Taken, dormant | `hub.docker.com/v2/users/iorek`: user since 2016. 30 Kubernetes mirror images, last updated 2021. | Observed |
+| Docker Hub `iorekhq`, `iorekapp`, `getiorek`, `iorekdev`, `ioreklabs` | Probably free | `/v2/users/<name>` returned 404. | Observed 404. Availability inferred. |
+| X `@iorek` | Taken | `x.com/iorek`: "Jim Emery (@iorek)", a personal account. | Observed |
+| X `@iorekhq`, `@iorek_app`, `@iorekapp`, `@iorekdev`, `@getiorek` | Probably free | oembed returned 404, the same as a nonexistent control. Suspended or protected accounts also return 404. | Inferred |
+| Bluesky `iorek.bsky.social` | Taken | `resolveHandle` resolved to a DID. The profile is a personal artist account marked NSFW. | Observed |
+| YouTube `@iorek` | Taken | `youtube.com/@iorek`: HTTP 200. | Observed |
+| YouTube `@iorekhq` | Probably free | 404, the same as the control. | Inferred |
+| Reddit, LinkedIn | Unreachable | HTTP 403, including on control requests. | Not observed |
+
+### Products and companies
+
+| Target | Status | Evidence | Basis |
+|---|---|---|---|
+| Iorek Cloud Technologies Ltd (UK, no. 10628263) | Active, trading | Companies House: incorporated 2017, IT consultancy (SIC 62020), micro-company accounts. `curl -L https://iorekcloud.com`: "Salesforce Consulting & Development", including "Agentforce & AI agents". Names BP and The Economist as clients. Founder Parvez Halim. | Observed. Whether it holds a UK mark is unknown (UK IPO unreachable). |
+| Other UK "Iorek" companies | One active, others dissolved | IOREK PHARMA LIMITED (12395202) is active in business support services. IOREK LTD, IOREK LIMITED and others are dissolved. | Observed |
+| Iorek Forges (MattSheehanDev/iorek-forges-ai) | Name collision, same niche | README: daily demos of AI papers and coding-agent conventions. Created 2026-11-02, pushed 2026-11-04, 0 stars. A personal project, not a commercial product. | Observed |
+| sebeard/iorek (Maven com.stuartbeard.iorek) | Different niche, dormant | Password-breach-checking libraries, version 1.0.4 (2022). | Observed |
+| gavinband/iorek | Different niche | Genomics command-line tools, pushed 2026-09-15. | Observed |
+| App Store (iOS and Mac), Google Play, Product Hunt | No "Iorek" product | iTunes search: no app named Iorek; Mac search returned 0. Play search: the name appears only in the query echo. Product Hunt only via WebFetch, since curl got 403. | Observed, with gaps noted |
+| Crypto token "IOREK" | None found | DexScreener: 0 pairs. CoinGecko: empty. | Observed |
+| Alethe Agents (Kc1t/alethe-agents) | Market competitor, no name conflict | 1,117 stars, active. Has a macOS app and orchestration forks (atrium, alethe-orchestra). | Observed |
+
+### Real risks, most serious first
+
+1. **EU, UK, WIPO and Canada status is unknown, and the studio keeps IOREK alive abroad (medium).** The Australian registration shows New Line/Warner still renews IOREK outside the US. A live EU or UK mark could exist and was not checked. The Australian classes (merchandise) don't cover software, but the owner could oppose a filing or complain anyway.
+2. **The name belongs to a famous character (medium).** Even without a registered mark in software, using a bear, armour or His Dark Materials imagery invites passing-off or copyright complaints. Plain use of the word is lower risk than themed branding.
+3. **Iorek Cloud Technologies Ltd (low to medium; the two reviews disagreed).** It is a real, trading UK business with unregistered rights in the UK under passing off, and it sells "AI agents" (Salesforce Agentforce). The buyers and the offering differ from yours, and it trades as "Iorek Cloud", not "Iorek". Do not name your control plane "Iorek Cloud".
+4. **iorek.com costs $4,795 (medium cost, not a blocker).** It is parked and listed on Afternic, so it creates no confusion risk.
+5. **YOREKA and YOREKAMIND are live in US classes 9/42 (low).** They sound like "Eureka" and look different from IOREK, but a lawyer should see them.
+6. **Exact handles are taken on GitHub, Docker Hub, X, YouTube and Bluesky (low).** All are personal or dormant accounts. The Bluesky account is marked NSFW, a minor brand-safety point.
+7. **Iorek Forges uses the name in the coding-agent niche (low).** Possible small search confusion only.
+
+### Next steps
+
+1. **Domains, register now:** iorek.dev and iorek.app. Consider iorek.ai and iorek.io (check the registrar's price first; some endings carry premium pricing). Optionally get getiorek.com as the .com fallback.
+2. **Decide on iorek.com.** Either make an Afternic offer below $4,795, or launch on iorek.dev or getiorek.com and buy the .com later. That may cost more once the product is visible.
+3. **Handles, claim now:**
+   - GitHub org `iorekhq` (or `iorek-app`)
+   - X `@iorekhq`
+   - Docker Hub `iorekhq` (or use ghcr.io)
+   - YouTube `@iorekhq`
+   - Bluesky: use a domain handle such as `@iorek.dev` once you own the domain (this follows from how Bluesky domain handles work; it was not tested)
+4. **npm:** create the `iorek` npm org to reserve the `@iorek` scope. Publish to npm, crates.io and PyPI only when you have a real package; those registries discourage placeholder packages.
+5. **Manual trademark checks in a browser:** EUIPO eSearch or TMview, UK IPO, WIPO Madrid Monitor and CIPO, for IOREK and close variants in classes 9, 35, 38 and 42, and for any New Line or Warner IOREK marks.
+6. **Get a professional clearance search from a trademark lawyer** before you spend on branding or launch outside the US. Ask them to cover:
+   - the live Australian New Line registration
+   - YOREKA and YOREKAMIND
+   - Iorek Cloud Technologies Ltd
+   - the risk from the character association
+7. **If the lawyer clears it,** consider filing in the US (an intent-to-use application in classes 9 and 42), and in the EU and UK if those markets matter to you.
+8. **Branding:** avoid bear or armour imagery, His Dark Materials references, and the phrase "Iorek Cloud".
+
+### Fallback names, if needed
+
+None of these were checked.
+
+- **Variants of Iorek:** "Iorek HQ" or "Iorek App" as a product name, keeping the bare name for domains and handles. Several of these already have free domains and handles (see above).
+- **Other franchise names:** BYRNISON returned 0 USPTO hits, but it is the same character and carries the same franchise risk. PANSERBJORNE has dead New Line filings and the same problem. Neither is a real escape.
+- **Names that keep the "durable, loyal, nothing is lost" idea without the franchise** are the better fallback, for example coined words built on Norse or Arctic words for keeping and guarding. Any candidate needs a fresh run of this same check: USPTO, EUIPO, UK IPO, RDAP, registries and handles.
