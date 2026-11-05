@@ -1,8 +1,10 @@
-# Architecture (draft v0.4)
+# Architecture (draft v0.5)
 
 Status: proposal. Nothing here is implemented yet. Items marked **[verify]** are
 assumptions to confirm with a spike before we build on them. Items marked
 **[open]** are undecided.
+
+Changes in v0.5: M0 spike results folded in (§3, §3.1, §12).
 
 Changes in v0.4: OpenAI's Pando incorporated (§7.1); "baby Pando" `repo`
 remote in the control plane replaces `changeset-log`; provenance and rewind
@@ -125,8 +127,15 @@ All control-plane code uses the **standard Workers + Durable Objects API**
 
 Constraints:
 
-- **workerd `localDisk` is marked experimental** [verify: durability, alarms
-  after restart, Windows]. Riskiest dependency; spike #1.
+- **workerd `localDisk`** is still marked experimental in the schema but needs
+  no flag. M0-1 (Linux) showed data and alarms survive SIGTERM and SIGKILL, and
+  0 of 38,145 acknowledged writes were lost under `kill -9` (the WAL is fsynced
+  before each ack). macOS and Windows binaries exist but are untested.
+  Alarms live in a separate `metadata.sqlite`; snapshots must carry it.
+- **Shared config stays minimal** (M0-2): Celld rejects Cloudflare-only keys
+  (`observability`, `routes`, `workers_dev`) and class rename/delete
+  migrations. **DO class names and the Worker name are permanent**: the Worker
+  name keys `idFromName` on Celld.
 - **Celld**: beta (v0.6.x), no Windows, plaintext peer traffic (private network
   or Tailscale only), 30 s transaction cap, no jurisdictions.
 - **Object IDs differ per backend.** Rule: address every DO by name
@@ -143,9 +152,22 @@ is a projection rebuilt from it. That makes three features one mechanism:
    one or more replicas (e.g. local primary → cloud copy, "node_1_copy" in the
    sketch). Replicas are read-only and can serve the phone.
 2. **Failover / hand-off.** Exactly one primary per object at a time, enforced
-   by a lease with an epoch number (the same fencing idea Celld uses). A
-   replica is promoted by taking the lease; writes carrying an old epoch are
-   rejected. Never two writers.
+   by an epoch number (fencing); writes carrying an old epoch are rejected.
+   Validated in M0-4, which changed four things:
+   - **The user's explicit `promote` hands out epochs.** Time-based leases
+     (held by a third node or by the replica) stopped laptop writes 0.7 s
+     after the holder vanished, which breaks offline use. Failover is
+     therefore never automatic. Default is a planned **hand-off** (0 writes
+     lost, 17–43 ms write pause); **force-promote** only when the old primary
+     is unreachable.
+   - Each epoch starts with an `epoch` marker event, so replicas learn the
+     new epoch even when there is nothing else to ship.
+   - Epoch numbers include the node index, so two simultaneous promotes
+     cannot both win.
+   - After a force-promote, the old primary may still ack writes until it
+     meets the new epoch; on rejoin it **parks and re-sends** them by event
+     id (none lost, order changes). Objects that need strict order, such as
+     `TaskBoardDO` claims, ack only after replication (0 parked writes).
 3. **Migration** = replicate everything, then promote the destination. A
    one-off `exportSnapshot`/`importSnapshot` per DO still exists for
    bootstrapping and backups.
@@ -614,6 +636,16 @@ docs/
   4. Log replication between two local workerd instances with lease fencing.
   5. Baby Pando: `git push` and `git clone` against a `RepoDO` on workerd,
      packs in blob storage, ref CAS; same bundle on Cloudflare.
+  Results (all re-run independently; details in `spikes/*/README.md`):
+
+  | Spike | Verdict | What it changed |
+  |---|---|---|
+  | 1 workerd local | PASS (Linux) | §3 constraints; alarms in `metadata.sqlite`. |
+  | 2 portability | PARTIAL: workerd and Celld 0.6.3 identical; real Cloudflare blocked on a token | Minimal shared config; permanent class and Worker names. |
+  | 3 ACP | PASS for Claude Code on DeepSeek and `dsh` | Per-harness launch profiles with allowlisted env; event schema gains `usage`, a thought channel and create-then-patch tool calls; the gateway computes cost (Claude Code mis-prices DeepSeek and reports the model as `opus`); native sub-agents are not visible over stable ACP. |
+  | 4 replication | PASS, 26/26 checks | §3.1: explicit promote, epoch marker, node-tagged epochs, park-and-resend. |
+  | 5 baby Pando | PASS on clone, concurrent branches, same-branch race, fetch, force-with-lease | §7.2: hand-written pack indexer (no git library); packs in R2; advertise trunk plus the pusher's branches; big first imports from a node; periodic repack. |
+
 - **M1, vertical slice:** start a session from the phone PWA, it runs on the
   laptop, events stream live; the git-worktree workspace with versions.
 - **M2, one config, every harness:** Codex, Pi, `dsh`; model gateway, auth
@@ -631,8 +663,8 @@ docs/
 ## 13. Open questions
 
 1. (Revisit after M3) whether any gap justifies our own agent loop (§6.1).
-2. Git library for `repo` inside a Worker: isomorphic-git (JS) or gitoxide
-   compiled to Wasm (§7.2).
+2. Memory of push-time pack indexing on Cloudflare's 128 MB isolates: needs a
+   streaming indexer before large imports go through `repo` (§7.2, M0-5).
 3. Pi ACP adapter: which fork, or our own over `pi --mode rpc`.
 4. OpenAI terms for ChatGPT login in third-party harnesses: confirm before
    shipping the broker (§6.2).
