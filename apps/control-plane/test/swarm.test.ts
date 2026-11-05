@@ -5,6 +5,7 @@ import type { NodeId, SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
+import { ulid } from "../src/util.ts";
 import { events, paired, stack, until, type Paired, type Stack } from "./lib.ts";
 
 const PORT = 8798;
@@ -30,7 +31,7 @@ const result = (turn: number, text: string, checks: unknown[] = []): Draft => ({
 const modelCall = (nanousd: number): Draft => ({
   type: "model_call",
   payload: {
-    call_id: `mc_${ulidOf(`x:01JC2G7Q8M3X9K4T5V6W7Y8Z9${String.fromCharCode(65 + Math.floor(Math.random() * 20))}`)}`,
+    call_id: `mc_${ulid()}`,
     wire: "anthropic_messages",
     provider: "deepseek",
     requested_model: "deepseek-flash",
