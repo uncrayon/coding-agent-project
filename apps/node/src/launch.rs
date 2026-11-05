@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use alethio_protocol::{ApprovalModel, AuthMode, Effort, HarnessId, HarnessInfo, HarnessState, ProviderId};
+use alethio_protocol::{ApprovalFloor, ApprovalModel, AuthMode, Effort, HarnessId, HarnessInfo, HarnessState, ProviderId};
 use serde_json::{Value, json};
 
 use crate::auth::{self, BrokerRefusal};
@@ -68,6 +68,8 @@ pub struct Launch {
 #[derive(Debug, PartialEq)]
 pub enum LaunchRefusal {
     Unsupported(String),
+    /// The tree's approval floor is stricter than this harness can enforce (M3 §1.3).
+    FloorUnenforced(ApprovalFloor),
     Broker(BrokerRefusal),
     UnmappedEffort(Effort),
     RepoMcpConfig(String),
@@ -77,6 +79,7 @@ impl std::fmt::Display for LaunchRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported(m) => write!(f, "unsupported harness {m}"),
+            Self::FloorUnenforced(fl) => write!(f, "floor_unenforceable {}", serde_json::to_value(fl).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()),
             Self::Broker(r) => write!(f, "{r}"),
             Self::UnmappedEffort(e) => write!(f, "unmapped_effort {}", e.as_str()),
             Self::RepoMcpConfig(p) => write!(f, "repo_mcp_config {p}"),
@@ -98,7 +101,29 @@ pub struct LaunchInput<'a> {
     pub token: &'a SessionToken,
     pub proxy_env: ProxyEnv,
     pub node_env: &'a (dyn Fn(&str) -> Option<String> + Sync),
+    /// The tree's approval floor; the M2 path launches as `none` (each harness's own default).
+    pub floor: ApprovalFloor,
+    /// From the gateway profile; Codex needs it in its model catalog (carry-over d).
+    pub context_window: Option<u64>,
 }
+
+/// The floors each harness enforces through its launch config (M3 P0). A floor is a minimum:
+/// a harness launched for `none` keeps its own default, which may still ask.
+const FLOORS: &[(&str, &[ApprovalFloor])] = &[
+    ("claude-code", &[ApprovalFloor::PerTool, ApprovalFloor::Escalation, ApprovalFloor::None]),
+    ("codex", &[ApprovalFloor::Escalation, ApprovalFloor::None]),
+    ("dsh", &[ApprovalFloor::None]),
+    ("pi", &[ApprovalFloor::None]),
+    ("test-panic", &[ApprovalFloor::PerTool, ApprovalFloor::Escalation, ApprovalFloor::None]),
+];
+
+pub fn enforces(harness: &HarnessId, floor: ApprovalFloor) -> bool {
+    FLOORS.iter().any(|(h, fs)| *h == harness.as_str() && fs.contains(&floor))
+}
+
+/// Claude Code asks before these tools once its session settings list them (M3 P0).
+const CLAUDE_PER_TOOL_ASK: [&str; 4] = ["Bash", "Edit", "Write", "WebFetch"];
+const CODEX_BASE_INSTRUCTIONS: &str = include_str!("../data/codex-base-instructions.md");
 
 /// Program, args, the profile's own env, home files and the ACP setup.
 struct Built {
@@ -161,9 +186,26 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
             ("CLAUDE_AGENT_LOGS", h("adapter-logs")),
             ("TERM", "dumb".into()),
         ],
-        home_files: vec![],
+        home_files: if i.floor == ApprovalFloor::PerTool {
+            vec![HomeFile { path: ".claude/settings.json".into(), content: format!("{}\n", json!({ "permissions": { "ask": CLAUDE_PER_TOOL_ASK } })) }]
+        } else {
+            vec![]
+        },
         acp: AcpSetup { mcp: McpEntry::Acp, meta: Some(json!({ "claudeCode": { "options": options } })), config: vec![("mode".into(), json!("default"))] },
     }
+}
+
+/// One catalog entry for the session model, so Codex has its metadata (carry-over d). The base
+/// instructions are the ones Codex 0.165.0 sends under its fallback metadata, byte for byte.
+fn codex_catalog(model: &str, context_window: u64) -> String {
+    let levels: Vec<Value> = ["low", "medium", "high", "xhigh"].iter().map(|e| json!({ "effort": e, "description": e })).collect();
+    let entry = json!({
+        "slug": model, "display_name": model, "supported_reasoning_levels": levels, "shell_type": "shell_command",
+        "visibility": "list", "supported_in_api": true, "priority": 1, "support_verbosity": false,
+        "truncation_policy": { "mode": "tokens", "limit": 10000 }, "experimental_supported_tools": [],
+        "context_window": context_window, "base_instructions": CODEX_BASE_INSTRUCTIONS,
+    });
+    format!("{}\n", json!({ "models": [entry] }))
 }
 
 fn codex_config(i: &LaunchInput, effort: Option<&str>) -> String {
@@ -186,6 +228,9 @@ fn codex_config(i: &LaunchInput, effort: Option<&str>) -> String {
     let mut features = toml::Table::new();
     features.insert("shell_snapshot".into(), false.into());
     t.insert("features".into(), features.into());
+    if i.context_window.is_some() {
+        t.insert("model_catalog_json".into(), s(&i.home.join(".codex/model-catalog.json")).into());
+    }
     toml::to_string(&t).expect("toml")
 }
 
@@ -199,7 +244,10 @@ fn codex(i: &LaunchInput, effort: Option<&str>) -> Built {
             ("NO_BROWSER", "1".into()),
             ("INITIAL_AGENT_MODE", "workspace-write".into()),
         ],
-        home_files: vec![HomeFile { path: ".codex/config.toml".into(), content: codex_config(i, effort) }],
+        home_files: [HomeFile { path: ".codex/config.toml".into(), content: codex_config(i, effort) }]
+            .into_iter()
+            .chain(i.context_window.map(|w| HomeFile { path: ".codex/model-catalog.json".into(), content: codex_catalog(i.model, w) }))
+            .collect(),
         acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config: vec![] },
     }
 }
@@ -232,7 +280,7 @@ fn pi(i: &LaunchInput, effort: Option<&str>) -> Built {
         "apiKey": "$ALETHIO_GATEWAY_TOKEN",
         "models": [{ "id": i.model, "name": i.model, "reasoning": true, "contextWindow": 128000, "maxTokens": 8192 }],
     }}});
-    let mut settings = json!({ "defaultProvider": "alethio", "defaultModel": i.model, "quietStartup": true, "skills": [s(&i.cwd.join(".agents/skills"))] });
+    let mut settings = json!({ "defaultProvider": "alethio", "defaultModel": i.model, "quietStartup": true, "skills": [s(&i.cwd.join(".agents/skills")), s(&i.home.join(".pi/agent/skills"))] });
     if let Some(e) = effort {
         settings["defaultThinkingLevel"] = json!(e);
     }
@@ -337,6 +385,9 @@ pub fn approval_model(harness: &HarnessId) -> Option<ApprovalModel> {
 /// The full launch: program, args, env, cwd, home files and ACP setup, or why it is refused.
 pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     let p = profile(i.harness).ok_or_else(|| LaunchRefusal::Unsupported(i.harness.to_string()))?;
+    if !enforces(i.harness, i.floor) {
+        return Err(LaunchRefusal::FloorUnenforced(i.floor));
+    }
     auth::check(i.harness, i.auth, i.login_provider).map_err(LaunchRefusal::Broker)?;
     if i.auth != AuthMode::GatewayApiKey {
         return Err(LaunchRefusal::Broker(BrokerRefusal::Unsupported("harness_login not built (M2)".into())));
@@ -435,6 +486,8 @@ pub async fn harness_infos(paths: &HarnessPaths, models: &[String]) -> Vec<Harne
                 token: &token,
                 proxy_env: ProxyEnv::Drop,
                 node_env: &node_env,
+                floor: ApprovalFloor::None,
+                context_window: None,
             };
             let result = match launch(&input) {
                 Ok(l) => {

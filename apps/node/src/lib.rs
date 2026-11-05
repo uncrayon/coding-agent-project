@@ -1,6 +1,8 @@
+pub mod a2a;
 pub mod auth;
 pub mod compiler;
 pub mod connector;
+pub mod coord;
 pub mod gateway;
 pub mod http;
 pub mod hub;
@@ -8,7 +10,9 @@ pub mod launch;
 pub mod local_http;
 pub mod mapping;
 pub mod outbox;
+pub mod peer;
 pub mod process;
+pub mod redact;
 pub mod secrets;
 pub mod supervisor;
 pub mod tokens;

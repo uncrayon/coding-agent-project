@@ -88,6 +88,23 @@ pub struct SessionSummary {
     /// Gateway cost so far, from `model_call` events.
     #[ts(type = "number")]
     pub spend_nanousd: u64,
+    /// The tree this session belongs to (M3); absent for an M2 summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tree: Option<TreeRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct TreeRef {
+    pub root: SessionId,
+    pub parent: Option<SessionId>,
+    pub name: AgentName,
+    #[ts(type = "number")]
+    pub depth: u64,
+    /// `human`, `spawn` or `a2a`.
+    pub origin: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -102,6 +119,14 @@ pub struct CreateSessionRequest {
     pub repo: RepoRef,
     /// Absent (an M1 body) parses as null: the harness's default.
     pub effort: Option<Effort>,
+    /// Absent: the defaults (M3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limits: Option<crate::agents::TreeLimits>,
+    /// Absent: `escalation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approval_floor: Option<crate::agents::ApprovalFloor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -165,8 +190,13 @@ pub enum ApiError {
     NotFound,
     RateLimited,
     BadItem { message: String },
+    /// M3: a limit above the server's ceiling, a floor the harness cannot enforce.
+    BadLimits { message: String },
+    FloorUnenforceable,
+    Busy,
     UnsupportedVerdict,
     TooLarge,
 }
 
+crate::object_only!(TreeRef);
 crate::object_only!(PairClaimRequest, PairClaimResponse, PairCodesRequest, PairCodesResponse, MeResponse, NodeSummary, SessionSummary, CreateSessionRequest, CreateSessionResponse, EventsPage, SeqResponse, StreamFrame, DecideRequest, CancelSessionRequest, ApiError);

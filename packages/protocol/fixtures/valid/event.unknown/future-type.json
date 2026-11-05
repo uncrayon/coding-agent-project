@@ -11,7 +11,7 @@
   },
   "causation_id": null,
   "node_seq": 3,
-  "type": "spawn",
+  "type": "teleport",
   "payload": {
     "child": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A"
   }

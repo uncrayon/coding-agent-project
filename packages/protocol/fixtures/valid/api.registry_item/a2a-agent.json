@@ -1,0 +1,6 @@
+{
+  "kind": "a2a_agent",
+  "name": "echo",
+  "card_url": "http://127.0.0.1:8812/.well-known/agent-card.json",
+  "auth": "bearer_secret"
+}

@@ -1,0 +1,19 @@
+{
+  "kind": "profile",
+  "name": "coder-codex",
+  "role": "You implement one board task.",
+  "harness": "codex",
+  "model": "deepseek-flash",
+  "effort": null,
+  "skills": null,
+  "tool_rules": [
+    {
+      "id": "no-topic",
+      "server": "topic",
+      "tool": "*",
+      "harnesses": null,
+      "verdict": "deny"
+    }
+  ],
+  "budget": null
+}

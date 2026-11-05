@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use alethio_protocol::{EnvName, McpServerName, ProviderId};
+use alethio_protocol::{A2aName, EnvName, McpServerName, ProviderId};
 use rusqlite::OptionalExtension;
 
 use crate::outbox::{now_rfc3339, open_db};
@@ -47,6 +47,22 @@ impl McpSecrets {
     }
 }
 
+/// Reads only `a2a/<A2aName>/token`, kept in its own table; the hub's outbound A2A client holds it.
+pub struct A2aSecrets {
+    db: PathBuf,
+}
+
+impl A2aSecrets {
+    pub fn new(db: &Path) -> Self {
+        Self { db: db.to_path_buf() }
+    }
+
+    pub fn token(&self, agent: &A2aName) -> Option<String> {
+        let conn = open_db(&self.db).ok()?;
+        conn.query_row("SELECT token FROM a2a_secrets WHERE agent = ?", [agent.as_str()], |r| r.get(0)).optional().ok().flatten()
+    }
+}
+
 pub fn open(db: &Path) -> Result<(ProviderSecrets, McpSecrets), SecretsError> {
     open_db(db).map_err(|e| SecretsError(e.to_string()))?;
     Ok((ProviderSecrets { db: db.to_path_buf() }, McpSecrets { db: db.to_path_buf() }))
@@ -58,6 +74,7 @@ pub fn valid_name(name: &str) -> bool {
     match parts.as_slice() {
         ["provider", p] => ProviderId::parse(*p).is_ok(),
         ["mcp", s, v] => McpServerName::parse(*s).is_ok() && EnvName::parse(*v).is_ok(),
+        ["a2a", a, "token"] => A2aName::parse(*a).is_ok(),
         _ => false,
     }
 }
@@ -65,9 +82,17 @@ pub fn valid_name(name: &str) -> bool {
 /// `alethio-node secrets set`: the node's local user writes one secret.
 pub fn set(db: &Path, name: &str, value: &str) -> Result<(), SecretsError> {
     if !valid_name(name) {
-        return Err(SecretsError(format!("secret name must be provider/<id> or mcp/<server>/<VAR>, got {name:?}")));
+        return Err(SecretsError(format!("secret name must be provider/<id>, mcp/<server>/<VAR> or a2a/<agent>/token, got {name:?}")));
     }
     let conn = open_db(db).map_err(|e| SecretsError(e.to_string()))?;
+    if let ["a2a", agent, "token"] = name.split('/').collect::<Vec<_>>().as_slice() {
+        conn.execute(
+            "INSERT INTO a2a_secrets(agent, token, updated_at) VALUES (?, ?, ?) ON CONFLICT(agent) DO UPDATE SET token = excluded.token, updated_at = excluded.updated_at",
+            [*agent, value, &now_rfc3339()],
+        )
+        .map_err(|e| SecretsError(e.to_string()))?;
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO secrets(name, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         [name, value, &now_rfc3339()],
@@ -133,4 +158,11 @@ mod tests {
         users.sort();
         assert!(users.iter().all(|u| u == "secrets.rs" || u == "main.rs" || u.starts_with("gateway/")), "{users:?}");
     }
+}
+
+/// Every stored secret value, for the redactor. Values never leave this process otherwise.
+pub fn all_values(db: &Path) -> Vec<String> {
+    let Ok(conn) = crate::outbox::open_db(db) else { return vec![] };
+    let Ok(mut stmt) = conn.prepare("SELECT value FROM secrets UNION ALL SELECT token FROM a2a_secrets") else { return vec![] };
+    stmt.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
 }

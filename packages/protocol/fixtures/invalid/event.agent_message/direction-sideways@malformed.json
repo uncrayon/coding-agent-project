@@ -1,0 +1,46 @@
+{
+  "v": 1,
+  "seq": 7,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/swarm/1/agent_message",
+  "ts": "2026-11-05T08:00:00.123Z",
+  "epoch": 16,
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "actor": {
+    "kind": "control_plane"
+  },
+  "causation_id": null,
+  "node_seq": null,
+  "type": "agent_message",
+  "payload": {
+    "direction": "sideways",
+    "from": {
+      "kind": "agent",
+      "name": "alpha",
+      "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9J",
+      "harness": "codex"
+    },
+    "to": "agent:beta",
+    "message": {
+      "message_id": "msg_01JC2G7Q8M3X9K4T5V6W7Y8Z9K",
+      "role": "agent",
+      "parts": [
+        {
+          "kind": "text",
+          "text": "alpha-done 41"
+        }
+      ],
+      "context_id": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+      "task_id": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9J",
+      "metadata": {
+        "kind": "inform",
+        "causation": null,
+        "ttl_s": 3600
+      }
+    },
+    "call_id": "hc_01JC2G7Q8M3X9K4T5V6W7Y8Z9H",
+    "delivered_to": [
+      "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A"
+    ],
+    "label": null
+  }
+}

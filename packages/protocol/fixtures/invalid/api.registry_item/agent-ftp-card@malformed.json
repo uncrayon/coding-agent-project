@@ -1,0 +1,6 @@
+{
+  "kind": "a2a_agent",
+  "name": "echo",
+  "card_url": "ftp://x/card",
+  "auth": "none"
+}

@@ -26,7 +26,33 @@ pub const LAYOUTS: [Layout; 4] = [
     Layout { harness: "pi", skills_dir: ".agents/skills", instructions: "AGENTS.md" },
 ];
 
+/// A `share` child's compile target: the user-level paths each harness reads from its session
+/// home (M3 P0), so nothing generated lands in the worktree it shares.
+pub const LAYOUTS_HOME: [Layout; 4] = [
+    Layout { harness: "claude-code", skills_dir: ".claude/skills", instructions: ".claude/CLAUDE.md" },
+    Layout { harness: "codex", skills_dir: ".codex/skills", instructions: ".codex/AGENTS.md" },
+    Layout { harness: "dsh", skills_dir: ".dsh/skills", instructions: ".dsh/AGENTS.md" },
+    Layout { harness: "pi", skills_dir: ".pi/agent/skills", instructions: ".pi/agent/AGENTS.md" },
+];
+
 pub const MANIFEST: &str = ".alethio/generated.json";
+/// The brief a child can reread after compaction (M3 §1.11), relative to its compile target.
+pub const BRIEF: &str = ".agent/brief.md";
+pub const PRIMER: &str = "alethio-coordination";
+const PRIMER_TEMPLATE: &str = include_str!("../data/primer.md");
+
+/// How a harness names the hub's tools to its model (M2 P0): a prefix, and where to find them.
+fn tool_naming(harness: &str) -> (&'static str, &'static str) {
+    match harness {
+        "codex" => ("", "tools in the `mcp__alethio` namespace"),
+        _ => ("mcp__alethio__", "tools named `mcp__alethio__<server>__<tool>`"),
+    }
+}
+
+pub fn primer(harness: &HarnessId) -> String {
+    let (p, at) = tool_naming(harness.as_str());
+    PRIMER_TEMPLATE.replace("{p}", p).replace("{where}", at)
+}
 const MARKER: &str = "alethio-generated";
 
 pub fn layout(harness: &HarnessId) -> Option<&'static Layout> {
@@ -64,12 +90,15 @@ fn skill_md(version: RegistryVersion, sha: &str, name: &SkillName, description: 
     format!("---\n# {MARKER} registry={} sha256={sha}\nname: {name}\ndescription: {desc}\n---\n\n{body}\n", version.0)
 }
 
-fn plan(harness: &HarnessId, snapshot: &RegistrySnapshot, l: &Layout) -> Result<Vec<Planned>, CompileError> {
+fn plan(harness: &HarnessId, snapshot: &RegistrySnapshot, l: &Layout, agent: Option<&AgentSetup>) -> Result<Vec<Planned>, CompileError> {
     let mut out = Vec::new();
     let mut instructions: Vec<(&str, &str, &RegistryItem)> = Vec::new();
+    let mut skills: Vec<(String, String)> = Vec::new();
+    let wanted = |n: &SkillName| agent.and_then(|a| a.skills.as_ref()).is_none_or(|only| only.contains(n));
     for item in &snapshot.items {
         match item {
-            RegistryItem::Skill { name, description, body, files } => {
+            RegistryItem::Skill { name, description, body, files } if wanted(name) => {
+                skills.push((name.to_string(), description.clone()));
                 let sha = item_sha(item);
                 let dir = format!("{}/{name}", l.skills_dir);
                 out.push(Planned { path: format!("{dir}/SKILL.md"), content: skill_md(snapshot.version, &sha, name, description, body), item: format!("skill:{name}"), marked: true });
@@ -90,14 +119,44 @@ fn plan(harness: &HarnessId, snapshot: &RegistrySnapshot, l: &Layout) -> Result<
             _ => {}
         }
     }
-    if !instructions.is_empty() {
+    if let Some(a) = agent {
+        let body = primer(harness);
+        let description = "How to coordinate with the other agents in this tree: spawn and wait for children, messages, the task board, topics and pings.";
+        let sha = sha256_hex(body.as_bytes());
+        let name = SkillName::parse(PRIMER).expect("valid");
+        out.push(Planned { path: format!("{}/{PRIMER}/SKILL.md", l.skills_dir), content: skill_md(snapshot.version, &sha, &name, description, &body), item: format!("skill:{PRIMER}"), marked: true });
+        skills.push((PRIMER.into(), description.into()));
+        if let Some(brief) = &a.brief_md {
+            out.push(Planned { path: BRIEF.into(), content: brief.clone(), item: "brief".into(), marked: true });
+        }
+    }
+    let role = agent.and_then(|a| a.role.as_ref().map(|r| (a.profile.as_ref().map(|p| p.to_string()).unwrap_or_default(), r)));
+    if !instructions.is_empty() || role.is_some() || !skills.is_empty() {
         instructions.sort_by(|a, b| a.0.cmp(b.0));
-        let sha = sha256_hex(instructions.iter().map(|(_, _, i)| item_sha(i)).collect::<Vec<_>>().join(",").as_bytes());
+        let mut shas: Vec<String> = instructions.iter().map(|(_, _, i)| item_sha(i)).collect();
+        shas.extend(role.iter().map(|(p, r)| sha256_hex(format!("{p}\n{r}").as_bytes())));
+        shas.extend(skills.iter().map(|(n, d)| sha256_hex(format!("{n}\n{d}").as_bytes())));
+        let sha = sha256_hex(shas.join(",").as_bytes());
         let mut text = format!("<!-- {MARKER} registry={} sha256={sha}; do not edit -->\n", snapshot.version.0);
+        if let Some((profile, r)) = &role {
+            text.push_str(&format!("\n## Role (profile {profile})\n\n{r}\n"));
+        }
         for (name, body, _) in &instructions {
             text.push_str(&format!("\n## {name}\n\n{body}\n"));
         }
-        let names: Vec<&str> = instructions.iter().map(|(n, _, _)| *n).collect();
+        if !skills.is_empty() {
+            text.push_str("\n## Skills\n\n");
+            for (name, description) in &skills {
+                text.push_str(&format!("- `{name}` ({}/{name}/SKILL.md): {description}\n", l.skills_dir));
+            }
+        }
+        let mut names: Vec<&str> = instructions.iter().map(|(n, _, _)| *n).collect();
+        if role.is_some() {
+            names.insert(0, "role");
+        }
+        if !skills.is_empty() {
+            names.push("skills");
+        }
         out.push(Planned { path: l.instructions.into(), content: text, item: format!("instruction:{}", names.join("+")), marked: true });
     }
     Ok(out)
@@ -160,11 +219,21 @@ fn write(root: &Path, p: &Planned) -> Result<Wrote, CompileError> {
 
 /// Renders `snapshot` for `harness` into `worktree`. Rerunning on the same snapshot is
 /// byte-identical. `Compiled.mcp` and `home_files` are filled by the supervisor.
-pub fn compile(harness: &HarnessId, snapshot: &RegistrySnapshot, worktree: &Path) -> Result<Compiled, CompileError> {
+pub fn compile(harness: &HarnessId, snapshot: &RegistrySnapshot, worktree: &Path, agent: Option<&AgentSetup>) -> Result<Compiled, CompileError> {
     let l = layout(harness).ok_or_else(|| CompileError(format!("no layout for harness {harness}")))?;
+    compile_into(harness, snapshot, worktree, l, agent)
+}
+
+/// A `share` child's compile: into its session home at the harness's user-level paths.
+pub fn compile_home(harness: &HarnessId, snapshot: &RegistrySnapshot, home: &Path, agent: Option<&AgentSetup>) -> Result<Compiled, CompileError> {
+    let l = LAYOUTS_HOME.iter().find(|l| l.harness == harness.as_str()).ok_or_else(|| CompileError(format!("{harness} cannot be a share child")))?;
+    compile_into(harness, snapshot, home, l, agent)
+}
+
+fn compile_into(harness: &HarnessId, snapshot: &RegistrySnapshot, worktree: &Path, l: &Layout, agent: Option<&AgentSetup>) -> Result<Compiled, CompileError> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
-    for p in plan(harness, snapshot, l)? {
+    for p in plan(harness, snapshot, l, agent)? {
         match write(worktree, &p)? {
             Wrote::Written => files.push(CompiledFile { path: p.path.clone(), sha256: sha256_hex(p.content.as_bytes()), item: p.item.clone() }),
             Wrote::Skipped(reason) => skipped.push(SkippedFile { path: p.path.clone(), reason }),

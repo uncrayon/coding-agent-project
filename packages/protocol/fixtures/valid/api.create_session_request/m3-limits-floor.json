@@ -1,0 +1,29 @@
+{
+  "client_request_id": "cr_1",
+  "prompt": "x",
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "harness": "claude-code",
+  "model": "deepseek-flash",
+  "repo": {
+    "provider": "node_local",
+    "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "name": "scratch"
+  },
+  "effort": null,
+  "limits": {
+    "budget": {
+      "tokens": 4000000,
+      "nanousd": 100000000,
+      "wall_ms": 3600000
+    },
+    "max_depth": 3,
+    "max_fanout": 8,
+    "max_agents": 16,
+    "max_pair_rounds": 20,
+    "max_turns": 8,
+    "send_back_rounds": 2,
+    "stuck_after_ms": 300000,
+    "coordination_budget_pct": 10
+  },
+  "approval_floor": "none"
+}

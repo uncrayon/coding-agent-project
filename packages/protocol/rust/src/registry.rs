@@ -161,6 +161,63 @@ pub enum RegistryItem {
         rules: Vec<ToolRule>,
         default_verdict: DefaultVerdict,
     },
+    /// A spawnable role (M3 §8.3). Its tool rules can only deny, so it narrows and never widens.
+    Profile {
+        name: ProfileName,
+        role: String,
+        harness: Option<HarnessId>,
+        model: Option<String>,
+        effort: Option<crate::event::Effort>,
+        /// Null: every registry skill.
+        skills: Option<Vec<SkillName>>,
+        #[serde(default)]
+        tool_rules: Vec<ToolRule>,
+        /// The default child budget when spawned with this profile.
+        budget: Option<crate::agents::Budget>,
+    },
+    /// Publishes a profile as an inbound A2A endpoint (M3 §8.7).
+    A2aEndpoint {
+        name: A2aName,
+        profile: ProfileName,
+        node: NodeId,
+        description: String,
+        #[serde(default)]
+        skills: Vec<A2aSkill>,
+        /// Null: the inbound defaults.
+        limits: Option<crate::agents::TreeLimits>,
+        /// Null: `per_tool`.
+        approval_floor: Option<crate::agents::ApprovalFloor>,
+        /// Native servers usable in its trees; default none.
+        #[serde(default)]
+        allow_tools: Vec<McpServerName>,
+        /// Concurrent live inbound trees; null is 2.
+        #[ts(type = "number | null")]
+        max_live_trees: Option<u64>,
+    },
+    /// An external A2A agent the hub may call.
+    A2aAgent {
+        name: A2aName,
+        card_url: String,
+        auth: A2aAuth,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct A2aSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum A2aAuth {
+    None,
+    /// The node secret `a2a/<name>/token`.
+    BearerSecret,
 }
 
 impl RegistryItem {
@@ -170,6 +227,9 @@ impl RegistryItem {
             Self::Instruction { .. } => "instruction",
             Self::McpServer { .. } => "mcp_server",
             Self::ToolPolicy { .. } => "tool_policy",
+            Self::Profile { .. } => "profile",
+            Self::A2aEndpoint { .. } => "a2a_endpoint",
+            Self::A2aAgent { .. } => "a2a_agent",
         }
     }
 
@@ -178,6 +238,8 @@ impl RegistryItem {
             Self::Skill { name, .. } => name.as_str(),
             Self::Instruction { name, .. } | Self::ToolPolicy { name, .. } => name,
             Self::McpServer { name, .. } => name.as_str(),
+            Self::Profile { name, .. } => name.as_str(),
+            Self::A2aEndpoint { name, .. } | Self::A2aAgent { name, .. } => name.as_str(),
         }
     }
 
@@ -203,6 +265,21 @@ impl RegistryItem {
                 unique(env.iter().map(|(n, _)| n.to_string()).chain(secret_env.iter().map(|n| n.to_string())).collect(), "env name")
             }
             Self::ToolPolicy { rules, .. } => unique(rules.iter().map(|r| r.id.to_string()).collect(), "rule id"),
+            Self::Profile { tool_rules, .. } => {
+                if tool_rules.iter().any(|r| r.verdict != Verdict::Deny) {
+                    return Err("profile tool rules can only deny".into());
+                }
+                unique(tool_rules.iter().map(|r| r.id.to_string()).collect(), "rule id")
+            }
+            Self::A2aEndpoint { max_live_trees, .. } => {
+                if max_live_trees.is_some_and(|n| !(1..=8).contains(&n)) {
+                    return Err("max_live_trees must be 1 to 8".into());
+                }
+                Ok(())
+            }
+            Self::A2aAgent { card_url, .. } => {
+                if card_url.starts_with("http://") || card_url.starts_with("https://") { Ok(()) } else { Err("card_url must be http(s)".into()) }
+            }
             Self::Instruction { .. } => Ok(()),
         }
     }
@@ -248,4 +325,4 @@ pub struct RegistryWriteResponse {
     pub version: RegistryVersion,
 }
 
-crate::object_only!(SkillFile, ToolRule, RegistrySnapshot, RegistryWriteResponse);
+crate::object_only!(SkillFile, ToolRule, RegistrySnapshot, RegistryWriteResponse, A2aSkill);

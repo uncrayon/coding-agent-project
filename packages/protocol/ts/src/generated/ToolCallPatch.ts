@@ -4,4 +4,9 @@ import type { ToolOp } from "./ToolOp.ts";
 import type { ToolStatus } from "./ToolStatus.ts";
 import type { JsonValue } from "./JsonValue.ts";
 
-export type ToolCallPatch = { tool_call_id: ToolCallId, op: ToolOp, title?: string, kind?: string, status?: ToolStatus, raw_input?: JsonValue, content?: JsonValue, raw: JsonValue, };
+export type ToolCallPatch = { tool_call_id: ToolCallId, op: ToolOp, title?: string, kind?: string, status?: ToolStatus, raw_input?: JsonValue, content?: JsonValue, raw: JsonValue, 
+/**
+ * The harness's own sub-agent (Claude Code `Agent`, Codex `spawnAgent`, dsh `subagent`):
+ * visible only as this tool call.
+ */
+native_subagent?: boolean, };

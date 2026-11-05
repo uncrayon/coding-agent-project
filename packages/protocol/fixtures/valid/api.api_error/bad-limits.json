@@ -1,0 +1,4 @@
+{
+  "error": "bad_limits",
+  "message": "max_agents above 32"
+}

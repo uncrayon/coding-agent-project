@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY, acp_session_id TEX
   harness TEXT, model TEXT, state TEXT, adapter_pgid INTEGER, adapter_start_time TEXT, last_checkpoint TEXT);
 CREATE TABLE IF NOT EXISTS pending_checkpoint(session TEXT PRIMARY KEY, status_eid TEXT, stop_reason TEXT, state TEXT);
 CREATE TABLE IF NOT EXISTS secrets(name TEXT PRIMARY KEY CHECK (name GLOB 'provider/*' OR name GLOB 'mcp/*/*'), value TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS a2a_secrets(agent TEXT PRIMARY KEY, token TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS mcp_trust(server TEXT, launch_sha256 TEXT, trusted_at TEXT, PRIMARY KEY (server, launch_sha256));
 CREATE TABLE IF NOT EXISTS last_registry(id INTEGER PRIMARY KEY CHECK (id = 1), snapshot TEXT);
 ";
@@ -80,6 +81,8 @@ pub struct PendingCheckpoint {
 pub struct Store {
     conn: Mutex<Connection>,
     node: NodeId,
+    /// Every draft passes it before it is written (carry-over b).
+    pub redactor: std::sync::Arc<crate::redact::Redactor>,
     /// Signalled after every outbox append, so the connector sends without polling.
     pub appended: Notify,
 }
@@ -132,7 +135,7 @@ pub fn write_identity(conn: &Connection, id: &Identity) -> Result<()> {
 
 impl Store {
     pub fn open(path: &Path, node: NodeId) -> Result<Self> {
-        Ok(Self { conn: Mutex::new(open_db(path)?), node, appended: Notify::new() })
+        Ok(Self { conn: Mutex::new(open_db(path)?), node, appended: Notify::new(), redactor: Default::default() })
     }
 
     pub fn node(&self) -> &NodeId {
@@ -167,7 +170,11 @@ impl Store {
             tx.query_row("SELECT coalesce(max(node_seq), 0) FROM outbox WHERE session = ?", [session.as_str()], |r| r.get(0))?;
         let ts = now_rfc3339();
         let mut out = Vec::with_capacity(drafts.len());
-        for (i, d) in drafts.into_iter().enumerate() {
+        for (i, mut d) in drafts.into_iter().enumerate() {
+            let n = self.redactor.scrub(&mut d.body);
+            if n > 0 {
+                eprintln!("outbox: redacted {n} span(s) in a {} event of {session}", d.body.type_name());
+            }
             let ev = NodeEvent {
                 v: 1,
                 eid: d.eid,

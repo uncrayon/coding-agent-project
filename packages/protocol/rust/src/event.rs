@@ -13,6 +13,8 @@ pub enum SessionState {
     Starting,
     Running,
     AwaitingApproval,
+    /// Between turns: the harness process and its token stay alive (M3).
+    Idle,
     Done,
     Failed,
     Cancelled,
@@ -35,6 +37,18 @@ pub enum Actor {
 #[ts(export)]
 pub enum RepoRef {
     NodeLocal { node: NodeId, name: String },
+    /// A worktree snapshotted from the parent session's worktree (M3 `workspace: fork`).
+    SessionFork { node: NodeId, parent: SessionId },
+    /// The worktree of `parent`, its owner (M3 `workspace: share`); no checkpoint of its own.
+    SessionShare { node: NodeId, parent: SessionId },
+}
+
+impl RepoRef {
+    pub fn node(&self) -> &NodeId {
+        match self {
+            Self::NodeLocal { node, .. } | Self::SessionFork { node, .. } | Self::SessionShare { node, .. } => node,
+        }
+    }
 }
 
 /// Ours, not a harness's: each launch profile maps it to the harness's own setting.
@@ -152,6 +166,13 @@ pub struct NodeCapabilities {
     pub os: String,
     pub harnesses: Vec<HarnessInfo>,
     pub gateway: GatewayInfo,
+    /// `agents`: the node runs multi-turn sessions in trees (M3). Absent in an M2 hello.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub features: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub max_live_sessions: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -167,6 +188,37 @@ pub struct EpochMarker {
 #[ts(export)]
 pub struct PromptPayload {
     pub text: String,
+    /// Absent is the human. Agents, validators and the swarm supervisor are never the human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin: Option<PromptOrigin>,
+    /// What the coordination digest in `text` delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notices: Option<PromptNotices>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum PromptOrigin {
+    Human,
+    Brief { parent: SessionId },
+    SendBack {
+        #[ts(type = "number")]
+        round: u64,
+    },
+    Wake { reason: String },
+    A2a { endpoint: A2aName },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct PromptNotices {
+    pub pings: Vec<Seq>,
+    pub messages: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -243,6 +295,11 @@ pub struct ToolCallPatch {
     #[ts(optional)]
     pub content: Option<Value>,
     pub raw: Value,
+    /// The harness's own sub-agent (Claude Code `Agent`, Codex `spawnAgent`, dsh `subagent`):
+    /// visible only as this tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub native_subagent: Option<bool>,
 }
 
 /// A patch whose status is terminal.
@@ -387,6 +444,7 @@ pub enum StatusState {
     Queued,
     Starting,
     Running,
+    Idle,
     Done,
     Failed,
     Cancelled,
@@ -403,6 +461,10 @@ pub struct StatusChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub detail: Option<String>,
+    /// `running` and `idle` carry the turn (M3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub turn: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -434,6 +496,12 @@ pub enum ModelCallOutcome {
     /// Never sent upstream, so never billed.
     RejectedRevoked,
     RejectedLimit,
+    /// The session's own gateway fence was reached (M3).
+    RejectedBudget,
+    /// A model other than the session's own (carry-over g).
+    RejectedScope,
+    /// The token came from outside its session's process group.
+    RejectedPeer,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -552,6 +620,12 @@ pub enum McpCallOutcome {
     Timeout,
     Cancelled,
     ResultTooLarge,
+    /// Every call slot of the session was taken (carry-over f).
+    Busy,
+    /// The token came from outside its session's process group.
+    DeniedPeer,
+    /// A registered secret value was in a native call's arguments; nothing left the node.
+    RejectedSecret,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -724,6 +798,14 @@ pub enum EventBody {
     ModelCall(ModelCall),
     McpCall(McpCall),
     Compiled(Compiled),
+    Spawn(crate::agents::Spawn),
+    Result(crate::agents::TurnResult),
+    AgentMessage(crate::agents::AgentMessage),
+    Ping(crate::agents::Ping),
+    Validation(crate::agents::Validation),
+    Board(crate::agents::BoardOp),
+    Swarm(crate::agents::SwarmNotice),
+    CloseRequest(crate::agents::CloseRequest),
     /// A type this reader does not know, or an envelope version above 1. Kept verbatim.
     Unknown(UnknownPayload),
 }
@@ -764,6 +846,14 @@ impl EventBody {
             "model_call" => Self::ModelCall(decode(payload)?),
             "mcp_call" => Self::McpCall(decode(payload)?),
             "compiled" => Self::Compiled(decode(payload)?),
+            "spawn" => Self::Spawn(decode(payload)?),
+            "result" => Self::Result(decode(payload)?),
+            "agent_message" => Self::AgentMessage(decode(payload)?),
+            "ping" => Self::Ping(decode(payload)?),
+            "validation" => Self::Validation(decode(payload)?),
+            "board" => Self::Board(decode(payload)?),
+            "swarm" => Self::Swarm(decode(payload)?),
+            "close_request" => Self::CloseRequest(decode(payload)?),
             _ => Self::Unknown(UnknownPayload { original_type: ty, original_payload: payload }),
         })
     }
@@ -786,11 +876,19 @@ impl EventBody {
             Self::ModelCall(_) => "model_call",
             Self::McpCall(_) => "mcp_call",
             Self::Compiled(_) => "compiled",
+            Self::Spawn(_) => "spawn",
+            Self::Result(_) => "result",
+            Self::AgentMessage(_) => "agent_message",
+            Self::Ping(_) => "ping",
+            Self::Validation(_) => "validation",
+            Self::Board(_) => "board",
+            Self::Swarm(_) => "swarm",
+            Self::CloseRequest(_) => "close_request",
             Self::Unknown(_) => "unknown",
         }
     }
 
-    pub const TYPE_NAMES: [&'static str; 17] = [
+    pub const TYPE_NAMES: [&'static str; 25] = [
         "epoch",
         "prompt",
         "cancel_request",
@@ -807,6 +905,14 @@ impl EventBody {
         "model_call",
         "mcp_call",
         "compiled",
+        "spawn",
+        "result",
+        "agent_message",
+        "ping",
+        "validation",
+        "board",
+        "swarm",
+        "close_request",
         "unknown",
     ];
 }
@@ -901,4 +1007,5 @@ impl<'de> Deserialize<'de> for NodeEvent {
 }
 
 crate::object_only!(GatewayPrice, GatewayModel, GatewayInfo, TokenCounts, Cost, UsageObject, UsageRaw, ModelCall, McpPolicy, McpCall, CompiledFile, CompiledHomeFile, SkippedFile, UntrustedServer, DroppedTool, CompiledMcp, Compiled);
+crate::object_only!(PromptOrigin, PromptNotices);
 crate::object_only!(Actor, RepoRef, HarnessInfo, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, Checkpoint, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);

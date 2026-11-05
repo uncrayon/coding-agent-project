@@ -1,0 +1,19 @@
+{
+  "kind": "profile",
+  "name": "loose",
+  "role": "x",
+  "harness": "pi",
+  "model": null,
+  "effort": null,
+  "skills": null,
+  "tool_rules": [
+    {
+      "id": "no-topic",
+      "server": "topic",
+      "tool": "*",
+      "harnesses": null,
+      "verdict": "allow"
+    }
+  ],
+  "budget": null
+}

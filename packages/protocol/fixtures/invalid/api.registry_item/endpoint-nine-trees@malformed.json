@@ -1,0 +1,10 @@
+{
+  "kind": "a2a_endpoint",
+  "name": "reverser",
+  "profile": "reverser",
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "description": "x",
+  "limits": null,
+  "approval_floor": null,
+  "max_live_trees": 9
+}

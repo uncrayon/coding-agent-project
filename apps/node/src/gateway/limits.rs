@@ -1,5 +1,20 @@
 //! Request limits the gateway applies before anything goes upstream (M3 §1.12).
 
+use alethio_protocol::SessionLimits;
+
+/// A session's own spend against its caps, ok calls only (M3 §1.2).
+pub struct Fence {
+    pub limits: SessionLimits,
+    pub tokens: u64,
+    pub nanousd: u64,
+}
+
+impl Fence {
+    pub fn reached(&self) -> bool {
+        self.limits.tokens.is_some_and(|c| self.tokens >= c) || self.limits.nanousd.is_some_and(|c| self.nanousd >= c)
+    }
+}
+
 /// Query parameters forwarded upstream, as exact `(name, value)` pairs; every other pair is dropped.
 pub const QUERY_ALLOW: &[(&str, &str)] = &[("beta", "true")];
 

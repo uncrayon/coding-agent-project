@@ -69,7 +69,14 @@ pub struct Start {
     pub effort: Option<Effort>,
     pub repo: RepoRef,
     pub registry: RegistrySnapshot,
+    /// Present for a session in a tree (M3): it runs turn after turn until a `close` job.
+    pub agent: Option<AgentSetup>,
 }
+
+/// The default of `--max-live-sessions` (M3 §1.2).
+pub const MAX_LIVE_SESSIONS: usize = 12;
+/// A turn's result carries at most this much of its final answer.
+const RESULT_TEXT_MAX: usize = 16 << 10;
 
 /// End-of-turn step 2's ceiling (§1.8).
 const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -77,6 +84,21 @@ const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 enum Command {
     Decide(ApprovalDecision, oneshot::Sender<JobResult>),
     Cancel(oneshot::Sender<JobResult>),
+    Prompt(String, u64, oneshot::Sender<JobResult>),
+    Close(CloseReason, oneshot::Sender<JobResult>),
+}
+
+impl Command {
+    fn reply(self, r: JobResult) {
+        let (Self::Decide(_, tx) | Self::Cancel(tx) | Self::Prompt(_, _, tx) | Self::Close(_, tx)) = self;
+        let _ = tx.send(r);
+    }
+}
+
+/// What a multi-turn session checks at each turn end.
+struct TurnCtx {
+    checks: Vec<FileCheck>,
+    worktree: PathBuf,
 }
 
 enum FromAgent {
@@ -97,6 +119,7 @@ pub struct Supervisor {
     store: Arc<Store>,
     cfg: Config,
     live: Mutex<HashMap<SessionId, mpsc::UnboundedSender<Command>>>,
+    max_live: std::sync::atomic::AtomicUsize,
 }
 
 fn ulid_of(session: &SessionId) -> &str {
@@ -105,7 +128,11 @@ fn ulid_of(session: &SessionId) -> &str {
 
 impl Supervisor {
     pub fn new(store: Arc<Store>, cfg: Config) -> Arc<Self> {
-        Arc::new(Self { store, cfg, live: Mutex::new(HashMap::new()) })
+        Arc::new(Self { store, cfg, live: Mutex::new(HashMap::new()), max_live: std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS) })
+    }
+
+    pub fn set_max_live(&self, n: usize) {
+        self.max_live.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -124,12 +151,17 @@ impl Supervisor {
     /// background; a decision or cancel is answered by the running session.
     pub async fn handle_job(self: &Arc<Self>, session: SessionId, job: Job) -> JobResult {
         match job {
-            Job::StartSession { prompt, harness, model, effort, repo, registry } => match self.start(session, Start { prompt, harness, model, effort, repo, registry }) {
+            Job::StartSession { prompt, harness, model, effort, repo, registry, agent } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent }) {
                 Ok(_) => JobResult::Ok,
                 Err(reason) => JobResult::Failed { reason },
             },
             Job::ApprovalDecision { decision } => self.command(&session, |tx| Command::Decide(decision, tx)).await,
             Job::Cancel => self.command(&session, Command::Cancel).await,
+            Job::Prompt { text, turn } => self.command(&session, |tx| Command::Prompt(text, turn, tx)).await,
+            Job::Close { reason } => match self.command(&session, |tx| Command::Close(reason, tx)).await {
+                JobResult::Failed { .. } if !self.live().contains_key(&session) => JobResult::Ok,
+                r => r,
+            },
         }
     }
 
@@ -151,6 +183,13 @@ impl Supervisor {
             return Ok(None);
         }
         let _ = self.store.put_last_registry(&serde_json::to_string(&start.registry).expect("json"));
+        if self.live().len() >= self.max_live.load(std::sync::atomic::Ordering::SeqCst) {
+            let row = SessionRow { session: session.to_string(), harness: start.harness.to_string(), model: start.model.clone(), state: "failed".into(), ..Default::default() };
+            self.store.put_session(&row).map_err(|e| e.to_string())?;
+            let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node_busy".into()), turn: None });
+            self.log_one(&session, self.node_actor(), body);
+            return Ok(None);
+        }
         let ws = self.workspace();
         let row = SessionRow {
             session: session.to_string(),
@@ -234,19 +273,30 @@ impl Supervisor {
 
     async fn run(self: &Arc<Self>, session: SessionId, start: Start, mut commands: mpsc::UnboundedReceiver<Command>) -> TurnReport {
         let ulid = ulid_of(&session).to_string();
-        let status = |state, detail: Option<String>| EventBody::Status(StatusChange { state, stop_reason: None, detail });
-        self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
-
+        let status = |state, detail: Option<String>| EventBody::Status(StatusChange { state, stop_reason: None, detail, turn: None });
+        let agent = start.agent.clone();
         let ws = self.workspace();
         let mut report = TurnReport { worktree: ws.worktree_path(&ulid), ..Default::default() };
-        let base = match ws.prepare(&start.repo, &ulid) {
-            Ok(base) => base,
+        let spawner = agent.as_ref().and_then(|a| a.parent.clone()).unwrap_or_else(|| session.clone());
+        if agent.is_none() {
+            self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
+        }
+        let prepared = match ws.prepare_for(&start.repo, &ulid, &spawner) {
+            Ok(p) => p,
             Err(e) => {
+                if agent.is_some() {
+                    self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
+                }
                 self.error(&session, "workspace", e.clone());
                 return self.finish_failed(&session, report, &format!("workspace: {e}"));
             }
         };
-        let _ = self.store.set_last_checkpoint(&session, &base);
+        if agent.is_some() {
+            let detail = prepared.fork.as_ref().map(|(sha, excluded)| format!("fork {sha} excluded {}", if excluded.is_empty() { "none".into() } else { excluded.join(",") }));
+            self.log_one(&session, self.node_actor(), status(StatusState::Starting, detail));
+        }
+        report.worktree = prepared.worktree.clone();
+        let _ = self.store.set_last_checkpoint(&session, &prepared.base);
         let home = self.cfg.work_root.join("homes").join(&ulid);
         let wire_dir = self.cfg.data_dir.join("wire");
         if let Err(e) = std::fs::create_dir_all(&home).and_then(|_| std::fs::create_dir_all(&wire_dir)) {
@@ -268,6 +318,8 @@ impl Supervisor {
             token: &token,
             proxy_env: local.proxy_env,
             node_env: &node_env,
+            floor: agent.as_ref().map_or(ApprovalFloor::None, |a| a.floor),
+            context_window: local.gateway.context_window(&start.model),
         };
         let launched = launch(&input);
         drop(input);
@@ -279,7 +331,12 @@ impl Supervisor {
                 return self.finish_failed(&session, report, &format!("launch: {e}"));
             }
         };
-        let mut compiled = match compiler::compile(&start.harness, &start.registry, &report.worktree) {
+        let compiled = if prepared.share {
+            compiler::compile_home(&start.harness, &start.registry, &home, agent.as_ref())
+        } else {
+            compiler::compile(&start.harness, &start.registry, &report.worktree, agent.as_ref())
+        };
+        let mut compiled = match compiled {
             Ok(c) => c,
             Err(e) => {
                 self.error(&session, "compiler", e.to_string());
@@ -287,13 +344,20 @@ impl Supervisor {
                 return self.finish_failed(&session, report, &format!("compiler: {e}"));
             }
         };
-        let instructions = compiler::layout(&start.harness).map(|l| l.instructions).unwrap_or("");
+        let instructions = if prepared.share {
+            compiler::LAYOUTS_HOME.iter().find(|l| l.harness == start.harness.as_str()).map(|l| l.instructions).unwrap_or("")
+        } else {
+            compiler::layout(&start.harness).map(|l| l.instructions).unwrap_or("")
+        };
         for skipped in &compiled.skipped {
             if skipped.path == instructions {
                 self.error(&session, "compiler", format!("instructions_not_delivered {}", skipped.path));
             }
         }
-        let opened = local.hub.open(&session, &start.harness, &start.registry, &home).await;
+        let opened = local.hub.open(&session, &start.harness, &start.registry, &home, agent.as_ref()).await;
+        if let Some(a) = &agent {
+            local.gateway.set_limits(&session, a.limits);
+        }
         for u in &opened.untrusted {
             self.error(&session, "hub", format!("mcp server {} is not trusted on this node; run alethio-node mcp trust {} {}", u.server, u.server, u.launch_sha256));
         }
@@ -316,24 +380,29 @@ impl Supervisor {
             untrusted: opened.untrusted,
             dropped: opened.dropped,
         };
-        let generated: Vec<(String, String)> = compiled.files.iter().map(|f| (f.path.clone(), f.sha256.clone())).collect();
+        let generated: Vec<(String, String)> = if prepared.share { vec![] } else { compiled.files.iter().map(|f| (f.path.clone(), f.sha256.clone())).collect() };
         self.log_one(&session, self.node_actor(), EventBody::Compiled(compiled));
 
         let wire_path = wire_dir.join(format!("{ulid}.jsonl"));
-        let result = self.drive(&session, &start.harness, &start.prompt, launched.spec, &launched.acp, &token, &wire_path, &mut commands).await;
+        let ctx = agent.as_ref().map(|a| TurnCtx { checks: a.checks.clone(), worktree: report.worktree.clone() });
+        let result = self.drive(&session, &start.harness, &start.prompt, launched.spec, &launched.acp, &token, &wire_path, &mut commands, ctx).await;
         self.teardown(&session).await;
         commands.close();
         while let Ok(cmd) = commands.try_recv() {
-            let (Command::Decide(_, r) | Command::Cancel(r)) = cmd;
-            let _ = r.send(JobResult::Failed { reason: "session ended".into() });
+            cmd.reply(JobResult::Failed { reason: "session ended".into() });
         }
         self.bypass_check(&session);
         let unchanged = self.generated_check(&session, &report.worktree, &generated);
         match result {
-            Ok((stop, mode)) => {
+            Ok((stop, mode, close)) => {
                 report.mode = mode;
-                let state = if stop == "cancelled" { StatusState::Cancelled } else { StatusState::Done };
-                self.finish_turn(&session, &start, state, Some(stop), unchanged, report)
+                let state = match close {
+                    Some(r) if r.is_cancel() => StatusState::Cancelled,
+                    Some(_) => StatusState::Done,
+                    None if stop == "cancelled" => StatusState::Cancelled,
+                    None => StatusState::Done,
+                };
+                self.finish_turn(&session, &start, state, Some(stop), unchanged, prepared.share, report)
             }
             Err(e) => {
                 self.error(&session, "acp", e.clone());
@@ -367,7 +436,7 @@ impl Supervisor {
     }
 
     fn finish_failed(&self, session: &SessionId, mut report: TurnReport, detail: &str) -> TurnReport {
-        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()) });
+        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None });
         self.log_one(session, self.node_actor(), body);
         let _ = self.store.set_session_state(session, "failed");
         report.state = "failed".into();
@@ -376,9 +445,10 @@ impl Supervisor {
 
     /// The end of a turn (§1.8 step 5): a checkpoint commit and `workspace` event when the tree
     /// is dirty, then the terminal `status`, whose `eid` the commit names as `Causation-Id`.
-    fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, unchanged_generated: Vec<String>, mut report: TurnReport) -> TurnReport {
+    #[allow(clippy::too_many_arguments)]
+    fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, unchanged_generated: Vec<String>, share: bool, mut report: TurnReport) -> TurnReport {
         let (model, models) = self.served_models(session, &start.model);
-        let end = workspace::TurnEnd { session: session.clone(), harness: start.harness.clone(), model, repo: start.repo.clone(), state, stop_reason, models, unchanged_generated };
+        let end = workspace::TurnEnd { session: session.clone(), harness: start.harness.clone(), model, repo: start.repo.clone(), state, stop_reason, models, unchanged_generated, share };
         if let Err(e) = self.workspace().end_turn(&self.store, end) {
             eprintln!("supervisor: end of turn for {session} failed: {e}");
             return self.finish_failed(session, report, &format!("end of turn: {e}"));
@@ -427,7 +497,8 @@ impl Supervisor {
         token: &SessionToken,
         wire_path: &Path,
         commands: &mut mpsc::UnboundedReceiver<Command>,
-    ) -> Result<(String, Option<String>), String> {
+        ctx: Option<TurnCtx>,
+    ) -> Result<(String, Option<String>, Option<CloseReason>), String> {
         let stderr = std::fs::File::create(wire_path.with_extension("stderr")).map_err(|e| e.to_string())?;
         let mut spawned = process::spawn(&spec, Stdio::from(stderr)).map_err(|e| format!("spawn {}: {e}", spec.program.display()))?;
         let pgid = spawned.pgid;
@@ -490,8 +561,18 @@ impl Supervisor {
                 let new_session = self.new_session_params(&cwd, acp, token);
                 let config = acp.config.clone();
                 async move |cx| {
-                    let turn = Turn { sup: me, session, harness, wire, mapper: Mapper::default(), pending: HashMap::new(), cancelled: false };
-                    turn.run(cx, new_session, config, &prompt, in_rx, commands).await
+                    let turn = Turn {
+                        sup: me,
+                        session,
+                        mapper: Mapper::for_harness(harness.as_str()),
+                        harness,
+                        wire,
+                        pending: HashMap::new(),
+                        cancelled: false,
+                        answer: String::new(),
+                        last_answer: String::new(),
+                    };
+                    turn.run(cx, new_session, config, &prompt, in_rx, commands, ctx).await
                 }
             })
             .await
@@ -542,6 +623,18 @@ struct Turn {
     mapper: Mapper,
     pending: HashMap<RequestId, (oneshot::Sender<RequestPermissionOutcome>, Vec<PermissionOption>)>,
     cancelled: bool,
+    /// This turn's answer channel, all of it, and since the last tool call.
+    answer: String,
+    last_answer: String,
+}
+
+/// The tail of `s` within `max` bytes, cut at a char boundary.
+fn tail(s: &str, max: usize) -> String {
+    let mut i = s.len().saturating_sub(max);
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    s[i..].to_string()
 }
 
 impl Turn {
@@ -559,6 +652,14 @@ impl Turn {
         let mut lines = String::new();
         let ts = crate::outbox::now_rfc3339();
         for m in mapped {
+            match &m.body {
+                EventBody::MessageChunk(c) if c.channel == Channel::Answer => {
+                    self.answer.push_str(&c.text);
+                    self.last_answer.push_str(&c.text);
+                }
+                EventBody::ToolCall(_) => self.last_answer.clear(),
+                _ => {}
+            }
             let eid = self.sup.store.mint_eid();
             for i in &m.inbound {
                 lines.push_str(&json!({"ts": ts, "method": i.method(), "eid": eid, "update": i.raw()}).to_string());
@@ -645,6 +746,7 @@ impl Turn {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         mut self,
         cx: agent_client_protocol::v1::ConnectionTo<Agent>,
@@ -653,7 +755,8 @@ impl Turn {
         prompt: &str,
         mut inbound: mpsc::UnboundedReceiver<FromAgent>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
-    ) -> Result<(String, Option<String>), agent_client_protocol::Error> {
+        ctx: Option<TurnCtx>,
+    ) -> Result<(String, Option<String>, Option<CloseReason>), agent_client_protocol::Error> {
         cx.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
         let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/new", "params": redacted(&new_session)});
         let _ = writeln!(self.wire, "{line}");
@@ -674,40 +777,105 @@ impl Turn {
                 mode = r["configOptions"].as_array().into_iter().flatten().find(|o| o["id"] == "mode").and_then(|o| o["currentValue"].as_str().map(str::to_string));
             }
         }
-        let _ = self.sup.store.set_session_state(&self.session, "running");
-        let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None });
-        self.sup.log_one(&self.session, self.sup.node_actor(), running);
-
-        let blocks = vec![ContentBlock::Text(TextContent::new(prompt.to_string()))];
-        let mut turn = cx.send_request(PromptRequest::new(sid.clone(), blocks)).block_task().boxed();
-        let response = loop {
-            let deadline = self.mapper.deadline();
-            tokio::select! {
-                r = &mut turn => break r?,
-                Some(msg) = inbound.recv() => self.on_agent(msg),
-                Some(cmd) = commands.recv() => match cmd {
-                    Command::Decide(d, reply) => { let _ = reply.send(self.decide(d)); }
-                    Command::Cancel(reply) => {
-                        self.cancelled = true;
-                        cx.send_notification(CancelNotification::new(sid.clone()))?;
-                        self.cancel_pending();
-                        let _ = reply.send(JobResult::Ok);
+        let mut turn: u64 = 1;
+        let mut text = prompt.to_string();
+        loop {
+            let _ = self.sup.store.set_session_state(&self.session, "running");
+            let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None, turn: ctx.as_ref().map(|_| turn) });
+            self.sup.log_one(&self.session, self.sup.node_actor(), running);
+            self.answer.clear();
+            self.last_answer.clear();
+            self.cancelled = false;
+            let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/prompt", "params": {"turn": turn, "text": text}});
+            let _ = writeln!(self.wire, "{line}");
+            let blocks = vec![ContentBlock::Text(TextContent::new(text.clone()))];
+            let mut prompt_turn = cx.send_request(PromptRequest::new(sid.clone(), blocks)).block_task().boxed();
+            let mut close_after: Option<CloseReason> = None;
+            let response = loop {
+                let deadline = self.mapper.deadline();
+                tokio::select! {
+                    r = &mut prompt_turn => break r?,
+                    Some(msg) = inbound.recv() => self.on_agent(msg),
+                    Some(cmd) = commands.recv() => match cmd {
+                        Command::Decide(d, reply) => { let _ = reply.send(self.decide(d)); }
+                        Command::Cancel(reply) => {
+                            self.cancel_turn(&cx, &sid)?;
+                            let _ = reply.send(JobResult::Ok);
+                        }
+                        Command::Close(reason, reply) => {
+                            close_after = Some(reason);
+                            self.cancel_turn(&cx, &sid)?;
+                            let _ = reply.send(JobResult::Ok);
+                        }
+                        Command::Prompt(_, _, reply) => { let _ = reply.send(JobResult::Failed { reason: "turn_mismatch: a turn is running".into() }); }
+                    },
+                    _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
+                        let flushed: Vec<Mapped> = self.mapper.flush().into_iter().collect();
+                        self.log_mapped(flushed);
                     }
-                },
-                _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
-                    let flushed: Vec<Mapped> = self.mapper.flush().into_iter().collect();
-                    self.log_mapped(flushed);
+                }
+            };
+            while let Ok(msg) = inbound.try_recv() {
+                self.on_agent(msg);
+            }
+            let flushed: Vec<Mapped> = self.mapper.flush().into_iter().collect();
+            self.log_mapped(flushed);
+            self.cancel_pending();
+            let stop = serde_json::to_value(response.stop_reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into());
+            let Some(ctx) = &ctx else { return Ok((stop, mode, None)) };
+            self.end_turn(turn, &stop, ctx);
+            if close_after.is_some() {
+                return Ok((stop, mode, close_after));
+            }
+            loop {
+                tokio::select! {
+                    Some(msg) = inbound.recv() => self.on_agent(msg),
+                    cmd = commands.recv() => match cmd {
+                        None => return Ok((stop, mode, Some(CloseReason::Failed))),
+                        Some(Command::Prompt(next, n, reply)) if n == turn + 1 => {
+                            let _ = reply.send(JobResult::Ok);
+                            turn = n;
+                            text = next;
+                            break;
+                        }
+                        Some(Command::Prompt(_, n, reply)) if n <= turn => { let _ = reply.send(JobResult::Ok); }
+                        Some(Command::Prompt(_, n, reply)) => {
+                            eprintln!("supervisor: {} turn_mismatch: prompt for turn {n} after turn {turn}", self.session);
+                            let _ = reply.send(JobResult::Failed { reason: format!("turn_mismatch: turn {turn} ended, got {n}") });
+                        }
+                        Some(Command::Close(reason, reply)) => {
+                            let _ = reply.send(JobResult::Ok);
+                            return Ok((stop, mode, Some(reason)));
+                        }
+                        Some(Command::Cancel(reply)) => { let _ = reply.send(JobResult::Ok); }
+                        Some(Command::Decide(_, reply)) => { let _ = reply.send(JobResult::Failed { reason: "no pending request with that id".into() }); }
+                    },
                 }
             }
-        };
-        while let Ok(msg) = inbound.try_recv() {
-            self.on_agent(msg);
         }
-        let flushed: Vec<Mapped> = self.mapper.flush().into_iter().collect();
-        self.log_mapped(flushed);
+    }
+
+    fn cancel_turn(&mut self, cx: &agent_client_protocol::v1::ConnectionTo<Agent>, sid: &AcpSessionId) -> Result<(), agent_client_protocol::Error> {
+        if !self.cancelled {
+            self.cancelled = true;
+            cx.send_notification(CancelNotification::new(sid.clone()))?;
+        }
         self.cancel_pending();
-        let stop = serde_json::to_value(response.stop_reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into());
-        Ok((stop, mode))
+        Ok(())
+    }
+
+    /// A turn's end in a tree (M3 §1.12): the result with its file checks, then `status idle`.
+    fn end_turn(&mut self, turn: u64, stop: &str, ctx: &TurnCtx) {
+        let answer = if self.last_answer.trim().is_empty() { &self.answer } else { &self.last_answer };
+        let result = TurnResult { turn, text: tail(answer.trim(), RESULT_TEXT_MAX), stop_reason: stop.to_string(), checks: workspace::file_checks(&ctx.worktree, &ctx.checks) };
+        let node = self.sup.node_actor();
+        let idle = EventBody::Status(StatusChange { state: StatusState::Idle, stop_reason: Some(stop.to_string()), detail: None, turn: Some(turn) });
+        let drafts = vec![
+            Draft { eid: self.sup.store.mint_eid(), actor: node.clone(), causation_id: None, body: fit(EventBody::Result(result)) },
+            Draft { eid: self.sup.store.mint_eid(), actor: node, causation_id: None, body: idle },
+        ];
+        self.sup.log(&self.session, drafts);
+        let _ = self.sup.store.set_session_state(&self.session, "idle");
     }
 }
 
@@ -715,7 +883,7 @@ impl Turn {
 /// session that was mid-turn (resuming a turn is not in M1).
 pub fn recover(store: &Store, work_root: &Path) -> Result<(), String> {
     let ws = Workspace::new(work_root, store.node().clone());
-    for row in store.sessions_in_states(&["starting", "running"]).map_err(|e| e.to_string())? {
+    for row in store.sessions_in_states(&["starting", "running", "idle"]).map_err(|e| e.to_string())? {
         if let (Some(pgid), Some(start)) = (row.adapter_pgid, row.adapter_start_time.as_deref()) {
             process::reap_orphan(pgid as i32, start);
         }
@@ -725,7 +893,7 @@ pub fn recover(store: &Store, work_root: &Path) -> Result<(), String> {
         if pending.iter().any(|p| p.session == session) {
             continue;
         }
-        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node restarted mid-turn".into()) });
+        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node restarted mid-turn".into()), turn: None });
         store
             .append_with(&session, vec![Draft { eid: store.mint_eid(), actor: Actor::Node { node: store.node().clone() }, causation_id: None, body }], |tx| {
                 tx.execute("UPDATE sessions SET state = 'failed' WHERE session = ?", [session.as_str()]).map(|_| ())

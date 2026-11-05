@@ -79,9 +79,22 @@ struct Pending {
 #[derive(Default)]
 pub struct Mapper {
     pending: Option<Pending>,
+    harness: String,
+}
+
+/// How each harness surfaces its own sub-agent over ACP (M3 P0): a field of the tool call and
+/// the value it has. A harness with no row has none.
+const NATIVE_SUBAGENT: &[(&str, &str, &str)] = &[("claude-code", "/_meta/claudeCode/toolName", "Agent"), ("codex", "/title", "spawnAgent"), ("dsh", "/title", "subagent")];
+
+pub fn is_native_subagent(harness: &str, update: &Value) -> bool {
+    NATIVE_SUBAGENT.iter().any(|(h, ptr, v)| *h == harness && update.pointer(ptr).and_then(Value::as_str) == Some(v))
 }
 
 impl Mapper {
+    pub fn for_harness(harness: &str) -> Self {
+        Self { pending: None, harness: harness.to_string() }
+    }
+
     /// When the buffered chunks must be flushed, if any are buffered.
     pub fn deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|p| p.since + FLUSH_AFTER)
@@ -116,7 +129,11 @@ impl Mapper {
         }
         out.extend(self.flush());
         let body = match r {
-            Route::ToolCall => EventBody::ToolCall(tool_patch(ToolOp::Create, &update)),
+            Route::ToolCall => {
+                let mut p = tool_patch(ToolOp::Create, &update);
+                p.native_subagent = is_native_subagent(&self.harness, &update).then_some(true);
+                EventBody::ToolCall(p)
+            }
             Route::ToolCallUpdate => {
                 let p = tool_patch(ToolOp::Patch, &update);
                 match p.status {
@@ -153,6 +170,7 @@ fn tool_patch(op: ToolOp, u: &Value) -> ToolCallPatch {
         raw_input: u.get("rawInput").cloned().map(truncate),
         content: u.get("content").cloned().map(truncate),
         raw: truncate(u.clone()),
+        native_subagent: None,
     }
 }
 
@@ -327,5 +345,29 @@ mod tests {
         for e in events {
             assert_eq!(fit(e.clone()), e);
         }
+    }
+}
+
+#[cfg(test)]
+mod native_subagent {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn claude_code_agent_tool_call_is_native_subagent_and_ordinary_is_not() {
+        let mut m = Mapper::for_harness("claude-code");
+        let task = json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Task", "kind": "think", "_meta": {"claudeCode": {"toolName": "Agent"}}});
+        let bash = json!({"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Bash", "_meta": {"claudeCode": {"toolName": "Bash"}}});
+        let flags: Vec<Option<bool>> = [task, bash]
+            .into_iter()
+            .flat_map(|u| m.push(Inbound::Update(u), Instant::now()))
+            .map(|x| match x.body {
+                EventBody::ToolCall(p) => p.native_subagent,
+                _ => panic!("not a tool call"),
+            })
+            .collect();
+        assert_eq!(flags, vec![Some(true), None]);
+        assert!(is_native_subagent("codex", &json!({"title": "spawnAgent"})));
+        assert!(!is_native_subagent("pi", &json!({"title": "subagent"})));
     }
 }

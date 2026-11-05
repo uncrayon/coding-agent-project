@@ -43,8 +43,8 @@ api_bodies! {
     "registry_write_response" => crate::registry::RegistryWriteResponse,
 }
 
-const NODE_TO_CP: &[&str] = &["hello", "events", "job_ack"];
-const CP_TO_NODE: &[&str] = &["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel"];
+const NODE_TO_CP: &[&str] = &["hello", "events", "job_ack", "coord"];
+const CP_TO_NODE: &[&str] = &["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "coord_reply"];
 
 pub fn variants() -> Vec<String> {
     let mut out = Vec::new();

@@ -80,7 +80,7 @@ test("events after a terminal state are counted as late and not applied", () => 
 
 test("unknown type is counted and ignored", () => {
   const before = fold(opening());
-  const v = reduceSession(before, ev(6, "spawn", { child: "x" }, { actor: "node" }));
+  const v = reduceSession(before, ev(6, "teleport", { child: "x" }, { actor: "node" }));
   assert.equal(v.unknown_events, 1);
   assert.equal(v.last_seq, 6);
   assert.deepEqual({ ...v, unknown_events: 0, last_seq: 5 }, before);
@@ -127,4 +127,51 @@ test("model_call after terminal is counted in spend and late_events", () => {
 test("mcp_call outcomes fold into ok denied failed", () => {
   const v = fold([...opening(), mcpCall(6, "ok"), mcpCall(7, "denied"), mcpCall(8, "timeout"), mcpCall(9, "ok")]);
   assert.deepEqual(v.mcp_calls, { ok: 2, denied: 1, failed: 1 });
+});
+
+const CHILD = "session:01JC0000000000000000000009";
+const SPAWN = { call_id: null, child: CHILD, name: "alpha", profile: null, harness: "codex", model: "deepseek-flash", effort: null, workspace: "fork", budget: { tokens: null, nanousd: null, wall_ms: null }, depth: 1, floor: "escalation", brief_sha256: "f".repeat(64) };
+
+test("idle between turns is not terminal and a second prompt starts turn 2", () => {
+  const v = fold([...opening(), status(6, "idle", { turn: 1 }), ev(7, "prompt", { text: "again", origin: { kind: "wake", reason: "result" } }), status(8, "running", { turn: 2 })]);
+  assert.equal(v.state, "running");
+  assert.equal(v.turn, 2);
+  assert.deepEqual(v.blocks.filter((b) => b.kind === "prompt").map((b) => b.kind === "prompt" && b.origin.kind), ["human", "wake"]);
+});
+
+test("spawn adds a child with its name", () => {
+  const v = fold([...opening(), ev(6, "spawn", SPAWN)]);
+  assert.deepEqual(v.children.map((c) => c.name), ["alpha"]);
+  assert.equal(v.blocks.at(-1)?.kind, "spawn");
+});
+
+test("close_request killed marks killing until the terminal status", () => {
+  const killed = fold([...opening(), ev(6, "close_request", { reason: "killed", by: { kind: "user", device: "device:01JC0000000000000000000002" } })]);
+  assert.equal(killed.killing, true);
+  const ended = reduceSession(killed, status(7, "cancelled"));
+  assert.equal(ended.killing, false);
+  assert.equal(ended.state, "cancelled");
+});
+
+test("validation send_back then accept keep their verdicts, and accept_unchecked stays distinct", () => {
+  const val = (seq: number, verdict: string, round: number | null) => ev(seq, "validation", { validator: "response", subject: { turn: 1 }, verdict, round, checks: [] });
+  const v = fold([...opening(), val(6, "send_back", 1), val(7, "accept", 1), val(8, "accept_unchecked", null)]);
+  assert.deepEqual(v.blocks.filter((b) => b.kind === "validation").map((b) => b.kind === "validation" && b.validation.verdict), ["send_back", "accept", "accept_unchecked"]);
+});
+
+test("a native sub-agent tool call is listed", () => {
+  const v = fold([...opening(), tool(6, "t9", "create", { title: "Task", native_subagent: true }), tool(7, "t10", "create", { title: "Bash" })]);
+  assert.deepEqual(v.native_subagents, ["t9"]);
+});
+
+test("agent_message, ping and swarm fold into blocks", () => {
+  const party = { kind: "agent", name: "alpha", session: CHILD, harness: "codex" };
+  const msg = { message_id: "msg_1", role: "agent", parts: [{ kind: "text", text: "hi" }], context_id: SESSION, task_id: CHILD, metadata: { kind: "inform", causation: null, ttl_s: 3600 } };
+  const v = fold([
+    ...opening(),
+    ev(6, "agent_message", { direction: "in", from: party, to: "agent:root", message: msg, call_id: null, delivered_to: [], label: null }),
+    ev(7, "ping", { from: { kind: "swarm" }, note: "stuck?", reason: "stuck" }),
+    ev(8, "swarm", { kind: "deadlock", cycle: ["g1", "g2"] }),
+  ]);
+  assert.deepEqual(v.blocks.slice(-3).map((b) => b.kind), ["agent_message", "ping", "swarm"]);
 });

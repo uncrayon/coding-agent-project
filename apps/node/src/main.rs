@@ -27,7 +27,8 @@ const USAGE: &str = "usage:
                       [--name <name>] [--models <m1,m2>] [--node-bin <path>] [--claude-bin <path>] [--harness-dir <dir>]
   alethio-node serve --data <dir> [--local-port <n>] [--harness-proxy-env keep|drop]
                      [--gateway-test-limits max_calls=<n>,max_output_tokens=<n>]
-  alethio-node secrets set <provider/<id> | mcp/<server>/<VAR>> --stdin --data <dir>
+                     [--max-live-sessions <n>] [--unsafe-trust-peer-pid <pid>]
+  alethio-node secrets set <provider/<id> | mcp/<server>/<VAR> | a2a/<agent>/token> --stdin --data <dir>
   alethio-node mcp list --data <dir>
   alethio-node mcp trust <server> <launch_sha256> --data <dir>
   alethio-node harnesses --data <dir>";
@@ -121,11 +122,30 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>) -> Result<
         Some("drop") => ProxyEnv::Drop,
         Some(other) => return Err(format!("--harness-proxy-env takes keep or drop, not {other:?}").into()),
     };
-    let tokens = Arc::new(Tokens::default());
+    for v in secrets::all_values(&db) {
+        store.redactor.add(&v);
+    }
+    let tokens = Arc::new(Tokens::new(store.redactor.clone()));
     let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, limits, tokens.clone());
     let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
     let port: u16 = args.opt("--local-port").map(|p| p.parse()).transpose()?.unwrap_or(0);
-    let server = local_http::bind(port, tokens.clone(), gateway.clone(), hub.clone()).await?;
+    let trusted_pid: Option<i32> = args.opt("--unsafe-trust-peer-pid").map(|p| p.parse()).transpose()?;
+    if let Some(pid) = trusted_pid {
+        eprintln!("WARN unsafe-trust-peer-pid {pid}: that process may present any session's token");
+    }
+    let groups_store = store.clone();
+    let peers = local_http::PeerCheck {
+        groups: Arc::new(move || {
+            groups_store
+                .sessions_in_states(&["starting", "running", "idle"])
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| Some((SessionId::parse(r.session).ok()?, r.adapter_pgid? as i32)))
+                .collect()
+        }),
+        trusted_pid,
+    };
+    let server = local_http::bind(port, tokens.clone(), gateway.clone(), hub.clone(), Some(peers)).await?;
     eprintln!("serve: loopback gateway and hub on {}", server.addr);
     Ok(Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env })
 }
@@ -144,13 +164,26 @@ async fn serve(args: Args) -> Result<ExitCode> {
     for h in &harnesses {
         eprintln!("serve: harness {} {:?} {}", h.id, h.state, h.detail.as_deref().unwrap_or(""));
     }
-    let capabilities = NodeCapabilities { os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH), harnesses, gateway: GatewayInfo { models: gateway_models } };
+    let max_live: usize = args.opt("--max-live-sessions").map(|n| n.parse()).transpose()?.unwrap_or(supervisor::MAX_LIVE_SESSIONS);
+    // Peer binding reads /proc, so only a Linux node runs trees (M3 §3).
+    let features = cfg!(target_os = "linux").then(|| vec!["agents".to_string()]);
+    let capabilities = NodeCapabilities {
+        os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        harnesses,
+        gateway: GatewayInfo { models: gateway_models },
+        features,
+        max_live_sessions: Some(max_live as u64),
+    };
+    let coord = alethio_node::coord::CoordClient::new();
+    local.hub.connect(coord.clone(), secrets::A2aSecrets::new(&data.join("node.sqlite")));
+    store.redactor.add(&id.token);
     let sup = Supervisor::new(store.clone(), Config { data_dir: data, work_root, paths, policy: Policy::AskUser, local });
+    sup.set_max_live(max_live);
     let jobs: JobHandler = Arc::new(move |session, _seq, job| {
         let sup = sup.clone();
         async move { sup.handle_job(session, job).await }.boxed()
     });
-    let link = Link { cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };
+    let link = Link { coord: Some(coord), cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };
     eprintln!("serve: node {} connecting", store.node());
     let connector::Stop::Fatal(code) = connector::run(store, link, jobs).await;
     eprintln!("serve: stopped, control plane closed with {code}");
@@ -244,7 +277,7 @@ async fn run_once(args: Args) -> Result<()> {
     let harness = HarnessId::parse(args.opt("--harness").unwrap_or_else(|| "claude-code".into()))?;
     let sup = Supervisor::new(store, Config { data_dir: data.clone(), work_root, paths, policy: Policy::AutoAllow, local });
     let repo = RepoRef::NodeLocal { node, name: args.opt("--repo").unwrap_or_else(|| "scratch".into()) };
-    let start = supervisor::Start { prompt: args.need("--prompt")?, harness, model, effort, repo, registry };
+    let start = supervisor::Start { prompt: args.need("--prompt")?, harness, model, effort, repo, registry, agent: None };
     let handle = sup.start(session.clone(), start)?.ok_or("session existed")?;
     let report = handle.await?;
     println!("RUN session={session}");

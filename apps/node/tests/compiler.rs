@@ -33,7 +33,7 @@ fn golden_native_paths_per_harness_with_markers_and_manifest() {
         ("pi", ".agents/skills", "AGENTS.md", false),
     ] {
         let wt = tempfile::tempdir().unwrap();
-        let c = compile(&h(harness), &snapshot(json!([{"path": "ref/notes.md", "content": "notes"}])), wt.path()).unwrap();
+        let c = compile(&h(harness), &snapshot(json!([{"path": "ref/notes.md", "content": "notes"}])), wt.path(), None).unwrap();
         let paths: Vec<&str> = c.files.iter().map(|f| f.path.as_str()).collect();
         let skill = format!("{skills}/stamp/SKILL.md");
         assert_eq!(paths, vec![skill.as_str(), &format!("{skills}/stamp/ref/notes.md"), instructions, MANIFEST], "{harness}");
@@ -57,9 +57,9 @@ fn golden_native_paths_per_harness_with_markers_and_manifest() {
 #[test]
 fn rerun_is_byte_identical() {
     let wt = tempfile::tempdir().unwrap();
-    let a = compile(&h("codex"), &snapshot(json!([])), wt.path()).unwrap();
+    let a = compile(&h("codex"), &snapshot(json!([])), wt.path(), None).unwrap();
     let before = read(wt.path(), ".agents/skills/stamp/SKILL.md");
-    let b = compile(&h("codex"), &snapshot(json!([])), wt.path()).unwrap();
+    let b = compile(&h("codex"), &snapshot(json!([])), wt.path(), None).unwrap();
     assert_eq!(a, b);
     assert_eq!(before, read(wt.path(), ".agents/skills/stamp/SKILL.md"));
 }
@@ -68,7 +68,7 @@ fn rerun_is_byte_identical() {
 fn user_claude_md_skipped_and_reported() {
     let wt = tempfile::tempdir().unwrap();
     std::fs::write(wt.path().join("CLAUDE.md"), "the user's own").unwrap();
-    let c = compile(&h("claude-code"), &snapshot(json!([])), wt.path()).unwrap();
+    let c = compile(&h("claude-code"), &snapshot(json!([])), wt.path(), None).unwrap();
     assert_eq!(c.skipped, vec![SkippedFile { path: "CLAUDE.md".into(), reason: SkipReason::ExistsNotGenerated }]);
     assert_eq!(read(wt.path(), "CLAUDE.md"), "the user's own");
 }
@@ -78,7 +78,7 @@ fn symlinked_claude_dir_refused() {
     let wt = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), wt.path().join(".claude")).unwrap();
-    let c = compile(&h("claude-code"), &snapshot(json!([])), wt.path()).unwrap();
+    let c = compile(&h("claude-code"), &snapshot(json!([])), wt.path(), None).unwrap();
     assert!(c.skipped.iter().any(|s| s.path == ".claude/skills/stamp/SKILL.md" && s.reason == SkipReason::SymlinkInPath));
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0, "nothing written through the link");
 }
@@ -94,7 +94,7 @@ fn skill_file_path_with_dotdot_backslash_nul_or_alethio_and_case_fold_collision_
             items: vec![RegistryItem::Skill { name: SkillName::parse("s").unwrap(), description: String::new(), body: String::new(), files: serde_json::from_value::<Vec<Value>>(bad.clone()).unwrap().into_iter().map(|f| SkillFile_from(&f)).collect() }],
         };
         let wt = tempfile::tempdir().unwrap();
-        assert!(compile(&h("codex"), &unchecked, wt.path()).is_err(), "{bad} compiles");
+        assert!(compile(&h("codex"), &unchecked, wt.path(), None).is_err(), "{bad} compiles");
     }
 }
 
@@ -103,4 +103,49 @@ fn SkillFile_from(f: &Value) -> SkillFile {
     let mut file: SkillFile = serde_json::from_value(json!({"path": "ok.md", "content": ""})).unwrap();
     file.path = f["path"].as_str().unwrap().into();
     file
+}
+
+fn agent(brief: Option<&str>, skills: Option<Vec<&str>>) -> AgentSetup {
+    AgentSetup {
+        root: SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap(),
+        parent: None,
+        name: AgentName::parse("alpha").unwrap(),
+        depth: 1,
+        profile: Some(ProfileName::parse("coder-codex").unwrap()),
+        role: Some("You implement one board task.".into()),
+        skills: skills.map(|v| v.into_iter().map(|s| SkillName::parse(s).unwrap()).collect()),
+        brief_md: brief.map(str::to_string),
+        checks: vec![],
+        limits: SessionLimits::default(),
+        floor: ApprovalFloor::Escalation,
+        deny: vec![],
+        tools: vec![],
+    }
+}
+
+#[test]
+fn agent_setup_adds_the_primer_role_brief_and_skills_list() {
+    for (harness, skills, instructions, tool) in [("claude-code", ".claude/skills", "CLAUDE.md", "mcp__alethio__agents__spawn"), ("codex", ".agents/skills", "AGENTS.md", "`agents__spawn`")] {
+        let wt = tempfile::tempdir().unwrap();
+        let c = compile(&h(harness), &snapshot(json!([])), wt.path(), Some(&agent(Some("# Brief for alpha\n"), None))).unwrap();
+        let primer = read(wt.path(), &format!("{skills}/alethio-coordination/SKILL.md"));
+        assert!(primer.contains("# alethio-generated") && primer.contains(tool), "{harness}: {primer}");
+        assert_eq!(read(wt.path(), ".agent/brief.md"), "# Brief for alpha\n");
+        let ins = read(wt.path(), instructions);
+        assert!(ins.contains("## Role (profile coder-codex)\n\nYou implement one board task."));
+        assert!(ins.contains("## Skills\n") && ins.contains("`stamp`") && ins.contains("`alethio-coordination`"), "{ins}");
+        assert!(c.files.iter().any(|f| f.path == ".agent/brief.md"), "the brief is a generated file, kept out of checkpoints");
+    }
+}
+
+#[test]
+fn a_profile_skills_subset_compiles_only_those_and_home_layout_targets_the_session_home() {
+    let wt = tempfile::tempdir().unwrap();
+    compile(&h("dsh"), &snapshot(json!([])), wt.path(), Some(&agent(None, Some(vec![])))).unwrap();
+    assert!(!wt.path().join(".agents/skills/stamp").exists());
+    assert!(wt.path().join(".agents/skills/alethio-coordination/SKILL.md").exists());
+    let home = tempfile::tempdir().unwrap();
+    alethio_node::compiler::compile_home(&h("codex"), &snapshot(json!([])), home.path(), Some(&agent(Some("brief"), None))).unwrap();
+    assert!(home.path().join(".codex/AGENTS.md").exists() && home.path().join(".codex/skills/alethio-coordination/SKILL.md").exists());
+    assert_eq!(read(home.path(), ".agent/brief.md"), "brief");
 }

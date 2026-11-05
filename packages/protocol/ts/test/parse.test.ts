@@ -9,7 +9,7 @@ test("a future event type parses as unknown and keeps its payload", () => {
   const r = parseEvent(fixture("valid/event.unknown/future-type.json"));
   assert.ok(r.ok);
   assert.equal(r.value.type, "unknown");
-  assert.deepEqual(r.value.payload, { original_type: "spawn", original_payload: { child: "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A" } });
+  assert.deepEqual(r.value.payload, { original_type: "teleport", original_payload: { child: "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A" } });
 });
 
 test("unknown keys are dropped from the parsed value", () => {

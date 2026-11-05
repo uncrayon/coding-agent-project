@@ -12,7 +12,7 @@
       },
       "causation_id": null,
       "node_seq": 1,
-      "type": "spawn",
+      "type": "teleport",
       "payload": {}
     }
   ]

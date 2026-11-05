@@ -1,6 +1,7 @@
 // A scripted ACP agent standing in for the Claude adapter in node tests. No model calls.
 // On a prompt it streams thought and answer chunks, a Write tool call, asks permission, and
-// writes hello.txt only when an allow option is selected. A prompt containing
+// writes hello.txt only when an allow option is selected. A prompt containing `noperm` only
+// answers with its pid and the prompt's start (`slow`: after 1.5 s), for multi-turn tests. A prompt containing
 // `updates=<n> ms=<m>` first streams n `plan` updates m ms apart (each one event, never
 // coalesced), since the harness env is built from empty and cannot carry test settings.
 import { writeFileSync } from 'node:fs';
@@ -21,6 +22,12 @@ function request(method, params) {
 
 async function prompt(id, { sessionId, prompt: blocks }) {
   const text = blocks.map((b) => b.text ?? '').join(' ');
+  cancelled = false;
+  if (text.includes('noperm')) {
+    update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `pid ${process.pid} heard: ${text.slice(0, 40)}` } });
+    if (text.includes('slow')) await sleep(1500);
+    return send({ id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } });
+  }
   const n = Number(text.match(/updates=(\d+)/)?.[1] ?? 0);
   const ms = Number(text.match(/ms=(\d+)/)?.[1] ?? 1);
   for (let i = 0; i < n && !cancelled; i++) {

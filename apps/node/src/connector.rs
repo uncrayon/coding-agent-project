@@ -23,6 +23,8 @@ use crate::outbox::{Result, Store};
 pub type JobHandler = Arc<dyn Fn(SessionId, Seq, Job) -> BoxFuture<'static, JobResult> + Send + Sync>;
 
 pub struct Link {
+    /// Native tool calls ride this link (M3); absent in tests of the M2 link alone.
+    pub coord: Option<Arc<crate::coord::CoordClient>>,
     pub cp_url: String,
     pub token: String,
     pub name: String,
@@ -60,7 +62,11 @@ pub fn connect_url(cp_url: &str) -> Result<String> {
 pub async fn run(store: Arc<Store>, link: Link, jobs: JobHandler) -> Stop {
     let mut backoff = BACKOFF_START;
     loop {
-        match connect_once(&store, &link, &jobs).await {
+        let outcome = connect_once(&store, &link, &jobs).await;
+        if let Some(c) = &link.coord {
+            c.detach();
+        }
+        match outcome {
             Ok(Outcome::Fatal(code)) => {
                 eprintln!("connector: control plane closed with {code}; not retrying");
                 return Stop::Fatal(code);
@@ -98,6 +104,7 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler) -> Result<O
     ws.send(Message::text(hello.to_string())).await?;
 
     let mut welcomed = false;
+    let (coord_tx, mut coord_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut in_flight: HashSet<SessionId> = HashSet::new();
     let mut parked: HashSet<SessionId> = HashSet::new();
     let mut ping = tokio::time::interval(link.ping_every);
@@ -131,6 +138,14 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler) -> Result<O
                         eprintln!("connector: welcomed");
                         welcomed = true;
                         in_flight.clear();
+                        if let Some(c) = &link.coord {
+                            c.attach(coord_tx.clone());
+                        }
+                    }
+                    CpToNode::CoordReply { call, reply } => {
+                        if let Some(c) = &link.coord {
+                            c.on_reply(call, reply);
+                        }
                     }
                     CpToNode::Ack { session, acks } => {
                         store.ack(&acks)?;
@@ -151,6 +166,10 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler) -> Result<O
                 }
             }
             _ = store.appended.notified() => {}
+            Some(frame) = coord_rx.recv() => {
+                ws.send(Message::text(frame)).await?;
+                continue;
+            }
             _ = ping.tick() => {
                 ws.send(Message::text("ping")).await?;
                 continue;

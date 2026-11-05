@@ -55,7 +55,7 @@ async fn rig() -> Rig {
     let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, None, tokens.clone());
     let trust = TrustTable::new(&db);
     let hub = Hub::new(store.clone(), mcp, trust.clone());
-    let server = local_http::bind(0, tokens.clone(), gateway, hub.clone()).await.unwrap();
+    let server = local_http::bind(0, tokens.clone(), gateway, hub.clone(), None).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
     let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "m".into() }).expose().to_string();
     Rig { dir, url: format!("http://{}/mcp", server.addr), store, hub, trust, tokens, session, token }
@@ -67,7 +67,7 @@ impl Rig {
             let sha = launch_sha256(&s.items[0]).unwrap();
             self.trust.trust(&McpServerName::parse("tickets").unwrap(), &sha).unwrap();
         }
-        self.hub.open(&self.session, &HarnessId::parse("codex").unwrap(), s, &self.dir.path().join("home")).await
+        self.hub.open(&self.session, &HarnessId::parse("codex").unwrap(), s, &self.dir.path().join("home"), None).await
     }
 
     async fn rpc(&self, token: &str, sid: Option<&str>, body: Value) -> (u16, Option<String>, Value) {

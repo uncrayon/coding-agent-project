@@ -1,6 +1,7 @@
 //! The Alethio wire protocol. Source of truth for `@alethio/protocol`, whose types are
 //! generated from here by `scripts/protocol-gen.sh`.
 
+pub mod agents;
 pub mod api;
 pub mod corpus;
 pub mod event;
@@ -9,6 +10,7 @@ pub mod ids;
 pub mod parse;
 pub mod registry;
 
+pub use agents::*;
 pub use api::*;
 pub use event::*;
 pub use frames::*;

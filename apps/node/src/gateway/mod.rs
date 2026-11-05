@@ -141,6 +141,7 @@ pub struct Gateway {
     tokens: Arc<Tokens>,
     client: reqwest::Client,
     calls: Mutex<HashMap<SessionId, Arc<Calls>>>,
+    fences: Mutex<HashMap<SessionId, limits::Fence>>,
 }
 
 /// What a call learned, filled in as it goes and logged once at the end.
@@ -181,7 +182,54 @@ fn reqwest_client() -> reqwest::Client {
 
 impl Gateway {
     pub fn new(store: Arc<Store>, profile: GatewayProfile, prices: PriceTable, secrets: ProviderSecrets, limits: Option<TestLimits>, tokens: Arc<Tokens>) -> Arc<Self> {
-        Arc::new(Self { store, profile, prices, secrets, limits, tokens, client: reqwest_client(), calls: Mutex::new(HashMap::new()) })
+        Arc::new(Self { store, profile, prices, secrets, limits, tokens, client: reqwest_client(), calls: Mutex::new(HashMap::new()), fences: Mutex::default() })
+    }
+
+    /// The session's own caps from its job (M3 §1.2); its ok calls count against them.
+    pub fn set_limits(&self, session: &SessionId, limits: SessionLimits) {
+        lock_recover(&self.fences).insert(session.clone(), limits::Fence { limits, tokens: 0, nanousd: 0 });
+    }
+
+    /// The context window the gateway profile records for `model`, if any.
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        self.profile.models.iter().find(|m| m.id == model).and_then(|m| m.context_window)
+    }
+
+    /// Logs a call refused before it was read because its token came from another process group.
+    pub fn refuse_peer(self: &Arc<Self>, grant: &Grant, w: Wire, body: &Bytes, pid: Option<i32>) {
+        let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let mut r = self.record(grant, w, &req, body.len());
+        r.status = 403;
+        r.error = Some(format!("peer_mismatch pid={}", pid.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into())));
+        self.finish(grant, r, ModelCallOutcome::RejectedPeer, false);
+    }
+
+    fn record(&self, grant: &Grant, w: Wire, req: &Value, len: usize) -> Record {
+        let requested = req["model"].as_str().unwrap_or("").to_string();
+        let route = self.profile.resolve(&requested, grant);
+        Record {
+            call_id: ModelCallId::parse(format!("mc_{}", ulid::Ulid::generate())).expect("valid"),
+            wire: w,
+            provider: route.map(|m| m.provider.clone()).unwrap_or_else(|| ProviderId::parse("none").expect("valid")),
+            requested_model: requested.clone(),
+            upstream_model: route.map(|m| m.upstream_model.clone()).unwrap_or_default(),
+            price_id: route.and_then(|m| m.price_id.clone()),
+            stream: req["stream"] == true,
+            request_effort: (spec(w).effort)(req),
+            request_tools: request_tools(req),
+            started: Instant::now(),
+            started_at: time::OffsetDateTime::now_utc(),
+            request_bytes: len as u64,
+            status: 0,
+            ttfb_ms: None,
+            response_bytes: 0,
+            served_model: None,
+            usage: vec![],
+            usage_complete: false,
+            usage_unparsed: false,
+            sse: false,
+            error: None,
+        }
     }
 
     pub fn models(&self) -> Vec<GatewayModel> {
@@ -265,7 +313,7 @@ impl Gateway {
         let mapped = (!r.usage.is_empty()).then(|| (spec(r.wire).map)(&r.usage));
         let mut error = r.error.clone().or_else(|| r.usage_unparsed.then(|| "usage_unparsed".into()));
         let cost = match (&mapped, &r.price_id, outcome) {
-            (_, _, ModelCallOutcome::RejectedRevoked | ModelCallOutcome::RejectedLimit) => None,
+            (_, _, ModelCallOutcome::RejectedRevoked | ModelCallOutcome::RejectedLimit | ModelCallOutcome::RejectedBudget | ModelCallOutcome::RejectedScope | ModelCallOutcome::RejectedPeer) => None,
             (Some(t), Some(price_id), _) => match invariant(t) {
                 Ok(()) => self.prices.cost(price_id, t, r.started_at),
                 Err(e) => {
@@ -275,6 +323,12 @@ impl Gateway {
             },
             _ => None,
         };
+        if outcome == ModelCallOutcome::Ok
+            && let Some(f) = lock_recover(&self.fences).get_mut(&grant.session)
+        {
+            f.tokens += mapped.as_ref().map_or(0, |t| t.input_total + t.output);
+            f.nanousd += cost.as_ref().map_or(0, |c| c.nanousd);
+        }
         let usage_raw = (!r.usage.is_empty()).then(|| UsageRaw { source: if r.sse { UsageSource::Sse } else { UsageSource::Body }, objects: r.usage.clone() });
         let call = ModelCall {
             call_id: r.call_id,
@@ -308,29 +362,7 @@ impl Gateway {
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let requested = req["model"].as_str().unwrap_or("").to_string();
         let route = self.profile.resolve(&requested, grant).cloned();
-        let mut r = Record {
-            call_id: ModelCallId::parse(format!("mc_{}", ulid::Ulid::generate())).expect("valid"),
-            wire: w,
-            provider: route.as_ref().map(|m| m.provider.clone()).unwrap_or_else(|| ProviderId::parse("none").expect("valid")),
-            requested_model: requested.clone(),
-            upstream_model: route.as_ref().map(|m| m.upstream_model.clone()).unwrap_or_default(),
-            price_id: route.as_ref().and_then(|m| m.price_id.clone()),
-            stream: req["stream"] == true,
-            request_effort: (spec(w).effort)(&req),
-            request_tools: request_tools(&req),
-            started: Instant::now(),
-            started_at: time::OffsetDateTime::now_utc(),
-            request_bytes: body.len() as u64,
-            status: 0,
-            ttfb_ms: None,
-            response_bytes: 0,
-            served_model: None,
-            usage: vec![],
-            usage_complete: false,
-            usage_unparsed: false,
-            sse: false,
-            error: None,
-        };
+        let r = self.record(grant, w, &req, body.len());
         let refuse = |me: &Self, mut r: Record, status: StatusCode, outcome, error: &str| {
             r.status = status.as_u16() as u64;
             r.error = Some(error.into());
@@ -343,6 +375,15 @@ impl Gateway {
         let Some(route) = route else {
             return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "model_not_found");
         };
+        if route.id != grant.model {
+            return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedScope, "model_out_of_scope");
+        }
+        if let Some(f) = lock_recover(&self.fences).get(&grant.session)
+            && f.reached()
+        {
+            return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, "session_budget_reached");
+        }
+        let mut r = r;
         let calls = self.calls(&grant.session);
         let n = calls.count.fetch_add(1, Ordering::SeqCst) + 1;
         let mut out = req.clone();

@@ -60,7 +60,7 @@ for (const [v, c] of uncovered) bad(`UNCOVERED ${v} valid=${c.valid} invalid=${c
 if (uncovered.length === 0) console.log(`OK coverage: every variant has valid and invalid fixtures (${coverage.size} variants)`);
 
 const future = [...rust.keys()].find((f) => f.endsWith('/valid/event.unknown/future-type.json'));
-const isUnknown = (x) => x?.ok && x.variant === 'event.unknown' && x.value.payload.original_type === 'spawn';
+const isUnknown = (x) => x?.ok && x.variant === 'event.unknown' && x.value.payload.original_type === 'teleport';
 if (future && isUnknown(rust.get(future)) && isUnknown(ts.get(future))) console.log('OK unknown: future event type parses as unknown in rust and ts');
 else bad('FAIL unknown: future event type did not parse as unknown in both');
 

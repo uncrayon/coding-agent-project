@@ -2,4 +2,8 @@
 import type { GatewayInfo } from "./GatewayInfo.ts";
 import type { HarnessInfo } from "./HarnessInfo.ts";
 
-export type NodeCapabilities = { os: string, harnesses: Array<HarnessInfo>, gateway: GatewayInfo, };
+export type NodeCapabilities = { os: string, harnesses: Array<HarnessInfo>, gateway: GatewayInfo, 
+/**
+ * `agents`: the node runs multi-turn sessions in trees (M3). Absent in an M2 hello.
+ */
+features?: Array<string>, max_live_sessions?: number, };

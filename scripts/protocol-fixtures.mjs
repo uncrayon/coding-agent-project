@@ -85,6 +85,29 @@ const P = {
   },
 };
 
+const CHILD = `session:${U('J')}`;
+const HC = `hc_${U('H')}`;
+const BUDGET = { tokens: null, nanousd: 3000000, wall_ms: null };
+const LIMITS = { budget: { tokens: 4000000, nanousd: 100000000, wall_ms: 3600000 }, max_depth: 3, max_fanout: 8, max_agents: 16, max_pair_rounds: 20, max_turns: 8, send_back_rounds: 2, stuck_after_ms: 300000, coordination_budget_pct: 10 };
+const PARTY = { kind: 'agent', name: 'alpha', session: CHILD, harness: 'codex' };
+const MSG = { message_id: `msg_${U('K')}`, role: 'agent', parts: [{ kind: 'text', text: 'alpha-done 41' }], context_id: SESSION, task_id: CHILD, metadata: { kind: 'inform', causation: null, ttl_s: 3600 } };
+const DENY = { id: 'no-topic', server: 'topic', tool: '*', harnesses: null, verdict: 'deny' };
+const SETUP = {
+  root: SESSION, parent: SESSION, name: 'alpha', depth: 1, profile: 'coder-codex', role: 'You implement one board task.', skills: null,
+  brief_md: '# Brief for alpha', checks: [{ criterion: 'a1', kind: 'file_contains', path: 'a.txt', text: 'NA' }],
+  limits: { tokens: null, nanousd: 3000000 }, floor: 'escalation', deny: [DENY],
+  tools: [{ server: 'agents', tool: 'spawn', description: 'Start a child agent.', input_schema: { type: 'object', properties: {} } }],
+};
+const M3 = {
+  spawn: { call_id: HC, child: CHILD, name: 'alpha', profile: 'coder-codex', harness: 'codex', model: 'deepseek-flash', effort: 'low', workspace: 'fork', budget: BUDGET, depth: 1, floor: 'escalation', brief_sha256: 'f'.repeat(64) },
+  result: { turn: 1, text: 'ROUND-1 41', stop_reason: 'end_turn', checks: [{ criterion: 'a1', ok: true, detail: null }] },
+  agent_message: { direction: 'out', from: PARTY, to: 'agent:beta', message: MSG, call_id: HC, delivered_to: [SESSION], label: null },
+  ping: { from: { kind: 'swarm' }, note: 'you look stuck', reason: 'stuck' },
+  validation: { validator: 'response', subject: { turn: 1 }, verdict: 'send_back', round: 1, checks: [{ name: 'criterion:a2', ok: false, detail: 'ROUND-2 not in the result' }] },
+  board: { call_id: HC, op: 'claim', key: 't-a', ok: false, refusal: 'already_claimed', version: 4 },
+  swarm: { kind: 'limit', limit: 'nanousd', scope: CHILD, spent: 3100000, cap: 3000000, action: 'killed' },
+  close_request: { reason: 'accepted', by: { kind: 'validator', validator: 'response' } },
+};
 const nodeEvent = (n, type, payload = P[type], extra) => nodeEnv(n, type, payload, extra);
 const ev = (type, payload = P[type]) => placed(5, nodeEvent(3, type, payload));
 
@@ -202,15 +225,54 @@ add('event.compiled', { canonical: ev('compiled', P.compiled) }, {
   'bad-transport': ev('compiled', set(P.compiled, { mcp: set(P.compiled.mcp, { transport: 'carrier_pigeon' }) })),
 });
 add('event.unknown', {
-  'future-type': ev('spawn', { child: SESSION }),
+  'future-type': ev('teleport', { child: SESSION }),
   'envelope-v2': set(ev('status'), { v: 2, new_envelope_field: 'x' }),
   'v2-payload-not-checked': set(ev('status', { state: 'hibernating' }), { v: 2 }),
   'prototype-key-type': ev('constructor', {}),
   'literal-unknown-type': ev('unknown', { anything: true }),
 }, {
-  'payload-missing': without(ev('ping', {}), 'payload'),
-  'future-type-bad-envelope': without(ev('spawn', {}), 'eid'),
+  'payload-missing': without(ev('teleport', {}), 'payload'),
+  'future-type-bad-envelope': without(ev('teleport', {}), 'eid'),
   'type-not-a-string': ev(7, {}),
+});
+
+// M3 events.
+const cpEv = (type, payload = M3[type]) => cpEnv(7, `swarm/1/${type}`, type, payload);
+add('event.spawn', { canonical: cpEv('spawn'), 'no-call-share': cpEv('spawn', set(M3.spawn, { call_id: null, profile: null, effort: null, workspace: 'share' })) }, {
+  'name-uppercase': cpEv('spawn', set(M3.spawn, { name: 'Alpha' })),
+  'workspace-clone': cpEv('spawn', set(M3.spawn, { workspace: 'clone' })),
+  'budget-float': cpEv('spawn', set(M3.spawn, { budget: set(BUDGET, { nanousd: 1.5 }) })),
+});
+add('event.result', { canonical: ev('result', M3.result), 'no-checks': ev('result', set(M3.result, { checks: [] })) }, {
+  'missing-text': ev('result', without(M3.result, 'text')),
+  'check-ok-string': ev('result', set(M3.result, { checks: [{ criterion: 'a1', ok: 'yes', detail: null }] })),
+});
+add('event.agent_message', { canonical: cpEv('agent_message'), 'in-flagged': cpEv('agent_message', set(M3.agent_message, { direction: 'in', call_id: null, delivered_to: [], label: 'flagged' })) }, {
+  'direction-sideways': cpEv('agent_message', set(M3.agent_message, { direction: 'sideways' })),
+  'from-string': cpEv('agent_message', set(M3.agent_message, { from: 'alpha' })),
+});
+add('event.ping', { canonical: cpEv('ping'), 'from-agent': cpEv('ping', set(M3.ping, { from: PARTY, reason: 'agent' })) }, {
+  'reason-boredom': cpEv('ping', set(M3.ping, { reason: 'boredom' })),
+});
+add('event.validation', { canonical: cpEv('validation'), 'accept-unchecked': cpEv('validation', set(M3.validation, { verdict: 'accept_unchecked', round: null, checks: [] })) }, {
+  'verdict-maybe': cpEv('validation', set(M3.validation, { verdict: 'maybe' })),
+  'validator-llm': cpEv('validation', set(M3.validation, { validator: 'llm' })),
+});
+add('event.board', { canonical: cpEv('board'), 'ok-add': cpEv('board', set(M3.board, { op: 'add', ok: true, refusal: null })) }, {
+  'version-negative': cpEv('board', set(M3.board, { version: -1 })),
+});
+add('event.swarm', {
+  limit: cpEv('swarm'),
+  deadlock: cpEv('swarm', { kind: 'deadlock', cycle: ['g1', 'g2'] }),
+  stuck: cpEv('swarm', { kind: 'stuck', agent: 'w', idle_ms: 31000, pinged: 'root' }),
+  killed: cpEv('swarm', { kind: 'killed', by: { kind: 'user', device: DEVICE }, subtree: [CHILD, SESSION], reason: 'killed' }),
+}, {
+  'unknown-kind': cpEv('swarm', { kind: 'meteor' }),
+  'deadlock-bad-name': cpEv('swarm', { kind: 'deadlock', cycle: ['G1'] }),
+});
+add('event.close_request', { canonical: cpEv('close_request'), killed: cpEv('close_request', { reason: 'killed', by: { kind: 'user', device: DEVICE } }) }, {
+  'reason-bored': cpEv('close_request', set(M3.close_request, { reason: 'bored' })),
+  'missing-by': cpEv('close_request', without(M3.close_request, 'by')),
 });
 
 // Node to control plane.
@@ -218,7 +280,9 @@ const batch = (events) => ({ t: 'events', session: SESSION, events });
 add('node_to_cp.hello', {
   canonical: { t: 'hello', protocol: 1, node: NODE, name: 'laptop', version: '0.1.0', capabilities: CAPS, pending_events: 0 },
   'protocol-2-parses': { t: 'hello', protocol: 2, node: NODE, name: 'laptop', version: '0.2.0', capabilities: CAPS, pending_events: 0 },
+  'm3-agents-feature': { t: 'hello', protocol: 1, node: NODE, name: 'laptop', version: '0.3.0', capabilities: set(CAPS, { features: ['agents'], max_live_sessions: 12 }), pending_events: 0 },
 }, {
+  'features-not-array': { t: 'hello', protocol: 1, node: NODE, name: 'laptop', version: '0.3.0', capabilities: set(CAPS, { features: 'agents' }), pending_events: 0 },
   'missing-node': { t: 'hello', protocol: 1, name: 'laptop', version: '0.1.0', capabilities: CAPS, pending_events: 0 },
   'pending-events-string': { t: 'hello', protocol: 1, node: NODE, name: 'laptop', version: '0.1.0', capabilities: CAPS, pending_events: '3' },
   'bad-harness-id': { t: 'hello', protocol: 1, node: NODE, name: 'l', version: '0', capabilities: { os: 'x', harnesses: [{ id: 'Claude Code', version: '1', adapter_version: '1', models: [] }] }, pending_events: 0 },
@@ -239,13 +303,24 @@ add('node_to_cp.events', {
     nodeEvent(9, 'status', P.status, { actor: { kind: 'node', node: NODE } }),
   ]),
   empty: batch([]),
+  'm3-turn': batch([
+    nodeEvent(1, 'status', { state: 'running', turn: 1 }, { actor: { kind: 'node', node: NODE } }),
+    nodeEvent(2, 'tool_call', set(P.tool_call, { native_subagent: true })),
+    nodeEvent(3, 'result', M3.result, { actor: { kind: 'node', node: NODE } }),
+    nodeEvent(4, 'status', { state: 'idle', turn: 1 }, { actor: { kind: 'node', node: NODE } }),
+    nodeEvent(5, 'mcp_call', set(P.mcp_call, { server: 'agents', outcome: 'busy' }), { actor: { kind: 'node', node: NODE } }),
+    nodeEvent(6, 'model_call', set(P.model_call, { outcome: 'rejected_scope', cost: null }), { actor: { kind: 'node', node: NODE } }),
+  ]),
 }, {
   'node-sends-approval@forbidden': batch([nodeEvent(1, 'approval', P.approval)]),
   'node-sends-prompt@forbidden': batch([nodeEvent(1, 'prompt', P.prompt)]),
   'node-sends-epoch@forbidden': batch([nodeEvent(1, 'epoch', P.epoch)]),
   'node-sends-cancel-request@forbidden': batch([nodeEvent(1, 'cancel_request', {})]),
   'node-sends-status-queued@forbidden': batch([nodeEvent(1, 'status', { state: 'queued' })]),
-  'node-sends-unknown-type@forbidden': batch([nodeEvent(1, 'spawn', {})]),
+  'node-sends-unknown-type@forbidden': batch([nodeEvent(1, 'teleport', {})]),
+  'node-sends-spawn@forbidden': batch([nodeEvent(1, 'spawn', M3.spawn)]),
+  'node-sends-validation@forbidden': batch([nodeEvent(1, 'validation', M3.validation)]),
+  'node-sends-close-request@forbidden': batch([nodeEvent(1, 'close_request', M3.close_request)]),
   'node-sends-v2@forbidden': batch([nodeEvent(1, 'status', P.status, { v: 2 })]),
   'actor-user@forbidden': batch([nodeEvent(1, 'message_chunk', P.message_chunk, { actor: { kind: 'user', device: DEVICE } })]),
   'actor-control-plane@forbidden': batch([nodeEvent(1, 'message_chunk', P.message_chunk, { actor: { kind: 'control_plane' } })]),
@@ -268,6 +343,13 @@ add('node_to_cp.job_ack', {
 });
 
 // Control plane to node.
+add('node_to_cp.coord', {
+  canonical: { t: 'coord', call: HC, session: SESSION, tool: 'agents__spawn', args: { name: 'alpha' } },
+}, {
+  'bad-call-id': { t: 'coord', call: 'hc_1', session: SESSION, tool: 'agents__spawn', args: {} },
+  'missing-args': { t: 'coord', call: HC, session: SESSION, tool: 'agents__spawn' },
+});
+
 add('cp_to_node.welcome', { canonical: { t: 'welcome', protocol: 1, node: NODE, server_time: '2026-11-05T08:00:00+01:00' } }, {
   'bad-server-time': { t: 'welcome', protocol: 1, node: NODE, server_time: 'yesterday' },
 });
@@ -286,7 +368,11 @@ const jobFrame = (body) => ({ t: 'job', session: SESSION, seq: 2, eid: CP_EID('p
 add('cp_to_node.job.start_session', {
   canonical: jobFrame({ kind: 'start_session', prompt: P.prompt.text, harness: 'claude-code', model: 'deepseek-flash', effort: 'low', repo: REPO, registry: SNAPSHOT }),
   'effort-absent-reads-null': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'codex', model: 'm', repo: REPO, registry: { version: 0, sha256: '', items: [] } }),
+  'm3-agent-fork': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'codex', model: 'deepseek-flash', effort: null, repo: { provider: 'session_fork', node: NODE, parent: SESSION }, registry: SNAPSHOT, agent: SETUP }),
 }, {
+  'agent-floor-lax': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'codex', model: 'm', effort: null, repo: REPO, registry: SNAPSHOT, agent: set(SETUP, { floor: 'lax' }) }),
+  'check-path-dotdot': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'codex', model: 'm', effort: null, repo: REPO, registry: SNAPSHOT, agent: set(SETUP, { checks: [{ criterion: 'a', kind: 'file_exists', path: '../x', text: null }] }) }),
+  'fork-without-parent': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'codex', model: 'm', effort: null, repo: { provider: 'session_fork', node: NODE }, registry: SNAPSHOT }),
   'effort-ultra': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'claude-code', model: 'm', effort: 'ultra', repo: REPO, registry: SNAPSHOT }),
   'missing-registry': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'claude-code', model: 'm', effort: null, repo: REPO }),
   'repo-github': jobFrame({ kind: 'start_session', prompt: 'x', harness: 'claude-code', model: 'm', repo: { provider: 'github' } }),
@@ -297,6 +383,18 @@ add('cp_to_node.job.approval_decision', {
 }, {
   'outcome-cancelled': jobFrame({ kind: 'approval_decision', decision: set(P.approval, { outcome: 'cancelled' }) }),
 });
+add('cp_to_node.job.prompt', { canonical: jobFrame({ kind: 'prompt', text: 'Your result was sent back.', turn: 2 }) }, {
+  'turn-string': jobFrame({ kind: 'prompt', text: 'x', turn: '2' }),
+});
+add('cp_to_node.job.close', { canonical: jobFrame({ kind: 'close', reason: 'accepted' }) }, {
+  'reason-whim': jobFrame({ kind: 'close', reason: 'whim' }),
+});
+add('cp_to_node.coord_reply', {
+  ok: { t: 'coord_reply', call: HC, reply: { ok: true, code: null, text: 'spawned alpha', data: { session: CHILD } } },
+  refused: { t: 'coord_reply', call: HC, reply: { ok: false, code: 'limit', text: 'fanout cap 4 reached', data: null } },
+}, {
+  'ok-missing-text': { t: 'coord_reply', call: HC, reply: { ok: true, code: null, data: {} } },
+});
 add('cp_to_node.job.cancel', { canonical: jobFrame({ kind: 'cancel' }) }, {
   'missing-session': without(jobFrame({ kind: 'cancel' }), 'session'),
   'eid-not-event-id': set(jobFrame({ kind: 'cancel' }), { eid: 'prompt' }),
@@ -305,7 +403,7 @@ add('cp_to_node.job.cancel', { canonical: jobFrame({ kind: 'cancel' }) }, {
 // API bodies.
 const summary = { session: SESSION, title: 'create hello.txt containing hi', state: 'awaiting_approval', node: NODE, harness: 'claude-code', model: 'deepseek-flash', created_at: TS, updated_at: TS, last_seq: 6, pending_approvals: 1, effort: 'low', registry_version: 4, spend_nanousd: 32466222 };
 const nodeSummary = { node: NODE, name: 'laptop', online: true, last_seen: TS, capabilities: CAPS };
-const events = [cpEnv(1, 'epoch/16', 'epoch', P.epoch), cpEnv(2, 'prompt', 'prompt', P.prompt, { kind: 'user', device: DEVICE }), ev('spawn', {})];
+const events = [cpEnv(1, 'epoch/16', 'epoch', P.epoch), cpEnv(2, 'prompt', 'prompt', P.prompt, { kind: 'user', device: DEVICE }), ev('teleport', {})];
 add('api.pair_claim_request', { device: { code: 'ABCD-1234', kind: 'device', name: 'phone' } }, {
   'bad-kind': { code: 'ABCD-1234', kind: 'admin', name: 'phone' },
   'missing-code': { kind: 'node', name: 'laptop' },
@@ -328,14 +426,18 @@ add('api.node_list', { one: [nodeSummary], empty: [] }, {
   'float-price': [set(nodeSummary, { capabilities: set(CAPS, { gateway: { models: [set(GATEWAY.models[0], { price: { input_cache_miss_nanousd_per_mtok: 0.15, output_nanousd_per_mtok: 1, tiered: false } })] } }) })],
   'not-an-array': nodeSummary,
 });
-add('api.session_list', { one: [summary] }, {
+add('api.session_list', { one: [summary], 'in-tree': [set(summary, { state: 'idle', tree: { root: SESSION, parent: null, name: 'root', depth: 0, origin: 'human' } })] }, {
+  'tree-bad-name': [set(summary, { tree: { root: SESSION, parent: null, name: 'Root', depth: 0, origin: 'human' } })],
   'state-unknown': [set(summary, { state: 'paused' })],
   'missing-last-seq': [without(summary, 'last_seq')],
 });
 add('api.create_session_request', {
   canonical: { client_request_id: 'cr_1', prompt: P.prompt.text, node: NODE, harness: 'claude-code', model: 'deepseek-flash', repo: REPO, effort: 'high' },
   'm1-body-effort-null': { client_request_id: 'cr_1', prompt: P.prompt.text, node: NODE, harness: 'claude-code', model: 'deepseek-flash', repo: REPO },
+  'm3-limits-floor': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'claude-code', model: 'deepseek-flash', repo: REPO, effort: null, limits: LIMITS, approval_floor: 'none' },
 }, {
+  'floor-lax': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'claude-code', model: 'm', repo: REPO, approval_floor: 'lax' },
+  'limits-missing-budget': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'claude-code', model: 'm', repo: REPO, limits: without(LIMITS, 'budget') },
   'effort-ultra': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'claude-code', model: 'm', repo: REPO, effort: 'ultra' },
   'missing-repo': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'claude-code', model: 'm' },
   'harness-uppercase': { client_request_id: 'cr_1', prompt: 'x', node: NODE, harness: 'Claude', model: 'm', repo: REPO },
@@ -358,7 +460,11 @@ add('api.api_error', {
   'bad-item': { error: 'bad_item', message: '$.secret_env[0]: invalid EnvName' },
   'unsupported-verdict': { error: 'unsupported_verdict' },
   'too-large': { error: 'too_large' },
+  'bad-limits': { error: 'bad_limits', message: 'max_agents above 32' },
+  'floor-unenforceable': { error: 'floor_unenforceable' },
+  busy: { error: 'busy' },
 }, {
+  'bad-limits-without-message': { error: 'bad_limits' },
   'bad-item-without-message': { error: 'bad_item' },
   'already-decided-without-decision': { error: 'already_decided' },
   'unknown-error': { error: 'teapot' },
@@ -370,7 +476,13 @@ add('api.registry_item', {
   instruction: set(INSTRUCTION, { harnesses: ['codex', 'dsh'] }),
   'mcp-server': MCP_SERVER,
   'tool-policy-ask-parses': set(POLICY, { rules: [{ id: 'ask-all', server: '*', tool: '*', harnesses: ['codex'], verdict: 'ask' }] }),
+  profile: { kind: 'profile', name: 'coder-codex', role: 'You implement one board task.', harness: 'codex', model: 'deepseek-flash', effort: null, skills: null, tool_rules: [DENY], budget: null },
+  'a2a-endpoint': { kind: 'a2a_endpoint', name: 'reverser', profile: 'reverser', node: NODE, description: 'Reverses words.', skills: [{ id: 'reverse', name: 'Reverse', description: 'Reverse a word.' }], limits: null, approval_floor: null, allow_tools: [], max_live_trees: null },
+  'a2a-agent': { kind: 'a2a_agent', name: 'echo', card_url: 'http://127.0.0.1:8812/.well-known/agent-card.json', auth: 'bearer_secret' },
 }, {
+  'profile-allow-rule': { kind: 'profile', name: 'loose', role: 'x', harness: 'pi', model: null, effort: null, skills: null, tool_rules: [set(DENY, { verdict: 'allow' })], budget: null },
+  'endpoint-nine-trees': { kind: 'a2a_endpoint', name: 'reverser', profile: 'reverser', node: NODE, description: 'x', limits: null, approval_floor: null, max_live_trees: 9 },
+  'agent-ftp-card': { kind: 'a2a_agent', name: 'echo', card_url: 'ftp://x/card', auth: 'none' },
   'skill-name-dotdot': set(SKILL, { name: '../x' }),
   'server-name-double-underscore': set(MCP_SERVER, { name: 'tic__kets' }),
   'server-name-17-chars': set(MCP_SERVER, { name: 'a'.repeat(17) }),

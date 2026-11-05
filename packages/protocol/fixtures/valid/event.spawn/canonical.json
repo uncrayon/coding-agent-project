@@ -1,0 +1,32 @@
+{
+  "v": 1,
+  "seq": 7,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/swarm/1/spawn",
+  "ts": "2026-11-05T08:00:00.123Z",
+  "epoch": 16,
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "actor": {
+    "kind": "control_plane"
+  },
+  "causation_id": null,
+  "node_seq": null,
+  "type": "spawn",
+  "payload": {
+    "call_id": "hc_01JC2G7Q8M3X9K4T5V6W7Y8Z9H",
+    "child": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9J",
+    "name": "alpha",
+    "profile": "coder-codex",
+    "harness": "codex",
+    "model": "deepseek-flash",
+    "effort": "low",
+    "workspace": "fork",
+    "budget": {
+      "tokens": null,
+      "nanousd": 3000000,
+      "wall_ms": null
+    },
+    "depth": 1,
+    "floor": "escalation",
+    "brief_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  }
+}

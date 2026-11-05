@@ -81,6 +81,14 @@ fn is_hub_call_id(s: &str) -> bool {
     prefixed_ulid(s, "hc_")
 }
 
+fn is_agent_name(s: &str) -> bool {
+    ascii_name(s, 24, |c| c.is_ascii_lowercase(), lower_digit_dash)
+}
+
+fn is_lower_name(s: &str) -> bool {
+    ascii_name(s, 32, |c| c.is_ascii_lowercase(), lower_digit_dash)
+}
+
 fn is_nonempty(s: &str) -> bool {
     !s.is_empty()
 }
@@ -178,6 +186,19 @@ string_id!(
 string_id!(
     /// `hc_<ulid>`, minted by the hub per tool call.
     HubCallId, is_hub_call_id
+);
+
+string_id!(
+    /// `^[a-z][a-z0-9-]{0,23}$`, unique in a tree; the root is `root`.
+    AgentName, is_agent_name
+);
+string_id!(
+    /// `^[a-z][a-z0-9-]{0,31}$`, a registry `profile`.
+    ProfileName, is_lower_name
+);
+string_id!(
+    /// `^[a-z][a-z0-9-]{0,31}$`, an `a2a_endpoint` or `a2a_agent`.
+    A2aName, is_lower_name
 );
 
 pub enum EventOrigin<'a> {

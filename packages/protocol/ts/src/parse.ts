@@ -137,6 +137,9 @@ const ruleId = branded<P.RuleId>("RuleId", ascii(/^[a-z0-9][a-z0-9-]{0,31}$/));
 const modelCallId = branded<P.ModelCallId>("ModelCallId", prefixedUlid("mc_"));
 const hubCallId = branded<P.HubCallId>("HubCallId", prefixedUlid("hc_"));
 const registryVersion = (v: unknown, p: string) => uint(v, p) as P.RegistryVersion;
+const agentName = branded<P.AgentName>("AgentName", ascii(/^[a-z][a-z0-9-]{0,23}$/));
+const profileName = branded<P.ProfileName>("ProfileName", ascii(/^[a-z][a-z0-9-]{0,31}$/));
+const a2aName = branded<P.A2aName>("A2aName", ascii(/^[a-z][a-z0-9-]{0,31}$/));
 const gitSha = branded<string>("git sha", (s) => GIT_SHA.test(s));
 
 function asId<T>(parse: (v: unknown, p: string) => T) {
@@ -157,6 +160,10 @@ export const ids = {
   mcpServer: asId(mcpServerName),
   env: asId(envName),
   rule: asId(ruleId),
+  agent: asId(agentName),
+  profile: asId(profileName),
+  a2a: asId(a2aName),
+  hubCall: asId(hubCallId),
 };
 
 function actor(v: unknown, path: string): P.Actor {
@@ -179,8 +186,16 @@ function actor(v: unknown, path: string): P.Actor {
 function repoRef(v: unknown, path: string): P.RepoRef {
   const o = obj(v, path);
   const provider = str(o.provider, `${path}.provider`);
-  if (provider !== "node_local") fail(`${path}.provider`, `unknown provider ${JSON.stringify(provider)}`);
-  return { provider, node: nodeId(o.node, `${path}.node`), name: str(o.name, `${path}.name`) };
+  const node = nodeId(o.node, `${path}.node`);
+  switch (provider) {
+    case "node_local":
+      return { provider, node, name: str(o.name, `${path}.name`) };
+    case "session_fork":
+    case "session_share":
+      return { provider, node, parent: sessionId(o.parent, `${path}.parent`) };
+    default:
+      return fail(`${path}.provider`, `unknown provider ${JSON.stringify(provider)}`);
+  }
 }
 
 export const EFFORTS: readonly P.Effort[] = ["low", "medium", "high", "max"];
@@ -190,7 +205,9 @@ const verdict = oneOf<P.Verdict>(["allow", "deny", "ask"]);
 function capabilities(v: unknown, path: string): P.NodeCapabilities {
   const o = obj(v, path);
   const g = obj(o.gateway, `${path}.gateway`);
-  return {
+  return pick({
+    features: nullable(o.features, `${path}.features`, (x, xp) => arr(x, xp, str)),
+    max_live_sessions: nullable(o.max_live_sessions, `${path}.max_live_sessions`, uint),
     os: str(o.os, `${path}.os`),
     harnesses: arr(o.harnesses, `${path}.harnesses`, (h, p): P.HarnessInfo => {
       const x = obj(h, p);
@@ -224,7 +241,7 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
         };
       }),
     },
-  };
+  }, ["features", "max_live_sessions"]);
 }
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
@@ -302,15 +319,50 @@ const REGISTRY_ITEMS: Record<string, (o: Obj, p: string) => P.RegistryItem> = {
   },
   tool_policy: (o, p) => {
     if (o.name !== "default") fail(`${p}.name`, 'tool_policy name must be "default"');
-    const rules = arr(o.rules, `${p}.rules`, (r, rp): P.ToolRule => {
-      const x = obj(r, rp);
-      const server = str(x.server, `${rp}.server`);
-      if (server !== "*") mcpServerName(server, `${rp}.server`);
-      return { id: ruleId(x.id, `${rp}.id`), server, tool: nonEmpty(x.tool, `${rp}.tool`), harnesses: harnessList(x.harnesses, `${rp}.harnesses`), verdict: verdict(x.verdict, `${rp}.verdict`) };
-    });
+    const rules = arr(o.rules, `${p}.rules`, toolRule);
     const item: P.RegistryItem = { kind: "tool_policy", name: "default", rules, default_verdict: oneOf<P.DefaultVerdict>(["allow", "deny"])(o.default_verdict, `${p}.default_verdict`) };
     unique(rules.map((r) => r.id), p, "rule id");
     return item;
+  },
+  profile: (o, p) => {
+    const tool_rules = o.tool_rules === undefined ? [] : arr(o.tool_rules, `${p}.tool_rules`, toolRule);
+    if (tool_rules.some((r) => r.verdict !== "deny")) fail(`${p}.tool_rules`, "profile tool rules can only deny");
+    unique(tool_rules.map((r) => r.id), p, "rule id");
+    return {
+      kind: "profile",
+      name: profileName(o.name, `${p}.name`),
+      role: str(o.role, `${p}.role`),
+      harness: nullable(o.harness, `${p}.harness`, harnessId),
+      model: nullable(o.model, `${p}.model`, str),
+      effort: nullable(o.effort, `${p}.effort`, effort),
+      skills: nullable(o.skills, `${p}.skills`, (x, xp) => arr(x, xp, skillName)),
+      tool_rules,
+      budget: nullable(o.budget, `${p}.budget`, budget),
+    };
+  },
+  a2a_endpoint: (o, p) => {
+    const max_live_trees = nullable(o.max_live_trees, `${p}.max_live_trees`, uint);
+    if (max_live_trees !== null && (max_live_trees < 1 || max_live_trees > 8)) fail(`${p}.max_live_trees`, "max_live_trees must be 1 to 8");
+    return {
+      kind: "a2a_endpoint",
+      name: a2aName(o.name, `${p}.name`),
+      profile: profileName(o.profile, `${p}.profile`),
+      node: nodeId(o.node, `${p}.node`),
+      description: str(o.description, `${p}.description`),
+      skills: o.skills === undefined ? [] : arr(o.skills, `${p}.skills`, (x, xp) => {
+        const y = obj(x, xp);
+        return { id: str(y.id, `${xp}.id`), name: str(y.name, `${xp}.name`), description: str(y.description, `${xp}.description`) };
+      }),
+      limits: nullable(o.limits, `${p}.limits`, treeLimits),
+      approval_floor: nullable(o.approval_floor, `${p}.approval_floor`, approvalFloor),
+      allow_tools: o.allow_tools === undefined ? [] : arr(o.allow_tools, `${p}.allow_tools`, mcpServerName),
+      max_live_trees,
+    };
+  },
+  a2a_agent: (o, p) => {
+    const card_url = str(o.card_url, `${p}.card_url`);
+    if (!/^https?:\/\//.test(card_url)) fail(`${p}.card_url`, "card_url must be http(s)");
+    return { kind: "a2a_agent", name: a2aName(o.name, `${p}.name`), card_url, auth: oneOf<P.A2aAuth>(["none", "bearer_secret"])(o.auth, `${p}.auth`) };
   },
 };
 
@@ -337,8 +389,8 @@ const toolOp = oneOf<P.ToolOp>(["create", "patch"]);
 const toolStatus = oneOf<P.ToolStatus>(["pending", "in_progress", "completed", "failed"]);
 const toolResultStatus = oneOf<P.ToolResultStatus>(["completed", "failed"]);
 const permissionKind = oneOf<P.PermissionKind>(["allow_once", "allow_always", "reject_once", "reject_always"]);
-const statusState = oneOf<P.StatusState>(["queued", "starting", "running", "done", "failed", "cancelled"]);
-const sessionState = oneOf<P.SessionState>(["queued", "starting", "running", "awaiting_approval", "done", "failed", "cancelled"]);
+const statusState = oneOf<P.StatusState>(["queued", "starting", "running", "idle", "done", "failed", "cancelled"]);
+const sessionState = oneOf<P.SessionState>(["queued", "starting", "running", "awaiting_approval", "idle", "done", "failed", "cancelled"]);
 const pairKind = oneOf<P.PairKind>(["device", "node"]);
 
 function approvalDecision(v: unknown, path: string): P.ApprovalDecision {
@@ -364,13 +416,98 @@ function toolFields(o: Obj, path: string) {
 
 const TOOL_OPTIONAL = ["title", "kind", "status", "raw_input", "content"] as const;
 
+const workspaceMode = oneOf<P.WorkspaceMode>(["fork", "share"]);
+const approvalFloor = oneOf<P.ApprovalFloor>(["per_tool", "escalation", "none"]);
+const closeReason = oneOf<P.CloseReason>(["done", "accepted", "escalated", "cancelled", "killed", "limit", "failed"]);
+
+function budget(v: unknown, p: string): P.Budget {
+  const o = obj(v, p);
+  return { tokens: nullableUint(o.tokens, `${p}.tokens`), nanousd: nullableUint(o.nanousd, `${p}.nanousd`), wall_ms: nullableUint(o.wall_ms, `${p}.wall_ms`) };
+}
+
+function treeLimits(v: unknown, p: string): P.TreeLimits {
+  const o = obj(v, p);
+  const n = (k: string) => uint(o[k], `${p}.${k}`);
+  return {
+    budget: budget(o.budget, `${p}.budget`),
+    max_depth: n("max_depth"),
+    max_fanout: n("max_fanout"),
+    max_agents: n("max_agents"),
+    max_pair_rounds: n("max_pair_rounds"),
+    max_turns: n("max_turns"),
+    send_back_rounds: n("send_back_rounds"),
+    stuck_after_ms: n("stuck_after_ms"),
+    coordination_budget_pct: n("coordination_budget_pct"),
+  };
+}
+
+function promptOrigin(v: unknown, p: string): P.PromptOrigin {
+  const o = obj(v, p);
+  const kind = str(o.kind, `${p}.kind`);
+  switch (kind) {
+    case "human":
+      return { kind };
+    case "brief":
+      return { kind, parent: sessionId(o.parent, `${p}.parent`) };
+    case "send_back":
+      return { kind, round: uint(o.round, `${p}.round`) };
+    case "wake":
+      return { kind, reason: str(o.reason, `${p}.reason`) };
+    case "a2a":
+      return { kind, endpoint: a2aName(o.endpoint, `${p}.endpoint`) };
+    default:
+      return fail(`${p}.kind`, `unknown prompt origin ${JSON.stringify(kind)}`);
+  }
+}
+
+function toolRule(r: unknown, rp: string): P.ToolRule {
+  const x = obj(r, rp);
+  const server = str(x.server, `${rp}.server`);
+  if (server !== "*") mcpServerName(server, `${rp}.server`);
+  return { id: ruleId(x.id, `${rp}.id`), server, tool: nonEmpty(x.tool, `${rp}.tool`), harnesses: harnessList(x.harnesses, `${rp}.harnesses`), verdict: verdict(x.verdict, `${rp}.verdict`) };
+}
+
+function agentSetup(v: unknown, p: string): P.AgentSetup {
+  const o = obj(v, p);
+  return {
+    root: sessionId(o.root, `${p}.root`),
+    parent: nullable(o.parent, `${p}.parent`, sessionId),
+    name: agentName(o.name, `${p}.name`),
+    depth: uint(o.depth, `${p}.depth`),
+    profile: nullable(o.profile, `${p}.profile`, profileName),
+    role: nullable(o.role, `${p}.role`, str),
+    skills: nullable(o.skills, `${p}.skills`, (x, xp) => arr(x, xp, skillName)),
+    brief_md: nullable(o.brief_md, `${p}.brief_md`, str),
+    checks: arr(o.checks, `${p}.checks`, (c, cp) => {
+      const x = obj(c, cp);
+      return { criterion: str(x.criterion, `${cp}.criterion`), kind: oneOf<P.FileCheckKind>(["file_exists", "file_contains"])(x.kind, `${cp}.kind`), path: skillPath(x.path, `${cp}.path`), text: nullable(x.text, `${cp}.text`, str) };
+    }),
+    limits: (() => {
+      const l = obj(o.limits, `${p}.limits`);
+      return { tokens: nullableUint(l.tokens, `${p}.limits.tokens`), nanousd: nullableUint(l.nanousd, `${p}.limits.nanousd`) };
+    })(),
+    floor: approvalFloor(o.floor, `${p}.floor`),
+    deny: arr(o.deny, `${p}.deny`, toolRule),
+    tools: arr(o.tools, `${p}.tools`, (t, tp) => {
+      const x = obj(t, tp);
+      return { server: mcpServerName(x.server, `${tp}.server`), tool: str(x.tool, `${tp}.tool`), description: str(x.description, `${tp}.description`), input_schema: present(x.input_schema, `${tp}.input_schema`) };
+    }),
+  };
+}
+
 /** The one table from wire `type` to payload parser. Mirrors `EventBody::from_parts`. */
 const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
   ["epoch", (v, p): P.EpochMarker => {
     const o = obj(v, p);
     return { epoch: epoch(o.epoch, `${p}.epoch`), primary: str(o.primary, `${p}.primary`) };
   }],
-  ["prompt", (v, p): P.PromptPayload => ({ text: str(obj(v, p).text, `${p}.text`) })],
+  ["prompt", (v, p): P.PromptPayload => {
+    const o = obj(v, p);
+    return pick({ text: str(o.text, `${p}.text`), origin: nullable(o.origin, `${p}.origin`, promptOrigin), notices: nullable(o.notices, `${p}.notices`, (n, np) => {
+      const x = obj(n, np);
+      return { pings: arr(x.pings, `${np}.pings`, seq), messages: arr(x.messages, `${np}.messages`, str) };
+    }) }, ["origin", "notices"]);
+  }],
   ["cancel_request", (v, p): P.CancelRequestPayload => (obj(v, p), {})],
   ["message_chunk", (v, p): P.MessageChunk => {
     const o = obj(v, p);
@@ -385,7 +522,7 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
   }],
   ["tool_call", (v, p): P.ToolCallPatch => {
     const o = obj(v, p);
-    return pick({ ...toolFields(o, p), status: nullable(o.status, `${p}.status`, toolStatus) }, TOOL_OPTIONAL);
+    return pick({ ...toolFields(o, p), status: nullable(o.status, `${p}.status`, toolStatus), native_subagent: nullable(o.native_subagent, `${p}.native_subagent`, bool) }, [...TOOL_OPTIONAL, "native_subagent"]);
   }],
   ["tool_result", (v, p): P.ToolResult => {
     const o = obj(v, p);
@@ -448,8 +585,9 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
         state: statusState(o.state, `${p}.state`),
         stop_reason: nullable(o.stop_reason, `${p}.stop_reason`, str),
         detail: nullable(o.detail, `${p}.detail`, str),
+        turn: nullable(o.turn, `${p}.turn`, uint),
       },
-      ["stop_reason", "detail"],
+      ["stop_reason", "detail", "turn"],
     );
   }],
   ["harness_update", (v, p): P.HarnessUpdate => {
@@ -473,7 +611,7 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
       request_effort: nullable(o.request_effort, `${p}.request_effort`, str),
       request_tools: arr(o.request_tools, `${p}.request_tools`, str),
       status: uint(o.status, `${p}.status`),
-      outcome: oneOf<P.ModelCallOutcome>(["ok", "upstream_error", "client_aborted", "gateway_error", "rejected_revoked", "rejected_limit"])(o.outcome, `${p}.outcome`),
+      outcome: oneOf<P.ModelCallOutcome>(["ok", "upstream_error", "client_aborted", "gateway_error", "rejected_revoked", "rejected_limit", "rejected_budget", "rejected_scope", "rejected_peer"])(o.outcome, `${p}.outcome`),
       partial: bool(o.partial, `${p}.partial`),
       tokens: nullable(o.tokens, `${p}.tokens`, (t, tp): P.TokenCounts => {
         const x = obj(t, tp);
@@ -521,7 +659,7 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
         const y = obj(x, xp);
         return { registry_version: registryVersion(y.registry_version, `${xp}.registry_version`), rule_id: nullable(y.rule_id, `${xp}.rule_id`, ruleId) };
       }),
-      outcome: oneOf<P.McpCallOutcome>(["ok", "tool_error", "denied", "declined", "server_error", "unknown_tool", "timeout", "cancelled", "result_too_large"])(o.outcome, `${p}.outcome`),
+      outcome: oneOf<P.McpCallOutcome>(["ok", "tool_error", "denied", "declined", "server_error", "unknown_tool", "timeout", "cancelled", "result_too_large", "busy", "denied_peer", "rejected_secret"])(o.outcome, `${p}.outcome`),
       result: present(o.result, `${p}.result`),
       server_pid: nullableUint(o.server_pid, `${p}.server_pid`),
       duration_ms: uint(o.duration_ms, `${p}.duration_ms`),
@@ -561,6 +699,95 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
         }),
       },
     };
+  }],
+  ["spawn", (v, p): P.Spawn => {
+    const o = obj(v, p);
+    return {
+      call_id: nullable(o.call_id, `${p}.call_id`, hubCallId),
+      child: sessionId(o.child, `${p}.child`),
+      name: agentName(o.name, `${p}.name`),
+      profile: nullable(o.profile, `${p}.profile`, profileName),
+      harness: harnessId(o.harness, `${p}.harness`),
+      model: str(o.model, `${p}.model`),
+      effort: nullable(o.effort, `${p}.effort`, effort),
+      workspace: workspaceMode(o.workspace, `${p}.workspace`),
+      budget: budget(o.budget, `${p}.budget`),
+      depth: uint(o.depth, `${p}.depth`),
+      floor: approvalFloor(o.floor, `${p}.floor`),
+      brief_sha256: str(o.brief_sha256, `${p}.brief_sha256`),
+    };
+  }],
+  ["result", (v, p): P.TurnResult => {
+    const o = obj(v, p);
+    return {
+      turn: uint(o.turn, `${p}.turn`),
+      text: str(o.text, `${p}.text`),
+      stop_reason: str(o.stop_reason, `${p}.stop_reason`),
+      checks: arr(o.checks, `${p}.checks`, (c, cp) => {
+        const x = obj(c, cp);
+        return { criterion: str(x.criterion, `${cp}.criterion`), ok: bool(x.ok, `${cp}.ok`), detail: nullable(x.detail, `${cp}.detail`, str) };
+      }),
+    };
+  }],
+  ["agent_message", (v, p): P.AgentMessage => {
+    const o = obj(v, p);
+    return {
+      direction: oneOf<P.Direction>(["in", "out"])(o.direction, `${p}.direction`),
+      from: obj(o.from, `${p}.from`) as Json,
+      to: str(o.to, `${p}.to`),
+      message: obj(o.message, `${p}.message`) as Json,
+      call_id: nullable(o.call_id, `${p}.call_id`, hubCallId),
+      delivered_to: arr(o.delivered_to, `${p}.delivered_to`, sessionId),
+      label: nullable(o.label, `${p}.label`, str),
+    };
+  }],
+  ["ping", (v, p): P.Ping => {
+    const o = obj(v, p);
+    return { from: obj(o.from, `${p}.from`) as Json, note: str(o.note, `${p}.note`), reason: oneOf<P.PingReason>(["agent", "stuck", "deadlock", "limit"])(o.reason, `${p}.reason`) };
+  }],
+  ["validation", (v, p): P.Validation => {
+    const o = obj(v, p);
+    return {
+      validator: oneOf<P.ValidatorName>(["communication", "response"])(o.validator, `${p}.validator`),
+      subject: obj(o.subject, `${p}.subject`) as Json,
+      verdict: oneOf<P.ValidationVerdict>(["pass", "flag", "reject", "accept", "accept_unchecked", "send_back", "escalate"])(o.verdict, `${p}.verdict`),
+      round: nullableUint(o.round, `${p}.round`),
+      checks: arr(o.checks, `${p}.checks`, (c, cp) => {
+        const x = obj(c, cp);
+        return { name: str(x.name, `${cp}.name`), ok: bool(x.ok, `${cp}.ok`), detail: nullable(x.detail, `${cp}.detail`, str) };
+      }),
+    };
+  }],
+  ["board", (v, p): P.BoardOp => {
+    const o = obj(v, p);
+    return {
+      call_id: nullable(o.call_id, `${p}.call_id`, hubCallId),
+      op: str(o.op, `${p}.op`),
+      key: str(o.key, `${p}.key`),
+      ok: bool(o.ok, `${p}.ok`),
+      refusal: nullable(o.refusal, `${p}.refusal`, str),
+      version: uint(o.version, `${p}.version`),
+    };
+  }],
+  ["swarm", (v, p): P.SwarmNotice => {
+    const o = obj(v, p);
+    const kind = str(o.kind, `${p}.kind`);
+    switch (kind) {
+      case "limit":
+        return { kind, limit: str(o.limit, `${p}.limit`), scope: sessionId(o.scope, `${p}.scope`), spent: uint(o.spent, `${p}.spent`), cap: uint(o.cap, `${p}.cap`), action: str(o.action, `${p}.action`) };
+      case "deadlock":
+        return { kind, cycle: arr(o.cycle, `${p}.cycle`, agentName) };
+      case "stuck":
+        return { kind, agent: agentName(o.agent, `${p}.agent`), idle_ms: uint(o.idle_ms, `${p}.idle_ms`), pinged: nullable(o.pinged, `${p}.pinged`, agentName) };
+      case "killed":
+        return { kind, by: obj(o.by, `${p}.by`) as Json, subtree: arr(o.subtree, `${p}.subtree`, sessionId), reason: closeReason(o.reason, `${p}.reason`) };
+      default:
+        return fail(`${p}.kind`, `unknown swarm notice ${JSON.stringify(kind)}`);
+    }
+  }],
+  ["close_request", (v, p): P.CloseRequest => {
+    const o = obj(v, p);
+    return { reason: closeReason(o.reason, `${p}.reason`), by: obj(o.by, `${p}.by`) as Json };
   }],
 ]);
 
@@ -613,6 +840,7 @@ export function nodeMayWrite(b: P.EventBody): boolean {
     case "model_call":
     case "mcp_call":
     case "compiled":
+    case "result":
       return true;
     default:
       return false;
@@ -686,6 +914,8 @@ function nodeToCp(v: unknown): P.NodeToCp {
         result: ok ? { ok: true } : { ok: false, reason: reason as string },
       };
     }
+    case "coord":
+      return { t, call: hubCallId(o.call, "$.call"), session: sessionId(o.session, "$.session"), tool: str(o.tool, "$.tool"), args: present(o.args, "$.args") };
     default:
       return fail("$.t", `unknown frame ${JSON.stringify(t)}`);
   }
@@ -711,7 +941,7 @@ function job(v: unknown, path: string): P.Job {
   const kind = str(o.kind, `${path}.kind`);
   switch (kind) {
     case "start_session":
-      return {
+      return pick({
         kind,
         prompt: str(o.prompt, `${path}.prompt`),
         harness: harnessId(o.harness, `${path}.harness`),
@@ -719,11 +949,16 @@ function job(v: unknown, path: string): P.Job {
         effort: nullable(o.effort, `${path}.effort`, effort),
         repo: repoRef(o.repo, `${path}.repo`),
         registry: registrySnapshot(o.registry, `${path}.registry`),
-      };
+        agent: nullable(o.agent, `${path}.agent`, agentSetup),
+      }, ["agent"]);
     case "approval_decision":
       return { kind, decision: approvalDecision(o.decision, `${path}.decision`) };
     case "cancel":
       return { kind };
+    case "prompt":
+      return { kind, text: str(o.text, `${path}.text`), turn: uint(o.turn, `${path}.turn`) };
+    case "close":
+      return { kind, reason: closeReason(o.reason, `${path}.reason`) };
     default:
       return fail(`${path}.kind`, `unknown job ${JSON.stringify(kind)}`);
   }
@@ -748,6 +983,14 @@ function cpToNode(v: unknown): P.CpToNode {
       return { t, session: sessionId(o.session, "$.session"), ...rejectReason(o) };
     case "job":
       return { t, session: sessionId(o.session, "$.session"), seq: seq(o.seq, "$.seq"), eid: eventId(o.eid, "$.eid"), body: job(o.body, "$.body") };
+    case "coord_reply": {
+      const r = obj(o.reply, "$.reply");
+      return {
+        t,
+        call: hubCallId(o.call, "$.call"),
+        reply: { ok: bool(r.ok, "$.reply.ok"), code: nullable(r.code, "$.reply.code", str), text: str(r.text, "$.reply.text"), data: present(r.data, "$.reply.data") },
+      };
+    }
     default:
       return fail("$.t", `unknown frame ${JSON.stringify(t)}`);
   }
@@ -766,7 +1009,7 @@ function nodeSummary(v: unknown, p: string): P.NodeSummary {
 
 function sessionSummary(v: unknown, p: string): P.SessionSummary {
   const o = obj(v, p);
-  return {
+  return pick({
     session: sessionId(o.session, `${p}.session`),
     title: str(o.title, `${p}.title`),
     state: sessionState(o.state, `${p}.state`),
@@ -780,7 +1023,17 @@ function sessionSummary(v: unknown, p: string): P.SessionSummary {
     effort: nullable(o.effort, `${p}.effort`, effort),
     registry_version: registryVersion(o.registry_version, `${p}.registry_version`),
     spend_nanousd: uint(o.spend_nanousd, `${p}.spend_nanousd`),
-  };
+    tree: nullable(o.tree, `${p}.tree`, (t, tp) => {
+      const x = obj(t, tp);
+      return {
+        root: sessionId(x.root, `${tp}.root`),
+        parent: nullable(x.parent, `${tp}.parent`, sessionId),
+        name: agentName(x.name, `${tp}.name`),
+        depth: uint(x.depth, `${tp}.depth`),
+        origin: str(x.origin, `${tp}.origin`),
+      };
+    }),
+  }, ["tree"]);
 }
 
 function apiError(v: unknown): P.ApiError {
@@ -799,8 +1052,11 @@ function apiError(v: unknown): P.ApiError {
     case "rate_limited":
     case "unsupported_verdict":
     case "too_large":
+    case "floor_unenforceable":
+    case "busy":
       return { error };
     case "bad_item":
+    case "bad_limits":
       return { error, message: str(o.message, "$.message") };
     default:
       return fail("$.error", `unknown error ${JSON.stringify(error)}`);
@@ -835,7 +1091,7 @@ const API = {
   session_list: (v: unknown): P.SessionSummary[] => arr(v, "$", sessionSummary),
   create_session_request: (v: unknown): P.CreateSessionRequest => {
     const o = obj(v, "$");
-    return {
+    return pick({
       client_request_id: str(o.client_request_id, "$.client_request_id"),
       prompt: str(o.prompt, "$.prompt"),
       node: nodeId(o.node, "$.node"),
@@ -843,7 +1099,9 @@ const API = {
       model: str(o.model, "$.model"),
       repo: repoRef(o.repo, "$.repo"),
       effort: nullable(o.effort, "$.effort", effort),
-    };
+      limits: nullable(o.limits, "$.limits", treeLimits),
+      approval_floor: nullable(o.approval_floor, "$.approval_floor", approvalFloor),
+    }, ["limits", "approval_floor"]);
   },
   create_session_response: (v: unknown): P.CreateSessionResponse => ({ session: sessionId(obj(v, "$").session, "$.session") }),
   events_page: (v: unknown): P.EventsPage => {
@@ -899,8 +1157,8 @@ export function parseApi<K extends ApiBody>(name: K, text: string): Parsed<Retur
 }
 
 export const EVENT_TYPES = [...BODIES.keys(), "unknown"];
-const NODE_TO_CP = ["hello", "events", "job_ack"];
-const CP_TO_NODE = ["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel"];
+const NODE_TO_CP = ["hello", "events", "job_ack", "coord"];
+const CP_TO_NODE = ["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "coord_reply"];
 
 /** Every variant the fixture corpus must cover; equal to the Rust `list-variants` output. */
 export const VARIANTS = [

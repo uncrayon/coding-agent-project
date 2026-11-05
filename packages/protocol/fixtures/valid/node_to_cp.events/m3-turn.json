@@ -1,0 +1,191 @@
+{
+  "t": "events",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "events": [
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z91",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": null,
+      "node_seq": 1,
+      "type": "status",
+      "payload": {
+        "state": "running",
+        "turn": 1
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z92",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "agent",
+        "harness": "claude-code"
+      },
+      "causation_id": null,
+      "node_seq": 2,
+      "type": "tool_call",
+      "payload": {
+        "tool_call_id": "toolu_01",
+        "op": "create",
+        "title": "Write hello.txt",
+        "kind": "edit",
+        "status": "pending",
+        "raw_input": {
+          "file_path": "hello.txt",
+          "content": "hi"
+        },
+        "raw": {
+          "sessionUpdate": "tool_call",
+          "_meta": {
+            "claudeCode": {}
+          }
+        },
+        "native_subagent": true
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z93",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": null,
+      "node_seq": 3,
+      "type": "result",
+      "payload": {
+        "turn": 1,
+        "text": "ROUND-1 41",
+        "stop_reason": "end_turn",
+        "checks": [
+          {
+            "criterion": "a1",
+            "ok": true,
+            "detail": null
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z94",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": null,
+      "node_seq": 4,
+      "type": "status",
+      "payload": {
+        "state": "idle",
+        "turn": 1
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z95",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": null,
+      "node_seq": 5,
+      "type": "mcp_call",
+      "payload": {
+        "call_id": "hc_01JC2G7Q8M3X9K4T5V6W7Y8Z9H",
+        "server": "agents",
+        "tool": "ticket",
+        "exposed_as": "tickets__ticket",
+        "arguments": {
+          "nonce": "n1"
+        },
+        "verdict": "allow",
+        "policy": {
+          "registry_version": 4,
+          "rule_id": "allow-ticket"
+        },
+        "outcome": "busy",
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "T-0011aabb"
+            }
+          ]
+        },
+        "server_pid": 4242,
+        "duration_ms": 12,
+        "error": null
+      }
+    },
+    {
+      "v": 1,
+      "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z96",
+      "ts": "2026-11-05T08:00:00.123Z",
+      "actor": {
+        "kind": "node",
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B"
+      },
+      "causation_id": null,
+      "node_seq": 6,
+      "type": "model_call",
+      "payload": {
+        "call_id": "mc_01JC2G7Q8M3X9K4T5V6W7Y8Z9G",
+        "wire": "anthropic_messages",
+        "provider": "deepseek",
+        "requested_model": "deepseek-flash",
+        "upstream_model": "deepseek-flash",
+        "served_model": "deepseek-flash",
+        "stream": true,
+        "request_effort": "low",
+        "request_tools": [
+          "Bash",
+          "mcp__alethio__tickets__ticket"
+        ],
+        "status": 200,
+        "outcome": "rejected_scope",
+        "partial": false,
+        "tokens": {
+          "input_total": 37,
+          "input_cache_hit": 0,
+          "input_cache_miss": 37,
+          "input_cache_write": 0,
+          "output": 12,
+          "reasoning": null
+        },
+        "cost": null,
+        "usage_raw": {
+          "source": "sse",
+          "objects": [
+            {
+              "at": "message_start.message.usage",
+              "usage": {
+                "input_tokens": 37
+              }
+            },
+            {
+              "at": "message_delta.usage",
+              "usage": {
+                "output_tokens": 12
+              }
+            }
+          ]
+        },
+        "started_at": "2026-11-05T08:00:00.123Z",
+        "ttfb_ms": 210,
+        "duration_ms": 900,
+        "request_bytes": 1200,
+        "response_bytes": 3400,
+        "error": null
+      }
+    }
+  ]
+}

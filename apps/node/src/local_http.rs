@@ -23,7 +23,25 @@ use tokio::sync::mpsc;
 
 use crate::gateway::Gateway;
 use crate::hub::Hub;
+use crate::peer::{self, Peer};
 use crate::tokens::{TokenState, Tokens};
+
+/// Peer binding (M3 §3): a token is accepted only from a process in its own session's process
+/// group. `groups` lists the live sessions' groups; `trusted_pid` is `--unsafe-trust-peer-pid`.
+#[derive(Clone)]
+pub struct PeerCheck {
+    pub groups: Arc<dyn Fn() -> Vec<(alethio_protocol::SessionId, i32)> + Send + Sync>,
+    pub trusted_pid: Option<i32>,
+}
+
+/// Who holds the client end of one connection, resolved once when it is accepted.
+#[derive(Clone, Debug)]
+struct ConnPeer {
+    peer: Peer,
+    remote: std::net::SocketAddr,
+    local: std::net::SocketAddr,
+    trusted_pid: Option<i32>,
+}
 
 pub type Body = BoxBody<Bytes, std::io::Error>;
 
@@ -85,6 +103,7 @@ struct Ctx {
     tokens: Arc<Tokens>,
     gateway: Arc<Gateway>,
     hub: Arc<Hub>,
+    peers: Option<PeerCheck>,
 }
 
 async fn read(body: Incoming, limit: usize) -> Result<Bytes, Response<Body>> {
@@ -94,7 +113,7 @@ async fn read(body: Incoming, limit: usize) -> Result<Bytes, Response<Body>> {
     }
 }
 
-async fn serve(ctx: Arc<Ctx>, req: Request<Incoming>) -> Response<Body> {
+async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) -> Response<Body> {
     let (parts, body) = req.into_parts();
     if !loopback_host(&parts.headers, ctx.port) || parts.headers.contains_key("origin") {
         return full(StatusCode::FORBIDDEN, "forbidden");
@@ -104,6 +123,25 @@ async fn serve(ctx: Arc<Ctx>, req: Request<Incoming>) -> Response<Body> {
         return full(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     let revoked = matches!(state, TokenState::Revoked(_));
+    if let Some(c) = &conn
+        && !revoked
+        && c.peer != Peer::Session(state.grant().session.clone())
+    {
+        let pid = peer::peer_pid(c.remote, c.local);
+        if c.trusted_pid.is_none() || pid != c.trusted_pid {
+            let grant = state.grant();
+            eprintln!("local: {} {} for {} from pid {pid:?}: peer_mismatch", parts.method, parts.uri.path(), grant.session);
+            match route(&parts.method, parts.uri.path()) {
+                Route::Gateway(wire) => {
+                    let bytes = read(body, MAX_GATEWAY_BODY).await.unwrap_or_default();
+                    ctx.gateway.refuse_peer(grant, wire, &bytes, pid);
+                }
+                Route::Mcp => ctx.hub.refuse_peer(&grant.session, pid),
+                _ => {}
+            }
+            return full(StatusCode::FORBIDDEN, "peer_mismatch");
+        }
+    }
     match route(&parts.method, parts.uri.path()) {
         Route::Gateway(wire) => match read(body, MAX_GATEWAY_BODY).await {
             Ok(bytes) => ctx.gateway.handle(state.grant(), revoked, wire, parts.uri.query(), &parts.headers, bytes).await,
@@ -119,10 +157,10 @@ async fn serve(ctx: Arc<Ctx>, req: Request<Incoming>) -> Response<Body> {
     }
 }
 
-pub async fn bind(port: u16, tokens: Arc<Tokens>, gateway: Arc<Gateway>, hub: Arc<Hub>) -> std::io::Result<LocalServer> {
+pub async fn bind(port: u16, tokens: Arc<Tokens>, gateway: Arc<Gateway>, hub: Arc<Hub>, peers: Option<PeerCheck>) -> std::io::Result<LocalServer> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
-    let ctx = Arc::new(Ctx { port: addr.port(), tokens, gateway, hub });
+    let ctx = Arc::new(Ctx { port: addr.port(), tokens, gateway, hub, peers });
     tokio::spawn(async move {
         loop {
             let (stream, _) = match listener.accept().await {
@@ -134,10 +172,18 @@ pub async fn bind(port: u16, tokens: Arc<Tokens>, gateway: Arc<Gateway>, hub: Ar
             };
             let ctx = ctx.clone();
             let conn = tokio::spawn(async move {
+                let who = match (&ctx.peers, stream.peer_addr(), stream.local_addr()) {
+                    (Some(check), Ok(remote), Ok(local)) => {
+                        let groups = (check.groups)();
+                        Some(ConnPeer { peer: peer::resolve(remote, local, &groups), remote, local, trusted_pid: check.trusted_pid })
+                    }
+                    _ => None,
+                };
                 let svc = service_fn(move |req| {
                     let ctx = ctx.clone();
+                    let who = who.clone();
                     async move {
-                        let resp = std::panic::AssertUnwindSafe(serve(ctx, req)).catch_unwind().await;
+                        let resp = std::panic::AssertUnwindSafe(serve(ctx, who, req)).catch_unwind().await;
                         Ok::<_, Infallible>(resp.unwrap_or_else(|_| {
                             eprintln!("local: a handler panicked");
                             full(StatusCode::INTERNAL_SERVER_ERROR, "internal error")

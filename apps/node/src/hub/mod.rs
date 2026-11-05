@@ -37,7 +37,13 @@ struct Exposed {
     server: McpServerName,
     tool: String,
     def: Value,
+    /// Served by the control plane over the link (M3 §1.7), not by a downstream process.
+    native: bool,
 }
+
+/// The longest a native call waits for its reply: the control plane holds a wait or an inbox
+/// long-poll for at most 25 s, and every harness waits at least 30 s for a tool (M3 P0).
+const NATIVE_WITHIN: Duration = Duration::from_secs(28);
 
 /// A call's cancel handle, keyed in `HubSession::calls` by the harness's JSON-RPC id. The reason
 /// is forwarded downstream in `notifications/cancelled`.
@@ -113,6 +119,10 @@ pub struct HubOpened {
 pub struct Hub {
     store: Arc<Store>,
     secrets: McpSecrets,
+    /// Set by `serve`; absent, no native tool is listed.
+    coord: Mutex<Option<Arc<crate::coord::CoordClient>>>,
+    a2a: Mutex<Option<crate::secrets::A2aSecrets>>,
+    client: reqwest::Client,
     trust: TrustTable,
     sessions: Mutex<HashMap<SessionId, Arc<HubSession>>>,
     /// MCP session id to (bearer token, Alethio session).
@@ -150,12 +160,26 @@ fn random_id() -> String {
 
 impl Hub {
     pub fn new(store: Arc<Store>, secrets: McpSecrets, trust: TrustTable) -> Arc<Self> {
-        Arc::new(Self { store, secrets, trust, sessions: Mutex::default(), mcp_ids: Mutex::default() })
+        Arc::new(Self { store, secrets, trust, coord: Mutex::default(), a2a: Mutex::default(), client: reqwest::Client::new(), sessions: Mutex::default(), mcp_ids: Mutex::default() })
+    }
+
+    /// Connects native tools to the control plane, and outbound A2A to its secrets.
+    pub fn connect(&self, coord: Arc<crate::coord::CoordClient>, a2a: crate::secrets::A2aSecrets) {
+        *lock_recover(&self.coord) = Some(coord);
+        *lock_recover(&self.a2a) = Some(a2a);
+    }
+
+    /// A call refused before the hub read it, because the token came from another process group.
+    pub fn refuse_peer(&self, session: &SessionId, pid: Option<i32>) {
+        let mut c = unresolved("", McpCallOutcome::DeniedPeer, &format!("peer_mismatch pid={}", pid.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into())));
+        c.tool = "(unread)".into();
+        c.exposed_as = "(unread)".into();
+        self.log(session, c);
     }
 
     /// Spawns the session's trusted servers and builds its exposed tool map. Untrusted servers
     /// are listed, not spawned.
-    pub async fn open(&self, session: &SessionId, harness: &HarnessId, snapshot: &RegistrySnapshot, session_home: &Path) -> HubOpened {
+    pub async fn open(&self, session: &SessionId, harness: &HarnessId, snapshot: &RegistrySnapshot, session_home: &Path, agent: Option<&AgentSetup>) -> HubOpened {
         let mut out = HubOpened::default();
         let mut servers = HashMap::new();
         let mut exposed = BTreeMap::new();
@@ -189,7 +213,7 @@ impl Hub {
                         let tool = def["name"].as_str().unwrap_or("").to_string();
                         match exposed_name(name, &tool) {
                             Ok(x) => {
-                                exposed.insert(x, Exposed { server: name.clone(), tool, def });
+                                exposed.insert(x, Exposed { server: name.clone(), tool, def, native: false });
                             }
                             Err(reason) => out.dropped.push(DroppedTool { server: name.clone(), tool, reason }),
                         }
@@ -202,8 +226,18 @@ impl Hub {
                 }
             }
         }
-        let policy = Policy::from_snapshot(snapshot);
-        out.tools = exposed.iter().filter(|(_, x)| policy.decide(&x.server, &x.tool, harness).0 == Verdict::Allow).map(|(n, _)| n.clone()).collect();
+        if let Some(a) = agent
+            && lock_recover(&self.coord).is_some()
+        {
+            for t in &a.tools {
+                if let Ok(x) = exposed_name(&t.server, &t.tool) {
+                    let def = json!({ "name": x, "description": t.description, "inputSchema": t.input_schema });
+                    exposed.insert(x, Exposed { server: t.server.clone(), tool: t.tool.clone(), def, native: true });
+                }
+            }
+        }
+        let policy = Policy::from_snapshot(snapshot).with_deny(agent.map(|a| a.deny.clone()).unwrap_or_default());
+        out.tools = exposed.iter().filter(|(_, x)| policy.decide(&x.server, &x.tool, harness, x.native).0 == Verdict::Allow).map(|(n, _)| n.clone()).collect();
         let hs = HubSession { harness: harness.clone(), policy, servers, exposed, inflight: AtomicUsize::new(0), calls: Mutex::default() };
         lock_recover(&self.sessions).insert(session.clone(), Arc::new(hs));
         out
@@ -300,7 +334,7 @@ impl Hub {
     fn listed(&self, hs: &HubSession) -> Vec<Value> {
         hs.exposed
             .iter()
-            .filter(|(_, x)| hs.policy.decide(&x.server, &x.tool, &hs.harness).0 == Verdict::Allow)
+            .filter(|(_, x)| hs.policy.decide(&x.server, &x.tool, &hs.harness, x.native).0 == Verdict::Allow)
             .map(|(name, x)| {
                 let mut def = x.def.clone();
                 def["name"] = json!(name);
@@ -319,7 +353,7 @@ impl Hub {
             self.log(&grant.session, c);
             return rpc_result(id, tool_error(&format!("unknown tool {name}")));
         };
-        let (verdict, rule_id) = hs.policy.decide(&x.server, &x.tool, &hs.harness);
+        let (verdict, rule_id) = hs.policy.decide(&x.server, &x.tool, &hs.harness, x.native);
         let mut record = McpCall {
             call_id: HubCallId::parse(format!("hc_{}", ulid::Ulid::generate())).expect("valid"),
             server: Some(x.server.clone()),
@@ -341,8 +375,19 @@ impl Hub {
             return rpc_result(id, tool_error(&text));
         }
         let Some(slot) = Slot::take(hs) else {
+            record.outcome = McpCallOutcome::Busy;
+            record.error = Some(format!("all {MAX_INFLIGHT} call slots of this session are taken"));
+            record.duration_ms = started.elapsed().as_millis() as u64;
+            self.log(&grant.session, record);
             return rpc_error(id, -32000, "busy");
         };
+        if x.native {
+            let reply = self.native(&grant.session, &name, params.get("arguments").cloned().unwrap_or(json!({})), &mut record).await;
+            drop(slot);
+            record.duration_ms = started.elapsed().as_millis() as u64;
+            self.log(&grant.session, record);
+            return rpc_result(id, reply);
+        }
         let key = id.to_string();
         let (cancel, cancelled) = oneshot::channel();
         lock_recover(&hs.calls).insert(key.clone(), InFlight { call: record.call_id.clone(), cancel });
@@ -354,6 +399,61 @@ impl Hub {
         let reply = task.await.unwrap_or_else(|_| rpc_error(id, -32603, "internal error"));
         drop(guard);
         reply
+    }
+}
+
+impl Hub {
+    /// One native call: screened for exact secret values, then forwarded to the control plane.
+    /// `a2a__call` makes the outbound call from here between two coordination calls.
+    async fn native(&self, session: &SessionId, exposed: &str, args: Value, record: &mut McpCall) -> Value {
+        let Some(coord) = lock_recover(&self.coord).clone() else {
+            record.outcome = McpCallOutcome::ServerError;
+            return tool_error("the control plane link is not configured");
+        };
+        if self.store.redactor.has_exact(&args) {
+            record.outcome = McpCallOutcome::RejectedSecret;
+            record.error = Some("a registered secret value is in the arguments; nothing was sent".into());
+            return tool_error("refused: the arguments contain a secret value; nothing was sent");
+        }
+        let reply = match coord.call(session, &record.call_id, exposed, args.clone(), NATIVE_WITHIN).await {
+            Ok(r) => r,
+            Err(_) => {
+                record.outcome = McpCallOutcome::Timeout;
+                return tool_error("the control plane did not answer; call again");
+            }
+        };
+        let reply = if exposed == "a2a__call" && reply.ok { self.a2a_out(session, &coord, &reply, &args).await } else { reply };
+        let result = json!({
+            "content": [{ "type": "text", "text": reply.text }],
+            "structuredContent": if reply.data.is_object() { reply.data.clone() } else { json!({ "value": reply.data }) },
+            "isError": !reply.ok,
+        });
+        record.result = truncate(result.clone());
+        record.outcome = if reply.ok { McpCallOutcome::Ok } else { McpCallOutcome::ToolError };
+        record.error = reply.code.clone();
+        result
+    }
+
+    async fn a2a_out(&self, session: &SessionId, coord: &crate::coord::CoordClient, out: &CoordReply, args: &Value) -> CoordReply {
+        let agent = out.data["agent"].as_str().unwrap_or_default().to_string();
+        let card = out.data["card_url"].as_str().unwrap_or_default().to_string();
+        let bearer = match (out.data["auth"].as_str(), A2aName::parse(agent.clone())) {
+            (Some("bearer_secret"), Ok(name)) => lock_recover(&self.a2a).as_ref().and_then(|s| s.token(&name)),
+            _ => None,
+        };
+        let text = args["text"].as_str().unwrap_or_default();
+        let reply = crate::a2a::call(&self.client, &card, bearer.as_deref(), text, Duration::from_secs(120)).await;
+        let back = match &reply {
+            Ok((t, state)) => json!({ "agent": agent, "out": out.data["message_id"], "text": t, "state": state }),
+            Err(e) => json!({ "agent": agent, "out": out.data["message_id"], "error": e.0 }),
+        };
+        let call = HubCallId::parse(format!("hc_{}", ulid::Ulid::generate())).expect("valid");
+        coord.call(session, &call, "a2a__reply", back, NATIVE_WITHIN).await.unwrap_or(CoordReply {
+            ok: false,
+            code: Some("unavailable".into()),
+            text: "the control plane did not answer".into(),
+            data: Value::Null,
+        })
     }
 }
 

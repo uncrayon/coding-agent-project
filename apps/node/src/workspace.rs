@@ -32,7 +32,23 @@ pub struct TurnEnd {
     pub models: Option<String>,
     /// Compiler output still byte-equal to what was generated: never committed, never dirty.
     pub unchanged_generated: Vec<String>,
+    /// A `share` child: the worktree belongs to its owner, so no checkpoint here (M3 §1.12).
+    pub share: bool,
 }
+
+/// What a session's workspace is, once prepared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prepared {
+    pub worktree: PathBuf,
+    /// The commit the worktree started from.
+    pub base: String,
+    /// A fork's snapshot commit and the paths left out of it.
+    pub fork: Option<(String, Vec<String>)>,
+    pub share: bool,
+}
+
+/// Untracked files that look like secrets never enter a fork (M3 §1.12).
+const FORK_EXCLUDE_GLOBS: [&str; 6] = [".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12"];
 
 /// Runs git with an env built from empty, a throwaway `HOME`, and flags that switch off
 /// hooks, fsmonitor, external diff and attribute files.
@@ -67,10 +83,15 @@ impl Git {
     }
 
     pub fn run(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        self.run_env(dir, args, &[])
+    }
+
+    pub fn run_env(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Result<String, String> {
         let out = Command::new("git")
             .current_dir(dir)
             .env_clear()
             .envs(self.env())
+            .envs(extra.iter().copied())
             .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.attributesFile=/dev/null"])
             .args(args)
             .output()
@@ -119,7 +140,7 @@ impl Workspace {
     }
 
     pub fn repo_path(&self, repo: &RepoRef) -> Result<PathBuf, String> {
-        let RepoRef::NodeLocal { node, name } = repo;
+        let RepoRef::NodeLocal { node, name } = repo else { return Err("not a node_local repo".into()) };
         if node != &self.node {
             return Err(format!("repo belongs to {node}, not this node"));
         }
@@ -156,13 +177,97 @@ impl Workspace {
         self.git.run(&wt, &["rev-parse", "HEAD"])
     }
 
+    /// A session's workspace: its own worktree (`node_local`), a fork of its parent's worktree,
+    /// or its parent's worktree itself (`share`).
+    pub fn prepare_for(&self, repo: &RepoRef, ulid: &str, spawner_session: &SessionId) -> Result<Prepared, String> {
+        let wt = self.worktree_path(ulid);
+        match repo {
+            RepoRef::NodeLocal { .. } => Ok(Prepared { base: self.prepare(repo, ulid)?, worktree: wt, fork: None, share: false }),
+            RepoRef::SessionShare { node, parent } => {
+                if node != &self.node {
+                    return Err(format!("repo belongs to {node}, not this node"));
+                }
+                let owner = self.worktree_path(&parent.as_str()["session:".len()..]);
+                let base = self.git.run(&owner, &["rev-parse", "HEAD"]).map_err(|e| format!("share: {e}"))?;
+                Ok(Prepared { worktree: owner, base, fork: None, share: true })
+            }
+            RepoRef::SessionFork { node, parent } => {
+                if node != &self.node {
+                    return Err(format!("repo belongs to {node}, not this node"));
+                }
+                if wt.exists() {
+                    let base = self.git.run(&wt, &["rev-parse", "HEAD"])?;
+                    return Ok(Prepared { worktree: wt, base: base.clone(), fork: Some((base, vec![])), share: false });
+                }
+                let owner = self.worktree_path(&parent.as_str()["session:".len()..]);
+                let (snapshot, excluded) = self.fork(&owner, ulid, spawner_session)?;
+                Ok(Prepared { worktree: wt, base: snapshot.clone(), fork: Some((snapshot, excluded)), share: false })
+            }
+        }
+    }
+
+    /// Snapshots `owner`'s worktree, uncommitted and untracked files included, without touching
+    /// its index or HEAD, then adds the child's worktree on branch `alethio/<child ulid>`.
+    fn fork(&self, owner: &Path, ulid: &str, spawner: &SessionId) -> Result<(String, Vec<String>), String> {
+        if let Some(key) = self.git.audit(owner)? {
+            return Err(format!("repo config sets {key}; refusing to fork it"));
+        }
+        let index = std::env::temp_dir().join(format!("alethio-fork-{ulid}.index"));
+        let index_s = index.display().to_string();
+        let env = [("GIT_INDEX_FILE", index_s.as_str())];
+        let head = self.git.run(owner, &["rev-parse", "-q", "--verify", "HEAD"]).ok();
+        let manifest: Vec<String> = std::fs::read_to_string(owner.join(crate::compiler::MANIFEST))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .map(|m| m["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let untracked = self.git.run(owner, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
+        let secretish = |p: &str| {
+            let name = p.rsplit('/').next().unwrap_or(p);
+            name.starts_with(".env") || name.ends_with(".pem") || name.ends_with(".key") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.ends_with(".p12")
+        };
+        let mut excluded: Vec<String> = manifest.clone();
+        excluded.extend(untracked.lines().filter(|p| secretish(p) || p.starts_with(".agent/") || p.starts_with(".alethio/")).map(str::to_string));
+        excluded.sort();
+        excluded.dedup();
+        let result = (|| {
+            match &head {
+                Some(_) => self.git.run_env(owner, &["read-tree", "HEAD"], &env)?,
+                None => self.git.run_env(owner, &["read-tree", "--empty"], &env)?,
+            };
+            let mut args = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+            args.extend([":(exclude).alethio".to_string(), ":(exclude).agent".into()]);
+            args.extend(FORK_EXCLUDE_GLOBS.iter().map(|g| format!(":(exclude,glob)**/{g}")));
+            args.extend(manifest.iter().map(|p| format!(":(exclude,literal){p}")));
+            self.git.run_env(owner, &args.iter().map(String::as_str).collect::<Vec<_>>(), &env)?;
+            let tree = self.git.run_env(owner, &["write-tree"], &env)?;
+            let message = format!("Fork for session:{ulid}\n\nAgent-Session: {spawner}\nCausation-Id: {}", trailer_value(&format!("spawn/{ulid}")));
+            let mut commit_args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
+            if let Some(h) = &head {
+                commit_args.extend(["-p", h.as_str()]);
+            }
+            let snapshot = self.git.run(owner, &commit_args)?;
+            let wt = self.worktree_path(ulid);
+            std::fs::create_dir_all(wt.parent().expect("has parent")).map_err(|e| e.to_string())?;
+            let wt_s = wt.display().to_string();
+            let branch = branch_name(ulid);
+            self.git.run(owner, &["worktree", "add", "-q", "-b", &branch, &wt_s, &snapshot])?;
+            Ok::<_, String>(snapshot)
+        })();
+        let _ = std::fs::remove_file(&index);
+        Ok((result?, excluded))
+    }
+
     /// The checkpoint order at the end of a turn (§1.8, steps 1 to 4).
     pub fn end_turn(&self, store: &Store, end: TurnEnd) -> Result<(), String> {
         let ulid = &end.session.as_str()["session:".len()..];
         let wt = self.worktree_path(ulid);
         let status_eid = store.mint_eid();
-        let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None });
+        let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None, turn: None });
         let state = state_name(end.state);
+        if end.share {
+            return finish(store, &end.session, vec![], status_eid, status, state, None);
+        }
         let dirty = wt.exists() && self.git.run(&wt, &["status", "--porcelain", "-uall"])?.lines().any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
         if !dirty {
             return finish(store, &end.session, vec![], status_eid, status, state, None);
@@ -275,13 +380,14 @@ impl Workspace {
             if causation == p.status_eid.as_str() {
                 let repo = RepoRef::NodeLocal { node: self.node.clone(), name: self.repo_name_of(&wt)? };
                 let parent = self.git.run(&wt, &["rev-parse", "HEAD^"])?;
-                let status = EventBody::Status(StatusChange { state, stop_reason: p.stop_reason.clone(), detail: None });
+                let status = EventBody::Status(StatusChange { state, stop_reason: p.stop_reason.clone(), detail: None, turn: None });
                 self.complete(store, &p.session, &repo, p.status_eid, status, &p.state, &parent)?;
             } else {
                 let status = EventBody::Status(StatusChange {
                     state: StatusState::Failed,
                     stop_reason: None,
                     detail: Some("node restarted before checkpoint".into()),
+                    turn: None,
                 });
                 finish(store, &p.session, vec![], p.status_eid, status, "failed", None)?;
             }
@@ -314,6 +420,7 @@ fn state_name(s: StatusState) -> &'static str {
         StatusState::Queued => "queued",
         StatusState::Starting => "starting",
         StatusState::Running => "running",
+        StatusState::Idle => "idle",
         StatusState::Done => "done",
         StatusState::Failed => "failed",
         StatusState::Cancelled => "cancelled",
@@ -386,7 +493,7 @@ mod tests {
             self.dir.join("work/repos/scratch")
         }
         fn end(&self) {
-            let end = TurnEnd { session: self.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec![] };
+            let end = TurnEnd { session: self.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec![], share: false };
             self.ws.end_turn(&self.store, end).unwrap();
         }
         fn events(&self) -> Vec<NodeEvent> {
@@ -691,6 +798,7 @@ mod tests {
                 state: StatusState::Done,
                 stop_reason: Some("end_turn".into()),
                 models: None,
+                share: false,
                 unchanged_generated: vec![],
             };
             t.ws.end_turn(&t.store, end).unwrap();
@@ -751,6 +859,8 @@ mod tests {
             token: &session_token,
             proxy_env: crate::launch::ProxyEnv::Keep,
             node_env: &node_env,
+            floor: ApprovalFloor::None,
+            context_window: None,
         };
         let spec = crate::launch::launch(&input).unwrap().spec;
         assert!(spec.env.iter().chain(t.ws.git().env().iter()).all(|(_, v)| !v.contains(&token)), "token in a child env");
@@ -775,6 +885,7 @@ mod generated_tests {
             stop_reason: Some("end_turn".into()),
             models: models.map(str::to_string),
             unchanged_generated: unchanged,
+            share: false,
         }
     }
 
@@ -825,3 +936,43 @@ mod generated_tests {
     }
 }
 
+
+/// The brief's `file_*` criteria, read in `worktree` at a turn end (M3 §1.3): no symlink on the
+/// path, at most 1 MiB read, as UTF-8.
+pub fn file_checks(worktree: &Path, checks: &[FileCheck]) -> Vec<CheckResult> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    checks
+        .iter()
+        .map(|c| {
+            let fail = |detail: String| CheckResult { criterion: c.criterion.clone(), ok: false, detail: Some(detail) };
+            if alethio_protocol::skill_path_problem(&c.path).is_some() {
+                return fail(format!("{} is not a worktree path", c.path));
+            }
+            let mut p = worktree.to_path_buf();
+            for part in c.path.split('/') {
+                p.push(part);
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return fail(format!("{} has a symlink on its path", c.path));
+                }
+            }
+            let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&p);
+            let mut file = match file {
+                Ok(f) => f,
+                Err(_) => return fail(format!("{} does not exist", c.path)),
+            };
+            if c.kind == FileCheckKind::FileExists {
+                return CheckResult { criterion: c.criterion.clone(), ok: true, detail: None };
+            }
+            let mut bytes = Vec::new();
+            let _ = (&mut file).take(1 << 20).read_to_end(&mut bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            let want = c.text.as_deref().unwrap_or_default();
+            if text.contains(want) {
+                CheckResult { criterion: c.criterion.clone(), ok: true, detail: None }
+            } else {
+                fail(format!("{} does not contain {want:?}", c.path))
+            }
+        })
+        .collect()
+}

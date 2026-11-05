@@ -58,11 +58,20 @@ impl TokenState {
 #[derive(Default)]
 pub struct Tokens {
     map: Mutex<HashMap<String, TokenState>>,
+    /// Learns every minted token, so no event ever carries one.
+    redactor: Option<std::sync::Arc<crate::redact::Redactor>>,
 }
 
 impl Tokens {
+    pub fn new(redactor: std::sync::Arc<crate::redact::Redactor>) -> Self {
+        Self { map: Mutex::default(), redactor: Some(redactor) }
+    }
+
     pub fn mint(&self, grant: Grant) -> SessionToken {
         let token = SessionToken::mint();
+        if let Some(r) = &self.redactor {
+            r.add(&token.0);
+        }
         lock_recover(&self.map).insert(token.0.clone(), TokenState::Live(grant));
         token
     }

@@ -1,0 +1,88 @@
+//! Peer binding against real processes and real loopback sockets.
+
+mod process {
+    pub use alethio_node::process::*;
+}
+#[path = "../src/peer.rs"]
+mod peer;
+
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt as _;
+use std::process::{Child, Command};
+use std::time::Instant;
+
+use alethio_protocol::SessionId;
+use peer::{Peer, peer_pid, resolve};
+
+fn session() -> SessionId {
+    SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap()
+}
+
+/// A process leading its own group that holds a connection to `addr`.
+fn connected_group(listener: &TcpListener, addr: &str) -> (Child, SocketAddr) {
+    let port = listener.local_addr().unwrap().port();
+    let child = Command::new("bash").args(["-c", &format!("exec 3<>/dev/tcp/{addr}/{port}; sleep 30")]).process_group(0).spawn().unwrap();
+    let (conn, peer) = listener.accept().unwrap();
+    std::mem::forget(conn);
+    (child, peer)
+}
+
+fn stop(mut c: Child) {
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+/// A process in its own group that holds no socket.
+fn idle_group() -> Child {
+    Command::new("sleep").arg("30").process_group(0).spawn().unwrap()
+}
+
+#[test]
+fn a_connection_from_its_own_group_resolves_to_that_session() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (child, peer) = connected_group(&l, "127.0.0.1");
+    let other = idle_group();
+    let (mine, theirs) = (session(), session());
+    let groups = [(theirs, other.id() as i32), (mine.clone(), child.id() as i32)];
+    let t = Instant::now();
+    let got = resolve(peer, l.local_addr().unwrap(), &groups);
+    println!("OBSERVE peer_resolve_us {}", t.elapsed().as_micros());
+    assert_eq!(got, Peer::Session(mine));
+    assert_eq!(peer_pid(peer, l.local_addr().unwrap()), Some(child.id() as i32), "the peer pid is the connecting process");
+    stop(child);
+    stop(other);
+}
+
+#[test]
+fn a_connection_from_another_sessions_group_is_unknown_to_this_one() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (child, peer) = connected_group(&l, "127.0.0.1");
+    let other = idle_group();
+    let groups = [(session(), other.id() as i32)];
+    assert_eq!(resolve(peer, l.local_addr().unwrap(), &groups), Peer::Unknown);
+    stop(child);
+    stop(other);
+}
+
+#[test]
+fn a_connection_from_a_process_in_no_session_group_is_unknown() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (_conn, peer) = l.accept().unwrap();
+    let other = idle_group();
+    assert_eq!(resolve(peer, l.local_addr().unwrap(), &[(session(), other.id() as i32)]), Peer::Unknown);
+    assert_eq!(peer_pid(peer, l.local_addr().unwrap()), Some(std::process::id() as i32), "found as this test process, which no session owns");
+    stop(other);
+}
+
+#[test]
+fn a_dual_stack_listener_resolves_a_v4_client() {
+    let Ok(l) = TcpListener::bind("[::]:0") else {
+        println!("OBSERVE dual_stack: skipped, no IPv6 socket");
+        return;
+    };
+    let (child, peer) = connected_group(&l, "127.0.0.1");
+    let mine = session();
+    assert_eq!(resolve(peer, l.local_addr().unwrap(), &[(mine.clone(), child.id() as i32)]), Peer::Session(mine));
+    stop(child);
+}

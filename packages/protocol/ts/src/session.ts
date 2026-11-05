@@ -1,6 +1,15 @@
 // The §1.3 session reducer. The PWA folds the log with it, and the SessionDO's summary fold is
 // tested against it.
 import type {
+  AgentMessage,
+  BoardOp,
+  CloseRequest,
+  Ping,
+  PromptOrigin,
+  Spawn,
+  SwarmNotice,
+  TurnResult,
+  Validation,
   ApprovalDecision,
   ApprovalRequest,
   Checkpoint,
@@ -38,7 +47,15 @@ export interface ApprovalState {
 }
 
 export type Block =
-  | { kind: "prompt"; seq: Seq; text: string }
+  | { kind: "prompt"; seq: Seq; text: string; origin: PromptOrigin }
+  | { kind: "spawn"; seq: Seq; spawn: Spawn }
+  | { kind: "result"; seq: Seq; result: TurnResult }
+  | { kind: "agent_message"; seq: Seq; message: AgentMessage }
+  | { kind: "ping"; seq: Seq; ping: Ping }
+  | { kind: "validation"; seq: Seq; validation: Validation }
+  | { kind: "board"; seq: Seq; op: BoardOp }
+  | { kind: "swarm"; seq: Seq; notice: SwarmNotice }
+  | { kind: "close_request"; seq: Seq; close: CloseRequest }
   | { kind: "message"; channel: "answer" | "thought"; seqs: [Seq, Seq]; text: string }
   | { kind: "tool"; tool_call_id: ToolCallId; first_seq: Seq }
   | { kind: "approval"; request_id: RequestId; seq: Seq }
@@ -61,6 +78,13 @@ export interface SessionView {
   spend: Spend;
   mcp_calls: { ok: number; denied: number; failed: number };
   compiled: Compiled | null;
+  /** The last turn number a `status` carried. */
+  turn: number;
+  children: Spawn[];
+  /** A `close_request` with reason `killed` or `limit` and no terminal status yet. */
+  killing: boolean;
+  /** Tool calls the harness flagged as its own sub-agents: visible only partly. */
+  native_subagents: ToolCallId[];
 }
 
 /** Gateway truth, folded from `model_call`. A `harness_login` session (M3) reports `harness_reported`. */
@@ -113,6 +137,10 @@ export function emptyView(session: SessionId): SessionView {
     spend: NO_SPEND,
     mcp_calls: { ok: 0, denied: 0, failed: 0 },
     compiled: null,
+    turn: 0,
+    children: [],
+    killing: false,
+    native_subagents: [],
   };
 }
 
@@ -158,7 +186,7 @@ const STEP: Step = {
   prompt: (v, e) => ({
     ...v,
     title: v.title || (e.payload.text.split("\n")[0] ?? "").slice(0, 80),
-    blocks: [...v.blocks, { kind: "prompt", seq: e.seq, text: e.payload.text }],
+    blocks: [...v.blocks, { kind: "prompt", seq: e.seq, text: e.payload.text, origin: e.payload.origin ?? { kind: "human" } }],
   }),
   cancel_request: (v) => ({ ...v, cancel_requested: true }),
   message_chunk: (v, e) => {
@@ -169,7 +197,12 @@ const STEP: Step = {
     }
     return { ...v, blocks: [...v.blocks, { kind: "message", channel: e.payload.channel, seqs: [e.seq, e.seq], text: e.payload.text }] };
   },
-  tool_call: (v, e) => foldTool(v, e.seq, e.payload),
+  tool_call: (v, e) => {
+    const next = foldTool(v, e.seq, e.payload);
+    return e.payload.native_subagent && !v.native_subagents.includes(e.payload.tool_call_id)
+      ? { ...next, native_subagents: [...v.native_subagents, e.payload.tool_call_id] }
+      : next;
+  },
   tool_result: (v, e) => foldTool(v, e.seq, e.payload),
   usage: (v, e) => ({ ...v, usage: e.payload }),
   approval_request: (v, e) => {
@@ -194,7 +227,9 @@ const STEP: Step = {
   }),
   status: (v, e) => {
     const to = e.payload.state;
-    if (TERMINAL.has(to)) return { ...v, state: to, approvals: closeAll(v.approvals) };
+    const turned = e.payload.turn == null ? v : { ...v, turn: e.payload.turn };
+    v = turned;
+    if (TERMINAL.has(to)) return { ...v, state: to, approvals: closeAll(v.approvals), killing: false };
     if (to === "running" && pendingApprovals(v).length > 0) return { ...v, state: "awaiting_approval" };
     return { ...v, state: to };
   },
@@ -203,6 +238,18 @@ const STEP: Step = {
   model_call: (v, e) => ({ ...v, spend: addModelCall(v.spend, e.payload) }),
   mcp_call: (v, e) => ({ ...v, mcp_calls: addMcpCall(v.mcp_calls, e.payload) }),
   compiled: (v, e) => ({ ...v, compiled: e.payload }),
+  spawn: (v, e) => ({ ...v, children: [...v.children, e.payload], blocks: [...v.blocks, { kind: "spawn", seq: e.seq, spawn: e.payload }] }),
+  result: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "result", seq: e.seq, result: e.payload }] }),
+  agent_message: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "agent_message", seq: e.seq, message: e.payload }] }),
+  ping: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "ping", seq: e.seq, ping: e.payload }] }),
+  validation: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "validation", seq: e.seq, validation: e.payload }] }),
+  board: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "board", seq: e.seq, op: e.payload }] }),
+  swarm: (v, e) => ({ ...v, blocks: [...v.blocks, { kind: "swarm", seq: e.seq, notice: e.payload }] }),
+  close_request: (v, e) => ({
+    ...v,
+    killing: v.killing || e.payload.reason === "killed" || e.payload.reason === "limit",
+    blocks: [...v.blocks, { kind: "close_request", seq: e.seq, close: e.payload }],
+  }),
   unknown: (v) => v,
 };
 

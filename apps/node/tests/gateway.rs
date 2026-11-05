@@ -116,7 +116,7 @@ async fn rig(c: Canned, limits: Option<TestLimits>) -> Rig {
     let tokens = Arc::new(Tokens::default());
     let gateway = Gateway::new(store.clone(), profile, PriceTable::bundled(), providers, limits, tokens.clone());
     let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
-    let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub).await.unwrap();
+    let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub, None).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
     let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into() }).expose().to_string();
     Rig { url: format!("http://{}", server.addr), store, tokens, gateway, session, token, seen, _dir: dir }
@@ -263,11 +263,15 @@ fn bundled_profile_carries_model_metadata_for_deepseek_flash() {
 
 #[tokio::test]
 async fn wire_model_mapping_rewrites_only_the_model_and_helpers_map_to_the_session_model() {
-    let r = rig(canned("anthropic_messages-json.json"), None).await;
+    let mut r = rig(canned("anthropic_messages-json.json"), None).await;
+    let session_model = r.token.clone();
+    r.token = r.tokens.mint(Grant { session: r.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "alias".into() }).expose().to_string();
     r.post("/anthropic/v1/messages", &json!({"model": "alias", "max_tokens": 8})).await;
+    r.token = session_model;
     r.post("/anthropic/v1/messages", &json!({"model": "claude-3-5-haiku-latest", "max_tokens": 8})).await;
     let calls = r.calls(2).await;
     let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "both went upstream");
     for s in &seen {
         assert_eq!(serde_json::from_slice::<Value>(&s.body).unwrap()["model"], "deepseek-flash");
     }
@@ -435,4 +439,32 @@ fn openrouter_route_builds_url_and_bearer_without_a_call() {
     assert_eq!(or.base[&Wire::OpenaiResponses], "https://openrouter.ai/api/v1");
     let m = p.models.iter().find(|m| m.provider.as_str() == "openrouter").unwrap();
     assert!(m.price_id.is_none());
+}
+
+#[tokio::test]
+async fn another_gateway_model_with_this_token_is_403_rejected_scope_and_never_sent() {
+    let r = rig(canned("anthropic_messages-sse.txt"), None).await;
+    let mut req = anthropic_req(true);
+    req["model"] = json!("alias");
+    let resp = r.post("/anthropic/v1/messages", &req).await;
+    assert_eq!(resp.status(), 403);
+    let c = &r.calls(1).await[0];
+    assert_eq!((c.outcome, c.cost.is_none()), (ModelCallOutcome::RejectedScope, true));
+    assert!(r.seen.lock().unwrap().is_empty(), "nothing went upstream");
+    let mut helper = anthropic_req(true);
+    helper["model"] = json!("claude-3-5-haiku-latest");
+    assert_eq!(r.post("/anthropic/v1/messages", &helper).await.status(), 200, "a helper name still maps to the session model");
+}
+
+#[tokio::test]
+async fn a_call_after_the_session_fence_is_rejected_budget_and_not_sent() {
+    let r = rig(canned("anthropic_messages-sse.txt"), None).await;
+    r.gateway.set_limits(&r.session, SessionLimits { tokens: Some(10), nanousd: None });
+    assert_eq!(r.post("/anthropic/v1/messages", &anthropic_req(true)).await.status(), 200);
+    r.calls(1).await;
+    let resp = r.post("/anthropic/v1/messages", &anthropic_req(true)).await;
+    assert_eq!(resp.status(), 429);
+    let calls = r.calls(2).await;
+    assert_eq!(calls[1].outcome, ModelCallOutcome::RejectedBudget);
+    assert_eq!(r.seen.lock().unwrap().len(), 1, "the second call never went upstream");
 }

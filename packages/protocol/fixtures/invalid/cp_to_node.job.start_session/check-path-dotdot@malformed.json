@@ -1,0 +1,116 @@
+{
+  "t": "job",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "seq": 2,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/prompt",
+  "body": {
+    "kind": "start_session",
+    "prompt": "x",
+    "harness": "codex",
+    "model": "m",
+    "effort": null,
+    "repo": {
+      "provider": "node_local",
+      "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+      "name": "scratch"
+    },
+    "registry": {
+      "version": 4,
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "items": [
+        {
+          "kind": "instruction",
+          "name": "house-rules",
+          "body": "Keep answers short.",
+          "harnesses": null
+        },
+        {
+          "kind": "mcp_server",
+          "name": "tickets",
+          "command": "/usr/bin/node",
+          "args": [
+            "/x/mcp-ticket.mjs"
+          ],
+          "env": [
+            [
+              "TICKET_LOG",
+              "/tmp/log.jsonl"
+            ]
+          ],
+          "secret_env": [
+            "TICKET_SECRET"
+          ]
+        },
+        {
+          "kind": "skill",
+          "name": "stamp",
+          "description": "Stamp a nonce.",
+          "body": "Call the ticket tool.",
+          "files": [
+            {
+              "path": "ref/notes.md",
+              "content": "x"
+            }
+          ]
+        },
+        {
+          "kind": "tool_policy",
+          "name": "default",
+          "rules": [
+            {
+              "id": "allow-ticket",
+              "server": "tickets",
+              "tool": "ticket",
+              "harnesses": null,
+              "verdict": "allow"
+            }
+          ],
+          "default_verdict": "deny"
+        }
+      ]
+    },
+    "agent": {
+      "root": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+      "parent": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+      "name": "alpha",
+      "depth": 1,
+      "profile": "coder-codex",
+      "role": "You implement one board task.",
+      "skills": null,
+      "brief_md": "# Brief for alpha",
+      "checks": [
+        {
+          "criterion": "a",
+          "kind": "file_exists",
+          "path": "../x",
+          "text": null
+        }
+      ],
+      "limits": {
+        "tokens": null,
+        "nanousd": 3000000
+      },
+      "floor": "escalation",
+      "deny": [
+        {
+          "id": "no-topic",
+          "server": "topic",
+          "tool": "*",
+          "harnesses": null,
+          "verdict": "deny"
+        }
+      ],
+      "tools": [
+        {
+          "server": "agents",
+          "tool": "spawn",
+          "description": "Start a child agent.",
+          "input_schema": {
+            "type": "object",
+            "properties": {}
+          }
+        }
+      ]
+    }
+  }
+}

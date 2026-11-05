@@ -6,9 +6,14 @@ import type { RegistryVersion } from "./RegistryVersion.ts";
 import type { Seq } from "./Seq.ts";
 import type { SessionId } from "./SessionId.ts";
 import type { SessionState } from "./SessionState.ts";
+import type { TreeRef } from "./TreeRef.ts";
 
 export type SessionSummary = { session: SessionId, title: string, state: SessionState, node: NodeId, harness: HarnessId, model: string, created_at: string, updated_at: string, last_seq: Seq, pending_approvals: number, effort: Effort | null, registry_version: RegistryVersion, 
 /**
  * Gateway cost so far, from `model_call` events.
  */
-spend_nanousd: number, };
+spend_nanousd: number, 
+/**
+ * The tree this session belongs to (M3); absent for an M2 summary.
+ */
+tree?: TreeRef, };

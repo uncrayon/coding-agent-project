@@ -36,6 +36,8 @@ fn run(harness: &str, effort: Option<Effort>, cwd: &Path, proxy_env: ProxyEnv) -
         token: &token,
         proxy_env,
         node_env: &node_env,
+        floor: ApprovalFloor::None,
+        context_window: None,
     };
     (launch(&input), token)
 }
@@ -130,4 +132,50 @@ fn each_effort_maps_per_table_and_unmapped_effort_is_refused() {
         assert!(run("codex", Some(e), wt.path(), ProxyEnv::Keep).0.is_ok());
     }
     let _: PathBuf = wt.path().into();
+}
+
+fn with_floor(harness: &str, floor: ApprovalFloor, context_window: Option<u64>) -> Result<Launch, LaunchRefusal> {
+    let h = HarnessId::parse(harness).unwrap();
+    let token = SessionToken::mint();
+    let input = LaunchInput {
+        harness: &h,
+        model: "deepseek-flash",
+        effort: None,
+        auth: AuthMode::GatewayApiKey,
+        login_provider: None,
+        paths: &paths(),
+        home: Path::new("/home/s"),
+        cwd: Path::new("/nonexistent-cwd"),
+        local: "http://127.0.0.1:4321",
+        token: &token,
+        proxy_env: ProxyEnv::Keep,
+        node_env: &node_env,
+        floor,
+        context_window,
+    };
+    launch(&input)
+}
+
+#[test]
+fn launch_config_per_floor_matches_the_p0_table() {
+    let per_tool = with_floor("claude-code", ApprovalFloor::PerTool, None).unwrap();
+    let settings = per_tool.home_files.iter().find(|f| f.path == ".claude/settings.json").expect("per_tool writes ask rules");
+    assert!(settings.content.contains(r#""ask":["Bash","Edit","Write","WebFetch"]"#), "{}", settings.content);
+    assert!(with_floor("claude-code", ApprovalFloor::Escalation, None).unwrap().home_files.is_empty());
+    assert!(with_floor("codex", ApprovalFloor::Escalation, None).is_ok());
+    for (h, f) in [("codex", ApprovalFloor::PerTool), ("dsh", ApprovalFloor::Escalation), ("pi", ApprovalFloor::Escalation)] {
+        assert_eq!(with_floor(h, f, None).unwrap_err(), LaunchRefusal::FloorUnenforced(f), "{h}");
+    }
+    assert!(with_floor("dsh", ApprovalFloor::None, None).is_ok() && with_floor("pi", ApprovalFloor::None, None).is_ok());
+}
+
+#[test]
+fn codex_gets_a_model_catalog_entry_for_gateway_models() {
+    let l = with_floor("codex", ApprovalFloor::Escalation, Some(1_000_000)).unwrap();
+    let config = &l.home_files.iter().find(|f| f.path == ".codex/config.toml").unwrap().content;
+    assert!(config.contains("model_catalog_json = \"/home/s/.codex/model-catalog.json\""), "{config}");
+    let catalog: serde_json::Value = serde_json::from_str(&l.home_files.iter().find(|f| f.path == ".codex/model-catalog.json").unwrap().content).unwrap();
+    let m = &catalog["models"][0];
+    assert_eq!((m["slug"].as_str(), m["context_window"].as_u64()), (Some("deepseek-flash"), Some(1_000_000)));
+    assert!(m["base_instructions"].as_str().unwrap().starts_with("You are a coding agent running in the Codex CLI"));
 }

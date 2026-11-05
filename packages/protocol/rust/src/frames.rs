@@ -63,6 +63,8 @@ pub enum NodeToCp {
         #[ts(type = "{ ok: true } | { ok: false, reason: string }")]
         result: JobResult,
     },
+    /// A native tool call from a harness, forwarded by the hub (M3). Idempotent by `call`.
+    Coord { call: HubCallId, session: SessionId, tool: String, args: serde_json::Value },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -99,9 +101,21 @@ pub enum Job {
         repo: RepoRef,
         /// The registry as it was when the session was created.
         registry: crate::registry::RegistrySnapshot,
+        /// Present only for a node whose hello names `agents`; absent runs the M2 one-turn path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent: Option<crate::agents::AgentSetup>,
     },
     ApprovalDecision { decision: ApprovalDecision },
     Cancel,
+    /// A follow-up turn on the live ACP session.
+    Prompt {
+        text: String,
+        #[ts(type = "number")]
+        turn: u64,
+    },
+    /// End the session: tear down, checkpoint, terminal status.
+    Close { reason: crate::agents::CloseReason },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -123,6 +137,7 @@ pub enum CpToNode {
         reason: RejectReason,
     },
     Job { session: SessionId, seq: Seq, eid: EventId, body: Job },
+    CoordReply { call: HubCallId, reply: crate::agents::CoordReply },
 }
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -144,8 +159,16 @@ pub fn node_may_write(body: &EventBody) -> bool {
         | EventBody::Error(_)
         | EventBody::ModelCall(_)
         | EventBody::McpCall(_)
-        | EventBody::Compiled(_) => true,
-        EventBody::Epoch(_)
+        | EventBody::Compiled(_)
+        | EventBody::Result(_) => true,
+        EventBody::Spawn(_)
+        | EventBody::AgentMessage(_)
+        | EventBody::Ping(_)
+        | EventBody::Validation(_)
+        | EventBody::Board(_)
+        | EventBody::Swarm(_)
+        | EventBody::CloseRequest(_)
+        | EventBody::Epoch(_)
         | EventBody::Prompt(_)
         | EventBody::CancelRequest(_)
         | EventBody::Approval(_)
