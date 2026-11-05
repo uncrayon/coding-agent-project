@@ -614,6 +614,8 @@ a hurry.
 - Celld peer traffic stays on a private network; local workerd binds to
   localhost.
 
+**M2 decision.** Pairing codes are `<4-digit id>-<12-digit secret>`, the secret stored as salted PBKDF2. A wrong secret changes no stored state, so sweeping ids cannot close a code (the bootstrap code included). Guessing is bounded by one PBKDF2 at a time, at least 50 ms apart, per `UserDO`: under 10⁻⁷ odds per code lifetime. A flood slows a claim; it cannot refuse one.
+
 ---
 
 ## 11. Repository layout (planned)

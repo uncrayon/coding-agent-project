@@ -12,7 +12,7 @@ import type {
 import { DurableObject } from "cloudflare:workers";
 import { config, registry, session, type Env } from "./env.ts";
 import type { InitArgs } from "./session-do.ts";
-import { formatCode, ID_DIGITS, isLive, MAX_FAILURES, MAX_LIVE_PER_KIND, newSalt, pbkdf2, randomDigits, SECRET_DIGITS, verify, type CodeRow } from "./pairing.ts";
+import { formatCode, gated, HASH_GAP_MS, ID_DIGITS, isLive, MAX_LIVE_PER_KIND, newSalt, pbkdf2, randomDigits, SECRET_DIGITS, verify, type CodeRow } from "./pairing.ts";
 import { fail, iso, Meta, migrate, randomToken, sha256Hex, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
@@ -37,6 +37,7 @@ const SCHEMA = [
     "ALTER TABLE sessions ADD COLUMN registry_version INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE sessions ADD COLUMN spend_nanousd INTEGER NOT NULL DEFAULT 0",
   ],
+  ["UPDATE pairing_codes SET closed_by = NULL WHERE closed_by = 'burned'", "ALTER TABLE pairing_codes DROP COLUMN failures"],
 ];
 
 const TERMINAL = "('done','failed','cancelled')";
@@ -51,6 +52,7 @@ type Row = Record<string, SqlValue>;
 export class UserDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private meta: Meta;
+  private hash = gated(pbkdf2, HASH_GAP_MS);
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -88,29 +90,24 @@ export class UserDO extends DurableObject<Env> {
 
   private code(id: string): CodeRow | undefined {
     const r = this.one("SELECT * FROM pairing_codes WHERE id = ?", id);
-    return r && ({ ...r, expires_at: Number(r.expires_at), failures: Number(r.failures) } as unknown as CodeRow);
+    return r && ({ ...r, expires_at: Number(r.expires_at) } as unknown as CodeRow);
   }
 
   /**
-   * One claim costs at most one PBKDF2, run outside the transaction; the transaction then
-   * re-reads the row, so a code burned or claimed meanwhile is not claimed twice.
+   * One claim costs at most one PBKDF2, run outside the transaction behind the hash gate; the
+   * transaction then re-reads the row, so a code claimed meanwhile is not claimed twice.
    */
   async claim(code: string, kind: PairKind, name: string): Promise<ClaimResult> {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => this.seeBootstrap(now));
-    const verdict = await verify((id) => this.code(id), pbkdf2, code, kind, now, (k) => this.bootstrapAlive(k));
+    const verdict = await verify((id) => this.code(id), this.hash, code, kind, now, (k) => this.bootstrapAlive(k));
     const token = randomToken();
     const credential = await sha256Hex(token);
     const unauthorized: ClaimResult = { ok: false, ...fail(401, { error: "unauthorized" }) };
-    if (verdict.kind === "no_code") return unauthorized;
+    if (verdict.kind !== "match") return unauthorized;
     return this.ctx.storage.transactionSync((): ClaimResult => {
       const row = this.code(verdict.row.id);
-      if (!row || !isLive(row, now)) return unauthorized;
-      if (verdict.kind === "wrong_secret") {
-        const failures = row.failures + 1;
-        this.sql.exec("UPDATE pairing_codes SET failures = ?, closed_by = ? WHERE id = ?", failures, failures >= MAX_FAILURES ? "burned" : null, row.id);
-        return unauthorized;
-      }
+      if (!row || !isLive(row, Date.now())) return unauthorized;
       const id = `${kind}:${ulid(now)}`;
       this.sql.exec("INSERT INTO devices VALUES (?, ?, ?, 'token_sha256', ?, ?, ?, NULL)", id, kind, name, credential, iso(now), iso(now));
       this.sql.exec("UPDATE pairing_codes SET closed_by = ? WHERE id = ?", id, row.id);

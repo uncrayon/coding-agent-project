@@ -1,13 +1,15 @@
 // Pairing codes (M2-PLAN §2, carry-overs c and d). A code is `<id>-<secret>`: a 4-digit id kept
 // in clear so a claim finds its row without hashing, and a 12-digit secret kept as PBKDF2-SHA256
 // with a per-code salt. A claim on an unknown or dead id costs no hash; a claim on a live id costs
-// exactly one, and the fifth wrong secret burns that code. There is no shared bucket to exhaust.
+// exactly one. A wrong secret changes no stored state, so a stranger who sweeps ids cannot close a
+// code. Guessing is bounded by the hash gate instead: one PBKDF2 at a time, at most
+// 1000 / HASH_GAP_MS per second, so a 10-minute code faces at most 12,000 guesses at 10^12 secrets.
 import type { PairKind } from "@alethio/protocol";
 
 export const ID_DIGITS = 4;
 export const SECRET_DIGITS = 12;
 export const PBKDF2_ITERATIONS = 100_000;
-export const MAX_FAILURES = 5;
+export const HASH_GAP_MS = 50;
 export const MAX_LIVE_PER_KIND = 8;
 
 export interface CodeRow {
@@ -17,8 +19,7 @@ export interface CodeRow {
   hash: string;
   created_by: string;
   expires_at: number;
-  failures: number;
-  /** The device that claimed it, or `burned` after MAX_FAILURES wrong secrets. */
+  /** The device that claimed it. */
   closed_by: string | null;
 }
 
@@ -32,6 +33,25 @@ export const pbkdf2: Hash = async (secret, saltHex) => {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), "PBKDF2", false, ["deriveBits"]);
   return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unhex(saltHex), iterations: PBKDF2_ITERATIONS }, key, 256));
 };
+
+/**
+ * `hash` run one call at a time, each starting at least `gapMs` after the previous one started.
+ * Callers wait their turn; none is refused, so a flood slows the owner's claim but cannot close it.
+ */
+export function gated(hash: Hash, gapMs: number): Hash {
+  let tail: Promise<unknown> = Promise.resolve();
+  let nextStart = 0;
+  return (secret, saltHex) => {
+    const run = tail.then(async () => {
+      const wait = nextStart - Date.now();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      nextStart = Date.now() + gapMs;
+      return hash(secret, saltHex);
+    });
+    tail = run.catch(() => undefined);
+    return run;
+  };
+}
 
 export const newSalt = () => hex(crypto.getRandomValues(new Uint8Array(16)));
 
@@ -53,7 +73,7 @@ export function randomDigits(n: number): string {
   }
 }
 
-export const isLive = (row: CodeRow, now: number) => row.closed_by === null && row.expires_at > now && row.failures < MAX_FAILURES;
+export const isLive = (row: CodeRow, now: number) => row.closed_by === null && row.expires_at > now;
 
 function sameHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;

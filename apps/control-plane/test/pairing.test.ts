@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, describe, test } from "node:test";
 import { mintCode } from "../dev/codes.ts";
-import { newSalt, parseCode, pbkdf2, verify, type CodeRow, type Hash } from "../src/pairing.ts";
+import { gated, newSalt, parseCode, pbkdf2, verify, type CodeRow, type Hash } from "../src/pairing.ts";
 import { claimDevice, claimNode, stack, until, sleep, writeSqlite, type Stack } from "./lib.ts";
 
 const PORT = 8791;
@@ -134,18 +134,40 @@ describe("pairing", () => {
     await done(s);
   });
 
-  test("fifth wrong secret burns that code only", async () => {
+  test("a stranger sweeping ids with wrong secrets cannot close the bootstrap code", async () => {
     const s = await fresh();
-    const { cookie } = await claimDevice(s);
-    const mint = async () => (await s.api("/api/pair/codes", { body: { kind: "device" }, cookie })).body.code as string;
-    const [a, b, c] = [await mint(), await mint(), await mint()];
+    const realId = s.codes.device.slice(0, 4);
+    const claim = (code: string) => s.api("/api/pair/claim", { body: { code, kind: "device", name: "stranger" } });
     const wrong = (code: string) => code.slice(0, -1) + ((Number(code.at(-1)) + 1) % 10);
-    const claim = (code: string) => s.api("/api/pair/claim", { body: { code, kind: "device", name: "x" } });
-    for (let i = 0; i < 4; i++) assert.equal((await claim(wrong(c))).status, 401);
-    assert.equal((await claim(c)).status, 200, "four wrong secrets leave the code live");
-    for (let i = 0; i < 5; i++) assert.equal((await claim(wrong(a))).status, 401);
-    assert.equal((await claim(a)).status, 401, "the fifth wrong secret burned it");
-    assert.equal((await claim(b)).status, 200, "another code is untouched");
+    for (let i = 0; i < 20; i++) assert.equal((await claim(`${String(i).padStart(4, "0")}-000000000000`)).status, 401);
+    for (let i = 0; i < 20; i++) assert.equal((await claim(wrong(s.codes.device))).status, 401, `wrong secret ${i + 1} on id ${realId}`);
+    const owner = await claimDevice(s);
+    assert.equal(owner.res.status, 200, "twenty wrong secrets on the live id leave it claimable");
+    const { cookie } = owner;
+    const minted = (await s.api("/api/pair/codes", { body: { kind: "device" }, cookie })).body.code as string;
+    await Promise.all(Array.from({ length: 10 }, () => claim(wrong(minted))));
+    assert.equal((await claimDevice(s, minted, "second phone")).res.status, 200, "concurrent wrong secrets leave a minted code claimable");
+    await done(s);
+  });
+
+  test("codes burned before schema 3 are claimable again", async () => {
+    const s = await fresh();
+    assert.equal((await s.api("/api/pair/claim", { body: { code: "0000-000000000000", kind: "device", name: "x" } })).status, 401);
+    await s.wd.kill();
+    writeSqlite(
+      s.data,
+      "UserDO",
+      [
+        "ALTER TABLE pairing_codes ADD COLUMN failures INTEGER NOT NULL DEFAULT 5",
+        "UPDATE pairing_codes SET closed_by = 'burned'",
+        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+      ],
+      "SELECT 1 FROM sqlite_master WHERE name = 'pairing_codes'",
+    );
+    await s.restart();
+    assert.equal((await claimDevice(s)).res.status, 200, "the burned bootstrap code is live again");
+    const cols = s.sql<{ name: string }>("UserDO", "SELECT name FROM pragma_table_info('pairing_codes')").map((c) => c.name);
+    assert.ok(!cols.includes("failures"), `failures column dropped: ${cols}`);
     await done(s);
   });
 
@@ -232,7 +254,7 @@ describe("pairing", () => {
 
 describe("pairing claim cost", () => {
   const live = (id: string, secret: string, salt = newSalt()): Promise<CodeRow> =>
-    pbkdf2(secret, salt).then((hash) => ({ id, kind: "device", salt, hash, created_by: "device:x", expires_at: Date.now() + 60_000, failures: 0, closed_by: null }));
+    pbkdf2(secret, salt).then((hash) => ({ id, kind: "device", salt, hash, created_by: "device:x", expires_at: Date.now() + 60_000, closed_by: null }));
   function counting(): { hash: Hash; calls: () => number } {
     let n = 0;
     return {
@@ -252,8 +274,8 @@ describe("pairing claim cost", () => {
       assert.equal((await verify((id) => rows.get(id), c.hash, code, "device", Date.now(), alive)).kind, "no_code", code);
     }
     assert.equal((await verify((id) => rows.get(id), c.hash, "1234-111111111111", "node", Date.now(), alive)).kind, "no_code", "wrong kind");
-    rows.set("5555", { ...(await live("5555", "222222222222")), closed_by: "burned" });
-    assert.equal((await verify((id) => rows.get(id), c.hash, "5555-222222222222", "device", Date.now(), alive)).kind, "no_code", "burned");
+    rows.set("5555", { ...(await live("5555", "222222222222")), closed_by: "device:y" });
+    assert.equal((await verify((id) => rows.get(id), c.hash, "5555-222222222222", "device", Date.now(), alive)).kind, "no_code", "claimed");
     assert.equal(c.calls(), 0);
   });
 
@@ -269,5 +291,27 @@ describe("pairing claim cost", () => {
       assert.equal((await verify((id) => rows.get(id), c.hash, code, "device", Date.now(), alive)).kind, want, code);
       assert.equal(c.calls(), 1, code);
     }
+  });
+
+  test("the hash gate runs one pbkdf2 at a time, gapMs apart, and refuses none", async () => {
+    const starts: number[] = [];
+    let running = 0;
+    let most = 0;
+    const slow: Hash = async () => {
+      starts.push(Date.now());
+      most = Math.max(most, ++running);
+      await sleep(5);
+      running--;
+      return "h";
+    };
+    const hash = gated(slow, 40);
+    const out = await Promise.all(Array.from({ length: 6 }, () => hash("s", "00")));
+    assert.deepEqual(out, Array(6).fill("h"), "every caller gets its hash");
+    assert.equal(most, 1, "never two at once");
+    for (let i = 1; i < starts.length; i++) assert.ok(starts[i]! - starts[i - 1]! >= 39, `start ${i} is ${starts[i]! - starts[i - 1]!}ms after the previous`);
+    let calls = 0;
+    const flaky = gated(() => (calls++ === 0 ? Promise.reject(new Error("boom")) : Promise.resolve("ok")), 0);
+    await assert.rejects(flaky("s", "00"));
+    assert.equal(await flaky("s", "00"), "ok", "a failed hash does not wedge the gate");
   });
 });

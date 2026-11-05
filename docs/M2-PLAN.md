@@ -698,7 +698,7 @@ Choices, with the alternatives considered:
 | Registry versions | Event-sourced revisions in `RegistryDO`; the snapshot travels in the job | Node fetches the registry itself: a second node-to-control-plane path, and a replica (M4) could serve a different version than the session saw. |
 | Who allows a registry command to run | The node's local user, by launch hash | Registry write access alone: a stolen phone cookie becomes code execution on every node. |
 | Pairing code storage (carry-over d) | Code `<id>-<secret>`: 4-digit id stored in clear, 12-digit secret stored as PBKDF2-SHA256, 100,000 iterations (workerd's cap), 16-byte salt | HMAC with a key: the key would sit in workerd's env next to the hashes, which the threat model lets an agent read. Trying every live code per claim: up to 8 PBKDF2 runs per unauthenticated request. |
-| Pairing throttling (carry-over c) | Per code: an unknown id costs no hash; a known id costs one; the fifth wrong secret burns that code. No shared bucket. | Per-listener or per-IP buckets: on workerd there is no trustworthy client address, and any shared bucket lets a stranger block the owner's claim. |
+| Pairing throttling (carry-over c) | Per code: an unknown id costs no hash; a known id costs one. A wrong secret changes no state (revised after verification: the earlier per-code burn let a stranger sweeping ids burn the bootstrap code). One PBKDF2 at a time, 50 ms apart, bounds guessing. No shared bucket. | Per-listener or per-IP buckets: on workerd there is no trustworthy client address, and any shared bucket lets a stranger block the owner's claim. |
 
 **Pairing code entropy, stated.** The secret is 12 digits, about 39.9 bits.
 Online, five tries per code give a stranger a 5 × 10⁻¹² chance per code.
@@ -727,7 +727,7 @@ M2 does not defend against these:
 - **Regression versus M1: provider keys on disk.** In M1 the DeepSeek key was injected by the egress proxy and never on the node. In M2 a real deployment stores provider keys in `node.sqlite` (mode 0600), and an agent running as the same user can read them. Harness isolation (M1 §9) or OS keychain storage with a separate node user closes this; both are follow-ups. The README says so next to `secrets set`.
 - An agent using its own session token for extra model calls during its turn. They are logged and costed; budgets come in M3.
 - An agent editing its own generated skills or instructions mid-session. The edit lands in the checkpoint and is reported (`generated_file_changed`); it is not prevented.
-- A LAN stranger who finds a live code id (10⁴ ids, cheap to enumerate) can burn that code with five wrong secrets. The owner mints another from a paired device, or reruns `dev-local.sh` for fresh bootstrap codes. The stranger cannot pair.
+- A stranger flooding `/api/pair/claim` delays the owner's claim behind the hash gate for as long as the flood lasts. No claim is refused and no code is closed by wrong secrets.
 - Pi asks no approvals (`approval_model: none`). Choosing Pi runs its tools unasked. The picker and the settings view say so.
 - MCP servers are code the user chose and trusted. The hub limits which tools are called, not what a tool does. Trust covers the registry item, not the files its command reads.
 - Codex's sandbox depends on kernel support in the container; P0 records the `sandbox_mode` that works and what it gives up.
