@@ -1,272 +1,506 @@
-# Architecture (draft v0.1)
+# Architecture (draft v0.2)
 
 Status: proposal. Nothing here is implemented yet. Items marked **[verify]** are
-assumptions to be confirmed by a spike before we build on them.
+assumptions to confirm with a spike before we build on them. Items marked
+**[open]** are undecided.
+
+Changes since v0.1: high-level mode redefined; new promise "adapts as the tech
+moves"; desktop node generalised to N execution nodes; replication replaces
+one-shot migration as the core mechanism; DeepSeek Harness (`dsh`) added as a
+harness; per-provider auth policy; native + cross-harness sub-agents with model
+and effort; spawn briefs; swarm protocol (§8) with validators and pings;
+workspaces (git, GitHub, Dolt, containers) as pluggable providers.
+
+---
 
 ## 1. What this is
 
 A desktop app (Tauri; macOS, Windows, Linux) plus a durable control plane that
-lets one person run **any coding/agent harness with any model**, from desktop or
-phone, with **one** set of skills, MCP servers and instructions shared across all
-of them — and with every prompt, tool call and decision visible and replayable.
+lets one person run **any agent harness with any model**, on any of their
+machines, from desktop or phone, with **one** set of skills, MCP servers and
+instructions shared across all of them, and with every prompt, tool call and
+decision visible and replayable.
 
-Two layers of UX over the same engine:
+Two modes over the same engine and the same event log:
 
-- **Low level** — pick harness × model, inspect raw event logs, edit skills/MCP,
-  permissions, budgets.
-- **High level** — task-oriented UI for non-technical users; the same events,
-  progressively disclosed.
+- **Low level**: choose harness × model × effort, inspect raw events, edit
+  skills/MCP, permissions, budgets, swarm shape.
+- **High level**: say what you want done and get it done fast and well. It is
+  for non-technical users **and** for technical users who want speed. It is a
+  fast lane, not a simplified toy. Every high-level view can be opened into its
+  low-level detail in one click.
+
+### Principles
+
+1. **Harnesses own their auth** unless the provider sanctions sharing (§6.2).
+2. **Nothing hidden from the human; need-to-know for agents.** The human can
+   see every event. Each agent's context gets only what it needs (§8.1).
+3. **Spend as little human attention as possible.** The system asks a person
+   only when someone must act or can use a result. (Borrowed from
+   `dsh-superagent`.)
+4. **Narrow interfaces, swappable parts.** Harness, model, workspace, execution
+   node, storage backend and validator are plugins behind small interfaces, so
+   new tech is adopted by adding a provider, not by rewriting the core.
 
 ### The promise (what we are judged on)
 
 1. **One config, every harness.** Skills, MCP servers, instructions and
-   permissions are defined once and compiled into each harness's native format.
-2. **Nothing hidden.** Every session is an append-only event log. Every model
-   call, tool call, sub-agent spawn and approval is in it.
-3. **Nothing lost.** State lives in Durable Objects; the app crashing, the laptop
-   sleeping or moving from local to a server does not lose work.
+   permissions defined once, compiled into each harness's native format.
+2. **Nothing hidden.** Every session is an append-only event log; every model
+   call, tool call, spawn, message, validation and approval is in it.
+3. **Nothing lost.** State lives in Durable Objects and replicates; a crash, a
+   sleeping laptop or a move to a server does not lose work.
 4. **Runs where you want.** The same control-plane code runs locally, on your
-   own server (Celld) or on Cloudflare, and you can migrate between them.
+   own server (Celld) or on Cloudflare; agents run on any of your machines.
+5. **Adapts as the tech moves.** New harnesses, models and workspace tools
+   (worktrees, Dolt, Scion-style containers, …) plug in without breaking
+   existing sessions (§7).
 
 ### Non-goals
 
-- Extracting or reusing subscription tokens outside their official harness.
-  **Harnesses own their auth.** We launch the official binary; it uses the
-  login the user already has. Our gateway only uses API keys.
+- Extracting subscription tokens from a provider that forbids it (Anthropic).
 - Bundling proprietary harness binaries (e.g. Claude Code). Users install them;
   we detect and drive them.
+
+---
 
 ## 2. Topology
 
 ```
- ┌──────────── Clients ────────────┐
- │  Desktop UI (Tauri webview)     │
- │  Phone (PWA served by Worker)   │
- └───────────────┬─────────────────┘
-                 │ HTTPS + WebSocket
- ┌───────────────▼─────────────────────────────────────────┐
- │ CONTROL PLANE  — one Workers bundle, three targets:      │
- │   local: workerd sidecar inside the Tauri app            │
- │   self-host: Celld (fleet on your VPS / home server)     │
- │   cloud: Cloudflare Workers + Durable Objects            │
- │                                                          │
- │   UserDO · SessionDO · DeviceDO · RegistryDO             │
- └───────────────▲─────────────────────────────────────────┘
-                 │ outbound WebSocket (no inbound ports)
- ┌───────────────┴─────────────────────────────────────────┐
- │ DESKTOP NODE  (Rust, inside the Tauri app)               │
- │   Harness supervisor (ACP)  · Model gateway              │
- │   MCP hub                   · Skills compiler            │
- │   CUA manager (VM by default)                            │
- │   Secrets: API keys + harness logins NEVER leave here    │
- └──────────────────────────────────────────────────────────┘
+            ┌──────────── Clients ────────────┐
+            │  Desktop UI · Phone (PWA)       │
+            └───────────────┬─────────────────┘
+                            │ HTTPS + WebSocket
+ ┌──────────────────────────▼──────────────────────────────┐
+ │ CONTROL PLANE (primary)        local | self-host | cloud │
+ │  UserDO · SessionDO · SwarmDO · TaskBoardDO · TopicDO    │
+ │  NodeDO · RegistryDO · WorkspaceDO                       │
+ │  validators (deterministic) in the message path          │
+ └───────┬───────────────────────────────▲─────────────────┘
+         │ log replication (continuous)  │ outbound WebSockets
+ ┌───────▼────────┐              ┌───────┴────────────────────────────┐
+ │ CONTROL PLANE  │              │ EXECUTION NODES (same Rust binary)  │
+ │ (replica)      │              │  node 1: laptop (Tauri app)         │
+ │ e.g. cloud copy│              │  node 2: EC2 / VPS / home server    │
+ └────────────────┘              │  node N: …  (headless)              │
+                                 │  harness supervisor (ACP) · model   │
+                                 │  gateway · MCP hub · skills compiler│
+                                 │  workspace providers · CUA manager  │
+                                 └─────────────────────────────────────┘
 ```
 
-The control plane is the **only** thing clients talk to. The desktop node is the
-**only** thing that executes code, touches files or controls a screen. Durable
-Objects cannot spawn processes, so this split is forced, not stylistic.
+- **Clients** talk only to the control plane.
+- **Execution nodes** are the only things that run code, touch files or
+  control a screen. Durable Objects cannot spawn processes, so this split is
+  forced. The desktop app is just the node that also has a UI; the same binary
+  runs headless on a server.
+- **One agent tree can span nodes**: the main agent on the laptop, a sub-agent
+  on an EC2 node. Messages between them go through the control plane, never
+  node to node.
+- **Laptop asleep:** work assigned to it queues in its `NodeDO`, or, if the
+  user allows, moves to another online node that has the required harness and
+  workspace.
+
+---
 
 ## 3. Control plane: one bundle, three targets
 
-All control-plane code is written against the **standard Workers + Durable
-Objects API** (SQLite-backed storage, alarms, hibernatable WebSockets, RPC) and
-configured with `wrangler.jsonc`. No target-specific code paths in DO classes.
+All control-plane code uses the **standard Workers + Durable Objects API**
+(SQLite storage, alarms, hibernatable WebSockets, RPC), configured with
+`wrangler.jsonc`. No target-specific code paths inside DO classes.
 
 | Target | Runtime | Storage | Use |
 |---|---|---|---|
-| **Local** | `workerd` binary shipped as a Tauri sidecar | `durableObjectStorage: localDisk` in app data dir | Default. Offline, single machine. |
+| **Local** | `workerd` shipped as a Tauri sidecar | `durableObjectStorage: localDisk` in the app data dir | Default. Works offline. |
 | **Self-host** | Celld (Deno, Apache-2.0, beta) | Per-cell SQLite replicated to your bucket (S3/R2/GCS/Azure) | Your server; phone access without Cloudflare. |
 | **Cloud** | Cloudflare Workers + DOs | Cloudflare | Zero-ops remote. |
 
-Constraints that shape the design:
+Constraints:
 
-- **workerd `localDisk` DO storage is marked experimental** [verify: durability,
-  alarms firing after restart, behaviour on Windows]. This is the riskiest
-  dependency of the "run locally" requirement and is spike #1.
-- **Celld**: beta (v0.6.x), no Windows, peer traffic is plaintext (private
-  network / Tailscale only), transactions capped at 30 s, no DO jurisdiction
-  support. Fine for a single-user self-host node.
-- **Object IDs differ per backend** (Celld derives IDs via HMAC over script and
-  class name). **Rule: address every DO by name (`idFromName`/`getByName`) and
-  never persist raw IDs.** Names are what make migration possible.
-- Local mode + phone requires the phone to reach the laptop: Tailscale or a
-  Cloudflare Tunnel in front of the local workerd. Pure local without either =
-  desktop only.
+- **workerd `localDisk` is marked experimental** [verify: durability, alarms
+  after restart, Windows]. Riskiest dependency; spike #1.
+- **Celld**: beta (v0.6.x), no Windows, plaintext peer traffic (private network
+  or Tailscale only), 30 s transaction cap, no jurisdictions.
+- **Object IDs differ per backend.** Rule: address every DO by name
+  (`idFromName` / `getByName`); never persist raw IDs.
+- **Local mode + phone** needs Tailscale or a Cloudflare Tunnel in front of
+  local workerd, or a replica in the cloud that the phone talks to.
 
-### Migration (local → server, server → cloud, and back)
+### 3.1 Event sourcing → replication → migration
 
-DOs cannot be enumerated and their storage is backend-specific, so migration is
-an explicit, designed-in protocol, not an afterthought:
+The append-only event log is the source of truth; every other table in a DO
+is a projection rebuilt from it. That makes three features one mechanism:
 
-1. **Registry.** `UserDO` records the name of every DO it creates (sessions,
-   devices, registries). This is the enumeration source.
-2. **Export/import contract.** Every DO class implements RPC methods
-   `exportSnapshot(): Snapshot` and `importSnapshot(s: Snapshot)`. A snapshot is
-   versioned JSONL of the DO's SQLite tables plus its pending alarm.
-3. **Schema versions.** Each DO keeps a `schema_version` row and runs forward
-   migrations on wake, so snapshots from older versions import cleanly.
-4. **`agentctl migrate --from <url> --to <url>`**: puts the source in read-only
-   mode, walks the registry, copies each object, verifies counts/hashes,
-   flips the desktop node and clients to the new URL, then (optionally) wipes
-   the source.
+1. **Replication.** A primary ships each object's new log entries (by `seq`) to
+   one or more replicas (e.g. local primary → cloud copy, "node_1_copy" in the
+   sketch). Replicas are read-only and can serve the phone.
+2. **Failover / hand-off.** Exactly one primary per object at a time, enforced
+   by a lease with an epoch number (the same fencing idea Celld uses). A
+   replica is promoted by taking the lease; writes carrying an old epoch are
+   rejected. Never two writers.
+3. **Migration** = replicate everything, then promote the destination. A
+   one-off `exportSnapshot`/`importSnapshot` per DO still exists for
+   bootstrapping and backups.
 
-Migration is tested in CI from M1 onward (local workerd → second local workerd).
+`UserDO` keeps a registry of every object name it created, because DOs cannot
+be enumerated. Each DO keeps a `schema_version` and migrates forward on wake.
+`agentctl replicate | promote | migrate` drives this. Replication is tested in
+CI from M1.
+
+Point-in-time restore: Cloudflare's SQLite DOs offer bookmarks for time travel;
+Celld and workerd [verify]. Our own guarantee comes from the event log, not
+from the backend.
+
+---
 
 ## 4. Durable Objects
 
-| DO | Key (name) | Holds |
+| DO | Name | Holds |
 |---|---|---|
-| `UserDO` | `user:<id>` | Profile, device list, object registry, global budgets. |
-| `SessionDO` | `session:<ulid>` | Append-only event log; A2A task state; mailbox; parent/children links; budget counters. One per agent run, including sub-agents. |
-| `DeviceDO` | `device:<id>` | Live WebSocket to a desktop node; job queue; heartbeat. Jobs for a sleeping laptop **queue here until it reconnects** (v0 decision; cloud sandboxes later). |
-| `RegistryDO` | `registry:<user>` | Versioned skills, MCP server definitions, instructions, permission policies, harness/model profiles. Single source of truth. |
+| `UserDO` | `user:<id>` | Profile, enrolled devices and nodes, object registry, global budgets. |
+| `SessionDO` | `session:<ulid>` | One agent run (main or sub-agent): event log, inbox, parent/children links, budget counters, A2A task state, lease epoch. |
+| `SwarmDO` | `swarm:<root-session>` | One task tree: budgets, depth/fan-out limits, roster, waits-for graph (deadlock detection), stuck detection. |
+| `TaskBoardDO` | `board:<root-session>` | Shared task board; claims are compare-and-set, which is trivially correct because a DO handles one request at a time. Decisions and interface contracts. |
+| `TopicDO` | `topic:<root>:<name>` | Pub/sub channel inside a swarm (e.g. `api-schema`, `build-status`). |
+| `NodeDO` | `node:<id>` | Live connection to an execution node, capabilities (harnesses, workspaces, OS), job queue, heartbeat. |
+| `WorkspaceDO` | `ws:<id>` | Workspace metadata: provider, branch/commit/Dolt branch, diffstat, checkpoints, PR links (§7). |
+| `RegistryDO` | `registry:<user>` | Versioned skills, MCP servers, instructions, permission policies, agent profiles. Single source of truth. |
 
-Event log entries are the product's backbone: `{seq, ts, session, actor,
-type, payload}` where `type` ∈ `prompt | model_call | message_chunk |
-tool_call | tool_result | approval_request | approval | spawn | a2a_message |
-status | error`. UIs (desktop, phone, high-level) are all projections of it.
+Event: `{seq, ts, epoch, session, actor, type, payload, causation_id}` where
+`type` ∈ `prompt | model_call | message_chunk | tool_call | tool_result |
+approval_request | approval | spawn | agent_message | ping | validation |
+workspace | status | error`. Every UI (desktop, phone, high level) is a
+projection of these events.
 
-## 5. Desktop node
+---
 
-Rust crate inside the Tauri app; long-lived, survives window close (tray).
+## 5. Execution node
 
-- **Connector** — outbound WebSocket to the control plane; device keypair;
-  resumes from last acked event seq.
-- **Harness supervisor** — launches harnesses as subprocesses speaking **ACP**
-  (Agent Client Protocol) over stdio and translates ACP updates into our
-  event log. Also answers ACP permission requests by routing them to the user
-  (desktop or phone).
-- **Model gateway** — local HTTP server exposing Anthropic-compatible and
-  OpenAI-compatible endpoints, routing to any provider by profile. Harnesses
-  are pointed at it (`ANTHROPIC_BASE_URL`, Codex custom provider, Pi
-  provider config). Every model call is logged.
-- **MCP hub** — the app is itself an MCP server. Each harness is configured with
-  exactly one MCP entry: the hub. The hub proxies to the user's real MCP
-  servers, enforces permission policy and logs every call. It also provides
-  our own tools (`agents.*`, see §7).
-- **Skills compiler** — renders `RegistryDO` skills/instructions into each
-  harness's native layout (`.claude/skills`, `AGENTS.md`, Pi config, …) in a
-  per-session working dir. Generated files are marked and never hand-edited.
-- **CUA manager** — wraps cua. Default target is a sandboxed VM; controlling the
-  host desktop is an explicit, per-session opt-in with phone approval.
+A Rust binary: embedded in the Tauri app on desktops, headless on servers.
 
-## 6. Harness × model matrix (v0)
+- **Connector**: outbound WebSocket to the control plane; node keypair;
+  resumes from the last acknowledged `seq`.
+- **Harness supervisor**: launches harnesses as subprocesses over **ACP**,
+  translates ACP updates into events, and routes permission requests to the
+  user (desktop or phone).
+- **Model gateway**: local Anthropic- and OpenAI-compatible endpoints routing to
+  any provider; harnesses are pointed at it. Every model call is logged.
+- **Auth broker**: holds OAuth logins only for providers that sanction
+  third-party use (§6.2) and hands short-lived access tokens to harnesses.
+- **MCP hub**: the node is itself an MCP server; each harness has exactly one
+  MCP entry, the hub. It proxies the user's real MCP servers, enforces
+  permissions, logs every call, and serves our own tools (`agents.*`,
+  `board.*`, `topic.*`, `workspace.*`).
+- **Skills compiler**: renders `RegistryDO` skills, instructions and briefs
+  into each harness's native layout (`.claude/skills`, `CLAUDE.md`,
+  `AGENTS.md`, system-prompt flags, Pi/dsh config). Generated files are
+  marked and never hand-edited.
+- **Workspace providers** (§7) and **CUA manager** (cua; VM by default, host
+  control only with explicit per-session opt-in and phone approval).
 
-| Harness | Adapter | Models |
+---
+
+## 6. Harnesses, models, auth
+
+### 6.1 Harness × model matrix (v0)
+
+| Harness | How we drive it | Models |
 |---|---|---|
-| Claude Code | Zed's Claude Code ACP adapter | Claude via user's own login; **or** any model via gateway |
-| Codex | `codex-acp` | OpenAI via user's own login; or gateway (OpenAI-compatible) |
-| Pi | community `pi-acp` (wraps `pi --mode rpc`) — MVP-quality, pin version [verify which fork] | Any; Pi is multi-provider natively |
-| DeepSeek | *model, not a harness* | Native Anthropic-format API at `api.deepseek.com/anthropic` → plugs into Claude Code directly; OpenAI-format for Codex/Pi |
+| Claude Code | Zed's Claude Code ACP adapter | Claude via the user's own login, or any model via the gateway |
+| Codex | `codex-acp` | OpenAI via ChatGPT login or API key; or gateway |
+| Pi | community `pi-acp` over `pi --mode rpc`; MVP quality, pin a fork [open] | Any; Pi is multi-provider |
+| DeepSeek Harness (`dsh`) | built-in ACP server (`dsh --profile acp`); MIT; developer preview with breaking changes | DeepSeek natively; others via its providers |
+| OpenCode | ACP mode [verify] | Any |
 
-DeepSeek-in-Claude-Code is the first real test of "any harness × any model".
-Known caveats: DeepSeek ignores `anthropic-beta`/`anthropic-version` headers and
-maps Claude model names to its own; harnesses tuned for Claude will behave
-worse with other models. The UI states this instead of pretending parity.
+Models as providers (not harnesses): DeepSeek's Anthropic-format API
+(`api.deepseek.com/anthropic`) plugs into Claude Code via `ANTHROPIC_BASE_URL`;
+it ignores `anthropic-beta`/`anthropic-version` and maps Claude model names to
+its own. Harnesses tuned for one model family behave worse with others; the UI
+says so.
 
-## 7. Agents talking to agents
+`dsh` limitations over ACP: no transcript replay, forks or deletion. `dsh` has
+its own sub-agents (including Claude Code and Codex children) and a team task
+board; when it uses them, they count as **native** sub-agents for us (§8.2).
 
-### 7.1 Cross-harness sub-agents
+**[open] Position relative to `dsh`.** It already covers much of the low level
+for its own ecosystem. Our differentiators are the DO backend that runs
+anywhere with replication, one config compiled into *other* harnesses,
+multi-node agent trees, phone access, and the high-level mode. Decide: treat
+`dsh` as one harness among many (current plan), or as the default engine.
 
-Sub-agents are spawned through **our MCP hub**, so they work identically from
-every harness without per-harness hacks:
+`dsh-superagent-prototype` (research prototype, MIT) contributes ideas, not
+code: **Sources** (GitHub, chat) that open work items, and the
+minimal-attention principle.
+
+### 6.2 Auth policy per provider
+
+| Provider | Third-party harness use of the subscription | Our behaviour |
+|---|---|---|
+| Anthropic | Forbidden; enforced | Only the official Claude Code binary uses the Claude login. Other harnesses use Claude via API key. |
+| OpenAI (ChatGPT login) | Publicly encouraged by OpenAI staff; Pi and OpenCode support it; terms neither permit nor forbid it explicitly [verify current terms] | One ChatGPT login can serve Codex, Pi and OpenCode through the **auth broker**. |
+| API keys (any) | Allowed | Stored on the node, used by the gateway. |
+
+Why a broker rather than copying the token file into each harness: OAuth
+refresh tokens rotate. If two harnesses share a refresh token and one
+refreshes, the other's copy can stop working. The broker is the single holder
+and refresher. Tokens never leave the node.
+
+---
+
+## 7. Workspaces (git, GitHub, Dolt, containers)
+
+A **workspace** is where an agent's changes live. Agents never assume
+"worktree"; they get a workspace from a provider behind one interface:
 
 ```
-agents.spawn({ harness, model, task, skills?, budget?, wait? }) -> { sessionId }
-agents.wait(sessionId) -> result
-agents.status(sessionId)
-agents.cancel(sessionId)
+create(base) · fork(ws) · checkpoint(ws, msg) · diff(a, b)
+merge(ws → target) · discard(ws) · describe(ws)
 ```
 
-`spawn` creates a child `SessionDO` linked to its parent, and the desktop node
-launches the requested harness. A Claude Code session can spawn a Pi sub-agent
-on DeepSeek and a Codex sub-agent on GPT, and the full tree is visible in one
-view.
+| Provider | What it isolates | Notes |
+|---|---|---|
+| `git-worktree` | Files, per agent branch | Default for code. |
+| `github` | Remote branches, PRs, issues | Also a **Source**: issues and PR comments can open work; results come back as PRs. Uses the user's `gh` login on the node. |
+| `dolt` | Versioned SQL data with branches and merges | For agents that change data. Runs as a service on a node; Dolt cannot run inside a DO. |
+| `container` | Whole environment (Scion-style: container + worktree + credentials per agent) | Docker/Podman/Apple containers. |
+| `vm` | Whole desktop (cua) | For computer use. |
+| [open] `pando` | ? | Need a link; not found by search. |
 
-**Harness-native sub-agents** (e.g. Claude Code's built-in task tool) are only
-partly visible through ACP. Policy option per profile: *allow native* (faster,
-less visible) or *route through `agents.spawn`* (fully logged). Default: route
-through ours — "nothing hidden" wins.
+**Where the state lives.** Repositories and databases live on execution nodes
+(or GitHub). The control plane stores **metadata as events** in `WorkspaceDO`:
+provider, branch, commit SHA, Dolt commit, diffstat, checkpoints, PR URL. That
+metadata replicates like everything else.
 
-### 7.2 A2A
+**[open] Hosting git inside the control plane.** Possible: a `RepoDO` per
+repository storing git objects in DO SQLite with a git server compiled to
+Wasm. Cloudflare's *Artifacts* (beta) does exactly this, but it is a
+Cloudflare-only service; our own `RepoDO` would run on all three targets.
+Large effort; not before M4.
 
-- **Internal model = A2A's data model** (Task, Message, Artifact, task states).
-  Sessions talk to each other via DO RPC carrying A2A-shaped payloads, so
-  exposing them externally is a thin HTTP binding, not a translation layer.
-- **Outbound:** external A2A agents are reachable as MCP tools
-  (`a2a.call(agentCardUrl, message)`), discovered via
+**High-level presentation** (no git vocabulary unless asked):
+
+- checkpoint → **version** on a timeline, with a readable diff
+- branch/fork → **attempt** (several attempts can run side by side)
+- merge → **accept**; discard → **drop**
+- PR → **ready for review** with a link
+
+---
+
+## 8. Agents and swarms
+
+### 8.1 Three layers of information
+
+| Layer | What | Who sees it |
+|---|---|---|
+| **Record** | Every event from every agent | The human, always. |
+| **Coordination state** | Task board, decisions, interface contracts, artifacts, topics | Agents **pull** what they need. |
+| **Context** | What a model actually reads | Small and curated: brief, relevant contracts, inbox digest. |
+
+"Nothing hidden" applies to the human, not to every agent's context. All-to-all
+messaging between 100 agents is ~4,950 pairs and floods every context; the
+design avoids it.
+
+### 8.2 Sub-agents: native and cross-harness
+
+Both are supported:
+
+- **Native**: the harness's own sub-agents, e.g. Claude Code on Opus spawning a
+  Sonnet sub-agent, or `dsh` spawning its own children. Fast; visibility is
+  partial (ACP updates plus harness hooks where available, e.g. Claude Code's
+  sub-agent hooks). Shown in the UI and marked as partially visible.
+- **Cross-harness**: through our MCP hub, so any harness can start a child in
+  any other harness, model and effort, on any node:
+
+```
+agents.spawn({ profile?, harness, model, effort?, node?, brief,
+               workspace?: "fork" | "share" | <ws id>, budget? }) -> { sessionId }
+agents.wait(id) · agents.status(id) · agents.cancel(id)
+```
+
+Example from the sketch: main agent = Claude Code / Opus; native sub-agent =
+Sonnet; cross-harness sub-agent = Codex with an OpenAI model, possibly on
+another node.
+
+### 8.3 Initialising a sub-agent: profile + brief
+
+`AGENTS.md` / a system prompt alone is not enough: they are static and
+repository-wide, while a sub-agent needs a task-specific briefing. A spawn is
+built from:
+
+1. **Profile** (reusable, in `RegistryDO`): role/persona text, harness, model,
+   effort, skills, MCP permissions, tool policy. Compiled into native files
+   (`CLAUDE.md`/`AGENTS.md`/system-prompt append flags).
+2. **Brief** (per spawn, written by the parent): goal, acceptance criteria,
+   constraints, interface contracts it must respect, references (artifact IDs,
+   files, decisions; references, not pasted content), budget, report format,
+   and roster (who it may talk to).
+3. **Workspace handle** (§7).
+4. **Coordination primer**: a generated skill explaining `agents.*`, `board.*`,
+   `topic.*`, the inbox and ping etiquette.
+
+The brief is sent as the first prompt **and** written to `.agent/brief.md` in
+the workspace so it survives context compaction. Quality depends mostly on the
+brief; the parent's spawn tool requires the acceptance-criteria field.
+
+### 8.4 Swarm protocol (sub-agent ↔ sub-agent)
+
+How it stays manageable as it grows:
+
+1. **Coordinate through shared state first.** Claim tasks on the board,
+   publish artifacts and decisions; others read what they need. Messages are
+   the exception.
+2. **Hierarchy with bounded fan-out** (default ≤ 8 children per agent). Leads
+   summarise their subtree upward.
+3. **Contracts before workers.** A lead fixes interfaces, file ownership and
+   schemas on the board before spawning workers, so workers rarely need to
+   talk.
+4. **Topics, not broadcast.** Agents subscribe to channels; direct messages go
+   to a name or a role.
+5. **Typed, small messages**: `request | inform | result | claim | ping`, with
+   artifact references instead of content, `causation_id`, TTL.
+6. **Inbox at turn boundaries**: batched; summarised once it exceeds a
+   coordination budget (default 10% of the context window).
+7. **Isolation for code**: workspace per agent, file leases on the board, an
+   integrator merges.
+8. **Hard limits enforced by `SwarmDO`, not trusted to harnesses**: budgets per
+   tree and subtree (tokens, money, time); depth and fan-out caps; max rounds
+   per agent pair; deadlock detection on the waits-for graph; stuck detection
+   (no progress for N minutes); kill a subtree.
+
+Scale (agreed for now): 10–20 agents in a hierarchy is the practical ceiling
+for coding on one codebase; research-style fan-out goes wider. API rate limits
+and money run out before CPU.
+
+```
+agents.send(to: name | role, msg) · agents.inbox(since?)
+board.claim / release / update / list · topic.publish / subscribe
+```
+
+### 8.5 Ping: soft steering
+
+`agents.ping(target, note)` adds a short message to the target's **next turn**
+as a user-role message, e.g. "Suggestion: read your inbox; sub-agent X is
+stuck." It steers without interrupting (`agents.interrupt` is the hard
+version).
+
+- The message is **always attributed** ("from agent X"), never presented as
+  the human, so an agent cannot borrow the user's authority. A ping is a
+  suggestion, not an instruction.
+- By default only ancestors and the swarm supervisor may ping; peers may ping
+  within their roster at a rate limit.
+- `SwarmDO` pings automatically on stuck detection, e.g. it pings the lead
+  when a worker has not progressed.
+- Delivered at the next turn boundary (ACP cannot inject mid-turn).
+
+### 8.6 Validators
+
+Two hooks in the message path (from the topology sketch):
+
+- **Communication validator** on every agent-to-agent message: schema, size,
+  roster and permissions, loop detection, budget, secret/PII leakage, prompt
+  injection heuristics. Deterministic; runs in the control plane.
+- **Response validator** on results going up to a parent or to the human:
+  checks the result against the brief's acceptance criteria. Can **send it
+  back** with feedback ("push for more"), capped at N rounds, then escalates
+  to the parent or human.
+
+Deterministic checks always run. LLM-judged checks run on a cheap model and
+are **tiered** (results going to the human; sampled for internal messages),
+because judging every message at swarm scale would double cost. Every
+verdict is a `validation` event.
+
+### 8.7 A2A
+
+- Internal payloads use **A2A's data model** (Task, Message, Artifact, task
+  states), so external exposure is a thin HTTP binding.
+- **Outbound**: external A2A agents are reachable as MCP tools
+  (`a2a.call(agentCardUrl, msg)`), discovered via
   `/.well-known/agent-card.json`.
-- **Inbound:** any session or saved "agent profile" can be published as an A2A
-  endpoint with its own Agent Card, behind auth.
-- Spec version: target A2A **v1.0** [verify final status; some implementations
-  still on 0.3].
+- **Inbound**: any agent profile can be published as an A2A endpoint with an
+  Agent Card, behind auth; inbound messages pass the communication validator.
+- Target A2A v1.0 [verify final status; some implementations are on 0.3].
 
-### 7.3 Sub-agent ↔ sub-agent ("SA2SA") [definition to confirm]
+---
 
-Interpreted as sibling/peer messaging without routing through the parent:
+## 9. High-level mode
 
-```
-agents.send(to: sessionId | role, message)
-agents.inbox(since?)
-```
+For anyone who wants results fast: non-technical users and technical users in
+a hurry.
 
-Each `SessionDO` has a mailbox. Peer messaging is where multi-agent systems go
-chaotic, so it is constrained by default:
+- **Intent in, outcome out.** The user describes the outcome; a **recipe**
+  (saved swarm shape + profiles + validators) picks harness, model, effort and
+  workspace. Recipes are editable in low level.
+- **What it shows**: the task board as progress, versions and attempts (§7),
+  approvals waiting for you, cost so far, and the final result with a diff or
+  preview. Nothing else unless asked.
+- **Attention budget**: notifications only when a person must act or can use
+  a result.
+- **One click down** to the raw events of any step.
 
-- Messages are only allowed within one **task tree** (same root session) unless
-  explicitly granted.
-- Every tree has a **budget** (tokens, $, wall time) and **max depth/fan-out**,
-  enforced in `SessionDO`, not trusted to the harness.
-- Loop detection: a cap on message rounds between the same pair.
-- Every message is an event in both sessions' logs.
+---
 
-## 8. Security model
+## 10. Security model
 
-- Device keypairs; phone and desktop are enrolled devices of a `UserDO`.
-- Secrets (API keys, harness logins) stay on the desktop node; the control
-  plane never sees them.
-- Approval policy per action class (shell, file write outside workspace,
-  network, CUA host control, A2A inbound) — approvals can come from the phone.
-- MCP hub is the enforcement point for tool permissions across all harnesses.
-- Celld peer traffic over a private network only; local workerd bound to
-  localhost (tunnel for phone).
+- Devices and nodes are enrolled into a `UserDO` with keypairs.
+- Secrets (API keys, harness logins, brokered OAuth) never leave the node.
+- Approval policy per action class (shell, writes outside the workspace,
+  network, CUA host control, A2A inbound, cross-node spawn); approvals can come
+  from the phone.
+- The MCP hub enforces tool permissions for every harness; the communication
+  validator enforces agent-to-agent rules.
+- Pings and agent messages are attributed and never carry user authority.
+- Celld peer traffic stays on a private network; local workerd binds to
+  localhost.
 
-## 9. Repository layout (planned)
+---
+
+## 11. Repository layout (planned)
 
 ```
 apps/
-  desktop/        Tauri app (Rust node + webview UI)
+  desktop/        Tauri app (UI + embedded node)
+  node/           Execution node (Rust; headless binary + library)
   control-plane/  Workers bundle (DOs, API, PWA hosting) + wrangler.jsonc
   web/            Shared UI (desktop webview + phone PWA)
 packages/
-  protocol/       Event log schema, snapshot format, A2A types (TS + Rust codegen)
-  agentctl/       CLI: deploy, migrate, inspect
+  protocol/       Events, messages, briefs, snapshots, A2A types (TS + Rust)
+  agentctl/       CLI: deploy, replicate, promote, migrate, inspect
 docs/
 ```
 
-## 10. Milestones
+---
 
-- **M0 — spikes (de-risk before building):**
-  1. workerd sidecar with SQLite DO + alarms + restart survival on macOS,
-     Windows, Linux.
-  2. Same bundle deployed unchanged to Celld (`celld dev`) and Cloudflare.
-  3. Drive Claude Code over ACP from Rust, with DeepSeek through
-     `ANTHROPIC_BASE_URL`.
-- **M1 — vertical slice:** start a Claude Code session from the phone PWA, it
-  runs on the desktop, every event streams live; snapshot export/import works.
-- **M2 — one config, every harness:** Codex + Pi, model gateway, MCP hub,
-  skills compiler.
-- **M3 — agent graph:** `agents.spawn` across harnesses, budgets, mailbox,
-  A2A in/out.
-- **M4 — run anywhere:** `agentctl deploy` + `migrate` between local, Celld,
-  Cloudflare.
-- **M5 — CUA** in VM, host opt-in.
-- **M6 — high-level UI** for non-technical users.
+## 12. Milestones
 
-## 11. Open questions
+- **M0, spikes:**
+  1. workerd sidecar: SQLite DO + alarms + restart survival on macOS, Windows,
+     Linux.
+  2. Same bundle unchanged on Celld (`celld dev`) and Cloudflare.
+  3. Drive Claude Code (with DeepSeek via `ANTHROPIC_BASE_URL`) and `dsh` over
+     ACP from Rust.
+  4. Log replication between two local workerd instances with lease fencing.
+- **M1, vertical slice:** start a session from the phone PWA, it runs on the
+  laptop, events stream live; the git-worktree workspace with versions.
+- **M2, one config, every harness:** Codex, Pi, `dsh`; model gateway, auth
+  broker, MCP hub, skills compiler.
+- **M3, agent graph:** cross-harness spawn with profiles and briefs, task
+  board, topics, ping, validators, budgets; A2A in and out.
+- **M4, run anywhere:** second node (EC2), cross-node trees, replication to
+  cloud, promote/migrate; GitHub as a Source; Dolt and container workspaces.
+- **M5, CUA** in a VM, host opt-in.
+- **M6, high-level mode** with recipes.
 
-1. "SA2SA" — confirm the meaning (§7.3).
-2. Pi ACP adapter: which fork to adopt, or write our own over `pi --mode rpc`.
-3. Phone reachability in local mode: Tailscale vs Cloudflare Tunnel as the
-   default recommendation.
-4. Multi-user: single-user only for now, or design `UserDO` for teams?
+---
+
+## 13. Open questions
+
+1. Position relative to `dsh`: one harness among many, or the default engine
+   (§6.1).
+2. What "pando" refers to; link needed (§7).
+3. Pi ACP adapter: which fork, or our own over `pi --mode rpc`.
+4. OpenAI terms for ChatGPT login in third-party harnesses: confirm before
+   shipping the broker (§6.2).
+5. `RepoDO` (git inside the control plane): build, or rely on nodes + GitHub.
+6. Phone reachability in local-only mode: Tailscale vs Cloudflare Tunnel vs
+   cloud replica as the default.
+7. Multi-user: single-user only, or design `UserDO` for teams now.
