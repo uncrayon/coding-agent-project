@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -82,6 +82,10 @@ impl Supervisor {
         &self.store
     }
 
+    fn live(&self) -> MutexGuard<'_, HashMap<SessionId, mpsc::UnboundedSender<Command>>> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn workspace(&self) -> Workspace {
         Workspace::new(&self.cfg.work_root, self.store.node().clone())
     }
@@ -100,7 +104,7 @@ impl Supervisor {
     }
 
     async fn command(&self, session: &SessionId, make: impl FnOnce(oneshot::Sender<JobResult>) -> Command) -> JobResult {
-        let Some(tx) = self.live.lock().unwrap().get(session).cloned() else {
+        let Some(tx) = self.live().get(session).cloned() else {
             return JobResult::Failed { reason: "session is not running on this node".into() };
         };
         let (reply, rx) = oneshot::channel();
@@ -135,13 +139,44 @@ impl Supervisor {
         };
         self.store.put_session(&row).map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::unbounded_channel();
-        self.live.lock().unwrap().insert(session.clone(), tx);
+        self.live().insert(session.clone(), tx);
         let me = self.clone();
+        let turn = tokio::spawn({
+            let (me, session) = (me.clone(), session.clone());
+            async move { me.run(session, prompt, harness, model, repo, rx).await }
+        });
         Ok(Some(tokio::spawn(async move {
-            let report = me.run(session.clone(), prompt, harness, model, repo, rx).await;
-            me.live.lock().unwrap().remove(&session);
+            let report = match turn.await {
+                Ok(report) => report,
+                Err(e) => me.after_panic(&session, e),
+            };
+            me.live().remove(&session);
             report
         })))
+    }
+
+    /// The session task died without ending its turn: run the end-of-turn teardown, then log
+    /// the panic and the terminal `status failed`.
+    fn after_panic(&self, session: &SessionId, e: tokio::task::JoinError) -> TurnReport {
+        let message = match e.try_into_panic() {
+            Ok(p) => p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic".into()),
+            Err(e) => e.to_string(),
+        };
+        self.stop_harness(session);
+        let worktree = self.workspace().worktree_path(ulid_of(session));
+        self.log_one(session, self.node_actor(), EventBody::Error(ErrorPayload { location: "supervisor".into(), message: format!("session task panicked: {message}"), raw: None }));
+        self.finish_failed(session, TurnReport { worktree, ..Default::default() }, "session task panicked")
+    }
+
+    /// End-of-turn step 1 (§1.8): the harness group recorded for this session is killed and
+    /// forgotten. Idempotent, so the normal and the panic path both run it.
+    fn stop_harness(&self, session: &SessionId) {
+        if let Ok(Some(row)) = self.store.session(session)
+            && let (Some(pgid), Some(start)) = (row.adapter_pgid, row.adapter_start_time.as_deref())
+        {
+            process::reap_orphan(pgid as i32, start);
+        }
+        let _ = self.store.set_adapter(session, None, None);
     }
 
     fn node_actor(&self) -> Actor {
@@ -194,7 +229,7 @@ impl Supervisor {
             Err(e) => return self.finish_failed(&session, report, &format!("launch: {e}")),
         };
         let result = self.drive(&session, &harness, &prompt, spec, &wire_dir.join(format!("{ulid}.jsonl")), &mut commands).await;
-        let _ = self.store.set_adapter(&session, None, None);
+        self.stop_harness(&session);
         commands.close();
         while let Ok(cmd) = commands.try_recv() {
             let (Command::Decide(_, r) | Command::Cancel(r)) = cmd;
@@ -426,6 +461,10 @@ impl Turn {
     }
 
     fn decide(&mut self, d: ApprovalDecision) -> JobResult {
+        #[cfg(feature = "test-auto-allow")]
+        if self.harness.as_str() == "test-panic" {
+            panic!("test-panic harness got a decision");
+        }
         let Some((reply, options)) = self.pending.remove(&d.request_id) else {
             return JobResult::Failed { reason: "no pending request with that id".into() };
         };

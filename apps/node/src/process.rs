@@ -77,7 +77,7 @@ pub fn is_alive(pid: i32) -> bool {
 }
 
 /// Live members of process group `pgid`, with their start times.
-fn group_members(pgid: i32) -> Vec<(i32, u64)> {
+pub fn group_members(pgid: i32) -> Vec<(i32, u64)> {
     let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
     dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
         .filter_map(|pid| {
@@ -87,13 +87,13 @@ fn group_members(pgid: i32) -> Vec<(i32, u64)> {
         .collect()
 }
 
-/// Kills a group the node recorded before it stopped, when it is still ours: the leader is
-/// alive with the recorded start time, or the leader is gone and members it started remain.
-/// Returns whether it signalled the group.
+/// Kills a group the node recorded, when it is still ours: the leader (alive or a zombie, which
+/// holds its pid) has the recorded start time, or the leader is gone and members it started
+/// remain. Returns whether it signalled the group.
 pub fn reap_orphan(pgid: i32, start_time: &str) -> bool {
     let Ok(recorded) = start_time.parse::<u64>() else { return false };
     let ours = match proc_start_time(pgid) {
-        Some(t) => t == start_time && is_alive(pgid),
+        Some(t) => t == start_time,
         None => {
             let members = group_members(pgid);
             !members.is_empty() && members.iter().all(|(_, t)| *t >= recorded)

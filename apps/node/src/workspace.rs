@@ -188,27 +188,16 @@ impl Workspace {
         }
         let parent = self.git.run(&wt, &["rev-parse", "HEAD"])?;
         self.git.run(&wt, &["add", "-A"])?;
-        let t = |k: &str, v: &str| format!("{k}: {v}");
         let message = format!("Checkpoint {}", end.session);
-        self.git.run(
-            &wt,
-            &[
-                "commit",
-                "-q",
-                "--no-verify",
-                "--no-gpg-sign",
-                "-m",
-                &message,
-                "--trailer",
-                &t("Agent-Session", end.session.as_str()),
-                "--trailer",
-                &t("Causation-Id", status_eid.as_str()),
-                "--trailer",
-                &t("Harness", end.harness.as_str()),
-                "--trailer",
-                &t("Model", &end.model),
-            ],
-        )?;
+        let trailers = trailer_args(&[
+            ("Agent-Session", end.session.as_str()),
+            ("Causation-Id", status_eid.as_str()),
+            ("Harness", end.harness.as_str()),
+            ("Model", &end.model),
+        ]);
+        let mut args = vec!["commit", "-q", "--no-verify", "--no-gpg-sign", "-m", &message];
+        args.extend(trailers.iter().map(String::as_str));
+        self.git.run(&wt, &args)?;
         self.complete(store, &end.session, &end.repo, status_eid, status, state, &parent)
     }
 
@@ -292,6 +281,18 @@ impl Workspace {
         let repo = common.parent().ok_or("no repo dir")?;
         Ok(repo.file_name().ok_or("no repo name")?.to_string_lossy().into())
     }
+}
+
+/// A trailer value from outside the node's own constants, kept only if it cannot start a
+/// second trailer or fold into the next line (§1.9); anything else is the literal `invalid`.
+pub fn trailer_value(v: &str) -> String {
+    let safe = (1..=128).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b));
+    if safe { v.to_string() } else { "invalid".to_string() }
+}
+
+/// `--trailer` arguments for `git commit`, every value through [`trailer_value`].
+pub fn trailer_args(pairs: &[(&str, &str)]) -> Vec<String> {
+    pairs.iter().flat_map(|(k, v)| ["--trailer".to_string(), format!("{k}: {}", trailer_value(v))]).collect()
 }
 
 fn state_name(s: StatusState) -> &'static str {
@@ -569,6 +570,132 @@ mod tests {
         assert_eq!(events[0].eid, status_eid);
         assert!(matches!(&events[0].body, EventBody::Status(s) if s.state == StatusState::Failed && s.detail.as_deref() == Some("node restarted before checkpoint")));
         assert_eq!(t.head_count(&wt), 1);
+    }
+
+    mod trailer {
+        use super::*;
+
+        const KEYS: [&str; 4] = ["Agent-Session", "Causation-Id", "Harness", "Model"];
+        const HOSTILE: [char; 9] = ['\r', '\n', '\0', '\u{85}', '\u{2028}', '\u{2029}', ':', ' ', '\t'];
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+            fn char(&mut self) -> char {
+                match self.below(3) {
+                    0 => HOSTILE[self.below(HOSTILE.len() as u64) as usize],
+                    1 => b"abcXYZ019._:/@+-"[self.below(16) as usize] as char,
+                    _ => loop {
+                        if let Some(c) = char::from_u32(self.below(0x11_0000) as u32) {
+                            break c;
+                        }
+                    },
+                }
+            }
+            fn value(&mut self) -> String {
+                let len = self.below(40);
+                (0..len).map(|_| self.char()).collect()
+            }
+        }
+
+        fn parsed(git: &Git, dir: &Path) -> Vec<(String, String)> {
+            let message = git.run(dir, &["log", "-1", "--format=%B"]).unwrap();
+            let mut child = Command::new("git")
+                .current_dir(dir)
+                .env_clear()
+                .envs(git.env())
+                .args(["interpret-trailers", "--parse"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), message.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            String::from_utf8(out.stdout).unwrap().lines().map(|l| l.split_once(": ").map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or((l.to_string(), String::new()))).collect()
+        }
+
+        fn commit(git: &Git, dir: &Path, trailers: &[String]) {
+            let mut args = vec!["commit", "-q", "--allow-empty", "--no-verify", "--no-gpg-sign", "-m", "Checkpoint"];
+            args.extend(trailers.iter().map(String::as_str));
+            git.run(dir, &args).unwrap();
+        }
+
+        fn scratch_repo(name: &str) -> (PathBuf, Git) {
+            let dir = std::env::temp_dir().join(format!("alethio-trailer-{name}-{}", ulid::Ulid::generate()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let git = Git::new();
+            git.run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+            (dir, git)
+        }
+
+        #[test]
+        fn raw_newline_value_forges_a_trailer_without_sanitizing() {
+            let (dir, git) = scratch_repo("raw");
+            commit(&git, &dir, &["--trailer".into(), "Model: x\nCausation-Id: cp/forged".into()]);
+            let keys: Vec<String> = parsed(&git, &dir).into_iter().map(|(k, _)| k).collect();
+            assert_eq!(keys, ["Model", "Causation-Id"], "the attack the sanitizer stops is real");
+        }
+
+        #[test]
+        fn no_dynamic_trailer_value_can_add_a_trailer() {
+            let seed = std::env::var("ALETHIO_PROP_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| ulid::Ulid::generate().random() as u64 | 1);
+            let mut rng = Rng(seed);
+            let (dir, git) = scratch_repo("prop");
+            let mut cases: Vec<[String; 4]> = HOSTILE.iter().map(|c| std::array::from_fn(|i| format!("v{i}{c}Causation-Id: cp/forged"))).collect();
+            cases.extend((0..200).map(|_| std::array::from_fn(|_| rng.value())));
+            for values in cases {
+                let pairs: Vec<(&str, &str)> = KEYS.iter().copied().zip(values.iter().map(String::as_str)).collect();
+                commit(&git, &dir, &trailer_args(&pairs));
+                let got = parsed(&git, &dir);
+                let keys: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, KEYS, "seed {seed}: values {values:?} gave trailers {got:?}");
+                for ((_, read), sent) in got.iter().zip(&values) {
+                    assert!(read == sent || read == "invalid", "seed {seed}: {sent:?} read back as {read:?}");
+                    assert!(!sent.chars().any(|c| HOSTILE.contains(&c) && c != ':') || read == "invalid", "seed {seed}: {sent:?} kept");
+                }
+            }
+        }
+
+        #[test]
+        fn invalid_model_becomes_the_literal_invalid() {
+            let t = setup("trailer-invalid");
+            let wt = t.prepare();
+            std::fs::write(wt.join("a.txt"), "a").unwrap();
+            let end = TurnEnd {
+                session: t.session.clone(),
+                harness: HarnessId::parse("claude-code").unwrap(),
+                model: "deepseek-flash\nCausation-Id: cp/forged".into(),
+                repo: t.repo(),
+                state: StatusState::Done,
+                stop_reason: Some("end_turn".into()),
+            };
+            t.ws.end_turn(&t.store, end).unwrap();
+            let events = t.events();
+            let c = checkpoint(&events[0]);
+            assert_eq!(c.trailers.model, "invalid");
+            assert_eq!(c.trailers.causation_id, events[1].eid);
+            let keys: Vec<String> = parsed(t.ws.git(), &wt).into_iter().map(|(k, _)| k).collect();
+            assert_eq!(keys, KEYS);
+        }
+
+        #[test]
+        fn real_ids_pass_unchanged() {
+            let t = setup("trailer-ids");
+            let eid = t.store.mint_eid();
+            for v in [t.session.as_str(), eid.as_str(), "claude-code", "deepseek-flash", "unreported:deepseek-flash"] {
+                assert_eq!(trailer_value(v), v);
+            }
+            assert_eq!(trailer_value(&"a".repeat(129)), "invalid");
+            assert_eq!(trailer_value(""), "invalid");
+        }
     }
 
     #[test]

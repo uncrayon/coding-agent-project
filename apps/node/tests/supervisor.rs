@@ -31,9 +31,13 @@ fn rig(name: &str) -> Rig {
 
 impl Rig {
     fn start(&self) -> (SessionId, tokio::task::JoinHandle<alethio_node::supervisor::TurnReport>) {
+        self.start_as("claude-code")
+    }
+
+    fn start_as(&self, harness: &str) -> (SessionId, tokio::task::JoinHandle<alethio_node::supervisor::TurnReport>) {
         let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
         let repo = RepoRef::NodeLocal { node: self.node.clone(), name: "scratch".into() };
-        let h = self.sup.start(session.clone(), "create hello.txt containing hi".into(), HarnessId::parse("claude-code").unwrap(), "deepseek-flash".into(), repo);
+        let h = self.sup.start(session.clone(), "create hello.txt containing hi".into(), HarnessId::parse(harness).unwrap(), "deepseek-flash".into(), repo);
         (session, h.unwrap().unwrap())
     }
 
@@ -144,4 +148,69 @@ async fn unknown_request_and_unoffered_option_are_not_ok() {
     assert_eq!(r.decide(&s, request_id(&req), "allow").await, JobResult::Ok);
     h.await.unwrap();
     assert!(r.sup.start(s, "again".into(), HarnessId::parse("claude-code").unwrap(), "m".into(), RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() }).unwrap().is_none(), "a redelivered start is a no-op");
+}
+
+#[cfg(feature = "test-auto-allow")]
+mod panic {
+    use super::*;
+
+    struct Panicked {
+        r: Rig,
+        s: SessionId,
+        req: RequestId,
+        pgid: i32,
+        members: Vec<i32>,
+        report: alethio_node::supervisor::TurnReport,
+        first_decision: JobResult,
+    }
+
+    async fn panicked(name: &str) -> Panicked {
+        let r = rig(name);
+        let (s, h) = r.start_as("test-panic");
+        let req = request_id(&r.wait_for(&s, "approval_request").await);
+        let pgid = r.store.session(&s).unwrap().unwrap().adapter_pgid.unwrap() as i32;
+        let members: Vec<i32> = alethio_node::process::group_members(pgid).into_iter().map(|m| m.0).collect();
+        assert!(members.len() >= 2, "harness group has a leader and a member before the panic: {members:?}");
+        let first_decision = r.decide(&s, req.clone(), "allow").await;
+        let report = tokio::time::timeout(Duration::from_secs(20), h).await.expect("supervising task ends").expect("supervising task does not panic");
+        Panicked { r, s, req, pgid, members, report, first_decision }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn panic_logs_failed_and_frees_the_live_entry() {
+        let p = panicked("sup-panic-failed").await;
+        assert_eq!(p.report.state, "failed");
+        assert!(matches!(p.first_decision, JobResult::Failed { .. }), "the decision that hit the panic is not ok");
+        let st = last_status(&p.r.store, &p.s);
+        assert_eq!((st.state, st.detail.as_deref()), (StatusState::Failed, Some("session task panicked")));
+        let events = p.r.store.events(&p.s).unwrap();
+        let error = events.iter().find_map(|e| if let EventBody::Error(x) = &e.body { Some(x) } else { None }).expect("an error event");
+        assert_eq!(error.location, "supervisor");
+        assert!(error.message.contains("test-panic harness got a decision"), "panic message logged: {}", error.message);
+        let t = types(&p.r.store, &p.s);
+        assert_eq!(&t[t.len() - 2..], ["error", "status"]);
+        assert_eq!(p.r.store.session(&p.s).unwrap().unwrap().state, "failed");
+        assert!(p.r.store.session(&p.s).unwrap().unwrap().adapter_pgid.is_none(), "group cleared");
+        let frame = format!(r#"{{"t":"events","session":"{}","events":{}}}"#, p.s, serde_json::to_string(&events).unwrap());
+        alethio_protocol::parse_node_to_cp(&frame).expect("panic events pass the control plane's parser");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn panic_kills_the_harness_group() {
+        let p = panicked("sup-panic-group").await;
+        let alive = || p.members.iter().copied().filter(|m| alethio_node::process::is_alive(*m)).collect::<Vec<_>>();
+        let t = Instant::now();
+        while !alive().is_empty() && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(alive().is_empty(), "members {:?} of harness group {} outlived the panic", alive(), p.pgid);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decision_for_a_panicked_session_is_answered_not_running() {
+        let p = panicked("sup-panic-decision").await;
+        let again = p.r.decide(&p.s, p.req.clone(), "allow").await;
+        assert_eq!(again, JobResult::Failed { reason: "session is not running on this node".into() });
+        assert_eq!(p.r.sup.handle_job(p.s.clone(), Job::Cancel).await, JobResult::Failed { reason: "session is not running on this node".into() });
+    }
 }

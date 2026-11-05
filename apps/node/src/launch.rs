@@ -59,6 +59,16 @@ fn claude_code(paths: &HarnessPaths, model: &str, home: &Path) -> Built {
     (paths.node_bin.clone(), vec![adapter_entry(paths).display().to_string()], env.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 
+/// The Claude profile under a shell that leaves a background `sleep` in the harness group,
+/// so a test can see whether the whole group dies.
+#[cfg(feature = "test-auto-allow")]
+fn test_panic(paths: &HarnessPaths, model: &str, home: &Path) -> Built {
+    let (program, args, env) = claude_code(paths, model, home);
+    let script = r#"sleep 600 & exec "$0" "$@""#.to_string();
+    let args = ["-c".to_string(), script, program.display().to_string()].into_iter().chain(args).collect();
+    ("/bin/sh".into(), args, env)
+}
+
 fn adapter_dir(paths: &HarnessPaths) -> PathBuf {
     paths.harness_dir.join("claude-code/node_modules/@agentclientprotocol/claude-agent-acp")
 }
@@ -71,6 +81,8 @@ fn adapter_entry(paths: &HarnessPaths) -> PathBuf {
 fn profile(harness: &HarnessId) -> Option<Profile> {
     match harness.as_str() {
         "claude-code" => Some(Profile { allow: &["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"], build: claude_code }),
+        #[cfg(feature = "test-auto-allow")]
+        "test-panic" => Some(Profile { allow: &[], build: test_panic }),
         _ => None,
     }
 }
