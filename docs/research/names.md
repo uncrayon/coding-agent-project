@@ -1,4 +1,18 @@
-# Name availability report: "Alethio"
+# Name research
+
+One section per candidate name. Checked from a cloud container; trademark offices that blocked automated access are listed as not checked. **Not legal advice: get a lawyer's clearance opinion before filing or launching.**
+
+Status:
+
+| Name | Verdict | Section |
+|---|---|---|
+| Alethio | Don't use as-is (Alethe Agents conflict, crowded Aletheia root) | below |
+| Iorek | Check running | pending |
+| Cittàgazze | Check running | pending |
+
+---
+
+## Alethio
 
 Checked 2026-11-05. **This is not legal advice. A trademark lawyer must confirm clearance before you file or launch.** Nothing was registered, bought, created or posted during these checks.
 
@@ -125,3 +139,7 @@ None of this is a hard legal block. Together it means real customer confusion an
 - **Avoid other "Alethe-/Aletheia-" forms.** That root is the crowded one.
 
 Evidence files (RDAP JSON and page captures) are in /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad, e.g. /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/rdap_io2.json, /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/rdap_co2.json, /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/au_alethiometer.html and /tmp/claude-0/-home-user-coding-agent-project/b61f7dd8-5116-5cb6-b718-33468ed2564f/scratchpad/af.html.
+
+### Follow-up: alethio.io and alethio.ai (checked 2026-11-05)
+
+Neither is listed for sale. Afternic returns 404 for both; Sedo and Dan show only generic pages with no listing or price. Both are registered at 101domain with privacy protection (alethio.io since 2017-12, expires 2027-12; alethio.ai since 2018-07, expires 2028-07) and share one server. alethio.ai redirects to `alethio.career.greetinghr.com` (now 404), which points to the Korean company 주식회사 알레시오 (inferred, not confirmed). Getting either means a private approach to the owner.
