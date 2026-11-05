@@ -1,0 +1,27 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = .repoWorker),
+    (name = "dostore", disk = (path = "@DATA@/do", writable = true)),
+    (name = "packdir", disk = (path = "@DATA@/packs", writable = true)),
+  ],
+  sockets = [ (name = "http", address = "127.0.0.1:@PORT@", http = (), service = "main") ],
+);
+
+const repoWorker :Workerd.Worker = (
+  modules = [
+    (name = "worker.js", esModule = embed "../../dist/worker.js"),
+    (name = "gixidx.wasm", wasm = embed "../../dist/gixidx.wasm"),
+  ],
+  compatibilityDate = "2026-10-01",
+  bindings = [
+    (name = "REPO", durableObjectNamespace = "RepoDO"),
+    (name = "PACKDIR", service = "packdir"),
+    (name = "INDEXER", text = "@INDEXER@"),
+    (name = "ADVERTISE", text = "@ADVERTISE@"),
+    (name = "BLOB", text = "@BLOB@"),
+  ],
+  durableObjectNamespaces = [ (className = "RepoDO", uniqueKey = "baby-pando-repo", enableSql = true) ],
+  durableObjectStorage = (localDisk = "dostore"),
+);

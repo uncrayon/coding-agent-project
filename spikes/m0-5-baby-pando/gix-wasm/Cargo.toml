@@ -1,0 +1,21 @@
+[package]
+name = "gixidx"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gix-pack = { version = "=0.77.0", default-features = false, features = ["streaming-input", "sha1", "wasm", "pack-cache-lru-static"] }
+gix-features = { version = "=0.50.0", features = ["progress"] }
+gix-hash = { version = "=0.28.1", features = ["sha1"] }
+gix-object = "=0.66.1"
+gix-zlib = "=0.4.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
