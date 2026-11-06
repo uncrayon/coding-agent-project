@@ -114,14 +114,6 @@ async function wipe_(env: Env): Promise<Response> {
   return json(step);
 }
 
-function cookieOf(req: Request): string | null {
-  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
-    const [k, ...v] = part.trim().split("=");
-    if (k === "alethio_device") return v.join("=");
-  }
-  return null;
-}
-
 /** `/api/replication*` (§1.5) for an authenticated device; index.ts calls this once it routes them. */
 export async function replicationApi(req: Request, env: Env, path: string): Promise<Response> {
   const body = req.method === "POST" ? ((await req.json().catch(() => null)) as Record<string, unknown> | null) : {};
@@ -152,13 +144,6 @@ export async function replicationApi(req: Request, env: Env, path: string): Prom
 /** Answers `/repl/*` and `/admin/wipe`; null for any other path. */
 export async function replRoute(req: Request, env: Env): Promise<Response | null> {
   const url = new URL(req.url);
-  if (url.pathname === "/api/replication" || url.pathname.startsWith("/api/replication/")) {
-    if (!config(env).cp) return json({ error: "not_found" }, 404);
-    const raw = cookieOf(req);
-    const who = raw ? await user(env).replRpc("whoami", { name: "user:default", body: { sha: createHash("sha256").update(raw).digest("hex") } }) : null;
-    if (!who) return json({ error: "unauthorized" }, 401);
-    return replicationApi(req, env, url.pathname);
-  }
   const m = url.pathname.match(/^\/repl\/(?:(_)\/hello|([A-Za-z]+)\/([^/]+)\/([a-z_]+))$/);
   const wipe = url.pathname === "/admin/wipe";
   if (!m && !wipe) return null;

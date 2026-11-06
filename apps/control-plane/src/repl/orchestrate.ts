@@ -532,12 +532,6 @@ export class Orchestrator {
         return this.wipeStep();
       case "reissue_add":
         return this.reissueAdd(body as { method: string; key: string });
-      case "whoami":
-        return (
-          this.sql
-            .exec<{ device_id: string }>("SELECT device_id FROM devices WHERE credential = ? AND kind = 'device' AND revoked_at IS NULL", String(body.sha))
-            .toArray()[0]?.device_id ?? null
-        );
       default:
         return undefined;
     }
