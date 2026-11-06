@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost">
+<title>Setup</title>
+<link rel="stylesheet" href="setup.css">
+<script src="setup.js" defer></script>
+</head>
+<body>
+<main data-testid="setup">
+  <h1 id="title">Setup</h1>
+  <section aria-labelledby="h-phone">
+    <h2 id="h-phone">Phone</h2>
+    <div id="phone"></div>
+    <label class="switch"><input type="checkbox" data-testid="lan-toggle" id="lan"> Listen on the local network</label>
+  </section>
+  <section aria-labelledby="h-key">
+    <h2 id="h-key">Model provider key</h2>
+    <form id="key-form" autocomplete="off">
+      <div class="row">
+        <select data-testid="key-provider" id="provider" aria-label="Provider"></select>
+        <input data-testid="key-input" id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the API key" aria-label="API key">
+        <button data-testid="key-save" type="submit">Save</button>
+      </div>
+      <p id="key-result" class="note" role="status"></p>
+    </form>
+    <div id="keys"></div>
+    <p class="note" id="key-where"></p>
+  </section>
+  <section aria-labelledby="h-claude">
+    <h2 id="h-claude">Claude Code</h2>
+    <div id="claude"></div>
+  </section>
+  <section aria-labelledby="h-stack">
+    <h2 id="h-stack">This computer</h2>
+    <div id="stack"></div>
+    <div id="harnesses" class="chips"></div>
+  </section>
+  <button data-testid="open-main" id="open-main" class="primary">Open</button>
+</main>
+</body>
+</html>

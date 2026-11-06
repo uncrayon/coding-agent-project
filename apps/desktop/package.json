@@ -1,0 +1,13 @@
+{
+  "name": "@alethio/desktop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "catalog:",
+    "jsqr": "catalog:",
+    "pngjs": "catalog:"
+  }
+}

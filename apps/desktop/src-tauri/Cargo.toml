@@ -1,0 +1,33 @@
+[package]
+name = "alethio-desktop"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "alethio_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alethio-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+serde_json.workspace = true
+tauri-build.workspace = true
+
+[dependencies]
+alethio-protocol = { path = "../../../packages/protocol/rust" }
+qrcode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tauri.workspace = true
+time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["process", "signal"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tauri = { workspace = true, features = ["test"] }
