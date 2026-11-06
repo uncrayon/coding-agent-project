@@ -1,0 +1,100 @@
+// Placement (docs/M4-PLAN.md §1.6): which machine runs a session. One pure function over the
+// user's nodes, so every rule and every ineligibility reason is a row in a table test.
+import type {
+  HarnessId,
+  IneligibleWhy,
+  NodeAllow,
+  NodeCapabilities,
+  NodeId,
+  PlacementCandidate,
+  PlacementNeed,
+  PlacementReason,
+  WorkspaceInfo,
+  WorkspaceProviderId,
+} from "@alethio/protocol";
+
+/** A node as placement sees it. `caps` is null for a node that has not said hello under M4 code. */
+export interface NodeRow {
+  node: NodeId;
+  name: string;
+  caps: NodeCapabilities | null;
+  online: boolean;
+  last_seen: string | null;
+  live_sessions: number;
+}
+
+export interface Need {
+  harness: HarnessId;
+  /** Recorded for the user; plays no part in eligibility (§1.6). */
+  model: string;
+  provider: WorkspaceProviderId;
+  /** A node the request or the workspace names; it is chosen when capable and allowed, online or not. */
+  pinned: NodeId | null;
+  spawner: NodeId | null;
+  allowed: NodeAllow;
+  /** Never chosen (the node a session is moving away from). */
+  exclude: NodeId[];
+}
+
+export type Placed =
+  | { ok: true; node: NodeId; reason: PlacementReason; candidates: PlacementCandidate[] }
+  | { ok: false; error: "no_capable_node" | "not_allowed"; candidates: PlacementCandidate[] };
+
+/** An M3 hello lists no workspaces: the git worktree is implied. */
+const IMPLIED: WorkspaceInfo[] = [{ provider: "git-worktree", ready: true, detail: null }];
+
+const harnessOf = (n: NodeRow, need: Need) => n.caps?.harnesses.find((h) => h.id === need.harness);
+const workspaceOf = (n: NodeRow, need: Need) => (n.caps ? (n.caps.workspaces ?? IMPLIED).find((w) => w.provider === need.provider) : undefined);
+
+/**
+ * Why a node cannot take the session, first failing row wins. A node with unknown capabilities
+ * passes the capability rows: it can only be chosen when pinned, and the node itself refuses a job
+ * it cannot run.
+ */
+const CHECKS: readonly [IneligibleWhy, (n: NodeRow, need: Need) => boolean][] = [
+  ["not_allowed", (n, need) => need.allowed !== "any" && !need.allowed.includes(n.node)],
+  ["harness_missing", (n, need) => n.caps !== null && !harnessOf(n, need)],
+  ["harness_not_ready", (n, need) => harnessOf(n, need) !== undefined && harnessOf(n, need)!.state !== "ready"],
+  ["workspace_missing", (n, need) => n.caps !== null && !workspaceOf(n, need)],
+  ["workspace_not_ready", (n, need) => workspaceOf(n, need) !== undefined && !workspaceOf(n, need)!.ready],
+  ["offline", (n) => !n.online],
+  ["busy", (n) => n.caps?.max_live_sessions !== undefined && n.live_sessions >= n.caps.max_live_sessions],
+];
+const CAPABILITY = new Set<IneligibleWhy>(["harness_missing", "harness_not_ready", "workspace_missing", "workspace_not_ready"]);
+
+function whys(n: NodeRow, need: Need): IneligibleWhy[] {
+  return CHECKS.filter(([, failing]) => failing(n, need)).map(([why]) => why);
+}
+
+export function place(need: Need, nodes: NodeRow[]): Placed {
+  const rows = nodes.map((n) => ({ n, whys: whys(n, need) }));
+  const candidates: PlacementCandidate[] = rows.map(({ n, whys }) => ({ node: n.node, name: n.name, eligible: whys.length === 0, why: whys[0] ?? null }));
+  const capable = (w: IneligibleWhy[]) => !w.some((x) => CAPABILITY.has(x));
+  const allowed = (w: IneligibleWhy[]) => !w.includes("not_allowed");
+  const choosable = rows.filter(({ n, whys }) => capable(whys) && allowed(whys) && n.caps !== null && !need.exclude.includes(n.node));
+  const runnable = choosable.filter(({ whys }) => !whys.includes("offline") && !whys.includes("busy"));
+  const placed = (node: NodeId, reason: PlacementReason): Placed => ({ ok: true, node, reason, candidates });
+
+  if (need.pinned !== null) {
+    const pinned = rows.find(({ n }) => n.node === need.pinned);
+    if (pinned && capable(pinned.whys) && allowed(pinned.whys)) return placed(pinned.n.node, pinned.n.node === need.spawner ? "same_as_spawner" : "requested");
+    return { ok: false, error: pinned && !allowed(pinned.whys) ? "not_allowed" : "no_capable_node", candidates };
+  }
+  const spawner = runnable.find(({ n }) => n.node === need.spawner);
+  if (spawner) return placed(spawner.n.node, "same_as_spawner");
+  const fewest = runnable.slice().sort((a, b) => a.n.live_sessions - b.n.live_sessions || (a.n.name < b.n.name ? -1 : a.n.name > b.n.name ? 1 : 0))[0];
+  if (fewest) return placed(fewest.n.node, "capability");
+  const recent = choosable.filter(({ whys }) => whys.includes("offline")).sort((a, b) => (b.n.last_seen ?? "").localeCompare(a.n.last_seen ?? ""))[0];
+  if (recent) return placed(recent.n.node, "capability");
+  const onlyDisallowed = rows.some(({ n, whys }) => capable(whys) && !allowed(whys) && n.caps !== null);
+  return { ok: false, error: onlyDisallowed ? "not_allowed" : "no_capable_node", candidates };
+}
+
+/** The `need` part of a `placement` event. */
+export const needOf = (need: Need): PlacementNeed => ({ harness: need.harness, model: need.model, provider: need.provider });
+
+/** One line for a refusal: each ineligible machine and why. */
+export function refusal(p: Extract<Placed, { ok: false }>): string {
+  const why = p.candidates.filter((c) => !c.eligible).map((c) => `${c.name}: ${c.why}`);
+  return why.length ? why.join(", ") : "no machine is enrolled";
+}

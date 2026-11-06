@@ -14,8 +14,11 @@ export const DEFAULT_LIMITS: TreeLimits = {
   coordination_budget_pct: 10,
 };
 
-/** An inbound A2A tree: one agent, a cent, ten minutes (M3 §1.8). */
-export const INBOUND_LIMITS: TreeLimits = { ...DEFAULT_LIMITS, budget: { tokens: 500_000, nanousd: 10_000_000, wall_ms: 600_000 }, max_depth: 0, max_agents: 1 };
+/**
+ * An inbound A2A tree: one agent, five cents, ten minutes (M3 §1.8 said a cent; under M4's hard
+ * reservation a cent does not admit one Claude Code call, whose 50 KB request reserves as cache misses).
+ */
+export const INBOUND_LIMITS: TreeLimits = { ...DEFAULT_LIMITS, budget: { tokens: 500_000, nanousd: 50_000_000, wall_ms: 600_000 }, max_depth: 0, max_agents: 1 };
 
 export const LIMITS_MAX = {
   budget: { tokens: 20_000_000, nanousd: 2_000_000_000, wall_ms: 86_400_000 },
@@ -90,6 +93,24 @@ export function room(chain: Capped[]): Budget {
 /** The first dimension in which `want` exceeds `have`, if any. A null `want` reserves nothing. */
 export function exceeds(want: Budget, have: Budget): Dim | null {
   return DIMS.find((d) => want[d] !== null && have[d] !== null && want[d]! > have[d]!) ?? null;
+}
+
+/**
+ * The cap closest to its limit in `chain` (self first): the one a call the node refused for budget
+ * ran into, since the node's reservation refuses a call before its spend reaches the cap.
+ */
+export function tightestCap(chain: Capped[], dims: Dim[] = ["tokens", "nanousd"]): { at: number; dim: Dim; spent: number; cap: number } | null {
+  let best: { at: number; dim: Dim; spent: number; cap: number } | null = null;
+  let most = -1;
+  for (let at = 0; at < chain.length; at++) {
+    for (const dim of dims) {
+      const cap = chain[at]!.budget[dim];
+      if (cap === null || cap <= 0) continue;
+      const spent = chain[at]!.subtree[dim];
+      if (spent / cap > most) (most = spent / cap), (best = { at, dim, spent, cap });
+    }
+  }
+  return best;
 }
 
 /** The index in `chain` (self first) of the lowest agent whose cap the subtree spend has reached. */

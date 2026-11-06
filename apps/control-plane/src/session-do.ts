@@ -15,7 +15,10 @@ import type {
   HarnessId,
   NodeEvent,
   NodeId,
+  NodeAllow,
   NodeSeq,
+  OnOffline,
+  PlacementPayload,
   RejectReason,
   RepoRef,
   Seq,
@@ -29,9 +32,11 @@ import type {
 import { DurableObject } from "cloudflare:workers";
 import { nodeBatchViolation, originOf } from "./allow.ts";
 import { node, swarm, user, type Env } from "./env.ts";
+import { needOf, place, type Need } from "./placement.ts";
 import { snapshotOf } from "./registry-do.ts";
 import { EMPTY, isTerminal, step, type Fold } from "./summary.ts";
-import { closedSocket, fail, iso, Meta, migrate, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
+import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend } from "./repl/hooks.ts";
+import { closedSocket, fail, iso, Meta, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
 
 const SCHEMA = [
   [
@@ -41,6 +46,12 @@ const SCHEMA = [
   ],
   // M2 keeps `effort` and `registry_version` in meta.info and the snapshot in meta.registry; an M1 session reads as effort null, registry 0.
   [],
+  // M4: delivery cursors are deployment-local; a replica that becomes primary re-derives them (§1.3).
+  [
+    `INSERT INTO local_meta(key, value) SELECT key, value FROM meta WHERE key IN ('kicked_seq', 'pushed_seq', 'backoff_ms')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    "DELETE FROM meta WHERE key IN ('kicked_seq', 'pushed_seq', 'backoff_ms')",
+  ],
 ];
 
 const EPOCH = 16 as Epoch;
@@ -71,9 +82,16 @@ export interface InitArgs {
   prompt_origin?: PromptOrigin;
   /** An inbound A2A message the validator rejected: these events and `failed`, never a job. */
   rejected?: CpDraft[];
+  /** M4: the control plane chose the node (§1.6); written as the `placement` event after `epoch`. */
+  placement?: PlacementPayload;
+  /** M4: what happens while the node is offline; absent in an M3 create (wait). */
+  on_offline?: OnOffline;
+  move_after_ms?: number;
+  /** M4: the tree's machine allow-list, where a move may go; absent is this node only. */
+  allowed?: NodeAllow;
 }
 
-type Info = Omit<InitArgs, "prompt" | "device" | "registry" | "prompt_actor" | "prompt_origin"> & { registry_version: number };
+type Info = Omit<InitArgs, "prompt" | "device" | "registry" | "prompt_actor" | "prompt_origin" | "placement" | "rejected"> & { registry_version: number };
 
 /** What SessionDO tells its tree about each new event (M3 §1.9). */
 export interface ProgressItem {
@@ -142,13 +160,19 @@ function frames(events: Event[]): string[] {
 /** One session's event log, the only authority for its commands (§1.4). */
 export class SessionDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private alarms: Alarms;
+  private repl: Repl;
   private meta: Meta;
+  private local: Meta;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.alarms = new Alarms(ctx);
+    this.repl = new Repl(ctx, env, "SessionDO", this.alarms);
     this.meta = new Meta(this.sql);
-    migrate(this.sql, SCHEMA);
+    this.local = new Meta(this.sql, "local_meta");
+    migrateReplicated(this.sql, SCHEMA, "SessionDO");
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -237,33 +261,42 @@ export class SessionDO extends DurableObject<Env> {
         }
       }
     }
-    await this.ctx.storage.setAlarm(Date.now());
+    this.alarms.set("own", Date.now());
   }
 
   async init(a: InitArgs): Promise<SessionSummary> {
-    const opening = a.rejected
-      ? [
-          ...a.rejected.map((d) => cpEvent(a.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">)),
-          cpEvent(a.session, "rejected", { kind: "control_plane" }, { type: "status", payload: { state: "failed", detail: "rejected by the communication validator" } }),
-        ]
-      : null;
-    const drafts = await Promise.all(opening ? [cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }), ...opening] as Promise<Draft>[] : [
-      cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }),
-      cpEvent(a.session, "prompt", a.prompt_actor ?? { kind: "user", device: a.device }, { type: "prompt", payload: a.prompt_origin ? { text: a.prompt, origin: a.prompt_origin } : { text: a.prompt } } as Pick<Event, "type" | "payload">),
-      cpEvent(a.session, "queued", { kind: "control_plane" }, { type: "status", payload: { state: "queued" } }),
-    ] as Promise<Draft>[]);
-    const { fresh } = this.ctx.storage.transactionSync(() => {
-      if (!this.info()) {
-        const { prompt: _p, device: _d, registry, prompt_actor: _pa, prompt_origin: _po, rejected: _r, ...rest } = a;
-        const info: Info = { ...rest, effort: rest.effort ?? null, registry_version: registry?.version ?? 0 };
-        this.meta.set("info", JSON.stringify(info));
-        if (registry) this.meta.set("registry", JSON.stringify(registry));
-        this.meta.set("epoch", EPOCH);
-      }
-      return this.write(a.session, drafts);
-    });
-    await this.published(fresh);
-    return this.summary()!;
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      const opening = a.rejected
+        ? [
+            ...a.rejected.map((d) => cpEvent(a.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">)),
+            cpEvent(a.session, "rejected", { kind: "control_plane" }, { type: "status", payload: { state: "failed", detail: "rejected by the communication validator" } }),
+          ]
+        : null;
+      const placement = a.placement ? [cpEvent(a.session, "placement/0", { kind: "control_plane" }, { type: "placement", payload: a.placement } as Pick<Event, "type" | "payload">)] : [];
+      const drafts = await Promise.all(opening ? [cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }), ...opening] as Promise<Draft>[] : [
+        cpEvent(a.session, `epoch/${EPOCH}`, { kind: "control_plane" }, { type: "epoch", payload: { epoch: EPOCH, primary: a.node } }),
+        ...placement,
+        cpEvent(a.session, "prompt", a.prompt_actor ?? { kind: "user", device: a.device }, { type: "prompt", payload: a.prompt_origin ? { text: a.prompt, origin: a.prompt_origin } : { text: a.prompt } } as Pick<Event, "type" | "payload">),
+        cpEvent(a.session, "queued", { kind: "control_plane" }, { type: "status", payload: { state: "queued" } }),
+      ] as Promise<Draft>[]);
+      const { fresh } = this.ctx.storage.transactionSync(() => {
+        if (!this.info()) {
+          const { prompt: _p, device: _d, registry, prompt_actor: _pa, prompt_origin: _po, rejected: _r, placement: _pl, ...rest } = a;
+          const info: Info = { ...rest, effort: rest.effort ?? null, registry_version: registry?.version ?? 0 };
+          this.meta.set("info", JSON.stringify(info));
+          if (registry) this.meta.set("registry", JSON.stringify(registry));
+          this.meta.set("epoch", EPOCH);
+        }
+        return this.write(a.session, drafts);
+      });
+      await this.published(fresh);
+      this.armMove();
+      return this.summary()!;
+    } finally {
+      this.repl.commit(null);
+    }
   }
 
   summary(): SessionSummary | null {
@@ -298,12 +331,18 @@ export class SessionDO extends DurableObject<Env> {
    * notices, close requests, prompts of later turns). Idempotent by `rest`.
    */
   async appendCp(drafts: CpDraft[]): Promise<Seq[]> {
-    const info = this.info();
-    if (!info) return [];
-    const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
-    const { seqs, fresh } = this.ctx.storage.transactionSync(() => this.write(info.session, built));
-    await this.published(fresh);
-    return seqs;
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      const info = this.info();
+      if (!info) return [];
+      const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
+      const { seqs, fresh } = this.ctx.storage.transactionSync(() => this.write(info.session, built));
+      await this.published(fresh);
+      return seqs;
+    } finally {
+      this.repl.commit(resend("appendCp", { drafts }, drafts.map((d) => d.rest).join(" ")));
+    }
   }
 
   /**
@@ -311,53 +350,65 @@ export class SessionDO extends DurableObject<Env> {
    * `starting`. False once a node wrote `starting` or the session is terminal.
    */
   async endUnstarted(state: "cancelled" | "failed", detail: string): Promise<boolean> {
-    const info = this.info();
-    if (!info) return false;
-    const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
-    if (started || isTerminal(this.fold().state)) return false;
-    await this.appendCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }]);
-    return true;
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      const info = this.info();
+      if (!info) return false;
+      const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
+      if (started || isTerminal(this.fold().state)) return false;
+      await this.appendCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }]);
+      return true;
+    } finally {
+      this.repl.commit(null);
+    }
   }
 
   async append(from: NodeId, events: NodeEvent[]): Promise<AppendResult> {
-    const info = this.info();
-    if (!info) return { ok: false, reject: { reason: "forbidden", eid: null } };
-    const violation = nodeBatchViolation(info, from, events);
-    if (violation) return { ok: false, reject: { reason: "forbidden", eid: violation.eid } };
-    const drafts = await Promise.all(events.map(({ v: _v, ...e }) => draft(e)));
-    type Outcome =
-      | { kind: "ok"; acks: AckEntry[]; placed: Event[] }
-      | { kind: "reject"; reject: RejectReason }
-      | { kind: "conflict"; conflict: Draft; existing: string };
-    const outcome = this.ctx.storage.transactionSync((): Outcome => {
-      const last = this.sql.exec<{ n: number | null }>("SELECT max(node_seq) AS n FROM events WHERE origin = ?", from).one().n ?? 0;
-      let expected = last + 1;
-      const fresh: Draft[] = [];
-      for (const d of drafts) {
-        const existing = this.seqOf(d.eid);
-        if (existing && existing.sha !== d.sha) return { kind: "conflict", conflict: d, existing: existing.sha };
-        if (existing) continue;
-        if (d.node_seq !== expected) return { kind: "reject", reject: { reason: "gap", expected_node_seq: expected as NodeSeq } };
-        fresh.push(d);
-        expected++;
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      const info = this.info();
+      if (!info) return { ok: false, reject: { reason: "forbidden", eid: null } };
+      const violation = nodeBatchViolation(info, from, events);
+      if (violation) return { ok: false, reject: { reason: "forbidden", eid: violation.eid } };
+      const drafts = await Promise.all(events.map(({ v: _v, ...e }) => draft(e)));
+      type Outcome =
+        | { kind: "ok"; acks: AckEntry[]; placed: Event[] }
+        | { kind: "reject"; reject: RejectReason }
+        | { kind: "conflict"; conflict: Draft; existing: string };
+      const outcome = this.ctx.storage.transactionSync((): Outcome => {
+        const last = this.sql.exec<{ n: number | null }>("SELECT max(node_seq) AS n FROM events WHERE origin = ?", from).one().n ?? 0;
+        let expected = last + 1;
+        const fresh: Draft[] = [];
+        for (const d of drafts) {
+          const existing = this.seqOf(d.eid);
+          if (existing && existing.sha !== d.sha) return { kind: "conflict", conflict: d, existing: existing.sha };
+          if (existing) continue;
+          if (d.node_seq !== expected) return { kind: "reject", reject: { reason: "gap", expected_node_seq: expected as NodeSeq } };
+          fresh.push(d);
+          expected++;
+        }
+        const { fresh: placed } = this.write(info.session, fresh);
+        const acks = drafts.map((d) => ({ eid: d.eid, seq: this.seqOf(d.eid)!.seq }));
+        return { kind: "ok", acks, placed };
+      });
+      if (outcome.kind === "ok") {
+        await this.published(outcome.placed);
+        return { ok: true, acks: outcome.acks };
       }
-      const { fresh: placed } = this.write(info.session, fresh);
-      const acks = drafts.map((d) => ({ eid: d.eid, seq: this.seqOf(d.eid)!.seq }));
-      return { kind: "ok", acks, placed };
-    });
-    if (outcome.kind === "ok") {
-      await this.published(outcome.placed);
-      return { ok: true, acks: outcome.acks };
+      if (outcome.kind === "reject") return { ok: false, reject: outcome.reject };
+      const { conflict, existing } = outcome;
+      const error = await cpEvent(info.session, `eid_conflict/${conflict.eid}/${conflict.sha.slice(0, 16)}`, { kind: "control_plane" }, {
+        type: "error",
+        payload: { where: "session.append", message: `eid_conflict ${conflict.eid}`, raw: { eid: conflict.eid, stored_sha256: existing, sent_sha256: conflict.sha } },
+      });
+      const { fresh } = this.ctx.storage.transactionSync(() => this.write(info.session, [error]));
+      await this.published(fresh);
+      return { ok: false, reject: { reason: "eid_conflict", eid: conflict.eid } };
+    } finally {
+      this.repl.commit(resend("append", { from, events }, events.map((e) => e.eid).join(" ")));
     }
-    if (outcome.kind === "reject") return { ok: false, reject: outcome.reject };
-    const { conflict, existing } = outcome;
-    const error = await cpEvent(info.session, `eid_conflict/${conflict.eid}/${conflict.sha.slice(0, 16)}`, { kind: "control_plane" }, {
-      type: "error",
-      payload: { where: "session.append", message: `eid_conflict ${conflict.eid}`, raw: { eid: conflict.eid, stored_sha256: existing, sent_sha256: conflict.sha } },
-    });
-    const { fresh } = this.ctx.storage.transactionSync(() => this.write(info.session, [error]));
-    await this.published(fresh);
-    return { ok: false, reject: { reason: "eid_conflict", eid: conflict.eid } };
   }
 
   /**
@@ -365,9 +416,9 @@ export class SessionDO extends DurableObject<Env> {
    * `agents` feature gets the agent setup, later turns as `prompt` jobs and `close`; any other
    * node gets the M2 one-turn job and never a later turn.
    */
-  async nextCommand(after: number, features: string[] = []): Promise<JobFrame | null> {
+  async nextCommand(after: number, features: string[] = [], asker: NodeId | null = null): Promise<JobFrame | null> {
     const info = this.info();
-    if (!info) return null;
+    if (!info || (asker !== null && asker !== info.node)) return null;
     const agents = features.includes("agents") && info.agent !== undefined;
     for (let from = after; ; ) {
       const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, from).toArray()[0];
@@ -431,45 +482,57 @@ export class SessionDO extends DurableObject<Env> {
 
   /** Appends the user's answer to an approval request. The actor is the authenticated device. */
   async decide(device: DeviceId, d: DecideRequest): Promise<{ seq: Seq } | Failure> {
-    const info = this.info();
-    if (!info) return fail(404, { error: "not_found" });
-    const req = this.request(d.request_id);
-    if (!req) return fail(409, { error: "unknown_request" });
-    const event = await cpEvent(
-      info.session,
-      `approval/${d.request_id}`,
-      { kind: "user", device },
-      { type: "approval", payload: { request_id: d.request_id, outcome: "selected", option_id: d.option_id } },
-      req.eid,
-    );
-    const result = this.ctx.storage.transactionSync((): { seq: Seq; fresh: Event[] } | Failure => {
-      const prior = this.decision(d.request_id);
-      if (prior) return prior;
-      if (isTerminal(this.fold().state)) return fail(409, { error: "session_ended" });
-      if (!req.payload.options.some((o) => o.option_id === d.option_id)) return fail(400, { error: "bad_option" });
-      const { seqs, fresh } = this.write(info.session, [event]);
-      return { seq: seqs[0]!, fresh };
-    });
-    if ("error" in result) return result;
-    await this.published(result.fresh);
-    return { seq: result.seq };
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    try {
+      const info = this.info();
+      if (!info) return fail(404, { error: "not_found" });
+      const req = this.request(d.request_id);
+      if (!req) return fail(409, { error: "unknown_request" });
+      const event = await cpEvent(
+        info.session,
+        `approval/${d.request_id}`,
+        { kind: "user", device },
+        { type: "approval", payload: { request_id: d.request_id, outcome: "selected", option_id: d.option_id } },
+        req.eid,
+      );
+      const result = this.ctx.storage.transactionSync((): { seq: Seq; fresh: Event[] } | Failure => {
+        const prior = this.decision(d.request_id);
+        if (prior) return prior;
+        if (isTerminal(this.fold().state)) return fail(409, { error: "session_ended" });
+        if (!req.payload.options.some((o) => o.option_id === d.option_id)) return fail(400, { error: "bad_option" });
+        const { seqs, fresh } = this.write(info.session, [event]);
+        return { seq: seqs[0]!, fresh };
+      });
+      if ("error" in result) return result;
+      await this.published(result.fresh);
+      return { seq: result.seq };
+    } finally {
+      this.repl.commit(resend("decide", { device, d }, d.request_id));
+    }
   }
 
   async cancel(device: DeviceId, clientRequestId: string): Promise<{ seq: Seq } | Failure> {
-    const info = this.info();
-    if (!info) return fail(404, { error: "not_found" });
-    const event = await cpEvent(info.session, `cancel/${clientRequestId}`, { kind: "user", device }, { type: "cancel_request", payload: {} });
-    const result = this.ctx.storage.transactionSync((): { seq: Seq; fresh: Event[] } | Failure => {
-      const prior = this.seqOf(event.eid);
-      if (prior) return { seq: prior.seq, fresh: [] };
-      if (isTerminal(this.fold().state)) return fail(409, { error: "session_ended" });
-      const { seqs, fresh } = this.write(info.session, [event]);
-      return { seq: seqs[0]!, fresh };
-    });
-    if ("error" in result) return result;
-    await this.published(result.fresh);
-    if (info.tree) await swarm(this.env, info.tree.root).kill(info.tree.name, "cancelled", { kind: "user", device });
-    return { seq: result.seq };
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    try {
+      const info = this.info();
+      if (!info) return fail(404, { error: "not_found" });
+      const event = await cpEvent(info.session, `cancel/${clientRequestId}`, { kind: "user", device }, { type: "cancel_request", payload: {} });
+      const result = this.ctx.storage.transactionSync((): { seq: Seq; fresh: Event[] } | Failure => {
+        const prior = this.seqOf(event.eid);
+        if (prior) return { seq: prior.seq, fresh: [] };
+        if (isTerminal(this.fold().state)) return fail(409, { error: "session_ended" });
+        const { seqs, fresh } = this.write(info.session, [event]);
+        return { seq: seqs[0]!, fresh };
+      });
+      if ("error" in result) return result;
+      await this.published(result.fresh);
+      if (info.tree) await swarm(this.env, info.tree.root).kill(info.tree.name, "cancelled", { kind: "user", device });
+      return { seq: result.seq };
+    } finally {
+      this.repl.commit(resend("cancel", { device, clientRequestId }, clientRequestId));
+    }
   }
 
   /** The stream: the backlog after `after`, then every new event. */
@@ -492,46 +555,106 @@ export class SessionDO extends DurableObject<Env> {
     }
   }
 
-  /** Delivers commands to the node and the summary to the UserDO, retrying with backoff. */
   async alarm(): Promise<void> {
+    for (const key of this.alarms.due(Date.now())) await (key === "own" ? this.ownAlarm() : this.repl.onAlarm());
+  }
+
+  /** Delivers commands to the node and the summary to the UserDO, retrying with backoff. */
+  private async ownAlarm(): Promise<void> {
+    try {
+      const info = this.info();
+      if (!info) return;
+      let failed = false;
+      const lastCommand = this.sql.exec<{ s: number | null }>(`SELECT max(seq) AS s FROM events WHERE type IN ${COMMANDS}`).one().s ?? 0;
+      if (lastCommand > this.local.num("kicked_seq")) {
+        try {
+          await node(this.env, info.node).kick(info.session);
+          this.local.set("kicked_seq", lastCommand);
+        } catch (e) {
+          console.log(`kick of ${info.node} for ${info.session} failed: ${e}`);
+          failed = true;
+        }
+      }
+      if (info.tree && this.fold().last_seq > this.meta.num("swarm_acked")) {
+        try {
+          const acked = this.meta.num("swarm_acked");
+          const items: ProgressItem[] = this.sql
+            .exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${PROGRESS} ORDER BY seq`, acked)
+            .toArray()
+            .map((r) => ({ seq: r.seq, ts: r.ts, type: r.type, payload: JSON.parse(r.payload) }));
+          const upto = this.fold().last_seq;
+          await swarm(this.env, info.tree.root).progress(info.session, items, upto);
+          this.meta.set("swarm_acked", upto);
+        } catch (e) {
+          console.log(`progress for ${info.session} failed: ${e}`);
+          failed = true;
+        }
+      }
+      const summary = this.summary()!;
+      if (summary.last_seq > this.local.num("pushed_seq")) {
+        try {
+          await user(this.env).upsertSummary(summary);
+          this.local.set("pushed_seq", summary.last_seq);
+        } catch {
+          failed = true;
+        }
+      }
+      const backoff = failed ? Math.min(BACKOFF_MAX_MS, Math.max(BACKOFF_MIN_MS, this.local.num("backoff_ms") * 2)) : 0;
+      this.local.set("backoff_ms", backoff);
+      if (failed) this.alarms.set("own", Date.now() + backoff);
+      await this.moveIfOffline();
+    } finally {
+      this.repl.commit(null);
+    }
+  }
+
+  // ---------- the offline move (§1.6) ----------
+
+  /** A session that may still move: `on_offline: move`, a node-independent workspace, no node has started it. */
+  private movable(): Info | null {
     const info = this.info();
+    if (!info || info.on_offline !== "move" || info.repo.provider !== "remote" || isTerminal(this.fold().state)) return null;
+    const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
+    return started ? null : info;
+  }
+
+  private moveAt(info: Info): number {
+    return Number(this.meta.get("placed_at") ?? Date.parse(info.created_at)) + (info.move_after_ms ?? 60_000);
+  }
+
+  /** Arms the own alarm for the move check unless it is already due sooner. */
+  private armMove(at?: number): void {
+    const info = this.movable();
     if (!info) return;
-    let failed = false;
-    const lastCommand = this.sql.exec<{ s: number | null }>(`SELECT max(seq) AS s FROM events WHERE type IN ${COMMANDS}`).one().s ?? 0;
-    if (lastCommand > this.meta.num("kicked_seq")) {
-      try {
-        await node(this.env, info.node).kick(info.session);
-        this.meta.set("kicked_seq", lastCommand);
-      } catch {
-        failed = true;
-      }
-    }
-    if (info.tree && this.fold().last_seq > this.meta.num("swarm_acked")) {
-      try {
-        const acked = this.meta.num("swarm_acked");
-        const items: ProgressItem[] = this.sql
-          .exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${PROGRESS} ORDER BY seq`, acked)
-          .toArray()
-          .map((r) => ({ seq: r.seq, ts: r.ts, type: r.type, payload: JSON.parse(r.payload) }));
-        const upto = this.fold().last_seq;
-        await swarm(this.env, info.tree.root).progress(info.session, items, upto);
-        this.meta.set("swarm_acked", upto);
-      } catch (e) {
-        console.log(`progress for ${info.session} failed: ${e}`);
-        failed = true;
-      }
-    }
-    const summary = this.summary()!;
-    if (summary.last_seq > this.meta.num("pushed_seq")) {
-      try {
-        await user(this.env).upsertSummary(summary);
-        this.meta.set("pushed_seq", summary.last_seq);
-      } catch {
-        failed = true;
-      }
-    }
-    const backoff = failed ? Math.min(BACKOFF_MAX_MS, Math.max(BACKOFF_MIN_MS, this.meta.num("backoff_ms") * 2)) : 0;
-    this.meta.set("backoff_ms", backoff);
-    if (failed) await this.ctx.storage.setAlarm(Date.now() + backoff);
+    const when = at ?? this.moveAt(info);
+    const cur = this.alarms.at("own");
+    if (cur === null || cur > when) this.alarms.set("own", when);
+  }
+
+  /**
+   * Re-places the session when its node has been offline for `move_after_ms` and never received its
+   * start job (the old NodeDO releases it, so it can never send it later). Otherwise checks again
+   * after another `move_after_ms`.
+   */
+  private async moveIfOffline(): Promise<void> {
+    const info = this.movable();
+    if (!info) return;
+    const due = this.moveAt(info);
+    if (Date.now() < due) return this.armMove(due);
+    const again = Date.now() + (info.move_after_ms ?? 60_000);
+    if ((await node(this.env, info.node).status()).online) return this.armMove(again);
+    const need: Need = { harness: info.harness, model: info.model, provider: "repo", pinned: null, spawner: null, allowed: info.allowed ?? [info.node], exclude: [info.node] };
+    const placed = place(need, await user(this.env).placementNodes());
+    if (!placed.ok || !(await node(this.env, info.node).release(info.session))) return this.armMove(again);
+    const moves = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'placement'").one().n;
+    const payload: PlacementPayload = { node: placed.node, previous: info.node, reason: "moved_offline", need: needOf(need), candidates: placed.candidates };
+    const event = await cpEvent(info.session, `placement/${moves + 1}`, { kind: "control_plane" }, { type: "placement", payload } as Pick<Event, "type" | "payload">);
+    const { fresh } = this.ctx.storage.transactionSync(() => {
+      this.meta.set("info", JSON.stringify({ ...info, node: placed.node }));
+      this.meta.set("placed_at", Date.now());
+      this.local.set("kicked_seq", 0);
+      return this.write(info.session, [event]);
+    });
+    await this.published(fresh);
   }
 }

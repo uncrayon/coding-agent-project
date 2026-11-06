@@ -1,6 +1,8 @@
 import {
   parseNodeToCp,
   PROTOCOL_VERSION,
+  type CpEndpoint,
+  type CpId,
   type CpToNode,
   type NodeCapabilities,
   type NodeEvent,
@@ -12,9 +14,13 @@ import { DurableObject } from "cloudflare:workers";
 import { config, session, swarm, user, type Env } from "./env.ts";
 import { iso, Meta, migrate, ulid } from "./util.ts";
 
-const SCHEMA = [["CREATE TABLE delivery(session TEXT PRIMARY KEY, acked_seq INTEGER, in_flight_seq INTEGER)"]];
+const SCHEMA = [
+  ["CREATE TABLE delivery(session TEXT PRIMARY KEY, acked_seq INTEGER, in_flight_seq INTEGER)"],
+  // M4: whether any job of the session ever went out on a link; a session that never sent one may move (§1.6).
+  ["ALTER TABLE delivery ADD COLUMN sent INTEGER NOT NULL DEFAULT 0"],
+];
 
-export const CLOSE = { badToken: 4001, badProtocol: 4002, replaced: 4003 } as const;
+export const CLOSE = { badToken: 4001, badProtocol: 4002, replaced: 4003, moved: 4409, notYet: 4503 } as const;
 
 export interface NodeStatus {
   online: boolean;
@@ -87,6 +93,8 @@ export class NodeDO extends DurableObject<Env> {
         return this.jobAck(frame);
       case "coord":
         return void this.coord(ws, frame);
+      case "budget_lease":
+        return this.budgetLease(ws, frame);
     }
   }
 
@@ -98,7 +106,7 @@ export class NodeDO extends DurableObject<Env> {
     const reply = await (async () => {
       const where = await session(this.env, f.session).tree();
       if (!where || where.node !== this.meta.get("node")) return { ok: false, code: "not_found", text: "no such session on this node", data: null };
-      return swarm(this.env, where.tree.root).coord(f.session, f.call, f.tool, f.args);
+      return swarm(this.env, where.tree.root).coord(f.session, f.call, f.tool, f.args, f.fork ?? null);
     })().catch((e) => ({ ok: false, code: "unavailable", text: `the control plane failed: ${e}`, data: null }));
     try {
       this.send(ws, { t: "coord_reply", call: f.call, reply: reply as never });
@@ -107,16 +115,50 @@ export class NodeDO extends DurableObject<Env> {
     }
   }
 
+  /** A node asks for (or returns) its lease of a tree's budget; SwarmDO keeps the ledger (§1.13 f). */
+  private async budgetLease(ws: CfWebSocket, f: Frame<"budget_lease">): Promise<void> {
+    const lease = await swarm(this.env, f.root)
+      .lease(this.meta.get("node") as NodeId, f.want, f.spent)
+      .catch((e) => {
+        console.log(`lease for ${f.root} failed: ${e}`);
+        return null;
+      });
+    if (!lease) return;
+    try {
+      this.send(ws, { t: "budget_grant", root: f.root, lease });
+    } catch {
+      // The socket closed; the node asks again.
+    }
+  }
+
+  /**
+   * For a node whose hello names `endpoints`: this deployment's id and the user's other deployments'
+   * public URLs (§1.10), so it can follow a hand-off or fail over. Nothing on an M3 deployment.
+   */
+  private async whereAmI(caps: Frame<"hello">["capabilities"]): Promise<{ cp: CpId; endpoints: CpEndpoint[] } | Record<string, never>> {
+    const self = config(this.env).cp;
+    if (!self || !caps.features?.includes("endpoints")) return {};
+    const stub = user(this.env) as unknown as { replRpc(op: string, msg: unknown): Promise<unknown> };
+    const status = (await stub.replRpc("status", { name: "user:default", body: {} }).catch(() => null)) as { deployments?: { cp: CpEndpoint }[] } | null;
+    const endpoints = (status?.deployments ?? []).filter((d) => d.cp.cp !== self.id).map((d) => ({ cp: d.cp.cp, index: d.cp.index, url: d.cp.url }));
+    return { cp: self.id as CpId, endpoints };
+  }
+
   private async hello(ws: CfWebSocket, f: Frame<"hello">, rawCapabilities: unknown): Promise<void> {
     if (f.protocol !== PROTOCOL_VERSION) return ws.close(CLOSE.badProtocol, `protocol ${f.protocol} not supported`);
     if (f.node !== this.meta.get("node")) return ws.close(CLOSE.badToken, "hello names another node");
     this.meta.set("name", f.name);
     this.meta.set("capabilities", JSON.stringify(f.capabilities));
-    this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso() });
+    try {
+      await user(this.env).nodeHello(f.node, f.capabilities, (config(this.env).cp?.id ?? null) as CpId | null);
+    } catch (e) {
+      console.log(`node ${f.node} projection not written: ${e}`);
+    }
+    this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso(), ...(await this.whereAmI(f.capabilities)) });
     this.meta.set("welcomed", this.meta.get("socket")!);
     this.sql.exec("UPDATE delivery SET in_flight_seq = NULL");
     const sessions = await user(this.env).nodeSessions(f.node);
-    for (const s of sessions) this.sql.exec("INSERT OR IGNORE INTO delivery VALUES (?, 0, NULL)", s);
+    for (const s of sessions) this.sql.exec("INSERT OR IGNORE INTO delivery(session, acked_seq, in_flight_seq) VALUES (?, 0, NULL)", s);
     const all = this.sql.exec<{ session: SessionId }>("SELECT session FROM delivery").toArray();
     await Promise.all(all.map((r) => this.deliver(r.session)));
   }
@@ -155,18 +197,48 @@ export class NodeDO extends DurableObject<Env> {
     if (!ws || !row || row.in_flight_seq !== null) return;
     const caps = this.meta.get("capabilities");
     const features = caps ? ((JSON.parse(caps) as NodeCapabilities).features ?? []) : [];
-    const job = await session(this.env, sessionId).nextCommand(row.acked_seq, features);
+    const job = await session(this.env, sessionId).nextCommand(row.acked_seq, features, this.meta.get("node") as NodeId);
     if (!job) return;
-    const still = this.sql.exec<{ acked_seq: number; in_flight_seq: number | null }>("SELECT acked_seq, in_flight_seq FROM delivery WHERE session = ?", sessionId).one();
-    if (still.in_flight_seq !== null || still.acked_seq !== row.acked_seq || this.welcomed() !== ws) return;
-    this.sql.exec("UPDATE delivery SET in_flight_seq = ? WHERE session = ?", job.seq, sessionId);
+    const still = this.sql.exec<{ acked_seq: number; in_flight_seq: number | null }>("SELECT acked_seq, in_flight_seq FROM delivery WHERE session = ?", sessionId).toArray()[0];
+    if (!still || still.in_flight_seq !== null || still.acked_seq !== row.acked_seq || this.welcomed() !== ws) return;
+    this.sql.exec("UPDATE delivery SET in_flight_seq = ?, sent = 1 WHERE session = ?", job.seq, sessionId);
     this.send(ws, { t: "job", session: sessionId, seq: job.seq, eid: job.eid, body: job.body });
   }
 
   /** Called by a SessionDO after it appends a command. */
   async kick(sessionId: SessionId): Promise<void> {
-    this.sql.exec("INSERT OR IGNORE INTO delivery VALUES (?, 0, NULL)", sessionId);
+    this.sql.exec("INSERT OR IGNORE INTO delivery(session, acked_seq, in_flight_seq) VALUES (?, 0, NULL)", sessionId);
     await this.deliver(sessionId);
+  }
+
+  /**
+   * Gives up a session that has never had a job on any link, so it can move to another node. False
+   * while the node is linked or once a job went out: then the session stays here.
+   */
+  release(sessionId: SessionId): boolean {
+    if (this.status().online) return false;
+    const row = this.sql.exec<{ sent: number }>("SELECT sent FROM delivery WHERE session = ?", sessionId).toArray()[0];
+    if (row?.sent) return false;
+    this.sql.exec("DELETE FROM delivery WHERE session = ?", sessionId);
+    return true;
+  }
+
+  /**
+   * Sends every open link to another deployment (§1.2 fence, §1.10): `moved`, then close 4409. The
+   * source UserDO calls this for each node at a hand-off's fence; a replica's connect route does
+   * the same for one socket.
+   */
+  moved(to: CpId, reason: "handoff" | "force" | "replica", url?: string): number {
+    const sockets = this.ctx.getWebSockets();
+    for (const ws of sockets) {
+      try {
+        this.send(ws, { t: "moved", to, reason, ...(url ? { url } : {}) });
+        ws.close(CLOSE.moved, `moved to ${to}`);
+      } catch {
+        // Already closing.
+      }
+    }
+    return sockets.length;
   }
 
   status(): NodeStatus {
@@ -182,12 +254,15 @@ export class NodeDO extends DurableObject<Env> {
     };
   }
 
-  webSocketClose(ws: CfWebSocket): void {
+  async webSocketClose(ws: CfWebSocket): Promise<void> {
+    const current = ws === this.socket();
     try {
       ws.close();
     } catch {
       // Already closed.
     }
+    const id = this.meta.get("node");
+    if (current && id) await user(this.env).nodeGone(id as NodeId).catch(() => {});
   }
 }
 

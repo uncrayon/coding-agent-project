@@ -1,0 +1,11 @@
+{
+  "name": "@alethio/agentctl",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "replicate, promote and migrate the control plane; runs apps/control-plane's installed wrangler and declares no dependencies",
+  "bin": { "agentctl": "src/main.ts" },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\""
+  }
+}

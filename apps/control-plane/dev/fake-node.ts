@@ -5,7 +5,7 @@
 // connects, says hello, and for each start_session job replays the script into that session.
 // The script is a JSON array of { type, payload, actor? }. Each `approval_request` waits for
 // its approval_decision job before the replay goes on. Events get node eids and node_seq.
-import type { Actor, CpToNode, EventId, HarnessId, Job, NodeCapabilities, NodeEvent, ProviderId, NodeId, Seq, SessionId } from "@alethio/protocol";
+import type { Actor, CpToNode, EventId, ForkRef, HarnessId, Job, NodeCapabilities, NodeEvent, ProviderId, NodeId, Seq, SessionId } from "@alethio/protocol";
 
 import { parseArgs } from "node:util";
 import { ulid } from "../src/util.ts";
@@ -123,9 +123,9 @@ export class FakeNode {
   }
 
   /** A native tool call as a hub forwards it (M3 §1.6), and its reply. */
-  async coord(session: SessionId, tool: string, args: unknown, call = `hc_${ulid()}`, ms = 30_000): Promise<Extract<Frame, { t: "coord_reply" }>["reply"] & { call: string }> {
+  async coord(session: SessionId, tool: string, args: unknown, call = `hc_${ulid()}`, ms = 30_000, fork: ForkRef | null = null): Promise<Extract<Frame, { t: "coord_reply" }>["reply"] & { call: string }> {
     const reply = this.next<Extract<Frame, { t: "coord_reply" }>>((f) => f.t === "coord_reply" && f.call === call, ms, true);
-    this.send({ t: "coord", call, session, tool, args });
+    this.send({ t: "coord", call, session, tool, args, ...(fork ? { fork } : {}) });
     return { ...(await reply).reply, call };
   }
 

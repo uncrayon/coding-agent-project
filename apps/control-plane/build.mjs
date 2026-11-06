@@ -51,7 +51,7 @@ await build({
   format: "esm",
   platform: "neutral",
   target: "es2022",
-  external: ["cloudflare:workers"],
+  external: ["cloudflare:workers", "node:*"],
   logLevel: "warning",
   plugins: [
     {

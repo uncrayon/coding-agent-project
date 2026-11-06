@@ -147,6 +147,7 @@ export const SPAWN = obj({
   workspace: req(enm(["fork", "share"] as const, "fork: its own copy of your files; share: your worktree")),
   brief: req(brief),
   budget: opt(budget),
+  node: opt(str({ min: 1, max: 64, desc: "where it runs: same (your machine, the default), any (any capable machine this tree may use), or a machine's name" })),
 });
 
 export type SpawnArgs = ReturnType<typeof SPAWN.parse>;

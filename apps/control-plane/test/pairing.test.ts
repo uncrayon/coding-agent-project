@@ -173,6 +173,8 @@ describe("pairing", () => {
       s.data,
       "UserDO",
       [
+        ...["nodes", "source_secrets", "work_items", "login_nonces"].map((t) => `DROP TABLE ${t}`),
+        "ALTER TABLE pairing_codes DROP COLUMN ticket_sha256",
         "ALTER TABLE pairing_codes ADD COLUMN failures INTEGER NOT NULL DEFAULT 5",
         "UPDATE pairing_codes SET closed_by = 'burned'",
         "ALTER TABLE sessions DROP COLUMN tree",

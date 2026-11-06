@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const [file, eid, pid] = process.argv.slice(2) as [string, string, string];
 const db = new DatabaseSync(file, { readOnly: true });
-const row = db.prepare("SELECT seq, (SELECT value FROM meta WHERE key = 'kicked_seq') AS kicked FROM events WHERE eid = ?");
+const row = db.prepare("SELECT seq, (SELECT value FROM local_meta WHERE key = 'kicked_seq') AS kicked FROM events WHERE eid = ?");
 process.stdout.write("READY\n");
 const end = Date.now() + 10_000;
 while (Date.now() < end) {

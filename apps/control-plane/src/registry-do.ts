@@ -4,7 +4,8 @@ import type { Env } from "./env.ts";
 import type { RegistryItem, RegistrySnapshot, RegistryVersion } from "@alethio/protocol";
 
 type RegistryKind = RegistryItem["kind"];
-import { fail, iso, migrate, sha256Hex, type Failure } from "./util.ts";
+import { Alarms, Repl, migrateReplicated, resend } from "./repl/hooks.ts";
+import { fail, iso, sha256Hex, type Failure } from "./util.ts";
 
 const SCHEMA = [
   [
@@ -54,11 +55,15 @@ type Write = { version: RegistryVersion } | Failure;
 /** `registry:default`: an event-sourced log of item revisions; a snapshot is the fold up to a version (§1.4). */
 export class RegistryDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private alarms: Alarms;
+  private repl: Repl;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    migrate(this.sql, SCHEMA);
+    this.alarms = new Alarms(ctx);
+    this.repl = new Repl(ctx, env, "RegistryDO", this.alarms);
+    migrateReplicated(this.sql, SCHEMA, "RegistryDO");
   }
 
   private current(): RegistryVersion {
@@ -93,28 +98,44 @@ export class RegistryDO extends DurableObject<Env> {
 
   /** Appends a `put`. Putting the live item again is a no-op that returns the current version. */
   async put(item: RegistryItem, device: DeviceId): Promise<Write> {
-    const body = canonical(item);
-    const sha = await sha256Hex(body);
-    return this.ctx.storage.transactionSync((): Write => {
-      const current = this.current();
-      if (this.liveSha(item.kind, item.name) === sha) return { version: current };
-      const items = [...this.itemsAt(current).filter((i) => i.kind !== item.kind || i.name !== item.name), item];
-      const size = new TextEncoder().encode(canonical({ version: current + 1, sha256: sha, items })).length;
-      if (size > MAX_SNAPSHOT_BYTES) return fail(413, { error: "too_large" });
-      return { version: this.append(item.kind, item.name, "put", body, sha, device) };
-    });
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    try {
+      const body = canonical(item);
+      const sha = await sha256Hex(body);
+      return this.ctx.storage.transactionSync((): Write => {
+        const current = this.current();
+        if (this.liveSha(item.kind, item.name) === sha) return { version: current };
+        const items = [...this.itemsAt(current).filter((i) => i.kind !== item.kind || i.name !== item.name), item];
+        const size = new TextEncoder().encode(canonical({ version: current + 1, sha256: sha, items })).length;
+        if (size > MAX_SNAPSHOT_BYTES) return fail(413, { error: "too_large" });
+        return { version: this.append(item.kind, item.name, "put", body, sha, device) };
+      });
+    } finally {
+      this.repl.commit(resend("put", { item, device }, `${item.kind}/${item.name}`));
+    }
   }
 
   async remove(kind: RegistryKind, name: string, device: DeviceId): Promise<Write> {
-    return this.ctx.storage.transactionSync((): Write => {
-      if (this.liveSha(kind, name) === null) return fail(404, { error: "not_found" });
-      return { version: this.append(kind, name, "delete", null, null, device) };
-    });
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    try {
+      return this.ctx.storage.transactionSync((): Write => {
+        if (this.liveSha(kind, name) === null) return fail(404, { error: "not_found" });
+        return { version: this.append(kind, name, "delete", null, null, device) };
+      });
+    } finally {
+      this.repl.commit(resend("remove", { kind, name, device }, `${kind}/${name}`));
+    }
   }
 
   private append(kind: RegistryKind, name: string, op: "put" | "delete", body: string | null, sha: string | null, device: DeviceId): RegistryVersion {
     const version = (this.current() + 1) as RegistryVersion;
     this.sql.exec("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", version, kind, name, op, body, sha, iso(), device);
     return version;
+  }
+
+  async alarm(): Promise<void> {
+    for (const key of this.alarms.due(Date.now())) if (key === "repl") await this.repl.onAlarm();
   }
 }

@@ -12,13 +12,20 @@ import type {
   AgentStatus,
   ApprovalFloor,
   Budget,
+  BudgetLease,
+  LeaseAmount,
   CloseReason,
   CoordReply,
   DeviceId,
   Effort,
+  ForkRef,
   HarnessId,
+  NodeAllow,
   NodeId,
+  OnOffline,
   Party,
+  RepoRef,
+  PlacementPayload,
   PromptOrigin,
   RegistryItem,
   RegistrySnapshot,
@@ -34,11 +41,13 @@ import type {
 import { DurableObject } from "cloudflare:workers";
 import type { BoardWrite } from "./board-do.ts";
 import { board, node, session, topic, user, type Env } from "./env.ts";
-import { capReached, enforces, exceeds, room, type Capped, type Dim, type Spent } from "./limits.ts";
+import { needOf, place, refusal, type Need } from "./placement.ts";
+import { capReached, enforces, exceeds, room, tightestCap, type Capped, type Dim, type Spent } from "./limits.ts";
 import { briefMd, briefBody, digest, firstPrompt, notices, partyName, sendBackPrompt, wakePrompt, BYTES_PER_TOKEN, type DigestMessage, type DigestPing } from "./render.ts";
 import type { CpDraft, InitArgs } from "./session-do.ts";
 import { ArgError, isTool, nativeTools, parseArgs, type ArgsOf, type Criterion, type NativeServer, type ToolName } from "./tools.ts";
-import { iso, Meta, migrate, sha256Hex, ulid } from "./util.ts";
+import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend } from "./repl/hooks.ts";
+import { iso, Meta, sha256Hex, ulid } from "./util.ts";
 import { communication, response, type CommInput } from "./validate.ts";
 
 const SCHEMA = [
@@ -61,6 +70,16 @@ const SCHEMA = [
     "CREATE TABLE pings(id INTEGER PRIMARY KEY, target TEXT, from_party TEXT, note TEXT, reason TEXT, rest TEXT, delivered INTEGER NOT NULL DEFAULT 0, created_at INTEGER)",
     "CREATE TABLE peer_pings(sender TEXT, target TEXT, at INTEGER, PRIMARY KEY (sender, target))",
     "CREATE TABLE outbox(id INTEGER PRIMARY KEY, session TEXT, kind TEXT, body TEXT)",
+  ],
+  // M4: each agent's machine and workspace (§1.6); null in an M3 row (the tree's node, a node-bound workspace).
+  ["ALTER TABLE agents ADD COLUMN node TEXT", "ALTER TABLE agents ADD COLUMN repo TEXT"],
+  [
+    // M4 carry-over d: the outbound A2A calls a reply may answer, once each.
+    "CREATE TABLE a2a_out(id TEXT PRIMARY KEY, session TEXT NOT NULL, agent TEXT NOT NULL, replied INTEGER NOT NULL DEFAULT 0)",
+    // M4 carry-over f: each node's lease of the tree's budget (§1.13). Totals over the tree's life.
+    `CREATE TABLE leases(node TEXT PRIMARY KEY, granted_tokens INTEGER NOT NULL DEFAULT 0, granted_nanousd INTEGER NOT NULL DEFAULT 0,
+       returned_tokens INTEGER NOT NULL DEFAULT 0, returned_nanousd INTEGER NOT NULL DEFAULT 0,
+       spent_tokens INTEGER NOT NULL DEFAULT 0, spent_nanousd INTEGER NOT NULL DEFAULT 0)`,
   ],
 ];
 
@@ -91,6 +110,11 @@ export interface TreeInit {
   device: DeviceId;
   /** The gateway profile's context window for the root's model, for the digest budget. */
   context_window: number | null;
+  /** M4: the root's workspace and the tree's machine allow-list (§1.6); absent in an M3 tree (the root's node only). */
+  repo?: RepoRef;
+  nodes?: NodeAllow;
+  on_offline?: OnOffline;
+  move_after_ms?: number;
 }
 
 type Row = {
@@ -129,6 +153,8 @@ type Row = {
   native_subagents: number;
   writes_turn: number;
   writes: number;
+  node: NodeId | null;
+  repo: string | null;
 };
 
 type MsgRow = { id: string; n: number; sender: string; from_party: string; target: string; kind: string; text: string; files: string; data: string | null; label: string | null; created_at: number; expires_at: number | null; read_at: number | null; causation: string | null };
@@ -162,6 +188,8 @@ function taskState(a: Row): A2aTaskState {
 
 export class SwarmDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private alarms: Alarms;
+  private repl: Repl;
   private meta: Meta;
   private waiters = new Map<string, Waiter>();
   private flushing: Promise<void> = Promise.resolve();
@@ -169,8 +197,10 @@ export class SwarmDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.alarms = new Alarms(ctx);
+    this.repl = new Repl(ctx, env, "SwarmDO", this.alarms);
     this.meta = new Meta(this.sql);
-    migrate(this.sql, SCHEMA);
+    migrateReplicated(this.sql, SCHEMA, "SwarmDO");
   }
 
   // ---------- state helpers ----------
@@ -265,7 +295,7 @@ export class SwarmDO extends DurableObject<Env> {
           else await session(this.env, row.session).endUnstarted(out.state, out.detail);
         } catch (e) {
           console.log(`swarm outbox ${row.id} for ${row.session} failed: ${e}`);
-          await this.ctx.storage.setAlarm(Date.now() + 1000);
+          this.alarms.set("own", Date.now() + 1000);
           return;
         }
         this.sql.exec("DELETE FROM outbox WHERE id = ?", row.id);
@@ -297,49 +327,63 @@ export class SwarmDO extends DurableObject<Env> {
 
   /** Idempotent. The root agent row carries the tree's own budget. */
   async init(t: TreeInit): Promise<void> {
-    this.ctx.storage.transactionSync(() => {
-      if (this.init_()) return;
-      this.meta.set("tree", JSON.stringify(t));
-      this.sql.exec(
-        `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at)
-         VALUES ('root', ?, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, '[]', '[]', '[]', ?)`,
-        t.root,
-        t.harness,
-        t.model,
-        t.effort,
-        t.root,
-        JSON.stringify(t.limits.budget),
-        Date.now(),
-      );
-      this.logOp("tree", { root: t.root, limits: t.limits, floor: t.floor, origin: t.origin });
-    });
-    await this.ctx.storage.setAlarm(Date.now() + ALARM_EVERY_MS);
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (this.init_()) return;
+        this.meta.set("tree", JSON.stringify(t));
+        this.sql.exec(
+          `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo)
+           VALUES ('root', ?, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, '[]', '[]', '[]', ?, ?, ?)`,
+          t.root,
+          t.harness,
+          t.model,
+          t.effort,
+          t.root,
+          JSON.stringify(t.limits.budget),
+          Date.now(),
+          t.node,
+          t.repo ? JSON.stringify(t.repo) : null,
+        );
+        this.logOp("tree", { root: t.root, limits: t.limits, floor: t.floor, origin: t.origin });
+      });
+      this.alarms.set("own", Date.now() + ALARM_EVERY_MS);
+    } finally {
+      this.repl.commit(null);
+    }
   }
 
   // ---------- the coordination entry point ----------
 
-  async coord(sessionId: SessionId, call: string, tool: string, rawArgs: unknown): Promise<CoordReply> {
-    const me = this.bySession(sessionId);
-    if (!me || !this.init_()) return err("not_found", "this session is not in this tree");
-    if (!isTool(tool)) return err("invalid", `unknown native tool ${tool}`);
-    const stored = this.sql.exec<{ reply: string }>("SELECT reply FROM calls WHERE call = ?", call).toArray()[0];
-    if (stored) return JSON.parse(stored.reply) as CoordReply;
-    if (me.killing || this.terminal(me)) return err("killed", "this agent is being stopped");
-    if (tool !== "agents__wait" && tool !== "agents__inbox") this.sql.exec("DELETE FROM waits WHERE waiter = ?", me.name);
-    let reply: Reply;
+  async coord(sessionId: SessionId, call: string, tool: string, rawArgs: unknown, fork: ForkRef | null = null): Promise<CoordReply> {
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
     try {
-      const op = OPS[tool] as (s: SwarmDO, me: Row, call: string, args: never) => Promise<Reply>;
-      reply = await op(this, me, call, parseArgs(tool, rawArgs) as never);
-    } catch (e) {
-      if (!(e instanceof ArgError)) throw e;
-      reply = err("invalid", e.message);
+      const me = this.bySession(sessionId);
+      if (!me || !this.init_()) return err("not_found", "this session is not in this tree");
+      if (!isTool(tool)) return err("invalid", `unknown native tool ${tool}`);
+      const stored = this.sql.exec<{ reply: string }>("SELECT reply FROM calls WHERE call = ?", call).toArray()[0];
+      if (stored) return JSON.parse(stored.reply) as CoordReply;
+      if (me.killing || this.terminal(me)) return err("killed", "this agent is being stopped");
+      if (tool !== "agents__wait" && tool !== "agents__inbox") this.sql.exec("DELETE FROM waits WHERE waiter = ?", me.name);
+      let reply: Reply;
+      try {
+        const op = OPS[tool] as Op;
+        reply = await op(this, me, call, parseArgs(tool, rawArgs) as never, fork);
+      } catch (e) {
+        if (!(e instanceof ArgError)) throw e;
+        reply = err("invalid", e.message);
+      }
+      const fresh = this.bySession(sessionId)!;
+      const head = this.noticesFor(fresh);
+      const full: CoordReply = { ...reply, text: head + reply.text };
+      if (!READS.has(tool)) this.sql.exec("INSERT OR IGNORE INTO calls VALUES (?, ?, ?)", call, sessionId, JSON.stringify(full));
+      await this.flush();
+      return full;
+    } finally {
+      this.repl.commit(resend("coord", { sessionId, call, tool, rawArgs, fork }, call));
     }
-    const fresh = this.bySession(sessionId)!;
-    const head = this.noticesFor(fresh);
-    const full: CoordReply = { ...reply, text: head + reply.text };
-    if (!READS.has(tool)) this.sql.exec("INSERT OR IGNORE INTO calls VALUES (?, ?, ?)", call, sessionId, JSON.stringify(full));
-    await this.flush();
-    return full;
   }
 
   /** Undelivered pings for `a`, rendered for the head of its next tool result, and marked delivered. */
@@ -352,7 +396,7 @@ export class SwarmDO extends DurableObject<Env> {
 
   // ---------- spawn ----------
 
-  async spawn(me: Row, call: string, a: ArgsOf<"agents__spawn">): Promise<Reply> {
+  async spawn(me: Row, call: string, a: ArgsOf<"agents__spawn">, fork: ForkRef | null = null): Promise<Reply> {
     const t = this.init_()!;
     const profile = a.profile ? (t.registry.items.find((i) => i.kind === "profile" && i.name === a.profile) as Extract<RegistryItem, { kind: "profile" }> | undefined) : undefined;
     if (a.profile && !profile) return err("not_found", `no profile ${a.profile} in this tree's registry`);
@@ -367,10 +411,10 @@ export class SwarmDO extends DurableObject<Env> {
       if (c.check && c.check.kind !== "result_contains" && !c.check.path) return err("invalid", `criterion ${c.id}: ${c.check.kind} needs a path`);
       if (c.check && c.check.kind !== "file_exists" && !c.check.text?.trim()) return err("invalid", `criterion ${c.id}: ${c.check.kind} needs a non-blank text`);
     }
-    const status = await node(this.env, t.node).status();
-    const h = status.capabilities?.harnesses.find((x) => x.id === harness);
-    if (!status.capabilities?.features?.includes("agents")) return err("unavailable", "the tree's node does not run agent trees");
-    if (!h || h.state !== "ready" || !h.models.includes(model)) return err("unavailable", `${harness} with ${model} is not ready on the node`);
+    const where = await this.placeChild(me, a, harness, model, fork);
+    if ("ok" in where) return where;
+    const status = await node(this.env, where.node).status();
+    if (!status.capabilities?.features?.includes("agents")) return err("unavailable", `${where.name} does not run agent trees`);
     if (!enforces(harness, t.floor)) return err("not_allowed", `${harness} cannot enforce this tree's approval floor ${t.floor}; a child is never more permissive than its tree`);
     const refuse = async (limit: string, spent: number, cap: number, text: string) => {
       this.emit(me, `refuse/${call}`, [{ type: "swarm", payload: { kind: "limit", limit, scope: me.session, spent, cap, action: "refused" } }]);
@@ -381,7 +425,7 @@ export class SwarmDO extends DurableObject<Env> {
     if (fan >= t.limits.max_fanout) return refuse("fanout", fan, t.limits.max_fanout, `you already have ${fan} children, the max_fanout`);
     const count = this.all().length;
     if (count >= t.limits.max_agents) return refuse("agents", count, t.limits.max_agents, `the tree has ${count} agents, the max_agents`);
-    const liveOnNode = this.all().filter((x) => !this.terminal(x)).length;
+    const liveOnNode = this.all().filter((x) => !this.terminal(x) && (x.node ?? t.node) === where.node).length;
     const nodeCap = status.capabilities?.max_live_sessions ?? 12;
     if (liveOnNode >= nodeCap) return refuse("node_sessions", liveOnNode, nodeCap, "the node runs as many sessions as it allows");
     const want: Budget = a.budget ? { tokens: a.budget.tokens, nanousd: a.budget.nanousd, wall_ms: a.budget.wall_ms } : (profile?.budget ?? { tokens: null, nanousd: null, wall_ms: null });
@@ -424,12 +468,12 @@ export class SwarmDO extends DurableObject<Env> {
     const effort = (a.effort ?? profile?.effort ?? null) as Effort | null;
     const init: InitArgs = {
       session: child,
-      node: t.node,
+      node: where.node,
       harness,
       model,
       effort,
       registry: t.registry,
-      repo: a.workspace === "share" ? { provider: "session_share", node: t.node, parent: owner } : { provider: "session_fork", node: t.node, parent: me.owner },
+      repo: where.repo ?? (a.workspace === "share" ? { provider: "session_share", node: where.node, parent: owner } : { provider: "session_fork", node: where.node, parent: me.owner }),
       prompt: firstPrompt(brief_md),
       device: t.device,
       created_at: iso(),
@@ -437,11 +481,15 @@ export class SwarmDO extends DurableObject<Env> {
       agent: setup,
       prompt_actor: { kind: "control_plane" },
       prompt_origin: { kind: "brief", parent: me.session },
+      placement: where.placement,
+      allowed: t.nodes ?? [t.node],
+      ...(t.on_offline ? { on_offline: t.on_offline } : {}),
+      ...(t.move_after_ms ? { move_after_ms: t.move_after_ms } : {}),
     };
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
-        `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         a.name,
         child,
         me.name,
@@ -457,6 +505,8 @@ export class SwarmDO extends DurableObject<Env> {
         JSON.stringify(a.brief.roster ?? []),
         JSON.stringify(deny),
         Date.now(),
+        where.node,
+        JSON.stringify(init.repo),
       );
       const seq = this.logOp("spawn", { call, by: me.name, child, name: a.name });
       this.queue(child, { kind: "create", args: init });
@@ -468,6 +518,46 @@ export class SwarmDO extends DurableObject<Env> {
       ]);
     });
     return ok(`spawned ${a.name} (${harness}, ${model}, ${a.workspace}) as session ${child}. Wait for it with agents__wait.`, { session: child, name: a.name, budget: want, effective: limits });
+  }
+
+  /**
+   * Where a child runs (§1.6): the spawner's machine unless the spawn names another or `any`. A
+   * spawner whose workspace lives on its node keeps its children there; a repo-backed spawner forks
+   * across machines from the snapshot its node pushed (`fork` on the coord frame, never the model's
+   * arguments), inside the tree's machine allow-list.
+   */
+  private async placeChild(me: Row, a: ArgsOf<"agents__spawn">, harness: HarnessId, model: string, fork: ForkRef | null): Promise<Reply | { node: NodeId; name: string; repo: RepoRef | null; placement: PlacementPayload }> {
+    const t = this.init_()!;
+    const mine = (me.node ?? t.node) as NodeId;
+    const myRepo = me.repo ? (JSON.parse(me.repo) as RepoRef) : me.name === "root" ? (t.repo ?? null) : null;
+    const remote = myRepo?.provider === "remote";
+    const rows = await user(this.env).placementNodes();
+    const target = a.node ?? "same";
+    let pinned: NodeId | null = mine;
+    if (target === "any") pinned = null;
+    else if (target !== "same") {
+      const hits = rows.filter((r) => r.node === target || r.name === target);
+      if (hits.length > 1) return err("invalid", `more than one machine is named ${target}; name it by id`);
+      if (!hits.length) return err("not_found", `no machine ${target}`);
+      pinned = hits[0]!.node;
+    }
+    if (a.workspace === "share" && pinned !== mine && target !== "any") return err("invalid", "workspace share runs on your own machine; use fork to run elsewhere");
+    if (!remote && pinned !== mine && target !== "any") return err("not_allowed", "this workspace is not on a shared remote, so its children run on your machine");
+    if (!remote || a.workspace === "share") pinned = mine;
+    const need: Need = { harness, model, provider: remote && a.workspace === "fork" ? "repo" : "git-worktree", pinned, spawner: mine, allowed: t.nodes ?? [t.node], exclude: [] };
+    const placed = place(need, rows);
+    if (!placed.ok) {
+      return placed.error === "not_allowed"
+        ? err("not_allowed", `that machine is outside this tree's machine allow-list (${refusal(placed)})`)
+        : err("unavailable", `no machine can run ${harness} here: ${refusal(placed)}`);
+    }
+    let repo: RepoRef | null = null;
+    if (remote && a.workspace === "fork") {
+      if (!fork) return err("unavailable", "your node sent no snapshot of your worktree, so a fork cannot leave your machine");
+      repo = { provider: "remote", repo: fork.repo, base: fork.base };
+    }
+    const name = rows.find((r) => r.node === placed.node)!.name;
+    return { node: placed.node, name, repo, placement: { node: placed.node, previous: null, reason: placed.reason, need: needOf(need), candidates: placed.candidates } };
   }
 
   // ---------- status, wait, cancel ----------
@@ -540,6 +630,8 @@ export class SwarmDO extends DurableObject<Env> {
 
   async agentsInbox(me: Row, call: string, a: ArgsOf<"agents__inbox">): Promise<Reply> {
     if (a.wait_for && !this.agent(a.wait_for)) return err("not_found", `no agent ${a.wait_for}`);
+    const problem = a.wait_for ? this.rosterProblem(me, this.agent(a.wait_for)!) : null;
+    if (problem) return err("not_allowed", problem);
     const unread = this.unread(me);
     const target = this.agent(a.wait_for);
     if (unread.length || !a.wait_for || (target && this.finished(target))) return this.inboxReply(me, a.since, target && this.finished(target) ? [target.name] : []);
@@ -607,7 +699,7 @@ export class SwarmDO extends DurableObject<Env> {
         const a = cycle[i]!;
         const b = cycle[(i + 1) % cycle.length]!;
         this.sql.exec("DELETE FROM waits WHERE waiter = ? AND target = ?", a, b);
-        this.sql.exec("INSERT OR REPLACE INTO blocked VALUES (?, ?, ?)", a, b, until);
+        this.sql.exec("INSERT INTO blocked VALUES (?, ?, ?) ON CONFLICT(waiter, target) DO UPDATE SET until = excluded.until", a, b, until);
       }
       const notice = { type: "swarm", payload: { kind: "deadlock", cycle } };
       for (const r of rows) this.emit(r, `deadlock/${seq}`, [notice]);
@@ -719,7 +811,13 @@ export class SwarmDO extends DurableObject<Env> {
     const key = `${from.name}>${to.name}:${texts.join("\n")}`;
     const r = this.sql.exec<{ rounds: number; recent: string }>("SELECT rounds, recent FROM pairs WHERE a = ? AND b = ?", a, b).toArray()[0];
     const recent = [...(r ? (JSON.parse(r.recent) as string[]) : []), key].slice(-10);
-    this.sql.exec("INSERT OR REPLACE INTO pairs VALUES (?, ?, ?, ?)", a, b, (r?.rounds ?? 0) + 1, JSON.stringify(recent));
+    this.sql.exec(
+      "INSERT INTO pairs VALUES (?, ?, ?, ?) ON CONFLICT(a, b) DO UPDATE SET rounds = excluded.rounds, recent = excluded.recent",
+      a,
+      b,
+      (r?.rounds ?? 0) + 1,
+      JSON.stringify(recent),
+    );
   }
 
   private rosterProblem(from: Row, to: Row): string | null {
@@ -830,6 +928,7 @@ export class SwarmDO extends DurableObject<Env> {
       id = this.deliver({ from: agentParty(me), sender: me, to: `topic:${a.topic}`, receivers, kind: a.kind, text: a.text, files: [], data: null, label: v.verdict === "flag" ? "flagged" : null, call, ttl_s: null, causation: null, tag, validation: { validator: "communication", subject: { message: "pending" }, verdict: v.verdict, round: null, checks: v.checks } });
     });
     this.fixValidationSubject(me, tag, id);
+    await this.registerTopic(t.root, a.topic);
     await topic(this.env, t.root, a.topic).publish(me.name, id);
     this.settleWaiters();
     for (const r of receivers) await this.wakeIfIdle(r);
@@ -837,6 +936,7 @@ export class SwarmDO extends DurableObject<Env> {
   }
 
   async topicSubscribe(me: Row, _call: string, a: ArgsOf<"topic__subscribe">): Promise<Reply> {
+    await this.registerTopic(this.init_()!.root, a.topic);
     await topic(this.env, this.init_()!.root, a.topic).subscribe(me.name, me.session);
     return ok(`subscribed to ${a.topic}`);
   }
@@ -862,7 +962,7 @@ export class SwarmDO extends DurableObject<Env> {
     const v = this.validate(me, "ping", [a.note], { roster_problem: null });
     if (v.verdict === "reject") return err("rejected", `the communication validator rejected this ping: ${v.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ")}`);
     this.ctx.storage.transactionSync(() => {
-      if (!ancestor) this.sql.exec("INSERT OR REPLACE INTO peer_pings VALUES (?, ?, ?)", me.name, target.name, Date.now());
+      if (!ancestor) this.sql.exec("INSERT INTO peer_pings VALUES (?, ?, ?) ON CONFLICT(sender, target) DO UPDATE SET at = excluded.at", me.name, target.name, Date.now());
       this.countWrite(me);
       this.pingInTx(target, agentParty(me), a.note, "agent", `ping/${call}`);
     });
@@ -911,15 +1011,20 @@ export class SwarmDO extends DurableObject<Env> {
     const id = `msg_${ulid()}`;
     const message = { message_id: id, role: "user", parts: [{ kind: "text", text: a.text }], context_id: t.root, task_id: me.session, metadata: { kind: "request", causation: null, ttl_s: null } };
     const validation = { type: "validation", payload: { validator: "communication", subject: { message: id }, verdict: v.verdict, round: null, checks: v.checks } };
-    this.ctx.storage.transactionSync(() =>
-      this.emit(me, `a2a/${call}`, v.verdict === "reject" ? [validation] : [{ type: "agent_message", payload: { direction: "out", from: agentParty(me), to: `a2a:${a.agent}`, message, call_id: call, delivered_to: [], label: v.verdict === "flag" ? "flagged" : null } }, validation]),
-    );
+    this.ctx.storage.transactionSync(() => {
+      this.emit(me, `a2a/${call}`, v.verdict === "reject" ? [validation] : [{ type: "agent_message", payload: { direction: "out", from: agentParty(me), to: `a2a:${a.agent}`, message, call_id: call, delivered_to: [], label: v.verdict === "flag" ? "flagged" : null } }, validation]);
+      if (v.verdict !== "reject") this.sql.exec("INSERT INTO a2a_out(id, session, agent) VALUES (?, ?, ?)", id, me.session, a.agent);
+    });
     if (v.verdict === "reject") return err("rejected", `the communication validator rejected this message: ${v.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ")}`);
     return ok(`calling ${a.agent}`, { agent: a.agent, card_url: agent.card_url, auth: agent.auth, message_id: id });
   }
 
+  /** The hub's answer to this session's own pending `a2a__call` (carry-over d): never another session's, never twice. */
   async a2aReply(me: Row, call: string, a: ArgsOf<"a2a__reply">): Promise<Reply> {
     const t = this.init_()!;
+    const out = this.sql.exec<{ agent: string; replied: number }>("SELECT agent, replied FROM a2a_out WHERE id = ? AND session = ?", a.out, me.session).toArray()[0];
+    if (!out || out.replied || out.agent !== a.agent) return err("not_allowed", "a reply answers a pending a2a__call of this session, once");
+    this.sql.exec("UPDATE a2a_out SET replied = 1 WHERE id = ?", a.out);
     const text = a.error ? `error: ${a.error}` : (a.text ?? "");
     const v = this.validate(null, "message", [text], { inbound: true });
     const id = `msg_${ulid()}`;
@@ -955,78 +1060,94 @@ export class SwarmDO extends DurableObject<Env> {
 
   /** Kills the subtree rooted at agent `name` (the PWA, a user cancel, or a limit). */
   async kill(name: string, reason: CloseReason, by: Party): Promise<SessionId[]> {
-    const top = this.agent(name);
-    if (!top) return [];
-    const subtree = this.ctx.storage.transactionSync(() => this.killInTx(top, reason, by, `kill/${reason}`));
-    this.settleWaiters();
-    await this.flush();
-    if (top.parent) await this.engine(top.parent);
-    return subtree;
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      const top = this.agent(name);
+      if (!top) return [];
+      const subtree = this.ctx.storage.transactionSync(() => this.killInTx(top, reason, by, `kill/${reason}`));
+      this.settleWaiters();
+      await this.flush();
+      if (top.parent) await this.engine(top.parent);
+      return subtree;
+    } finally {
+      this.repl.commit(resend("kill", { name, reason, by }, `${name}/${reason}`));
+    }
   }
 
   // ---------- progress and the turn engine ----------
 
   /** SessionDO's feed (§1.9): every event after its watermark, at least once, in order. */
   async progress(sessionId: SessionId, items: { seq: number; ts: string; type: string; payload: Record<string, unknown> }[], _upto: number): Promise<void> {
-    const me = this.bySession(sessionId);
-    if (!me) return;
-    let turnEnded = false;
-    let ended = false;
-    let limit: { at: Row; dim: Dim; spent: number; cap: number } | null = null;
-    this.ctx.storage.transactionSync(() => {
-      const a = this.bySession(sessionId)!;
-      let charged = a.charged_seq;
-      const now = Date.now();
-      for (const it of items) {
-        if (it.seq <= charged) continue;
-        charged = it.seq;
-        const p = it.payload;
-        this.sql.exec("UPDATE agents SET last_progress_at = ?, stuck_since = NULL WHERE name = ?", now, a.name);
-        switch (it.type) {
-          case "model_call": {
-            if (p.outcome !== "ok") break;
-            const tk = p.tokens as { input_total: number; output: number } | null;
-            const tokens = tk ? tk.input_total + tk.output : 0;
-            const nanousd = (p.cost as { nanousd: number } | null)?.nanousd ?? 0;
-            this.logOp("charge", { agent: a.name, seq: it.seq, tokens, nanousd });
-            this.sql.exec("UPDATE agents SET tokens = tokens + ?, nanousd = nanousd + ? WHERE name = ?", tokens, nanousd, a.name);
-            for (const x of this.chain(a)) this.sql.exec("UPDATE agents SET sub_tokens = sub_tokens + ?, sub_nanousd = sub_nanousd + ? WHERE name = ?", tokens, nanousd, x.name);
-            break;
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      const me = this.bySession(sessionId);
+      if (!me) return;
+      let turnEnded = false;
+      let refused = false;
+      let ended = false;
+      let limit: { at: Row; dim: Dim; spent: number; cap: number } | null = null;
+      this.ctx.storage.transactionSync(() => {
+        const a = this.bySession(sessionId)!;
+        let charged = a.charged_seq;
+        const now = Date.now();
+        for (const it of items) {
+          if (it.seq <= charged) continue;
+          charged = it.seq;
+          const p = it.payload;
+          this.sql.exec("UPDATE agents SET last_progress_at = ?, stuck_since = NULL WHERE name = ?", now, a.name);
+          switch (it.type) {
+            case "model_call": {
+              // The session's own fence refused it; a tree-lease refusal can be a grant still on its way.
+              if (p.outcome === "rejected_budget" && p.error === "session_budget_reached") refused = true;
+              if (p.outcome !== "ok") break;
+              const tk = p.tokens as { input_total: number; output: number } | null;
+              const tokens = tk ? tk.input_total + tk.output : 0;
+              const nanousd = (p.cost as { nanousd: number } | null)?.nanousd ?? 0;
+              this.logOp("charge", { agent: a.name, seq: it.seq, tokens, nanousd });
+              this.sql.exec("UPDATE agents SET tokens = tokens + ?, nanousd = nanousd + ? WHERE name = ?", tokens, nanousd, a.name);
+              for (const x of this.chain(a)) this.sql.exec("UPDATE agents SET sub_tokens = sub_tokens + ?, sub_nanousd = sub_nanousd + ? WHERE name = ?", tokens, nanousd, x.name);
+              break;
+            }
+            case "status": {
+              const state = p.state as string;
+              if (state === "running" && a.started_at === null) this.sql.exec("UPDATE agents SET started_at = ? WHERE name = ? AND started_at IS NULL", now, a.name);
+              if (state === "idle") turnEnded = true;
+              if (TERMINAL.has(state)) ended = true;
+              this.sql.exec("UPDATE agents SET state = ?, turn = coalesce(?, turn), stop_reason = coalesce(?, stop_reason) WHERE name = ?", state, (p.turn as number | undefined) ?? null, (p.stop_reason as string | undefined) ?? null, a.name);
+              if (state === "idle" || TERMINAL.has(state)) this.sql.exec("DELETE FROM waits WHERE waiter = ?", a.name);
+              break;
+            }
+            case "result":
+              this.sql.exec("UPDATE agents SET result = ? WHERE name = ?", JSON.stringify(p), a.name);
+              break;
+            case "approval_request":
+              this.sql.exec("UPDATE agents SET pending_approvals = pending_approvals + 1 WHERE name = ?", a.name);
+              break;
+            case "approval":
+              this.sql.exec("UPDATE agents SET pending_approvals = max(0, pending_approvals - 1) WHERE name = ?", a.name);
+              break;
+            case "tool_call":
+              if (p.native_subagent === true) this.sql.exec("UPDATE agents SET native_subagents = native_subagents + 1 WHERE name = ?", a.name);
+              break;
           }
-          case "status": {
-            const state = p.state as string;
-            if (state === "running" && a.started_at === null) this.sql.exec("UPDATE agents SET started_at = ? WHERE name = ? AND started_at IS NULL", now, a.name);
-            if (state === "idle") turnEnded = true;
-            if (TERMINAL.has(state)) ended = true;
-            this.sql.exec("UPDATE agents SET state = ?, turn = coalesce(?, turn), stop_reason = coalesce(?, stop_reason) WHERE name = ?", state, (p.turn as number | undefined) ?? null, (p.stop_reason as string | undefined) ?? null, a.name);
-            if (state === "idle" || TERMINAL.has(state)) this.sql.exec("DELETE FROM waits WHERE waiter = ?", a.name);
-            break;
-          }
-          case "result":
-            this.sql.exec("UPDATE agents SET result = ? WHERE name = ?", JSON.stringify(p), a.name);
-            break;
-          case "approval_request":
-            this.sql.exec("UPDATE agents SET pending_approvals = pending_approvals + 1 WHERE name = ?", a.name);
-            break;
-          case "approval":
-            this.sql.exec("UPDATE agents SET pending_approvals = max(0, pending_approvals - 1) WHERE name = ?", a.name);
-            break;
-          case "tool_call":
-            if (p.native_subagent === true) this.sql.exec("UPDATE agents SET native_subagents = native_subagents + 1 WHERE name = ?", a.name);
-            break;
         }
-      }
-      this.sql.exec("UPDATE agents SET charged_seq = ? WHERE name = ?", charged, a.name);
-      const fresh = this.bySession(sessionId)!;
-      const chain = this.chain(fresh);
-      const hit = capReached(chain.map((x) => this.capped(x)));
-      if (hit && !chain[hit.at]!.killing) limit = { at: chain[hit.at]!, dim: hit.dim, spent: hit.spent, cap: hit.cap };
-    });
-    if (limit) await this.limitKill(limit);
-    this.settleWaiters();
-    await this.flush();
-    if (turnEnded || ended) await this.engine(me.name);
-    if (ended && me.parent) await this.engine(me.parent);
+        this.sql.exec("UPDATE agents SET charged_seq = ? WHERE name = ?", charged, a.name);
+        const fresh = this.bySession(sessionId)!;
+        const chain = this.chain(fresh);
+        // The node refused a call for budget: whatever room is left does not fit a call, so the agent is stopped as at its cap.
+        const hit = capReached(chain.map((x) => this.capped(x))) ?? (refused ? tightestCap(chain.map((x) => this.capped(x))) : null);
+        if (hit && !chain[hit.at]!.killing) limit = { at: chain[hit.at]!, dim: hit.dim, spent: hit.spent, cap: hit.cap };
+      });
+      if (limit) await this.limitKill(limit);
+      this.settleWaiters();
+      await this.flush();
+      if (turnEnded || ended) await this.engine(me.name);
+      if (ended && me.parent) await this.engine(me.parent);
+    } finally {
+      this.repl.commit(resend("progress", { sessionId, items, upto: _upto }, `${sessionId}@${_upto}`));
+    }
   }
 
   private async limitKill(l: { at: Row; dim: string; spent: number; cap: number }): Promise<void> {
@@ -1167,46 +1288,99 @@ export class SwarmDO extends DurableObject<Env> {
   // ---------- the clock: stuck, wall time, start timeout, outbox retry ----------
 
   async alarm(): Promise<void> {
-    const t = this.init_();
-    if (!t) return;
-    await this.flush();
-    const now = Date.now();
-    const stuck: Row[] = [];
-    const walls: { at: Row; spent: number; cap: number }[] = [];
-    const unstarted: Row[] = [];
-    for (const a of this.all()) {
-      if (!this.live(a)) continue;
-      const cap = (JSON.parse(a.budget) as Budget).wall_ms;
-      if (cap !== null && a.started_at !== null && now - a.started_at >= cap) walls.push({ at: a, spent: now - a.started_at, cap });
-      if (a.state === "queued" && now - a.created_at >= START_TIMEOUT_MS) unstarted.push(a);
-      const waiting = this.sql.exec("SELECT 1 FROM waits WHERE waiter = ?", a.name).toArray().length > 0;
-      if (a.state === "running" && !waiting && a.pending_approvals === 0 && a.stuck_since === null && a.last_progress_at !== null && now - a.last_progress_at >= t.limits.stuck_after_ms) stuck.push(a);
+    for (const key of this.alarms.due(Date.now())) await (key === "own" ? this.ownAlarm() : this.repl.onAlarm());
+  }
+
+  private async ownAlarm(): Promise<void> {
+    try {
+      const t = this.init_();
+      if (!t) return;
+      await this.flush();
+      const now = Date.now();
+      const stuck: Row[] = [];
+      const walls: { at: Row; spent: number; cap: number }[] = [];
+      const unstarted: Row[] = [];
+      for (const a of this.all()) {
+        if (!this.live(a)) continue;
+        const cap = (JSON.parse(a.budget) as Budget).wall_ms;
+        if (cap !== null && a.started_at !== null && now - a.started_at >= cap) walls.push({ at: a, spent: now - a.started_at, cap });
+        if (a.state === "queued" && now - a.created_at >= START_TIMEOUT_MS) unstarted.push(a);
+        const waiting = this.sql.exec("SELECT 1 FROM waits WHERE waiter = ?", a.name).toArray().length > 0;
+        if (a.state === "running" && !waiting && a.pending_approvals === 0 && a.stuck_since === null && a.last_progress_at !== null && now - a.last_progress_at >= t.limits.stuck_after_ms) stuck.push(a);
+      }
+      for (const a of stuck) {
+        this.ctx.storage.transactionSync(() => {
+          const seq = this.logOp("stuck", { agent: a.name });
+          const parent = this.agent(a.parent);
+          this.sql.exec("UPDATE agents SET stuck_since = ? WHERE name = ?", now, a.name);
+          const notice = { type: "swarm", payload: { kind: "stuck", agent: a.name, idle_ms: now - a.last_progress_at!, pinged: parent?.name ?? null } };
+          this.emit(a, `stuck/${seq}`, [notice]);
+          if (a.session !== t.root) this.emit(t.root, `stuck/${seq}`, [notice]);
+          if (parent) this.pingInTx(parent, SWARM, `${a.name} has made no progress for ${Math.round((now - a.last_progress_at!) / 1000)} s. Check on it, or cancel it.`, "stuck", `stuck/${seq}`);
+        });
+        await this.wakeIfIdle(this.agent(a.parent));
+      }
+      for (const w of walls) if (!this.agent(w.at.name)!.killing) await this.limitKill({ at: w.at, dim: "wall_ms", spent: w.spent, cap: w.cap });
+      for (const a of unstarted) {
+        this.ctx.storage.transactionSync(() => {
+          this.sql.exec("UPDATE agents SET killing = 1 WHERE name = ?", a.name);
+          this.queue(a.session, { kind: "end_unstarted", state: "failed", detail: "node_offline" });
+        });
+      }
+      await this.flush();
+      this.settleWaiters();
+      if (this.all().some((a) => this.live(a)) || this.sql.exec("SELECT 1 FROM outbox LIMIT 1").toArray().length) this.alarms.set("own", Date.now() + ALARM_EVERY_MS);
+    } finally {
+      this.repl.commit(null);
     }
-    for (const a of stuck) {
-      this.ctx.storage.transactionSync(() => {
-        const seq = this.logOp("stuck", { agent: a.name });
-        const parent = this.agent(a.parent);
-        this.sql.exec("UPDATE agents SET stuck_since = ? WHERE name = ?", now, a.name);
-        const notice = { type: "swarm", payload: { kind: "stuck", agent: a.name, idle_ms: now - a.last_progress_at!, pinged: parent?.name ?? null } };
-        this.emit(a, `stuck/${seq}`, [notice]);
-        if (a.session !== t.root) this.emit(t.root, `stuck/${seq}`, [notice]);
-        if (parent) this.pingInTx(parent, SWARM, `${a.name} has made no progress for ${Math.round((now - a.last_progress_at!) / 1000)} s. Check on it, or cancel it.`, "stuck", `stuck/${seq}`);
-      });
-      await this.wakeIfIdle(this.agent(a.parent));
-    }
-    for (const w of walls) if (!this.agent(w.at.name)!.killing) await this.limitKill({ at: w.at, dim: "wall_ms", spent: w.spent, cap: w.cap });
-    for (const a of unstarted) {
-      this.ctx.storage.transactionSync(() => {
-        this.sql.exec("UPDATE agents SET killing = 1 WHERE name = ?", a.name);
-        this.queue(a.session, { kind: "end_unstarted", state: "failed", detail: "node_offline" });
-      });
-    }
-    await this.flush();
-    this.settleWaiters();
-    if (this.all().some((a) => this.live(a)) || this.sql.exec("SELECT 1 FROM outbox LIMIT 1").toArray().length) await this.ctx.storage.setAlarm(Date.now() + ALARM_EVERY_MS);
   }
 
   // ---------- views ----------
+
+  /**
+   * A node's budget lease for this tree (§1.13 f). Reports are absolute: `spent` is the node's
+   * lifetime spend for the tree; `want` zero returns everything granted and not spent (its last
+   * session of the tree ended). A grant is at most half of what no lease holds, so the leases
+   * together never pass the tree's cap.
+   */
+  private topicsRegistered = new Set<string>();
+
+  /** A topic object joins the user's object registry before its first write, so replication carries it. */
+  private async registerTopic(root: string, name: string): Promise<void> {
+    const id = `topic:${root.slice(root.indexOf(":") + 1)}:${name}`;
+    if (this.topicsRegistered.has(id)) return;
+    await user(this.env).registerObject(id, "TopicDO");
+    this.topicsRegistered.add(id);
+  }
+
+  lease(from: NodeId, want: LeaseAmount, spent: LeaseAmount): BudgetLease | null {
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    const leaseId = `ls_${ulid()}`;
+    try {
+      const t = this.init_();
+      if (!t || !this.sql.exec("SELECT 1 FROM agents WHERE coalesce(node, ?) = ?", t.node, from).toArray().length) return null;
+      return this.ctx.storage.transactionSync(() => {
+        this.sql.exec("INSERT INTO leases(node) VALUES (?) ON CONFLICT(node) DO NOTHING", from);
+        this.sql.exec("UPDATE leases SET spent_tokens = max(spent_tokens, ?), spent_nanousd = max(spent_nanousd, ?) WHERE node = ?", spent.tokens, spent.nanousd, from);
+        if (want.tokens === 0 && want.nanousd === 0) {
+          this.sql.exec("UPDATE leases SET returned_tokens = max(returned_tokens, granted_tokens - spent_tokens), returned_nanousd = max(returned_nanousd, granted_nanousd - spent_nanousd) WHERE node = ?", from);
+        }
+        const held = this.sql
+          .exec<{ tokens: number; nanousd: number }>("SELECT coalesce(sum(granted_tokens - returned_tokens), 0) AS tokens, coalesce(sum(granted_nanousd - returned_nanousd), 0) AS nanousd FROM leases")
+          .one();
+        const cap = t.limits.budget;
+        const grant = (dim: "tokens" | "nanousd") => (cap[dim] === null ? want[dim] : Math.max(0, Math.min(want[dim], Math.floor((cap[dim]! - held[dim]) / 2))));
+        const g: LeaseAmount = { tokens: grant("tokens"), nanousd: grant("nanousd") };
+        this.sql.exec("UPDATE leases SET granted_tokens = granted_tokens + ?, granted_nanousd = granted_nanousd + ? WHERE node = ?", g.tokens, g.nanousd, from);
+        const total = this.sql.exec<{ tokens: number; nanousd: number }>("SELECT granted_tokens AS tokens, granted_nanousd AS nanousd FROM leases WHERE node = ?", from).one();
+        this.logOp("lease", { node: from, want, spent, grant: g, lease_id: leaseId });
+        return { grant: g, total_granted: { tokens: total.tokens, nanousd: total.nanousd }, lease_id: leaseId };
+      });
+    } finally {
+      this.repl.commit(resend("lease", { from, want, spent }, leaseId));
+    }
+  }
 
   view(): TreeView | null {
     const t = this.init_();
@@ -1263,7 +1437,7 @@ function renderBoard(v: { version: number; tasks: { id: string; title: string; s
   return lines.join("\n");
 }
 
-type Op = (s: SwarmDO, me: Row, call: string, args: never) => Promise<Reply>;
+type Op = (s: SwarmDO, me: Row, call: string, args: never, fork: ForkRef | null) => Promise<Reply>;
 const board_ = (op: BoardWrite["op"]): Op => async (s, me, call, a: never) => {
   const args = a as Record<string, unknown>;
   const w = { op, ...args, files: (args.files as string[] | null) ?? [], expect_version: (args.expect_version as number | null) ?? null } as unknown as BoardWrite;
@@ -1272,7 +1446,7 @@ const board_ = (op: BoardWrite["op"]): Op => async (s, me, call, a: never) => {
 };
 
 const OPS: Record<ToolName, Op> = {
-  agents__spawn: (s, me, call, a) => s.spawn(me, call, a),
+  agents__spawn: (s, me, call, a, fork) => s.spawn(me, call, a, fork),
   agents__wait: (s, me, call, a) => s.agentsWait(me, call, a),
   agents__status: (s, me, call, a) => s.agentsStatus(me, call, a),
   agents__cancel: (s, me, call, a) => s.agentsCancel(me, call, a),

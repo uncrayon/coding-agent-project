@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { bootstrapCodes } from "./codes.ts";
-import { appDir, capnp, startWorkerd, workerdBin } from "./workerd.ts";
+import { appDir, capnp, configFor, startWorkerd, workerdBin } from "./workerd.ts";
 
 const { values: opt } = parseArgs({
   options: {
@@ -20,6 +20,15 @@ const { values: opt } = parseArgs({
     listen: { type: "string" },
     "enroll-node-cmd": { type: "string" },
     check: { type: "boolean", default: false },
+    "cp-id": { type: "string" },
+    "cp-index": { type: "string" },
+    "cp-url": { type: "string" },
+    "repl-secret-stdin": { type: "boolean", default: false },
+    "seal-key-stdin": { type: "boolean", default: false },
+    "outbound-via": { type: "string" },
+    "force-after-ms": { type: "string" },
+    "allow-wipe-for": { type: "string" },
+    bundle: { type: "string" },
   },
 });
 
@@ -74,6 +83,24 @@ const userFiles = (data: string) => {
   return existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite") : [];
 };
 
+/** A deployment started with the M4 flags answers hello with its identity, behind the secret. */
+async function checkDeployment(port: number, data: string): Promise<{ ok: boolean; hello: string }> {
+  const secret = "dev-local-check-secret";
+  const env = { ALETHIO_ORIGINS: origins(port), ALETHIO_CP_ID: "local", ALETHIO_CP_INDEX: "1", ALETHIO_CP_URL: `http://127.0.0.1:${port}`, ALETHIO_REPL_SECRET: secret };
+  const hello = (wd: { url: string }, bearer: string) =>
+    fetch(`${wd.url}/repl/_/hello`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` }, body: JSON.stringify({ probe: [] }) });
+  const wd = await startWorkerd({ data: join(data, "repl"), port, env, quiet: true });
+  try {
+    const ok = await hello(wd, secret);
+    const body = (await ok.json()) as { cp: string; index: number };
+    const bad = (await hello(wd, "wrong")).status;
+    const good = ok.status === 200 && body.cp === "local" && body.index === 1 && bad === 401;
+    return { ok: good, hello: `${ok.status} ${body.cp}/${body.index}, wrong secret ${bad}` };
+  } finally {
+    await wd.kill();
+  }
+}
+
 async function check(): Promise<boolean> {
   build();
   const port = Number(opt.port);
@@ -110,12 +137,40 @@ async function check(): Promise<boolean> {
     await wd.kill();
     const same = claim.status === 200 && before === after && filesBefore.length === 1 && filesAfter.join() === filesBefore.join();
     expect("restart_same_storage", same ? "ok" : `claim ${claim.status}, me before ${before}, after ${after}, files ${filesBefore} -> ${filesAfter}`, same);
+    const repl = await checkDeployment(port, data);
+    expect("repl_hello", repl.hello, repl.ok);
   } finally {
     rmSync(data, { recursive: true, force: true });
   }
   const ok = results.every(Boolean);
   console.log(ok ? "RESULT PASS" : "RESULT FAIL");
   return ok;
+}
+
+/**
+ * The M4 deployment bindings from the flags: identity, the egress relay, and the replication
+ * secret and seal key read from stdin (one per line, in that order), never from a file or argv.
+ */
+async function deploymentEnv(port: number): Promise<Record<string, string>> {
+  const env: Record<string, string> = {};
+  if (opt["cp-id"]) {
+    env.ALETHIO_CP_ID = opt["cp-id"];
+    env.ALETHIO_CP_INDEX = opt["cp-index"] ?? "1";
+    env.ALETHIO_CP_URL = opt["cp-url"] ?? `http://127.0.0.1:${port}`;
+  }
+  if (opt["outbound-via"]) env.ALETHIO_OUTBOUND_VIA = opt["outbound-via"];
+  for (const k of ["ALETHIO_REPL_TICK_MS", "ALETHIO_LIVENESS_MS"]) if (process.env[k]) env[k] = process.env[k]!;
+  if (opt["force-after-ms"]) env.ALETHIO_FORCE_AFTER_MS = opt["force-after-ms"];
+  if (opt["allow-wipe-for"]) env.ALETHIO_WIPE_UNTIL = new Date(Date.now() + Number(opt["allow-wipe-for"]) * 60_000).toISOString();
+  const wanted = [opt["repl-secret-stdin"] && "ALETHIO_REPL_SECRET", opt["seal-key-stdin"] && "ALETHIO_SEAL_KEY"].filter(Boolean) as string[];
+  if (wanted.length) {
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    const lines = Buffer.concat(chunks).toString("utf8").split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length < wanted.length) throw new Error(`stdin holds ${lines.length} line(s); ${wanted.join(" and ")} need ${wanted.length}`);
+    wanted.forEach((k, i) => (env[k] = lines[i]!));
+  }
+  return env;
 }
 
 async function serve(): Promise<void> {
@@ -129,8 +184,11 @@ async function serve(): Promise<void> {
     nodeCode = node.code;
     console.log(`PAIRING_CODE ${device.code} kind=device expires_in=3600s`);
   }
-  if (!existsSync(join(appDir, "dist/worker.js"))) build();
-  const wd = await startWorkerd({ data: opt.data, port, ...(opt.listen ? { listen: opt.listen } : {}), env });
+  if (!opt.bundle && !existsSync(join(appDir, "dist/worker.js"))) build();
+  Object.assign(env, await deploymentEnv(port));
+  const config = opt.bundle ? configFor(opt.bundle) : undefined;
+  const wd = await startWorkerd({ data: opt.data, port, ...(opt.listen ? { listen: opt.listen } : {}), env, ...(config ? { config } : {}) });
+  if (env.ALETHIO_CP_ID) console.log(`DEPLOYMENT ${env.ALETHIO_CP_ID} index=${env.ALETHIO_CP_INDEX} url=${env.ALETHIO_CP_URL}`);
   console.log(`WORKERD_PID ${wd.proc.pid}`);
   console.log(`LISTENING ${wd.url}`);
   if (opt.listen) {

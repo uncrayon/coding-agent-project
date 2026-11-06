@@ -21,6 +21,8 @@ export interface CodeRow {
   expires_at: number;
   /** The device that claimed it. */
   closed_by: string | null;
+  /** M4: SHA-256 of the pairing link's ticket; null for a bootstrap code or one minted before M4. */
+  ticket_sha256?: string | null;
 }
 
 /** PBKDF2-SHA256 of `secret` under the hex `salt`, as hex. Injectable so tests count calls. */
@@ -70,6 +72,8 @@ export function sourceOf(req: { headers: Headers; cf?: unknown }): Source {
 }
 
 export const GATE_LIMITS = { perSource: 2, total: 32 } as const;
+/** Claims carrying their code's pairing-link ticket (M4 carry-over a): served first, at most this many waiting. */
+export const TICKET_LANE = 8;
 
 export class GateRefused extends Error {}
 
@@ -86,6 +90,7 @@ type Queued = { key: string; run: () => Promise<void>; refuse: (e: GateRefused) 
  */
 export class Gate {
   private queues = new Map<Source, Queued[]>();
+  private tickets: Queued[] = [];
   private order: Source[] = [];
   private busy = false;
   private nextStart = 0;
@@ -111,6 +116,18 @@ export class Gate {
     return n;
   }
 
+  /**
+   * Hashes the claim of a code whose link ticket checked, ahead of every source queue: a flood on
+   * the shared queues delays it by at most the hash in flight. FIFO, at most `TICKET_LANE` waiting.
+   */
+  runTicket(codeId: string, secret: string, saltHex: string): Promise<string> {
+    if (this.tickets.length >= TICKET_LANE || this.tickets.some((x) => x.key === codeId)) return Promise.reject(new GateRefused("ticket lane full"));
+    return new Promise<string>((resolve, reject) => {
+      this.tickets.push({ key: codeId, run: () => this.hash(secret, saltHex).then(resolve, reject), refuse: reject });
+      void this.pump();
+    });
+  }
+
   /** Hashes `secret` in `source`'s turn, or throws `GateRefused` without hashing. */
   run(source: Source, codeId: string, secret: string, saltHex: string): Promise<string> {
     const q = this.queues.get(source) ?? [];
@@ -134,12 +151,15 @@ export class Gate {
     this.busy = true;
     try {
       for (;;) {
-        const source = this.order.shift();
-        if (source === undefined) return;
-        const q = this.queues.get(source)!;
-        const item = q.shift()!;
-        if (q.length) this.order.push(source);
-        else this.queues.delete(source);
+        let item = this.tickets.shift();
+        if (!item) {
+          const source = this.order.shift();
+          if (source === undefined) return;
+          const q = this.queues.get(source)!;
+          item = q.shift()!;
+          if (q.length) this.order.push(source);
+          else this.queues.delete(source);
+        }
         const wait = this.nextStart - this.now();
         if (wait > 0) await this.sleep(wait);
         this.nextStart = this.now() + this.gapMs;
@@ -173,7 +193,7 @@ export function randomDigits(n: number): string {
 
 export const isLive = (row: CodeRow, now: number) => row.closed_by === null && row.expires_at > now;
 
-function sameHex(a: string, b: string): boolean {
+export function sameHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let d = 0;
   for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);

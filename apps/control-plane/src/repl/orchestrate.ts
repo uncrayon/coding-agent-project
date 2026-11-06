@@ -1,0 +1,522 @@
+// User-wide replication (docs/M4-PLAN.md §1.2, §1.5), driven by UserDO on each deployment: the
+// deployment set (`deployments`, `cp_links`), the attach sweep that tells every registered object
+// its name and the set, replicate, the fenced hand-off, force-all, status and wipe. Each alarm makes
+// at most `CALLS_PER_STEP` calls to other objects, under Cloudflare's 50 subrequests (P0 row 14).
+import type {
+  CpEndpoint,
+  CpId,
+  CpLink,
+  CpMember,
+  DeploymentStatus,
+  Epoch,
+  HelloReply,
+  ObjectName,
+  ObjectReplState,
+  ReplClass,
+  ReplicationStatus,
+  Tip,
+} from "@alethio/protocol";
+import { createHash } from "node:crypto";
+import type { Env } from "../env.ts";
+import { stateSet } from "./capture.ts";
+import type { Conf } from "./object.ts";
+import type { Net } from "./outbound.ts";
+import { REPL_CLASSES, stubOf } from "./routes.ts";
+import type { Replicator } from "./transport.ts";
+
+export const CALLS_PER_STEP = 40;
+const IN_FLIGHT = 8;
+const HANDOFF_TIMEOUT_MS = 30_000;
+
+/** UserDO's own tables for the set (captured) and its bookkeeping (local, `LOCAL_TABLES`). */
+export const USER_TABLES = [
+  "CREATE TABLE IF NOT EXISTS deployments(cp TEXT PRIMARY KEY, idx INTEGER NOT NULL UNIQUE, url TEXT NOT NULL, sync INTEGER NOT NULL DEFAULT 0)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS deployments_one_sync ON deployments(sync) WHERE sync = 1",
+  "CREATE TABLE IF NOT EXISTS cp_links(src TEXT, dst TEXT, url TEXT NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY (src, dst))",
+  "CREATE TABLE IF NOT EXISTS repl_progress(name TEXT PRIMARY KEY, class TEXT NOT NULL, state TEXT NOT NULL, head TEXT, at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS repl_attached(name TEXT PRIMARY KEY, version TEXT NOT NULL)",
+];
+
+type Fail = { status: number; error: Record<string, unknown> };
+const fail = (status: number, error: string, extra: Record<string, unknown> = {}): Fail => ({ status, error: { error, ...extra } });
+
+/** One user-wide operation in progress on this deployment. */
+type Op =
+  | { op: "handoff"; to: CpId; phase: "fence" | "drain" | "assume"; started: number; assumed: boolean }
+  | { op: "force"; started: number }
+  | null;
+
+interface Progress {
+  name: ObjectName;
+  class: ReplClass;
+  state: ObjectReplState;
+  /** The primary's tip as this deployment last saw it (a replica's lag), or null on the primary. */
+  head: Tip | null;
+}
+
+export class Orchestrator {
+  readonly user: Replicator;
+  readonly env: Env;
+  readonly net: Net;
+  readonly forceAfterMs: number;
+
+  constructor(user: Replicator, env: Env, net: Net, forceAfterMs: number) {
+    this.user = user;
+    this.env = env;
+    this.net = net;
+    this.forceAfterMs = forceAfterMs;
+  }
+
+  private get o() {
+    return this.user.obj;
+  }
+  private get sql() {
+    return this.o.sql;
+  }
+  private get self() {
+    return this.o.self!;
+  }
+
+  // ---------- the set ----------
+
+  members(): CpMember[] {
+    return this.sql
+      .exec<{ cp: string; idx: number; url: string; sync: number }>("SELECT cp, idx, url, sync FROM deployments ORDER BY idx")
+      .toArray()
+      .map((r) => ({ cp: r.cp as CpId, index: r.idx as CpMember["index"], url: r.url, sync: r.sync === 1 }));
+  }
+
+  links(): CpLink[] {
+    return this.sql
+      .exec<{ src: string; dst: string; url: string; checked_at: string }>("SELECT src, dst, url, checked_at FROM cp_links ORDER BY src, dst")
+      .toArray()
+      .map((r) => ({ from: r.src as CpId, to: r.dst as CpId, url: r.url, checked_at: r.checked_at }));
+  }
+
+  primary(): CpId {
+    const r = this.o.role();
+    return r?.role === "replica" || r?.role === "deposed" ? r.primary : this.self.cp;
+  }
+
+  /** The conf every object of this user is attached with on this deployment. */
+  conf(name: ObjectName): Conf {
+    return { name, primary: this.primary(), userEpoch: this.o.view().epoch, members: this.members(), links: this.links() };
+  }
+
+  private version(): string {
+    const { name: _n, ...rest } = this.conf("user:default" as ObjectName);
+    return createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 16);
+  }
+
+  /** Every object of the user: UserDO, the registry, and what `objects` registers (NodeDO is not replicated). */
+  objects(): { name: ObjectName; cls: ReplClass }[] {
+    const rows = this.sql.exec<{ name: string; class: string }>("SELECT name, class FROM objects ORDER BY name").toArray();
+    const out = [{ name: "user:default" as ObjectName, cls: "UserDO" as ReplClass }, { name: "registry:default" as ObjectName, cls: "RegistryDO" as ReplClass }];
+    for (const r of rows) if ((REPL_CLASSES as string[]).includes(r.class) && r.class !== "UserDO" && r.name !== "registry:default") out.push({ name: r.name as ObjectName, cls: r.class as ReplClass });
+    return out;
+  }
+
+  private call(cls: ReplClass, name: ObjectName, op: string, body: unknown = {}): Promise<unknown> {
+    return stubOf(this.env, cls, name).replRpc(op, { name, body });
+  }
+
+  /** Runs `f` over `items`, `IN_FLIGHT` at a time, at most `budget` calls; returns how many it made. */
+  private async each<T>(items: T[], budget: number, f: (t: T) => Promise<void>): Promise<number> {
+    const todo = items.slice(0, budget);
+    for (let i = 0; i < todo.length; i += IN_FLIGHT) await Promise.all(todo.slice(i, i + IN_FLIGHT).map(f));
+    return todo.length;
+  }
+
+  // ---------- the attach sweep ----------
+
+  /** Attaches objects whose conf changed; UserDO itself first, in place. Returns calls made. */
+  async sweep(budget = CALLS_PER_STEP): Promise<number> {
+    if (!this.members().length) return 0;
+    const v = this.version();
+    const attached = new Map(this.sql.exec<{ name: string; version: string }>("SELECT name, version FROM repl_attached").toArray().map((r) => [r.name, r.version]));
+    if (attached.get("user:default") !== v) {
+      this.o.store.tx(() => {
+        this.o.attach(this.conf("user:default" as ObjectName));
+        this.sql.exec("INSERT INTO repl_attached(name, version) VALUES ('user:default', ?) ON CONFLICT(name) DO UPDATE SET version = excluded.version", v);
+      });
+    }
+    const stale = this.objects().filter((x) => x.cls !== "UserDO" && attached.get(x.name) !== v);
+    return this.each(stale, budget, async (x) => {
+      await this.call(x.cls, x.name, "attach", this.conf(x.name));
+      this.sql.exec("INSERT INTO repl_attached(name, version) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET version = excluded.version", x.name, v);
+    });
+  }
+
+  // ---------- replicate ----------
+
+  private async hello(url: string, probe: { cp: CpId; url: string }[]): Promise<HelloReply | null> {
+    const r = await this.net.send(url, "/repl/_/hello", { probe });
+    return r.status === 200 ? (r.body as HelloReply) : null;
+  }
+
+  /**
+   * Registers the deployment at `url`: measures links both ways with hello, refuses a taken index,
+   * an id that comes back with another index, or a pair with no route, then joins it and starts
+   * shipping (the sweep attaches every object; a fresh replica bootstraps from snapshots).
+   */
+  async replicate(req: { url: string; sync: boolean | null }): Promise<Fail | { deployment: CpMember; links: CpLink[]; objects: number }> {
+    if (this.o.view().role !== "primary") return fail(409, "read_only", { primary: this.o.endpoint(this.primary()) });
+    const members = this.members().length ? this.members() : [{ cp: this.self.cp, index: this.self.index as CpMember["index"], url: this.self.url, sync: false }];
+    const others = members.filter((m) => m.cp !== this.self.cp);
+    const hello = await this.hello(req.url, members.map((m) => ({ cp: m.cp, url: m.url })));
+    if (!hello) {
+      return fail(409, "no_route");
+    }
+    const taken = members.find((m) => m.index === hello.index && m.cp !== hello.cp);
+    if (taken) return fail(409, "index_taken");
+    const same = members.find((m) => m.cp === hello.cp);
+    if (same && same.index !== hello.index) return fail(409, "identity_mismatch");
+    if (hello.cp === this.self.cp) return fail(409, "identity_mismatch");
+    const now = new Date(this.o.now()).toISOString();
+    const links: CpLink[] = [{ from: this.self.cp, to: hello.cp, url: req.url, checked_at: now }];
+    for (const r of hello.reached) links.push({ from: hello.cp, to: r.cp, url: r.url, checked_at: now });
+    for (const m of others) {
+      const back = await this.hello(m.url, [{ cp: hello.cp, url: hello.url }]);
+      if (back?.reached.some((r) => r.cp === hello.cp)) links.push({ from: m.cp, to: hello.cp, url: hello.url, checked_at: now });
+    }
+    if (!links.some((l) => l.from === hello.cp && l.to === this.self.cp) && !links.some((l) => l.from === this.self.cp && l.to === hello.cp)) return fail(409, "no_route");
+    const sync = req.sync ?? !others.some((m) => m.sync);
+    const member: CpMember = { cp: hello.cp, index: hello.index, url: hello.url, sync };
+    this.o.store.tx(() => {
+      if (!this.members().length) this.sql.exec("INSERT INTO deployments(cp, idx, url, sync) VALUES (?, ?, ?, 0)", this.self.cp, this.self.index, this.self.url);
+      if (sync) this.sql.exec("UPDATE deployments SET sync = 0 WHERE sync = 1");
+      this.sql.exec(
+        "INSERT INTO deployments(cp, idx, url, sync) VALUES (?, ?, ?, ?) ON CONFLICT(cp) DO UPDATE SET url = excluded.url, sync = excluded.sync",
+        member.cp,
+        member.index,
+        member.url,
+        sync ? 1 : 0,
+      );
+      for (const l of links)
+        this.sql.exec(
+          "INSERT INTO cp_links(src, dst, url, checked_at) VALUES (?, ?, ?, ?) ON CONFLICT(src, dst) DO UPDATE SET url = excluded.url, checked_at = excluded.checked_at",
+          l.from,
+          l.to,
+          l.url,
+          l.checked_at,
+        );
+      this.o.commit(null);
+    });
+    const joined = await this.net.send(req.url, "/repl/UserDO/user%3Adefault/join", this.conf("user:default" as ObjectName));
+    if (joined.status !== 200) return fail(503, "no_route", { detail: `join: ${joined.status}` });
+    await this.sweep();
+    this.user.kick();
+    return { deployment: member, links: this.links(), objects: this.objects().length };
+  }
+
+  /** `join` on the new member: UserDO takes the set's conf (yielding any state it had by default). */
+  join(conf: Conf): { ok: boolean } {
+    this.o.store.tx(() => this.o.attach(conf));
+    return { ok: true };
+  }
+
+  setSync(cp: CpId): Fail | { ok: true } {
+    if (!this.members().some((m) => m.cp === cp && m.cp !== this.primary())) return fail(404, "not_found");
+    this.o.store.tx(() => {
+      this.sql.exec("UPDATE deployments SET sync = 0 WHERE sync = 1");
+      this.sql.exec("UPDATE deployments SET sync = 1 WHERE cp = ?", cp);
+      this.o.commit(null);
+    });
+    return { ok: true };
+  }
+
+  // ---------- progress and status ----------
+
+  progress(p: Progress): { ok: true } {
+    this.sql.exec(
+      "INSERT INTO repl_progress(name, class, state, head, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET state = excluded.state, head = excluded.head, at = excluded.at",
+      p.name,
+      p.class,
+      JSON.stringify(p.state),
+      p.head ? JSON.stringify(p.head) : null,
+      this.o.now(),
+    );
+    return { ok: true };
+  }
+
+  private progressRows(): Progress[] {
+    const rows = this.sql.exec<{ name: string; class: string; state: string; head: string | null }>("SELECT name, class, state, head FROM repl_progress ORDER BY name").toArray();
+    return rows.map((r) => ({ name: r.name as ObjectName, class: r.class as ReplClass, state: JSON.parse(r.state) as ObjectReplState, head: r.head ? (JSON.parse(r.head) as Tip) : null }));
+  }
+
+  /** Every registered object, with its last reported state (fresh until it reports). */
+  objectStates(): ObjectReplState[] {
+    const rows = new Map(this.progressRows().map((p) => [p.name, p.state]));
+    return this.objects().map((x) =>
+      x.cls === "UserDO" ? this.user.state() : (rows.get(x.name) ?? { name: x.name, class: x.cls, role: "fresh", epoch: 0 as Epoch, tip: { seq: 0, epoch: 0 as Epoch, sha: "0".repeat(64) }, peers: [] }),
+    );
+  }
+
+  /** Entries this deployment lacks against the primary, over every object it has heard about. */
+  private lag(): { entries: number; objects: number } {
+    let entries = 0;
+    let objects = 0;
+    for (const p of this.progressRows()) {
+      if (!p.head) continue;
+      const d = Math.max(0, p.head.seq - p.state.tip.seq);
+      entries += d;
+      if (d) objects++;
+    }
+    const own = this.user.head();
+    if (own) {
+      const d = Math.max(0, own.seq - this.o.tip().seq);
+      entries += d;
+      if (d) objects++;
+    }
+    return { entries, objects };
+  }
+
+  status(): ReplicationStatus {
+    const members = this.members();
+    const v = this.o.view();
+    const selfMember = members.find((m) => m.cp === this.self.cp);
+    const op = this.op();
+    const rows = this.progressRows();
+    const deployments: DeploymentStatus[] = members.map((m) => {
+      if (m.cp === this.self.cp) {
+        const lag = this.lag();
+        return { cp: m, role: v.role, lag_entries: v.role === "primary" ? 0 : lag.entries, lagging_objects: v.role === "primary" ? 0 : lag.objects, last_contact_at: null, last_error: null };
+      }
+      let lag = 0;
+      let lagging = 0;
+      let last: number | null = null;
+      for (const p of [...rows.map((r) => r.state), this.user.state()]) {
+        const peer = p.peers.find((x) => x.cp === m.cp);
+        if (!peer) continue;
+        const behind = Math.max(0, p.tip.seq - (peer.acked?.seq ?? 0));
+        lag += behind;
+        if (behind) lagging++;
+        if (peer.last_ok_at) last = Math.max(last ?? 0, Date.parse(peer.last_ok_at));
+      }
+      const p = this.o.peer(m.cp);
+      const role = m.cp === this.primary() ? "primary" : this.user.detached && v.role !== "primary" ? "detached" : v.role === "primary" || v.role === "draining" ? "replica" : "unknown";
+      return { cp: m, role, lag_entries: lag, lagging_objects: lagging, last_contact_at: last ? new Date(last).toISOString() : null, last_error: p.lastError };
+    });
+    const primary = members.find((m) => m.cp === this.primary()) ?? null;
+    const silent = this.o.now() - this.o.lastContact;
+    const lag = this.lag();
+    const sync = members.find((m) => m.sync);
+    const roles = new Set(rows.map((r) => r.state.role));
+    roles.add(v.role);
+    const selfRole: ReplicationStatus["self"]["role"] =
+      op?.op === "handoff" ? "mixed" : v.role === "fresh" ? "replica" : (v.role as ReplicationStatus["self"]["role"]);
+    return {
+      self: { cp: this.self.cp, index: this.self.index as CpEndpoint["index"], url: this.self.url, role: selfMember || v.role !== "primary" ? selfRole : "primary" },
+      primary: primary ? { cp: primary.cp, index: primary.index, url: primary.url } : null,
+      epoch: v.epoch,
+      deployments,
+      links: this.links(),
+      objects: this.objects().length,
+      handoff: op?.op === "handoff" ? { to: op.to, phase: op.phase, started_at: new Date(op.started).toISOString(), remaining: this.objects().length } : null,
+      force: {
+        allowed: v.role === "replica" && sync?.cp === this.self.cp && silent >= this.forceAfterMs,
+        silent_ms: v.role === "primary" ? 0 : silent,
+        lag_entries: lag.entries,
+        not_resendable: this.o.notResendable().length,
+      },
+      claims_paused: sync && v.role === "primary" && this.o.peer(sync.cp).lastError ? sync.cp : null,
+      reissue: this.reissue(),
+    };
+  }
+
+  /** After a hand-off the old primary held every entry when it drained: it becomes the sync replica. */
+  afterHandoff(previous: CpId): void {
+    if (!this.members().some((m) => m.cp === previous)) return;
+    this.sql.exec("UPDATE deployments SET sync = 0 WHERE sync = 1");
+    this.sql.exec("UPDATE deployments SET sync = 1 WHERE cp = ?", previous);
+  }
+
+  // ---------- hand-off and force ----------
+
+  op(): Op {
+    const raw = this.sql.exec<{ value: string }>("SELECT value FROM local_meta WHERE key = 'repl.op'").toArray()[0]?.value;
+    return raw ? (JSON.parse(raw) as Op) : null;
+  }
+
+  /** The operation `op` read at the start of a step is still the one in progress (a cancel may have ended it meanwhile). */
+  private still(op: NonNullable<Op>): boolean {
+    const now = this.op();
+    return now !== null && now.op === op.op && now.started === op.started;
+  }
+
+  private setOp(op: Op): void {
+    if (op === null) this.sql.exec("DELETE FROM local_meta WHERE key = 'repl.op'");
+    else this.sql.exec("INSERT INTO local_meta(key, value) VALUES ('repl.op', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(op));
+  }
+
+  /** Planned hand-off from this primary to `to`: fence (UserDO first), drain, assume (UserDO last). */
+  handoff(to: CpId): Fail | { ok: true } {
+    if (this.o.view().role !== "primary") return fail(409, "read_only", { primary: this.o.endpoint(this.primary()) });
+    if (!this.members().some((m) => m.cp === to && m.cp !== this.self.cp)) return fail(404, "not_found");
+    if (this.op()) return fail(409, "busy");
+    this.o.store.tx(() => {
+      this.o.ensureCreated();
+      this.o.transition({ on: "handoff", target: to, since: new Date(this.o.now()).toISOString() });
+      stateSet(this.sql, "handoff_go", null);
+      this.setOp({ op: "handoff", to, phase: "fence", started: this.o.now(), assumed: false });
+    });
+    return { ok: true };
+  }
+
+  /** Before the first assume, every object goes back to primary at the same epoch. */
+  async cancel(): Promise<Fail | { ok: true }> {
+    const op = this.op();
+    if (op?.op !== "handoff") return fail(404, "not_found");
+    if (op.assumed) return fail(409, "busy", { detail: "past the first assume: rolling forward" });
+    await this.each(this.objects().filter((x) => x.cls !== "UserDO"), CALLS_PER_STEP, async (x) => void (await this.call(x.cls, x.name, "cancel")));
+    this.o.store.tx(() => {
+      this.o.transition({ on: "cancel" });
+      stateSet(this.sql, "handoff_go", null);
+      this.setOp(null);
+    });
+    return { ok: true };
+  }
+
+  /** Force-promotes every object here: only on the sync replica, only once the primary went silent. */
+  force(acknowledgeLag: number): Fail | { ok: true; epoch: Epoch } {
+    const s = this.status();
+    const sync = this.members().find((m) => m.sync);
+    if (this.o.view().role !== "replica") return fail(409, "read_only", { primary: this.o.endpoint(this.primary()) });
+    if (sync?.cp !== this.self.cp) return fail(409, "not_sync");
+    if (!s.force.allowed) return fail(409, "primary_reachable");
+    if (acknowledgeLag !== s.force.lag_entries) return fail(409, "lag_changed");
+    const r = this.o.role();
+    const epoch = this.o.store.tx(() => {
+      const e = this.o.promote("force", r?.role === "replica" ? r.primary : null);
+      if (e !== null) this.setOp({ op: "force", started: this.o.now() });
+      return e;
+    });
+    if (epoch === null) return fail(409, "read_only", { primary: null });
+    this.user.kick();
+    return { ok: true, epoch };
+  }
+
+  /** One alarm's worth of the operation in progress, plus the sweep. */
+  async step(): Promise<boolean> {
+    let budget = CALLS_PER_STEP;
+    budget -= await this.sweep(Math.min(budget, 16));
+    const op = this.op();
+    if (!op) return false;
+    const rest = this.objects().filter((x) => x.cls !== "UserDO");
+    if (op.op === "force") {
+      const states = new Map<string, string>();
+      await this.each(rest, budget, async (x) => {
+        const reply = (await this.call(x.cls, x.name, "force")) as { ok: boolean; state?: ObjectReplState };
+        states.set(x.name, reply.state?.role ?? "unknown");
+      });
+      if (rest.every((x) => states.get(x.name) === "primary" || states.get(x.name) === "fresh")) this.o.store.tx(() => this.setOp(null));
+      return true;
+    }
+    if (op.phase === "fence") {
+      if (!op.assumed && this.o.now() - op.started > HANDOFF_TIMEOUT_MS) return void (await this.cancel()), true;
+      const replies = new Map<string, boolean>();
+      await this.each(rest, budget, async (x) => {
+        const r = (await this.call(x.cls, x.name, "handoff", { target: op.to, go: false })) as { ok: boolean };
+        replies.set(x.name, r.ok);
+      });
+      if (rest.every((x) => replies.get(x.name))) this.o.store.tx(() => this.still(op) && this.setOp({ ...op, phase: "drain" }));
+      return true;
+    }
+    if (op.phase === "drain") {
+      if (this.o.now() - op.started > HANDOFF_TIMEOUT_MS) return void (await this.cancel()), true;
+      const drained = new Map<string, boolean>();
+      await this.each(rest, budget - 1, async (x) => {
+        const s = (await this.call(x.cls, x.name, "tick")) as ObjectReplState;
+        drained.set(x.name, s.peers.some((p) => p.cp === op.to && p.acked?.sha === s.tip.sha));
+      });
+      await this.user.tick();
+      const own = this.o.peer(op.to).acked?.sha === this.o.tip().sha;
+      if (own && rest.every((x) => drained.get(x.name))) this.o.store.tx(() => this.still(op) && this.setOp({ ...op, phase: "assume" }));
+      return true;
+    }
+    const roles = new Map<string, string>();
+    await this.each(rest, budget, async (x) => {
+      const r = (await this.call(x.cls, x.name, "assume_now")) as { ok: boolean };
+      if (r.ok) await this.call(x.cls, x.name, "tick");
+      const s = (await this.call(x.cls, x.name, "state")) as ObjectReplState;
+      roles.set(x.name, s.role);
+    });
+    if (!op.assumed) this.o.store.tx(() => this.still(op) && this.setOp({ ...op, assumed: true }));
+    if (rest.every((x) => roles.get(x.name) === "replica")) {
+      this.o.store.tx(() => stateSet(this.sql, "handoff_go", "1"));
+      await this.user.tick();
+      if (this.o.role()?.role === "replica") this.o.store.tx(() => this.setOp(null));
+    }
+    return true;
+  }
+
+  // ---------- wipe ----------
+
+  /** Deletes up to `CALLS_PER_STEP` objects' storage; UserDO's own goes last. */
+  async wipeStep(): Promise<{ wiped: number; done: boolean }> {
+    const rest = this.objects().filter((x) => x.cls !== "UserDO");
+    const done = new Set(this.sql.exec<{ name: string }>("SELECT name FROM repl_attached WHERE version = 'wiped'").toArray().map((r) => r.name));
+    const todo = rest.filter((x) => !done.has(x.name));
+    const n = await this.each(todo, CALLS_PER_STEP - 1, async (x) => {
+      await this.call(x.cls, x.name, "wipe");
+      this.sql.exec("INSERT INTO repl_attached(name, version) VALUES (?, 'wiped') ON CONFLICT(name) DO UPDATE SET version = 'wiped'", x.name);
+    });
+    return { wiped: n, done: todo.length <= n };
+  }
+
+  /** Non-resendable writes a deposed primary acked alone, as it reported them here; the human re-issues them. */
+  reissue(): { method: string; key: string }[] {
+    const v = this.sql.exec<{ value: string }>("SELECT value FROM local_meta WHERE key = 'repl.reissue'").toArray()[0]?.value;
+    return v ? (JSON.parse(v) as { method: string; key: string }[]) : [];
+  }
+
+  private reissueAdd(r: { method: string; key: string }): { ok: true } {
+    const list = this.reissue();
+    if (!list.some((x) => x.method === r.method && x.key === r.key)) list.push({ method: String(r.method), key: String(r.key) });
+    this.sql.exec("INSERT INTO local_meta(key, value) VALUES ('repl.reissue', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(list));
+    return { ok: true };
+  }
+
+  epochOf(): { epoch: Epoch; primary: CpId } {
+    return { epoch: this.o.view().epoch, primary: this.primary() };
+  }
+
+  /** The control ops UserDO answers, on top of an object's own. */
+  async rpc(op: string, body: Record<string, unknown>): Promise<unknown> {
+    switch (op) {
+      case "replicate":
+        return this.replicate(body as { url: string; sync: boolean | null });
+      case "join":
+        return this.join(body as unknown as Conf);
+      case "sync":
+        return this.setSync(body.cp as CpId);
+      case "progress":
+        return this.progress(body as unknown as Progress);
+      case "status":
+        return this.status();
+      case "objects":
+        return this.objectStates();
+      case "handoff_all":
+        return this.handoff(body.to as CpId);
+      case "cancel_all":
+        return this.cancel();
+      case "force_all":
+        return this.force(Number(body.acknowledge_lag));
+      case "step":
+        return this.step();
+      case "wipe_step":
+        return this.wipeStep();
+      case "reissue_add":
+        return this.reissueAdd(body as { method: string; key: string });
+      case "whoami":
+        return (
+          this.sql
+            .exec<{ device_id: string }>("SELECT device_id FROM devices WHERE credential = ? AND kind = 'device' AND revoked_at IS NULL", String(body.sha))
+            .toArray()[0]?.device_id ?? null
+        );
+      default:
+        return undefined;
+    }
+  }
+}
+

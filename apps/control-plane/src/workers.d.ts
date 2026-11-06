@@ -17,6 +17,7 @@ interface DurableObjectStorage {
   readonly sql: SqlStorage;
   transactionSync<T>(fn: () => T): T;
   setAlarm(at: number): Promise<void>;
+  deleteAlarm(): Promise<void>;
   getAlarm(): Promise<number | null>;
 }
 

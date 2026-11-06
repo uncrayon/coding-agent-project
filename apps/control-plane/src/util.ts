@@ -42,23 +42,26 @@ export function migrate(sql: SqlStorage, steps: string[][]): void {
   const row = sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'").toArray()[0];
   for (let v = row ? Number(row.value) : 0; v < steps.length; v++) {
     for (const stmt of steps[v]!) sql.exec(stmt);
-    sql.exec("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", String(v + 1));
+    sql.exec("INSERT INTO meta(key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", String(v + 1));
   }
 }
 
+/** Key-value rows in `meta` (replicated) or `local_meta` (deployment-local, M4). */
 export class Meta {
   private sql: SqlStorage;
-  constructor(sql: SqlStorage) {
+  private table: "meta" | "local_meta";
+  constructor(sql: SqlStorage, table: "meta" | "local_meta" = "meta") {
     this.sql = sql;
+    this.table = table;
   }
   get(key: string): string | null {
-    return this.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key).toArray()[0]?.value ?? null;
+    return this.sql.exec<{ value: string }>(`SELECT value FROM ${this.table} WHERE key = ?`, key).toArray()[0]?.value ?? null;
   }
   num(key: string): number {
     return Number(this.get(key) ?? 0);
   }
   set(key: string, value: string | number): void {
-    this.sql.exec("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", key, String(value));
+    this.sql.exec(`INSERT INTO ${this.table}(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, String(value));
   }
 }
 

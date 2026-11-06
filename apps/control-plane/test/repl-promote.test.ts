@@ -1,0 +1,321 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createInterface } from "node:readline";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+import { attach, call, converged, deployment, post, role, until, type Deployment } from "./repl-stack.ts";
+
+const TOPIC = "TopicDO";
+const NODE = "node:00000000000000000000000001";
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const rpc = (d: Deployment, cls: string, name: string, op: string, body: unknown = {}) => call(d, cls, name, "replRpc", [op, { name, body }]);
+const logIds = async (d: Deployment, name: string) =>
+  ((await call(d, TOPIC, name, "__query", ["SELECT payload FROM log WHERE op = 'publish'"])).result as { payload: string }[]).map((r) => JSON.parse(r.payload).message_id as string);
+
+function count(ids: string[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const id of ids) m.set(id, (m.get(id) ?? 0) + 1);
+  return m;
+}
+
+async function relay(): Promise<{ url: string; proc: ChildProcess; gate(open: boolean): Promise<void> }> {
+  const proc = spawn(process.execPath, [join(import.meta.dirname, "../../../scripts/egress-relay.mjs"), "--port", "0"], { stdio: ["ignore", "pipe", "inherit"] });
+  const port = await new Promise<number>((resolve) => createInterface({ input: proc.stdout! }).on("line", (l) => l.startsWith("RELAY ") && resolve(Number(l.slice(6)))));
+  const url = `http://127.0.0.1:${port}`;
+  return { url, proc, gate: async (open) => void (await post(`${url}/__gate`, { open })) };
+}
+
+async function topic(ds: Deployment[], name: string, o: Parameters<typeof attach>[3] = {}): Promise<void> {
+  const r = await call(ds[0]!, TOPIC, name, "subscribe", ["root", "session:00000000000000000000000001"]);
+  assert.equal(r.error, null);
+  await attach(ds, TOPIC, name, o);
+  await converged(ds, TOPIC, name);
+}
+
+async function publishOn(d: Deployment, name: string, ids: string[]): Promise<string[]> {
+  const acked = [];
+  for (const id of ids) if (!(await call(d, TOPIC, name, "publish", ["agent", id])).error) acked.push(id);
+  return acked;
+}
+
+describe("repl-promote (real workerd)", () => {
+  let L: Deployment;
+  let R1: Deployment;
+  let R2: Deployment;
+  let gate: Awaited<ReturnType<typeof relay>>;
+  before(async () => {
+    gate = await relay();
+    L = await deployment(8832, "local", 1, { ALETHIO_OUTBOUND_VIA: gate.url });
+    R1 = await deployment(8833, "cf", 2);
+    R2 = await deployment(8834, "celld", 3);
+  });
+  after(async () => {
+    for (const d of [L, R1, R2]) await d?.stop();
+    gate?.proc.kill();
+  });
+
+  test("repl-promote: push hand-off under load: 0 acked writes lost, old primary acks 0 after, write pause printed", async () => {
+    const name = "topic:00000000000000000000000700:handoff";
+    await topic([L, R1, R2], name);
+    const before = await role(R2, TOPIC, name);
+    const baseBefore = (await call(R2, TOPIC, name, "__query", ["SELECT value FROM repl_state WHERE key = 'base'"])).result;
+    const acks: { id: string; cp: string; at: number }[] = [];
+    let stop = false;
+    let n = 0;
+    const clients = Array.from({ length: 6 }, async () => {
+      while (!stop) {
+        const id = `w${n++}`;
+        for (let tries = 0; tries < 200; tries++) {
+          const d = tries % 2 === 0 ? L : R1;
+          const r = await call(d, TOPIC, name, "publish", ["agent", id]);
+          if (!r.error) {
+            acks.push({ id, cp: d.cp, at: Date.now() });
+            break;
+          }
+          await sleep(10);
+        }
+      }
+    });
+    await sleep(400);
+    assert.equal((await rpc(L, TOPIC, name, "handoff", { target: "cf", go: true })).error, null);
+    await until("cf to assume", async () => (await role(R1, TOPIC, name)).role === "primary");
+    const handedAt = Date.now();
+    await sleep(400);
+    stop = true;
+    await Promise.all(clients);
+    await converged([L, R1, R2], TOPIC, name);
+    const onR1 = count(await logIds(R1, name));
+    for (const a of acks) assert.equal(onR1.get(a.id), 1, `acked ${a.id} on ${a.cp} is in cf once`);
+    const lastL = Math.max(...acks.filter((a) => a.cp === "local").map((a) => a.at));
+    const firstR1 = Math.min(...acks.filter((a) => a.cp === "cf").map((a) => a.at));
+    assert.ok(lastL <= firstR1, "the old primary acked nothing after the new one took a write");
+    assert.ok(lastL <= handedAt);
+    assert.equal((await role(L, TOPIC, name)).role, "replica");
+    const third = await role(R2, TOPIC, name);
+    assert.equal(third.primary, "cf", "the third replica follows the new primary");
+    const base = (await call(R2, TOPIC, name, "__query", ["SELECT value FROM repl_state WHERE key = 'base'"])).result;
+    assert.equal(before.role, "replica");
+    assert.deepEqual(base, baseBefore, "the third replica followed without a new snapshot");
+    console.log(`OBSERVE write_pause_ms: ${firstR1 - lastL} (${acks.length} acked writes)`);
+  });
+
+  test("repl-promote: pull hand-off (target reachable only one way) completes", async () => {
+    const name = "topic:00000000000000000000000701:pull";
+    await topic([L, R1], name, { unreachable: [["local", "cf"]] });
+    await publishOn(L, name, ["p1", "p2"]);
+    await converged([L, R1], TOPIC, name);
+    await rpc(L, TOPIC, name, "handoff", { target: "cf", go: true });
+    await until("cf to pull and take over", async () => (await role(R1, TOPIC, name)).role === "primary");
+    assert.deepEqual(await publishOn(R1, name, ["p3"]), ["p3"]);
+    await converged([L, R1], TOPIC, name);
+    const l = await role(L, TOPIC, name);
+    assert.equal(l.role, "replica");
+    assert.equal(l.primary, "cf");
+    assert.equal(l.epoch, 34);
+    assert.deepEqual([...count(await logIds(L, name)).keys()].sort(), ["p1", "p2", "p3"]);
+  });
+
+  test("repl-promote: force with the old primary's outbound gated: every write it acked while gated is in the new primary once after the gate opens", async () => {
+    const name = "topic:00000000000000000000000702:force";
+    await topic([L, R1, R2], name);
+    await gate.gate(false);
+    let ackedOnL: string[];
+    try {
+      ackedOnL = await publishOn(L, name, Array.from({ length: 10 }, (_, i) => `g${i}`));
+      assert.equal(ackedOnL.length, 10, "the gated primary keeps acking");
+      const forced = await rpc(R1, TOPIC, name, "force");
+      assert.equal(forced.result.ok, true, JSON.stringify(forced));
+      assert.deepEqual(await publishOn(R1, name, ["n1", "n2"]), ["n1", "n2"]);
+    } finally {
+      await gate.gate(true);
+    }
+    await until("the deposed primary to re-send its parked writes", async () => {
+      const l = await role(L, TOPIC, name);
+      const q = await rpc(L, TOPIC, name, "quarantine");
+      return l.role === "replica" && q.result.parked === 0;
+    }, 30_000);
+    await converged([L, R1, R2], TOPIC, name);
+    const onR1 = count(await logIds(R1, name));
+    for (const id of [...ackedOnL!, "n1", "n2"]) assert.equal(onR1.get(id), 1, `${id} once in cf`);
+  });
+
+  test("repl-promote: parked entries are re-sent by command and a node's own Gap resend of the same events lands once", async () => {
+    const name = "session:00000000000000000000000703";
+    const init = { session: name, device: "device:00000000000000000000000001", prompt: "hi", node: NODE, harness: "claude-code", model: "deepseek-flash", effort: null, created_at: new Date().toISOString(), repo: { provider: "node_local", node: NODE, name: "scratch" } };
+    assert.equal((await call(L, "SessionDO", name, "init", [init])).error, null);
+    const ev = (i: number) => ({ v: 1, eid: `${NODE}/ev_${String(i).padStart(4, "0")}`, ts: new Date().toISOString(), actor: { kind: "node", node: NODE }, causation_id: null, node_seq: i, type: "status", payload: { state: "running" } });
+    const append = (d: Deployment, from: number, to: number) => call(d, "SessionDO", name, "append", [NODE, Array.from({ length: to - from + 1 }, (_, k) => ev(from + k))]);
+    const first = await append(L, 1, 2);
+    assert.equal(first.result?.ok, true, JSON.stringify(first));
+    await attach([L, R1, R2], "SessionDO", name);
+    await converged([L, R1, R2], "SessionDO", name);
+    await gate.gate(false);
+    try {
+      const second = await append(L, 3, 4);
+      assert.equal(second.result?.ok, true, JSON.stringify(second));
+      assert.equal((await append(L, 5, 6)).result?.ok, true);
+      const forced = await rpc(R1, "SessionDO", name, "force");
+      assert.equal(forced.result?.ok, true, JSON.stringify(forced).slice(0, 300));
+      const gapResend = await append(R1, 3, 4);
+      assert.equal(gapResend.result?.ok, true, `the node re-sends its batch to the new primary itself: ${JSON.stringify(gapResend).slice(0, 300)}`);
+    } finally {
+      await gate.gate(true);
+    }
+    await until("the parked batches to be re-sent", async () => (await role(L, "SessionDO", name)).role === "replica" && (await rpc(L, "SessionDO", name, "quarantine")).result.parked === 0, 30_000);
+    await converged([L, R1, R2], "SessionDO", name);
+    const eids = ((await call(R1, "SessionDO", name, "__query", ["SELECT eid FROM events WHERE origin != 'cp'"])).result as { eid: string }[]).map((r) => r.eid);
+    const c = count(eids);
+    for (let i = 1; i <= 6; i++) assert.equal(c.get(ev(i).eid), 1, `event ${i} once`);
+    const outcomes = (await call(L, "SessionDO", name, "__query", ["SELECT outcome FROM repl_quarantine WHERE outcome IN ('applied', 'already_present')"])).result.map((r: { outcome: string }) => r.outcome);
+    assert.ok(outcomes.includes("already_present") && outcomes.includes("applied"), JSON.stringify(outcomes));
+  });
+
+  test("repl-promote: a parked mintA2aToken is listed not_resendable and never sent", async () => {
+    const name = "user:default";
+    assert.equal((await call(L, "UserDO", name, "mintA2aToken", ["https://a2a.example/before"])).error, null);
+    await attach([L, R1, R2], "UserDO", name);
+    await converged([L, R1, R2], "UserDO", name);
+    for (const d of [R1, R2]) assert.equal((await role(d, "UserDO", name)).role, "replica");
+    await gate.gate(false);
+    let token = "";
+    try {
+      const forced = await rpc(R1, "UserDO", name, "force");
+      assert.equal(forced.result.ok, true, JSON.stringify(forced).slice(0, 400));
+      const minted = await call(L, "UserDO", name, "mintA2aToken", ["https://a2a.example/parked"]);
+      assert.equal(minted.error, null);
+      token = minted.result.token;
+    } finally {
+      await gate.gate(true);
+    }
+    await until("the deposed UserDO to follow cf", async () => (await role(L, "UserDO", name)).role === "replica", 30_000);
+    const q = await rpc(L, "UserDO", name, "quarantine");
+    assert.deepEqual(q.result.not_resendable, [{ method: "mintA2aToken", key: "https://a2a.example/parked" }]);
+    const rows = (await call(R1, "UserDO", name, "__query", ["SELECT endpoint FROM a2a_tokens"])).result as { endpoint: string }[];
+    assert.ok(!rows.some((r) => r.endpoint === "https://a2a.example/parked"), "the token was not re-issued on cf");
+    const log = (await call(R1, "UserDO", name, "__query", ["SELECT cmds FROM repl_log"])).result as { cmds: string }[];
+    assert.ok(!log.some((r) => r.cmds.includes(token)));
+  });
+
+  test("repl-promote: a parked receivePack is listed not_resendable and never sent", async () => {
+    const name = "repo:default:parked";
+    await call(L, "RepoDO", name, "__sql", [["INSERT INTO meta(key, value) VALUES ('repo', 'parked')"], null, false]);
+    await attach([L, R1, R2], "RepoDO", name);
+    await converged([L, R1, R2], "RepoDO", name);
+    await gate.gate(false);
+    try {
+      assert.equal((await rpc(R1, "RepoDO", name, "force")).result.ok, true);
+      const sealed = { method: "receivePack", key: "pack-1", args_sha256: "a".repeat(64), resend: false };
+      assert.equal((await call(L, "RepoDO", name, "__sql", [["INSERT INTO meta(key, value) VALUES ('pushed', 'pack-1')"], sealed, false])).error, null);
+    } finally {
+      await gate.gate(true);
+    }
+    await until("the deposed RepoDO to follow cf", async () => (await role(L, "RepoDO", name)).role === "replica", 30_000);
+    assert.deepEqual((await rpc(L, "RepoDO", name, "quarantine")).result.not_resendable, [{ method: "receivePack", key: "pack-1" }]);
+    const pushed = (await call(R1, "RepoDO", name, "__query", ["SELECT value FROM meta WHERE key = 'pushed'"])).result;
+    assert.equal(pushed.length, 0);
+  });
+
+  test("repl-promote: board claim during the force is never acked and never parked", async () => {
+    const name = "board:00000000000000000000000705";
+    await call(L, "TaskBoardDO", name, "write", ["root", { op: "add", task: "t1", title: "T", files: [] }, null]);
+    await attach([L, R1, R2], "TaskBoardDO", name);
+    await converged([L, R1, R2], "TaskBoardDO", name);
+    await gate.gate(false);
+    let outcome: string;
+    try {
+      const claim = { method: "claim", args: { task: "t1" }, key: "root/claim/t1" };
+      outcome = (await call(L, "TaskBoardDO", name, "__sqlReplicated", [["UPDATE tasks SET claimed_by = 'root', status = 'claimed' WHERE id = 't1'"], claim])).result;
+      assert.equal((await rpc(R1, "TaskBoardDO", name, "force")).result.ok, true);
+    } finally {
+      await gate.gate(true);
+    }
+    assert.equal(outcome!, "unknown", "never acked: the caller answers 503 unknown_outcome");
+    await until("the deposed board to follow cf", async () => (await role(L, "TaskBoardDO", name)).role === "replica", 30_000);
+    const q = (await call(L, "TaskBoardDO", name, "__query", ["SELECT outcome FROM repl_quarantine WHERE entry LIKE '%claim%'"])).result;
+    assert.deepEqual(q, [{ outcome: "unacked" }]);
+    assert.equal((await rpc(L, "TaskBoardDO", name, "quarantine")).result.parked, 0);
+    const t = (await call(R1, "TaskBoardDO", name, "__query", ["SELECT claimed_by FROM tasks WHERE id = 't1'"])).result[0];
+    assert.equal(t.claimed_by, null, "the unacked claim is not on cf");
+  });
+
+  test("repl-promote: double force: one primary, loser's writes re-sent", async () => {
+    const name = "topic:00000000000000000000000706:double";
+    await topic([L, R1, R2], name);
+    const acked: string[] = [];
+    L.wd.proc.kill("SIGSTOP");
+    try {
+      const [f1, f2] = await Promise.all([rpc(R1, TOPIC, name, "force"), rpc(R2, TOPIC, name, "force")]);
+      assert.equal(f1.result.ok && f2.result.ok, true);
+      assert.notEqual(f1.result.epoch, f2.result.epoch, "tagged epochs never tie");
+      const a = await publishOn(R1, name, ["d1", "d2"]);
+      const b = await publishOn(R2, name, ["d3"]);
+      assert.ok(a.length >= 1 && b.length === 1, JSON.stringify([a, b]));
+      acked.push(...a, ...b);
+      await until("one primary", async () => {
+        const rs = await Promise.all([R1, R2].map((d) => role(d, TOPIC, name)));
+        return rs.filter((r) => r.role === "primary").length === 1 && rs.every((r) => r.epoch === 35) ? true : null;
+      }, 30_000);
+      await until("the loser's writes to be re-sent", async () => (await rpc(R1, TOPIC, name, "quarantine")).result.parked === 0 && (await role(R1, TOPIC, name)).role === "replica", 30_000);
+    } finally {
+      L.wd.proc.kill("SIGCONT");
+    }
+    await converged([L, R1, R2], TOPIC, name, 40_000);
+    const ids = count(await logIds(R2, name));
+    for (const id of acked) assert.equal(ids.get(id), 1, `${id} once`);
+    assert.equal((await role(R2, TOPIC, name)).role, "primary");
+  });
+
+  test("repl-promote: onPromoted re-kicks a SessionDO's node delivery", async () => {
+    const name = "session:00000000000000000000000707";
+    const init = { session: name, device: "device:00000000000000000000000001", prompt: "hi", node: NODE, harness: "claude-code", model: "deepseek-flash", effort: null, created_at: new Date().toISOString(), repo: { provider: "node_local", node: NODE, name: "scratch" } };
+    await call(L, "SessionDO", name, "init", [init]);
+    await attach([L, R1], "SessionDO", name);
+    await converged([L, R1], "SessionDO", name);
+    const replicaMeta = (await call(R1, "SessionDO", name, "__query", ["SELECT key FROM local_meta"])).result.map((r: { key: string }) => r.key);
+    assert.ok(!replicaMeta.includes("kicked_seq") && !replicaMeta.includes("backoff_ms"), "a replica delivers nothing");
+    await rpc(L, "SessionDO", name, "handoff", { target: "cf", go: true });
+    await until("cf to assume", async () => (await role(R1, "SessionDO", name)).role === "primary");
+    await until("cf's SessionDO to kick its node", async () => {
+      const keys = (await call(R1, "SessionDO", name, "__query", ["SELECT key FROM local_meta"])).result.map((r: { key: string }) => r.key);
+      return keys.includes("kicked_seq") || keys.includes("backoff_ms") ? true : null;
+    }, 10_000);
+    const epochs = (await call(R1, "SessionDO", name, "__query", ["SELECT payload FROM events WHERE type = 'epoch' ORDER BY seq"])).result.map((r: { payload: string }) => JSON.parse(r.payload));
+    assert.deepEqual(epochs.at(-1), { epoch: 34, primary: "cf", mode: "handoff", previous: 17 }, "the session log shows the hand-off");
+  });
+
+  test("repl-promote: a replica answers writes 409 read_only", async () => {
+    const name = "session:00000000000000000000000707";
+    const r = await call(L, "SessionDO", name, "append", [NODE, []]);
+    assert.match(String(r.error), /read only: read_only/);
+    assert.equal((await call(L, "UserDO", "user:default", "replRole", [])).result, "replica");
+  });
+
+  test("repl-promote: third replica follows the new primary after hand-off with no snapshot, and re-bootstraps after a force that cut its tip", async () => {
+    const name = "topic:00000000000000000000000708:third";
+    await topic([L, R1, R2], name);
+    R1.wd.proc.kill("SIGSTOP");
+    let ahead: string[] = [];
+    try {
+      ahead = await publishOn(L, name, ["t1", "t2", "t3"]);
+      await until("celld to run ahead of cf", async () => ((await role(R2, TOPIC, name)).tip.seq >= (await role(L, TOPIC, name)).tip.seq ? true : null));
+      L.wd.proc.kill("SIGSTOP");
+    } finally {
+      R1.wd.proc.kill("SIGCONT");
+    }
+    try {
+      const before = (await call(R2, TOPIC, name, "__query", ["SELECT value FROM repl_state WHERE key = 'base'"])).result;
+      assert.equal((await rpc(R1, TOPIC, name, "force")).result.ok, true);
+      await converged([R1, R2], TOPIC, name);
+      const after = (await call(R2, TOPIC, name, "__query", ["SELECT value FROM repl_state WHERE key = 'base'"])).result;
+      assert.notDeepEqual(after, before, "celld held entries past the force point and re-bootstrapped");
+      assert.equal((await role(R2, TOPIC, name)).primary, "cf");
+    } finally {
+      L.wd.proc.kill("SIGCONT");
+    }
+    await until("local's parked writes to land on cf", async () => (await role(L, TOPIC, name)).role === "replica" && (await rpc(L, TOPIC, name, "quarantine")).result.parked === 0, 30_000);
+    await converged([L, R1, R2], TOPIC, name);
+    const ids = count(await logIds(R1, name));
+    for (const id of ahead) assert.equal(ids.get(id), 1);
+  });
+});

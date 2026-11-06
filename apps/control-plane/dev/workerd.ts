@@ -2,8 +2,8 @@
 // by the tests, so both run the exact config and bundle that ships.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 export const appDir = join(import.meta.dirname, "..");
 export const capnp = join(appDir, "workerd.capnp");
@@ -20,6 +20,8 @@ export interface WorkerdOptions {
   listen?: string;
   env?: Record<string, string>;
   quiet?: boolean;
+  /** A workerd config other than workerd.capnp (a bundle built by `buildBundle`). */
+  config?: string;
 }
 
 export interface Workerd {
@@ -34,7 +36,7 @@ export interface Workerd {
 
 export async function startWorkerd(o: WorkerdOptions): Promise<Workerd> {
   mkdirSync(o.data, { recursive: true });
-  const args = ["serve", capnp, "--control-fd=3", "-s", `http=127.0.0.1:${o.port}`, "-s", `lan=${o.listen ?? "127.0.0.1:0"}`, "-d", `do-disk=${o.data}`];
+  const args = ["serve", o.config ?? capnp, "--control-fd=3", "-s", `http=127.0.0.1:${o.port}`, "-s", `lan=${o.listen ?? "127.0.0.1:0"}`, "-d", `do-disk=${o.data}`];
   const proc = spawn(workerdBin, args, {
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...o.env },
     stdio: ["ignore", "inherit", "pipe", "pipe"],
@@ -79,4 +81,41 @@ export async function startWorkerd(o: WorkerdOptions): Promise<Workerd> {
       }
     },
   };
+}
+
+/**
+ * Bundles `entry` (a path under src/, or source text importing from it) into `<out>/worker.js` the
+ * way build.mjs does, without the PWA, and writes `<out>/workerd.capnp` embedding it. Returns the
+ * config path for `startWorkerd({ config })`.
+ */
+export async function buildBundle(entry: { file: string } | { source: string }, out: string): Promise<string> {
+  const { build } = await import("esbuild");
+  mkdirSync(out, { recursive: true });
+  await build({
+    ...("file" in entry ? { entryPoints: [entry.file] } : { stdin: { contents: entry.source, resolveDir: join(appDir, "src"), loader: "ts", sourcefile: "entry.ts" } }),
+    outfile: join(out, "worker.js"),
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+    external: ["cloudflare:workers", "node:*"],
+    logLevel: "warning",
+    plugins: [
+      {
+        name: "web-assets",
+        setup(b) {
+          b.onResolve({ filter: /^alethio:web-assets$/ }, (a) => ({ path: a.path, namespace: "web-assets" }));
+          b.onLoad({ filter: /.*/, namespace: "web-assets" }, () => ({ contents: "export const ASSETS = {};", loader: "js" }));
+        },
+      },
+    ],
+  });
+  return configFor(join(out, "worker.js"));
+}
+
+/** A workerd config beside `bundle` (a `worker.js` built for this app) that embeds it instead of dist/. */
+export function configFor(bundle: string): string {
+  const config = join(dirname(bundle), "workerd.capnp");
+  writeFileSync(config, readFileSync(capnp, "utf8").replace('embed "dist/worker.js"', `embed "${basename(bundle)}"`));
+  return config;
 }

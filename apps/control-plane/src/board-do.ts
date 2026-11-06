@@ -4,7 +4,8 @@
 import type { AgentName, BoardTask, BoardView } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env.ts";
-import { iso, Meta, migrate } from "./util.ts";
+import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend } from "./repl/hooks.ts";
+import { iso, Meta } from "./util.ts";
 
 const SCHEMA = [
   [
@@ -37,13 +38,17 @@ type TaskRow = { id: string; title: string; status: BoardTask["status"]; claimed
 
 export class TaskBoardDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private alarms: Alarms;
+  private repl: Repl;
   private meta: Meta;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.alarms = new Alarms(ctx);
+    this.repl = new Repl(ctx, env, "TaskBoardDO", this.alarms);
     this.meta = new Meta(this.sql);
-    migrate(this.sql, SCHEMA);
+    migrateReplicated(this.sql, SCHEMA, "TaskBoardDO");
   }
 
   view(): BoardView {
@@ -74,56 +79,80 @@ export class TaskBoardDO extends DurableObject<Env> {
 
   /** One write by agent `by`. `label` marks text the communication validator flagged. */
   write(by: AgentName, w: BoardWrite, label: "flagged" | null): BoardResult {
-    return this.ctx.storage.transactionSync((): BoardResult => {
-      const version = this.meta.num("version");
-      const done = (refusal: BoardRefusal | null, key: string): BoardResult => {
-        const v = refusal ? version : version + 1;
-        if (!refusal) {
-          this.meta.set("version", v);
-          this.sql.exec("INSERT INTO log(ts, op, payload) VALUES (?, ?, ?)", iso(), w.op, JSON.stringify({ by, ...w }));
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      return this.ctx.storage.transactionSync((): BoardResult => {
+        const version = this.meta.num("version");
+        const done = (refusal: BoardRefusal | null, key: string): BoardResult => {
+          const v = refusal ? version : version + 1;
+          if (!refusal) {
+            this.meta.set("version", v);
+            this.sql.exec("INSERT INTO log(ts, op, payload) VALUES (?, ?, ?)", iso(), w.op, JSON.stringify({ by, ...w }));
+          }
+          return { ok: !refusal, refusal, version: v, key, view: this.view() };
+        };
+        const task = (id: string) => this.sql.exec<TaskRow>("SELECT * FROM tasks WHERE id = ?", id).toArray()[0];
+        switch (w.op) {
+          case "add": {
+            if (task(w.task)) return done("exists", w.task);
+            this.sql.exec("INSERT INTO tasks VALUES (?, ?, 'open', NULL, ?, '', ?, ?)", w.task, w.title, JSON.stringify(w.files), version + 1, label);
+            return done(null, w.task);
+          }
+          case "claim": {
+            const t = task(w.task);
+            if (!t) return done("not_found", w.task);
+            if (w.expect_version !== null && t.version !== w.expect_version) return done("version_conflict", w.task);
+            if (t.claimed_by !== null && t.claimed_by !== by) return done("already_claimed", w.task);
+            this.sql.exec("UPDATE tasks SET claimed_by = ?, status = 'in_progress', version = ? WHERE id = ?", by, version + 1, w.task);
+            return done(null, w.task);
+          }
+          case "release": {
+            const t = task(w.task);
+            if (!t) return done("not_found", w.task);
+            if (t.claimed_by !== by) return done("not_owner", w.task);
+            this.sql.exec("UPDATE tasks SET claimed_by = NULL, status = 'open', version = ? WHERE id = ?", version + 1, w.task);
+            return done(null, w.task);
+          }
+          case "update": {
+            const t = task(w.task);
+            if (!t) return done("not_found", w.task);
+            if (t.claimed_by !== by) return done("not_owner", w.task);
+            this.sql.exec("UPDATE tasks SET status = ?, note = ?, version = ?, label = ? WHERE id = ?", w.status, w.note, version + 1, label, w.task);
+            return done(null, w.task);
+          }
+          case "decide": {
+            this.sql.exec(
+            "INSERT INTO decisions VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET text = excluded.text, by = excluded.by, version = excluded.version, label = excluded.label",
+            w.key,
+            w.text,
+            by,
+            version + 1,
+            label,
+          );
+            return done(null, w.key);
+          }
+          case "contract": {
+            const c = this.sql.exec<{ version: number }>("SELECT version FROM contracts WHERE name = ?", w.name).toArray()[0];
+            if (w.expect_version !== null && (c?.version ?? 0) !== w.expect_version) return done("version_conflict", w.name);
+            this.sql.exec(
+            "INSERT INTO contracts VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET body = excluded.body, by = excluded.by, version = excluded.version, label = excluded.label",
+            w.name,
+            w.body,
+            by,
+            version + 1,
+            label,
+          );
+            return done(null, w.name);
+          }
         }
-        return { ok: !refusal, refusal, version: v, key, view: this.view() };
-      };
-      const task = (id: string) => this.sql.exec<TaskRow>("SELECT * FROM tasks WHERE id = ?", id).toArray()[0];
-      switch (w.op) {
-        case "add": {
-          if (task(w.task)) return done("exists", w.task);
-          this.sql.exec("INSERT INTO tasks VALUES (?, ?, 'open', NULL, ?, '', ?, ?)", w.task, w.title, JSON.stringify(w.files), version + 1, label);
-          return done(null, w.task);
-        }
-        case "claim": {
-          const t = task(w.task);
-          if (!t) return done("not_found", w.task);
-          if (w.expect_version !== null && t.version !== w.expect_version) return done("version_conflict", w.task);
-          if (t.claimed_by !== null && t.claimed_by !== by) return done("already_claimed", w.task);
-          this.sql.exec("UPDATE tasks SET claimed_by = ?, status = 'in_progress', version = ? WHERE id = ?", by, version + 1, w.task);
-          return done(null, w.task);
-        }
-        case "release": {
-          const t = task(w.task);
-          if (!t) return done("not_found", w.task);
-          if (t.claimed_by !== by) return done("not_owner", w.task);
-          this.sql.exec("UPDATE tasks SET claimed_by = NULL, status = 'open', version = ? WHERE id = ?", version + 1, w.task);
-          return done(null, w.task);
-        }
-        case "update": {
-          const t = task(w.task);
-          if (!t) return done("not_found", w.task);
-          if (t.claimed_by !== by) return done("not_owner", w.task);
-          this.sql.exec("UPDATE tasks SET status = ?, note = ?, version = ?, label = ? WHERE id = ?", w.status, w.note, version + 1, label, w.task);
-          return done(null, w.task);
-        }
-        case "decide": {
-          this.sql.exec("INSERT OR REPLACE INTO decisions VALUES (?, ?, ?, ?, ?)", w.key, w.text, by, version + 1, label);
-          return done(null, w.key);
-        }
-        case "contract": {
-          const c = this.sql.exec<{ version: number }>("SELECT version FROM contracts WHERE name = ?", w.name).toArray()[0];
-          if (w.expect_version !== null && (c?.version ?? 0) !== w.expect_version) return done("version_conflict", w.name);
-          this.sql.exec("INSERT OR REPLACE INTO contracts VALUES (?, ?, ?, ?, ?)", w.name, w.body, by, version + 1, label);
-          return done(null, w.name);
-        }
-      }
-    });
+      });
+    } finally {
+      this.repl.commit(resend("write", { by, w, label }, `${by}/${w.op}/${"task" in w ? w.task : "key" in w ? w.key : w.name}`));
+    }
+  }
+
+  async alarm(): Promise<void> {
+    for (const key of this.alarms.due(Date.now())) if (key === "repl") await this.repl.onAlarm();
   }
 }

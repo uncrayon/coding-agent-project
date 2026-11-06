@@ -107,6 +107,8 @@ for f in os.listdir(sys.argv[1]):
         continue
     c = sqlite3.connect(os.path.join(sys.argv[1], f))
     if c.execute(sys.argv[2]).fetchone():
+        for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 5) = 'repl_'").fetchall():
+            c.execute(f'DROP TRIGGER "{t}"')
         for s in sys.argv[3:]:
             c.execute(s)
         c.commit()

@@ -1,0 +1,208 @@
+// Real workerd deployments for the replication suites (ports 8830 to 8835). Each runs the bundle
+// built from src/index.ts plus test-only methods for calling a DO directly.
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { bootstrapCodes } from "../dev/codes.ts";
+import { buildBundle, startWorkerd, type Workerd } from "../dev/workerd.ts";
+
+export const SECRET = "repl-test-secret-0123456789abcdef";
+
+/** The Worker entry plus `/__test/*`: direct method calls and raw SQL inside a DO. Never shipped. */
+const TEST_ENTRY = `
+import base, * as app from "./index.ts";
+import { replRoute } from "./repl/routes.ts";
+type Any = any;
+const CLASSES: Record<string, Any> = { UserDO: app.UserDO, RegistryDO: app.RegistryDO, SessionDO: app.SessionDO, SwarmDO: app.SwarmDO, TaskBoardDO: app.TaskBoardDO, TopicDO: app.TopicDO, RepoDO: app.RepoDO };
+const NS: Record<string, string> = { UserDO: "USER", RegistryDO: "REGISTRY", SessionDO: "SESSION", SwarmDO: "SWARM", TaskBoardDO: "BOARD", TopicDO: "TOPIC", RepoDO: "REPO" };
+function testable(C: Any): Any {
+  return class extends C {
+    __pending() { return (this as Any).ctx.storage.sql.exec("SELECT count(*) AS n FROM repl_pending").one().n; }
+    __sql(stmts: string[], cmd: Any, install: boolean) {
+      const ctx = (this as Any).ctx; const repl = (this as Any).repl;
+      const out = ctx.storage.transactionSync(() => {
+        for (const s of stmts) ctx.storage.sql.exec(s);
+        if (install) repl.obj.install();
+        return repl.obj.commit(cmd ?? null);
+      });
+      if (out.length) repl.net.kick();
+      return out;
+    }
+    async __sqlReplicated(stmts: string[], cmd: Any) {
+      const ctx = (this as Any).ctx; const repl = (this as Any).repl;
+      ctx.storage.transactionSync(() => { for (const s of stmts) ctx.storage.sql.exec(s); });
+      return repl.commitReplicated(cmd ?? null);
+    }
+    __query(q: string) { return (this as Any).ctx.storage.sql.exec(q).toArray(); }
+    __install() { (this as Any).repl.obj.install(); return true; }
+  };
+}
+export const UserDO = testable(app.UserDO);
+export const RegistryDO = testable(app.RegistryDO);
+export const SessionDO = testable(app.SessionDO);
+export const SwarmDO = testable(app.SwarmDO);
+export const TaskBoardDO = testable(app.TaskBoardDO);
+export const TopicDO = testable(app.TopicDO);
+export const RepoDO = testable(app.RepoDO);
+export const NodeDO = app.NodeDO;
+export default {
+  async fetch(req: Request, env: Any): Promise<Response> {
+    const url = new URL(req.url);
+    if (url.pathname === "/__test/call") {
+      const { cls, name, method, args } = await req.json() as Any;
+      const ns = env[NS[cls]];
+      const stub = ns.get(ns.idFromName(name));
+      let result: Any = null, error: string | null = null;
+      try { result = await stub[method](...args); } catch (e) { error = String((e as Error).message ?? e); }
+      let out: Any;
+      try { out = JSON.stringify({ result, error }); } catch { out = JSON.stringify({ result: "unserializable", error }); }
+      return new Response(out, { headers: { "content-type": "application/json" } });
+    }
+    return base.fetch(req, env);
+  },
+};
+`;
+
+let built: Promise<string> | null = null;
+/** The test bundle, built once per test process. */
+export function testBundle(): Promise<string> {
+  built ??= buildBundle({ source: TEST_ENTRY }, mkdtempSync(join(tmpdir(), "repl-bundle-")));
+  return built;
+}
+
+export interface Deployment {
+  cp: string;
+  index: number;
+  port: number;
+  url: string;
+  data: string;
+  env: Record<string, string>;
+  wd: Workerd;
+  codes: { node: string; device: string };
+  restart(signal?: NodeJS.Signals): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export async function deployment(port: number, cp: string, index: number, extra: Record<string, string> = {}): Promise<Deployment> {
+  const config = await testBundle();
+  const data = mkdtempSync(join(tmpdir(), `repl-${cp}-`));
+  const url = `http://127.0.0.1:${port}`;
+  const { node, device, env: codes } = bootstrapCodes();
+  const env = {
+    ALETHIO_ORIGINS: url,
+    ALETHIO_BOOTSTRAP_CODES: codes,
+    ALETHIO_CP_ID: cp,
+    ALETHIO_CP_INDEX: String(index),
+    ALETHIO_CP_URL: url,
+    ALETHIO_REPL_SECRET: SECRET,
+    ALETHIO_REPL_TICK_MS: "200",
+    ...extra,
+  };
+  const d: Deployment = {
+    cp,
+    index,
+    port,
+    url,
+    data,
+    env,
+    codes: { node: node.code, device: device.code },
+    wd: await startWorkerd({ data, port, env, quiet: true, config }),
+    async restart(signal = "SIGTERM") {
+      await d.wd.kill(signal);
+      d.wd = await startWorkerd({ data, port, env: d.env, quiet: true, config });
+    },
+    async stop() {
+      await d.wd.kill("SIGKILL");
+      rmSync(data, { recursive: true, force: true });
+    },
+  };
+  return d;
+}
+
+export async function post(url: string, body: unknown, headers: Record<string, string> = {}): Promise<{ status: number; body: any }> {
+  const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+  const text = await r.text();
+  try {
+    return { status: r.status, body: JSON.parse(text) };
+  } catch {
+    return { status: r.status, body: text };
+  }
+}
+
+/** Calls a DO's public method directly; `error` holds what it threw. */
+export async function call(d: Deployment, cls: string, name: string, method: string, args: unknown[] = []): Promise<{ result: any; error: string | null }> {
+  return (await post(`${d.url}/__test/call`, { cls, name, method, args })).body;
+}
+
+/** `POST /repl/:class/:name/<op>` with the replication secret. */
+export async function repl(d: Deployment, cls: string, name: string, op: string, body: unknown = {}): Promise<{ status: number; body: any }> {
+  return post(`${d.url}/repl/${cls}/${encodeURIComponent(name)}/${op}`, body, { authorization: `Bearer ${SECRET}` });
+}
+
+/** The SQLite file of the DO `name` of `cls` on `d`: workerd names it by the id's hash, so match by content. */
+export function sqliteFiles(d: Deployment, cls: string): string[] {
+  const dir = join(d.data, `control-plane-${cls}`);
+  try {
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite")
+      .map((f) => join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+export function readDb(file: string): DatabaseSync {
+  return new DatabaseSync(file, { readOnly: true });
+}
+
+export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/** The deployment set every test object is attached with: `primary` first, the next one sync. */
+export function conf(name: string, ds: Deployment[], o: { primary?: string; userEpoch?: number; sync?: string; unreachable?: [string, string][] } = {}) {
+  const members = ds.map((d) => ({ cp: d.cp, index: d.index, url: d.url, sync: d.cp === (o.sync ?? ds[1]?.cp) }));
+  const links = [];
+  for (const f of ds) for (const t of ds) if (f !== t && !(o.unreachable ?? []).some(([a, b]) => a === f.cp && b === t.cp)) links.push({ from: f.cp, to: t.cp, url: t.url, checked_at: new Date().toISOString() });
+  return { name, primary: o.primary ?? ds[0]!.cp, userEpoch: o.userEpoch ?? 16 + ds[0]!.index, members, links };
+}
+
+/** Attaches `name` of `cls` on every deployment (UserDO's sweep does this in R4). */
+export async function attach(ds: Deployment[], cls: string, name: string, o: Parameters<typeof conf>[2] = {}): Promise<void> {
+  for (const d of ds) {
+    const r = await call(d, cls, name, "replRpc", ["attach", { name, body: conf(name, ds, o) }]);
+    if (r.error) throw new Error(`attach on ${d.cp}: ${r.error}`);
+  }
+}
+
+export async function role(d: Deployment, cls: string, name: string): Promise<{ role: string; epoch: number; primary: string | null; tip: { seq: number; epoch: number; sha: string } }> {
+  return (await repl(d, cls, name, "role")).body;
+}
+
+export async function until<T>(what: string, f: () => Promise<T | null | undefined | false>, ms = 20_000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await f();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/** Waits until every deployment holds the same tip for `name`, then returns it. */
+export async function converged(ds: Deployment[], cls: string, name: string, ms = 30_000): Promise<{ seq: number; sha: string }> {
+  let last: unknown[] = [];
+  try {
+    return await until(`${cls} ${name} to converge`, async () => {
+      const tips = await Promise.all(ds.map((d) => role(d, cls, name)));
+      last = tips.map((t, i) => `${ds[i]!.cp}:${t.role}@${t.epoch}/${t.tip.seq}`);
+      return tips.every((t) => t.tip.sha === tips[0]!.tip.sha) ? tips[0]!.tip : null;
+    }, ms);
+  } catch (e) {
+    throw new Error(`${(e as Error).message}: ${last.join(" ")}`);
+  }
+}
+
+export async function digests(d: Deployment, cls: string, name: string): Promise<{ tip: { seq: number; sha: string }; tables: { table: string; rows: number; sha: string }[] }> {
+  return (await repl(d, cls, name, "digest")).body;
+}

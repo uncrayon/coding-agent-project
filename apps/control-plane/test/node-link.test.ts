@@ -238,7 +238,7 @@ describe("node-link: kick", () => {
       const approval = readSqlite(
         s.data,
         "SessionDO",
-        `SELECT seq, (SELECT value FROM meta WHERE key = 'kicked_seq') AS kicked FROM events WHERE eid = 'cp/${session.slice(8)}/approval/${a.request_id}'`,
+        `SELECT seq, (SELECT value FROM local_meta WHERE key = 'kicked_seq') AS kicked FROM events WHERE eid = 'cp/${session.slice(8)}/approval/${a.request_id}'`,
       )[0];
       const kickLost = approval !== undefined && Number(approval.kicked ?? 0) < Number(approval.seq);
       s.wd = await startWorkerd({ data: s.data, port: s.port, env: s.env, quiet: true });
@@ -246,7 +246,7 @@ describe("node-link: kick", () => {
       if (kickLost) {
         lost++;
         await until("the alarm to retry the kick with no request to the session", () => {
-          const row = readSqlite(s.data, "SessionDO", `SELECT (SELECT value FROM meta WHERE key = 'kicked_seq') AS kicked FROM events WHERE eid = 'cp/${session.slice(8)}/approval/${a.request_id}'`)[0];
+          const row = readSqlite(s.data, "SessionDO", `SELECT (SELECT value FROM local_meta WHERE key = 'kicked_seq') AS kicked FROM events WHERE eid = 'cp/${session.slice(8)}/approval/${a.request_id}'`)[0];
           return row && Number(row.kicked) >= Number(approval.seq);
         });
       }

@@ -1,10 +1,11 @@
-// Deploy-only in M1: local runs use workerd.capnp. Holds only keys Celld accepts (M0-2), so the
+// Deploy-only: local runs use workerd.capnp. Holds only keys Celld accepts (M0-2), so the
 // same file deploys to Celld and Cloudflare. The Worker name and class names are permanent.
 {
   "name": "control-plane",
   "main": "dist/worker.js",
   "no_bundle": true,
   "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [
       { "name": "USER", "class_name": "UserDO" },
@@ -13,12 +14,14 @@
       { "name": "REGISTRY", "class_name": "RegistryDO" },
       { "name": "SWARM", "class_name": "SwarmDO" },
       { "name": "BOARD", "class_name": "TaskBoardDO" },
-      { "name": "TOPIC", "class_name": "TopicDO" }
+      { "name": "TOPIC", "class_name": "TopicDO" },
+      { "name": "REPO", "class_name": "RepoDO" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["UserDO", "SessionDO", "NodeDO"] },
     { "tag": "v2", "new_sqlite_classes": ["RegistryDO"] },
-    { "tag": "v3", "new_sqlite_classes": ["SwarmDO", "TaskBoardDO", "TopicDO"] }
+    { "tag": "v3", "new_sqlite_classes": ["SwarmDO", "TaskBoardDO", "TopicDO"] },
+    { "tag": "v4", "new_sqlite_classes": ["RepoDO"] }
   ]
 }
