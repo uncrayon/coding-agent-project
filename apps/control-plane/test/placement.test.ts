@@ -6,9 +6,9 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
 import { place, type Need, type NodeRow } from "../src/placement.ts";
-import { claimNode, events, paired, stack, until, type Paired, type Stack } from "./lib.ts";
+import { claimNode, events, freePort, paired, stack, until, type Paired, type Stack } from "./lib.ts";
 
-const PORT = 8850;
+const PORT = await freePort();
 const LIMITS = {
   budget: { tokens: null, nanousd: 50_000_000, wall_ms: 3_600_000 },
   max_depth: 2,

@@ -6,7 +6,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { claimDevice, stack, until, type Stack } from "./lib.ts";
+import { claimDevice, freePort, stack, until, type Stack } from "./lib.ts";
 import { deployment, role, type Deployment } from "./repl-stack.ts";
 
 const SEAL = "seal-key-for-sources-test-0123456789";
@@ -67,7 +67,8 @@ describe("sources on one deployment", () => {
   const items = async () => (await call(s, "/api/work-items", { cookie })).body as { id: string; body: string; number: number; state: string; author: string }[];
 
   before(async () => {
-    s = await stack(8852, { ALETHIO_SEAL_KEY: SEAL, ALETHIO_CP_ID: "local", ALETHIO_CP_INDEX: "1", ALETHIO_CP_URL: "http://127.0.0.1:8852" });
+    const port = await freePort();
+    s = await stack(port, { ALETHIO_SEAL_KEY: SEAL, ALETHIO_CP_ID: "local", ALETHIO_CP_INDEX: "1", ALETHIO_CP_URL: `http://127.0.0.1:${port}` });
     cookie = (await claimDevice(s)).cookie;
     secret = await setUp(s, cookie);
   });
@@ -149,8 +150,8 @@ describe("sources across a hand-off", () => {
   let secret: string;
 
   before(async () => {
-    L = await deployment(8853, "local", 1, { ALETHIO_SEAL_KEY: SEAL });
-    R = await deployment(8854, "cf", 2, { ALETHIO_SEAL_KEY: SEAL });
+    L = await deployment(await freePort(), "local", 1, { ALETHIO_SEAL_KEY: SEAL });
+    R = await deployment(await freePort(), "cf", 2, { ALETHIO_SEAL_KEY: SEAL });
     const claim = await fetch(`${L.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: L.url }, body: JSON.stringify({ code: L.codes.device, kind: "device", name: "phone" }) });
     cookie = claim.headers.get("set-cookie")!.split(";")[0]!;
     const l = { url: L.url, origin: L.url };

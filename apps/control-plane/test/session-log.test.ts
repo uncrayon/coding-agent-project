@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { FakeNode } from "../dev/fake-node.ts";
 import { startWorkerd } from "../dev/workerd.ts";
-import { claimNode, createSession, events, paired, readSqlite, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
+import { claimNode, createSession, events, freePort, paired, readSqlite, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
-const PORT = 8792;
+const PORT = await freePort();
 const chunk = (text: string) => ({ type: "message_chunk" as const, payload: { channel: "answer", text, parts: 1, meta: [null] } });
 
 describe("session-log", () => {

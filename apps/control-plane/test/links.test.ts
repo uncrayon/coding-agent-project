@@ -5,7 +5,7 @@ import { jcs } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { after, before, describe, test } from "node:test";
-import { claimDevice, stack, until, writeSqlite, type Stack } from "./lib.ts";
+import { claimDevice, freePort, stack, until, writeSqlite, type Stack } from "./lib.ts";
 import { deployment, role, type Deployment } from "./repl-stack.ts";
 
 const SEAL = "seal-key-for-links-test-0123456789ab";
@@ -43,7 +43,8 @@ describe("links on one deployment", () => {
   const mintLink = async (cp = "local") => call(s.url, "/api/me/links", { body: { cp }, cookie });
 
   before(async () => {
-    s = await stack(8855, { ALETHIO_SEAL_KEY: SEAL, ALETHIO_CP_ID: "local", ALETHIO_CP_INDEX: "1", ALETHIO_CP_URL: "http://127.0.0.1:8855" });
+    const port = await freePort();
+    s = await stack(port, { ALETHIO_SEAL_KEY: SEAL, ALETHIO_CP_ID: "local", ALETHIO_CP_INDEX: "1", ALETHIO_CP_URL: `http://127.0.0.1:${port}` });
     const d = await claimDevice(s);
     cookie = d.cookie;
     device = d.device;
@@ -55,7 +56,7 @@ describe("links on one deployment", () => {
   test("links: a link opens this deployment once and sets a working cookie", async () => {
     const m = await mintLink();
     assert.equal(m.status, 200, JSON.stringify(m.body));
-    assert.ok(m.body.link.startsWith("http://127.0.0.1:8855/#login="));
+    assert.ok(m.body.link.startsWith(`${s.url}/#login=`));
     assert.ok(Date.parse(m.body.expires_at) - Date.now() <= 120_000);
     const login = await call(s.url, "/api/login", { body: { ticket: ticketOf(m.body.link) } });
     assert.equal(login.status, 204, JSON.stringify(login.body));
@@ -110,8 +111,8 @@ describe("links on a replica", () => {
   let cookie: string;
 
   before(async () => {
-    L = await deployment(8856, "local", 1, { ALETHIO_SEAL_KEY: SEAL });
-    R = await deployment(8857, "cf", 2, { ALETHIO_SEAL_KEY: SEAL });
+    L = await deployment(await freePort(), "local", 1, { ALETHIO_SEAL_KEY: SEAL });
+    R = await deployment(await freePort(), "cf", 2, { ALETHIO_SEAL_KEY: SEAL });
     const claim = await call(L.url, "/api/pair/claim", { body: { code: L.codes.device, kind: "device", name: "phone" } });
     cookie = claim.cookie!;
     const rep = await call(L.url, "/api/replication/deployments", { body: { url: R.url, sync: null, client_request_id: "links-rep" }, cookie });

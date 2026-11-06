@@ -1,7 +1,7 @@
 // The seeded simulation of R2 runs the real capture and apply code over `node:sqlite`; this adapter
 // gives a `DatabaseSync` the `SqlStorage` slice replication uses.
 import type { CpId, CpLink, CpMember, Epoch, ReplClass, ResendCmd, ResendReply } from "@alethio/protocol";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { Sql } from "./capture.ts";
 import { migrateReplicated } from "./hooks.ts";
 import { ReplObject, type Self, type Store } from "./object.ts";
@@ -12,13 +12,20 @@ const toNode = (v: SqlValue): SqlValue | Uint8Array => (v instanceof ArrayBuffer
 const fromNode = (v: unknown): SqlValue => (v instanceof Uint8Array ? (v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength) as ArrayBuffer) : (v as SqlValue));
 
 export function nodeSql(db: DatabaseSync): Sql {
+  // Preparing on every call was most of the simulation's run time; SQLite re-prepares a cached
+  // statement itself when the schema under it changes.
+  const prepared = new Map<string, StatementSync>();
   return {
     exec<T>(query: string, ...bindings: SqlValue[]) {
-      const stmt = db.prepare(query);
+      let stmt = prepared.get(query);
+      if (!stmt) prepared.set(query, (stmt = db.prepare(query)));
       const args = bindings.map(toNode) as never[];
       let rows: T[];
-      if (stmt.columns().length) rows = (stmt.all(...args) as Record<string, unknown>[]).map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, fromNode(v)])) as T);
-      else {
+      if (stmt.columns().length) {
+        const all = stmt.all(...args) as Record<string, unknown>[];
+        for (const r of all) for (const k in r) if (r[k] instanceof Uint8Array) r[k] = fromNode(r[k]);
+        rows = all as T[];
+      } else {
         stmt.run(...args);
         rows = [];
       }

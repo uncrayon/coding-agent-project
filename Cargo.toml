@@ -31,3 +31,11 @@ libc = "=0.2.191"
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
 tempfile = "=3.27.0"
 toml = "=1.2.0"
+
+# Full DWARF made each test binary about 190 MB and test-all.sh's two cold `cargo test` runs about
+# 11 GB of target/debug; with this, 57 MB and 2.7 GB. Line tables keep file:line in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

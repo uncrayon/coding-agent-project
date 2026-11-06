@@ -6,9 +6,9 @@ import type { NodeId, NodeSeq, SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { FakeNode } from "../dev/fake-node.ts";
-import { createSession, events, paired, readSqlite, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
+import { createSession, events, freePort, paired, readSqlite, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
-const PORT = 8794;
+const PORT = await freePort();
 const M4_TABLES = ["repl_log", "repl_pending", "repl_state", "repl_quarantine", "local_meta", "epochs"];
 const CURSORS = "('kicked_seq', 'pushed_seq', 'backoff_ms')";
 const M3_SESSION_VERSION = "2";

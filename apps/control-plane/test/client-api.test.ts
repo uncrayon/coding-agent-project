@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { FakeNode } from "../dev/fake-node.ts";
 import { ulid } from "../src/util.ts";
-import { createSession, events, paired, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
+import { createSession, events, freePort, paired, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
-const PORT = 8791;
+const PORT = await freePort();
 const agent: Actor = { kind: "agent", harness: ids.harness("claude-code") };
 const options = [
   { option_id: "allow", kind: "allow_once", name: "Allow" },

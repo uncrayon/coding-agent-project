@@ -180,8 +180,9 @@ export async function replRoute(req: Request, env: Env): Promise<Response | null
   if (op === "objects" && cls === "UserDO") return json(await stubOf(env, cls, name).replRpc("objects", { name, body }));
   if (op === "join" && cls === "UserDO") return json(await stubOf(env, cls, name).replRpc("join", { name, body }));
   if (op === "resend") {
-    const r = body as { cmd: ResendCmd };
-    return json(await resend(env, cls, name, r.cmd));
+    const cmd = (body as { cmd?: unknown } | null)?.cmd;
+    if (typeof cmd !== "object" || cmd === null || typeof (cmd as ResendCmd).method !== "string" || typeof (cmd as ResendCmd).key !== "string") return json({ error: "bad_request" }, 400);
+    return json(await resend(env, cls, name, cmd as ResendCmd));
   }
   if (!OBJECT_OPS.has(op)) return json({ error: "not_found" }, 404);
   return json(await stubOf(env, cls, name).replRpc(op, { name, body }));

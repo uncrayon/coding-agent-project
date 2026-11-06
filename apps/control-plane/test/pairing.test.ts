@@ -8,9 +8,9 @@ import { createInterface } from "node:readline";
 import { after, describe, test } from "node:test";
 import { mintCode } from "../dev/codes.ts";
 import { Gate, GateRefused, newSalt, parseCode, pbkdf2, sourceOf, verify, type CodeRow, type Hash } from "../src/pairing.ts";
-import { claimDevice, claimNode, stack, until, sleep, writeSqlite, type Stack } from "./lib.ts";
+import { claimDevice, claimNode, freePort, stack, until, sleep, writeSqlite, type Stack } from "./lib.ts";
 
-const PORT = 8791;
+const PORT = await freePort();
 const open: Stack[] = [];
 async function fresh(env: Record<string, string> = {}): Promise<Stack> {
   const s = await stack(PORT, env);

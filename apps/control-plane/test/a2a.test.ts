@@ -5,9 +5,9 @@ import type { NodeId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
-import { events, paired, stack, type Paired, type Stack } from "./lib.ts";
+import { events, freePort, paired, stack, type Paired, type Stack } from "./lib.ts";
 
-const PORT = 8799;
+const PORT = await freePort();
 let s: Stack;
 let p: Paired;
 let fake: FakeNode;

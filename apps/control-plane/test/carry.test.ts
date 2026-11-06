@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
 import { Gate, GateRefused, TICKET_LANE, type Hash } from "../src/pairing.ts";
-import { claimNode, paired, stack, writeSqlite, type Paired, type Stack } from "./lib.ts";
+import { claimNode, freePort, paired, stack, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
 const CAPS: NodeCapabilities = {
   ...AGENT_CAPABILITIES,
@@ -126,7 +126,7 @@ describe("carry-overs on workerd", () => {
   }
 
   before(async () => {
-    s = await stack(8858);
+    s = await stack(await freePort());
     p = await paired(s);
     const second = await enroll("n2");
     n1 = await FakeNode.connect(s.url, p.token, p.node as NodeId);

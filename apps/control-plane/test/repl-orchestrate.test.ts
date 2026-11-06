@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { call, converged, deployment, digests, post, role, SECRET, until, type Deployment } from "./repl-stack.ts";
+import { freePort } from "./lib.ts";
 
 const NODE = "node:00000000000000000000000001";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -55,9 +56,9 @@ describe("repl-orchestrate (real workerd)", () => {
   let R2: Deployment;
   let cookie = "";
   before(async () => {
-    L = await deployment(8832, "local", 1, FAST);
-    R1 = await deployment(8833, "cf", 2, FAST);
-    R2 = await deployment(8834, "celld", 3, FAST);
+    L = await deployment(await freePort(), "local", 1, FAST);
+    R1 = await deployment(await freePort(), "cf", 2, FAST);
+    R2 = await deployment(await freePort(), "celld", 3, FAST);
     cookie = await device(L);
     await session(L, "00000000000000000000000801");
     await session(L, "00000000000000000000000802");
@@ -102,7 +103,7 @@ describe("repl-orchestrate (real workerd)", () => {
   });
 
   test("repl-orchestrate: index_taken for a second deployment with index 2", async () => {
-    const twin = await deployment(8835, "cf2", 2);
+    const twin = await deployment(await freePort(), "cf2", 2);
     try {
       const r = await api(L, cookie, "/api/replication/deployments", { url: twin.url, sync: false, client_request_id: "c3" });
       assert.equal(r.status, 409);
@@ -113,7 +114,7 @@ describe("repl-orchestrate (real workerd)", () => {
   });
 
   test("repl-orchestrate: identity_mismatch when hello disagrees", async () => {
-    const liar = await deployment(8835, "cf", 4);
+    const liar = await deployment(await freePort(), "cf", 4);
     try {
       const r = await api(L, cookie, "/api/replication/deployments", { url: liar.url, sync: false, client_request_id: "c4" });
       assert.equal(r.status, 409);
@@ -241,13 +242,13 @@ describe("repl-orchestrate (real workerd)", () => {
   test("repl-orchestrate: wipe works before ALETHIO_WIPE_UNTIL and is 404 after it and when unset", async () => {
     const unset = await post(`${L.url}/admin/wipe`, {}, { authorization: `Bearer ${SECRET}` });
     assert.equal(unset.status, 404);
-    const past = await deployment(8835, "old", 5, { ALETHIO_WIPE_UNTIL: new Date(Date.now() - 60_000).toISOString() });
+    const past = await deployment(await freePort(), "old", 5, { ALETHIO_WIPE_UNTIL: new Date(Date.now() - 60_000).toISOString() });
     try {
       assert.equal((await post(`${past.url}/admin/wipe`, {}, { authorization: `Bearer ${SECRET}` })).status, 404);
     } finally {
       await past.stop();
     }
-    const live = await deployment(8835, "tmp", 6, { ALETHIO_WIPE_UNTIL: new Date(Date.now() + 60_000).toISOString() });
+    const live = await deployment(await freePort(), "tmp", 6, { ALETHIO_WIPE_UNTIL: new Date(Date.now() + 60_000).toISOString() });
     try {
       await session(live, "00000000000000000000000899");
       assert.equal((await post(`${live.url}/admin/wipe`, {}, { authorization: "Bearer wrong" })).status, 401);

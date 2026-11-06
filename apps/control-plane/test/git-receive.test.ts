@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { PACK_MAX_BYTES } from "../src/p0.ts";
 import { gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
+import { freePort } from "./lib.ts";
 
-const PORT = 8821;
+const PORT = await freePort();
 const P1 = "01JB4TWKCRQRP9P82N4BENY100";
 const P2 = "01JB4TWKCRQRP9P82N4BENY200";
 const P3 = "01JB4TWKCRQRP9P82N4BENY300";

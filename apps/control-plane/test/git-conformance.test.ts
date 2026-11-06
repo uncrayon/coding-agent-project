@@ -7,8 +7,9 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { decodeEntries } from "../src/git/indexer.ts";
 import { gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
+import { freePort } from "./lib.ts";
 
-const PORT = 8822;
+const PORT = await freePort();
 const P1 = "01JB4TWKCRQRP9P82N4BENY100";
 const P2 = "01JB4TWKCRQRP9P82N4BENY200";
 

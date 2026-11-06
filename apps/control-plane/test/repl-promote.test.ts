@@ -3,7 +3,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { attach, call, converged, deployment, post, role, until, type Deployment } from "./repl-stack.ts";
+import { attach, call, conf, converged, deployment, post, role, SECRET, until, type Deployment } from "./repl-stack.ts";
+import { freePort } from "./lib.ts";
 
 const TOPIC = "TopicDO";
 const NODE = "node:00000000000000000000000001";
@@ -46,9 +47,9 @@ describe("repl-promote (real workerd)", () => {
   let gate: Awaited<ReturnType<typeof relay>>;
   before(async () => {
     gate = await relay();
-    L = await deployment(8832, "local", 1, { ALETHIO_OUTBOUND_VIA: gate.url });
-    R1 = await deployment(8833, "cf", 2);
-    R2 = await deployment(8834, "celld", 3);
+    L = await deployment(await freePort(), "local", 1, { ALETHIO_OUTBOUND_VIA: gate.url });
+    R1 = await deployment(await freePort(), "cf", 2);
+    R2 = await deployment(await freePort(), "celld", 3);
   });
   after(async () => {
     for (const d of [L, R1, R2]) await d?.stop();
@@ -241,7 +242,9 @@ describe("repl-promote (real workerd)", () => {
 
   test("repl-promote: double force: one primary, loser's writes re-sent", async () => {
     const name = "topic:00000000000000000000000706:double";
-    await topic([L, R1, R2], name);
+    // cf and celld cannot reach each other until both have forced and taken writes, so both forces
+    // start from the same epoch: otherwise the second force can see the first's epoch and mint above it.
+    await topic([L, R1, R2], name, { unreachable: [["cf", "celld"], ["celld", "cf"]] });
     const acked: string[] = [];
     L.wd.proc.kill("SIGSTOP");
     try {
@@ -250,20 +253,27 @@ describe("repl-promote (real workerd)", () => {
       assert.notEqual(f1.result.epoch, f2.result.epoch, "tagged epochs never tie");
       const a = await publishOn(R1, name, ["d1", "d2"]);
       const b = await publishOn(R2, name, ["d3"]);
-      assert.ok(a.length >= 1 && b.length === 1, JSON.stringify([a, b]));
+      assert.deepEqual([a, b], [["d1", "d2"], ["d3"]], "both forced primaries take writes while partitioned");
       acked.push(...a, ...b);
-      await until("one primary", async () => {
-        const rs = await Promise.all([R1, R2].map((d) => role(d, TOPIC, name)));
-        return rs.filter((r) => r.role === "primary").length === 1 && rs.every((r) => r.epoch === 35) ? true : null;
-      }, 30_000);
-      await until("the loser's writes to be re-sent", async () => (await rpc(R1, TOPIC, name, "quarantine")).result.parked === 0 && (await role(R1, TOPIC, name)).role === "replica", 30_000);
     } finally {
+      // Resumed before the heal: a paused peer holds every round of the other two for the 15 s send timeout.
       L.wd.proc.kill("SIGCONT");
     }
+    for (const d of [R1, R2]) assert.equal((await call(d, TOPIC, name, "replRpc", ["attach", { name, body: conf(name, [L, R1, R2]) }])).error, null);
+    await until("one primary", async () => {
+      const rs = await Promise.all([R1, R2].map((d) => role(d, TOPIC, name)));
+      return rs.filter((r) => r.role === "primary").length === 1 && rs.every((r) => r.epoch === 35) ? true : null;
+    }, 30_000);
+    await until("the loser's writes to be re-sent", async () => (await rpc(R1, TOPIC, name, "quarantine")).result.parked === 0 && (await role(R1, TOPIC, name)).role === "replica", 30_000);
     await converged([L, R1, R2], TOPIC, name, 40_000);
     const ids = count(await logIds(R2, name));
     for (const id of acked) assert.equal(ids.get(id), 1, `${id} once`);
     assert.equal((await role(R2, TOPIC, name)).role, "primary");
+  });
+
+  test("repl-promote: a resend without a command is refused 400, not a crash", async () => {
+    const r = await post(`${R2.url}/repl/TopicDO/${encodeURIComponent("topic:00000000000000000000000706:double")}/resend`, { from: "cf", entry: { seq: 1, epoch: 35 } }, { authorization: `Bearer ${SECRET}` });
+    assert.deepEqual([r.status, r.body], [400, { error: "bad_request" }]);
   });
 
   test("repl-promote: onPromoted re-kicks a SessionDO's node delivery", async () => {

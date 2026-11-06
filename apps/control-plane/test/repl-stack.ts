@@ -1,4 +1,4 @@
-// Real workerd deployments for the replication suites (ports 8830 to 8835). Each runs the bundle
+// Real workerd deployments for the replication suites. Each runs the bundle
 // built from src/index.ts plus test-only methods for calling a DO directly.
 import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";

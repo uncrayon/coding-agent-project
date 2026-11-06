@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import type { NodeId } from "@alethio/protocol";
 import { FakeNode } from "../dev/fake-node.ts";
-import { createSession, paired, stack, type Paired, type Stack } from "./lib.ts";
+import { createSession, freePort, paired, stack, type Paired, type Stack } from "./lib.ts";
 
-const PORT = 8792;
+const PORT = await freePort();
 
 const skill = (name: string, extra: object = {}) => ({ kind: "skill", name, description: "Says hello.", body: "Say hello.", files: [], ...extra });
 const server = (extra: object = {}) => ({ kind: "mcp_server", name: "ticket", command: "/usr/bin/node", args: ["mcp-ticket.mjs"], env: [["MODE", "stdio"]], secret_env: ["TICKET_SECRET"], ...extra });

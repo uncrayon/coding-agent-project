@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Fails before a build or an image pull would fill the disk (docs/M4-PLAN.md §5 disk budget): U0 needs
-// 12 GB free, e2e setup 5 GB before node 2's image. Below the need it lists the largest directories
-// of the repo and Docker's usage instead.
+// Fails before a build or an image pull would fill the disk (docs/M4-PLAN.md §5 disk budget): a cold
+// build needs 4 GB free, e2e setup 5 GB before node 2's image. Below the need it lists the largest
+// directories of the repo and Docker's usage instead.
 //
 //   node scripts/check-disk.mjs --need-gb <n> [--path <dir>]
 import { execFileSync, spawnSync } from "node:child_process";

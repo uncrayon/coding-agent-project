@@ -1074,7 +1074,7 @@ async function scenarioX() {
   const NP = `np-${randomBytes(4).toString("hex")}`;
   const NK = `nk-${randomBytes(4).toString("hex")}`;
   const taps = new Map();
-  const created = await pageFetch(cfPage, "/api/sessions", "POST", { client_request_id: rid(), prompt: "Run the shell command `sleep 90`, then reply with the word READY.", node: ids.n1, harness: "claude-code", model: MODEL, effort: "low", repo: { provider: "remote", repo: "demo", base: "refs/heads/main" }, approval_floor: "escalation", nodes: [ids.n1, ids.n2], on_offline: null, move_after_ms: null });
+  const created = await pageFetch(cfPage, "/api/sessions", "POST", { client_request_id: rid(), prompt: "Run the shell command `sleep 90` in the foreground and wait until it exits (never in the background), then reply with the word READY.", node: ids.n1, harness: "claude-code", model: MODEL, effort: "low", repo: { provider: "remote", repo: "demo", base: "refs/heads/main" }, approval_floor: "escalation", nodes: [ids.n1, ids.n2], on_offline: null, move_after_ms: null });
   if (created.status !== 200) throw new Fail(`X root create ${created.status} ${JSON.stringify(created.body)}`);
   const rootS = created.body.session;
   ids.xRoot = rootS;

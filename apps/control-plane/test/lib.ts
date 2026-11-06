@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bootstrapCodes } from "../dev/codes.ts";
@@ -31,6 +32,17 @@ export interface Res {
   status: number;
   body: any;
   headers: Headers;
+}
+
+/** A port the kernel just handed out, so suites in parallel processes never share one. */
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer().once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address() as { port: number };
+      srv.close(() => resolve(port));
+    });
+  });
 }
 
 /** A real workerd on a fresh data dir, with bootstrap codes for one node and one device. */
