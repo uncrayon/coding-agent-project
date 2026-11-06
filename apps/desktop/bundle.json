@@ -1,0 +1,77 @@
+{
+  "note": "What the desktop bundle holds, per platform (docs/M5-PLAN.md §1.8). stage.mjs builds it and scripts/check-bundle.mjs proves it.",
+  "node_runtime": {
+    "linux-x64": {
+      "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz",
+      "sha256": "1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce",
+      "strip_prefix": "node-v22.23.4-linux-x64"
+    },
+    "darwin-arm64": {
+      "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-darwin-arm64.tar.gz",
+      "sha256": "c9e1dbc748b33ed2d14f42445191ecaf14c56259c7a9a26d0042c49ec2b66428",
+      "strip_prefix": "node-v22.23.4-darwin-arm64"
+    },
+    "darwin-x64": {
+      "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-darwin-x64.tar.gz",
+      "sha256": "efcc2b0db6f94bf53eddb038fe2b370277a042bd29e4f19b8f8e23598795b819",
+      "strip_prefix": "node-v22.23.4-darwin-x64"
+    }
+  },
+  "workerd": {
+    "version": "1.20261104.1",
+    "package": {
+      "linux-x64": "@cloudflare/workerd-linux-64",
+      "darwin-arm64": "@cloudflare/workerd-darwin-arm64",
+      "darwin-x64": "@cloudflare/workerd-darwin-64"
+    }
+  },
+  "harnesses": [
+    "codex",
+    "dsh",
+    "pi"
+  ],
+  "claude_code_base": "harness-base/claude-code",
+  "claude_sdk": {
+    "package": "@anthropic-ai/claude-agent-sdk",
+    "version": "0.3.316",
+    "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.316.tgz",
+    "integrity": "sha512-mCMr0que5kIy80JslJub6WFDB2+GYRGWNeVgSZaBpkBwXrr4wnRMnnGHitkA2BEJ5QP5xWyc6YH/6do/edxCWg=="
+  },
+  "claude_cli": {
+    "floor": "2.1.316",
+    "ceiling": "3.0.0"
+  },
+  "forbidden": [
+    "@anthropic-ai/claude-agent-sdk[^/]*/",
+    "@anthropic-ai/claude-code/",
+    "(^|/)claude(\\.exe)?$"
+  ],
+  "forbidden_text": [
+    "© Anthropic PBC. All rights reserved"
+  ],
+  "large_ok": [
+    "^bin/alethio-node$",
+    "^bin/workerd$",
+    "^node/bin/node$",
+    "^harness/codex/node_modules/@openai/codex-(linux|darwin)-(x64|arm64)/vendor/",
+    "^harness/dsh/node_modules/@deepseek-ai/libreoffice-kit-[a-z0-9-]+/",
+    "^harness/dsh/node_modules/sherpa-onnx-[a-z0-9-]+/",
+    "^harness/dsh/node_modules/@img/sharp-libvips-[a-z0-9-]+/"
+  ],
+  "key_providers": [
+    "deepseek",
+    "openrouter"
+  ],
+  "executables": {
+    "note": "Every ELF or Mach-O file must match one of these and be of the platform's arch. The three top-level binaries are checked by stage.mjs (the Node tarball's SHA-256, workerd from its lockfile package, alethio-node built from this tree); every other one sits in an npm package whose sha512 pnpm verified against pnpm-lock.yaml.",
+    "paths": [
+      "^bin/alethio-node$",
+      "^bin/workerd$",
+      "^node/bin/node$",
+      "^harness/codex/node_modules/@openai/codex-(linux|darwin)-(x64|arm64)/vendor/",
+      "^harness/dsh/node_modules/(@deepseek-ai/node-addon-system-|@deepseek-ai/libreoffice-kit-|@img/sharp-|@img/sharp-libvips-|@koromix/koffi-|@vscode/ripgrep-|node-addon-require-builtin-|sherpa-onnx-)[a-z0-9-]+/",
+      "^harness/dsh/node_modules/(node-pty|fsevents)/",
+      "^harness/pi/node_modules/@earendil-works/pi-tui/native/"
+    ]
+  }
+}

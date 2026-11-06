@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod claude;
+pub mod claude_sdk;
 pub mod config;
 pub mod dirs;
 pub mod http;

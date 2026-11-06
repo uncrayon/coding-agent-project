@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    ClaudeCli, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
+    ClaudeCli, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, SdkState, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
 };
 
 use crate::claude::{self, Range};
@@ -65,6 +65,9 @@ pub struct Options {
     pub claude_candidates: Vec<PathBuf>,
     pub login_shell: Option<PathBuf>,
     pub node_name: String,
+    /// `ALETHIO_DESKTOP_SHOW_SETUP=1` (test-only): open the setup window on every launch, as the
+    /// app menu's Setup and pairing does, for a driver that cannot click native menus.
+    pub show_setup: bool,
 }
 
 #[derive(Default)]
@@ -95,6 +98,8 @@ pub struct App {
     pub claude_range: Range,
     /// Providers the setup window takes keys for, from the bundle manifest's `key_providers`.
     pub key_providers: Vec<ProviderId>,
+    /// The claude-code base tree and the SDK to fetch into it; None in a dev build without one.
+    claude_sdk: Option<(PathBuf, crate::claude_sdk::Sdk)>,
     pub status: Arc<Status>,
     host: HostEnv,
     limits: Option<TestLimits>,
@@ -127,10 +132,14 @@ impl App {
         let claude_range: Range = serde_json::from_value(manifest["claude_cli"].clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bundle-manifest.json claude_cli: {e}")))?;
         let key_providers: Vec<ProviderId> =
             serde_json::from_value(manifest["key_providers"].clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bundle-manifest.json key_providers: {e}")))?;
+        let claude_sdk = match crate::claude_sdk::base(&opts.resources, &manifest) {
+            Some(base) => Some((base, serde_json::from_value(manifest["claude_sdk"].clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bundle-manifest.json claude_sdk: {e}")))?)),
+            None => None,
+        };
         let (limits, why) = stack::parse_test_limits(opts.test_limits.as_deref());
         let status = Arc::new(Status::new(dirs.state_file(), 0, ClaudeCli::Missing { searched: vec![], install: claude::INSTALL.into() }));
         let supervisor = Supervisor::start(policy, status.clone());
-        let app = Arc::new(App { dirs, paths, claude_range, key_providers, status, host: opts.host.clone(), limits, opts, supervisor, st: Mutex::new(State::default()), keys_cache: Mutex::new(None) });
+        let app = Arc::new(App { dirs, paths, claude_range, key_providers, claude_sdk, status, host: opts.host.clone(), limits, opts, supervisor, st: Mutex::new(State::default()), keys_cache: Mutex::new(None) });
         if let Some(why) = why {
             app.log(&why);
         }
@@ -323,6 +332,22 @@ impl App {
             st.resolved = Some(Resolved { port: Self::listen(&st).port, claude: bin });
         }
         link_harnesses(&self.paths.harness, &self.dirs.harness)?;
+        if st.resolved.as_ref().is_some_and(|r| r.claude.is_some()) {
+            // A dev build links a full claude-code tree from the repo and has no base to assemble.
+            let sdk_state = match &self.claude_sdk {
+                None => SdkState::Ready,
+                Some((base, sdk)) => match crate::claude_sdk::assemble(base, &self.dirs.harness.join("claude-code"), &self.dirs.tmp, sdk, &crate::claude_sdk::fetch) {
+                    Ok(()) => SdkState::Ready,
+                    Err(reason) => SdkState::Failed { reason },
+                },
+            };
+            self.log(&format!("claude sdk: {sdk_state:?}"));
+            self.status.update(|s| {
+                if let ClaudeCli::Found { sdk, .. } = &mut s.claude {
+                    *sdk = sdk_state;
+                }
+            });
+        }
         self.supervisor.run(self.specs(&st).node);
         st.node_started = true;
         Ok(())
@@ -333,7 +358,7 @@ impl App {
             return Ok(());
         }
         let first = self.st.lock().unwrap().first_launch;
-        let setup = first || !self.keys_set() || self.status.snapshot().phone != PhoneState::Paired;
+        let setup = self.opts.show_setup || first || !self.keys_set() || self.status.snapshot().phone != PhoneState::Paired;
         w.open(&self.main_url(), setup)?;
         self.st.lock().unwrap().windows = true;
         Ok(())

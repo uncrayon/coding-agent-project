@@ -130,6 +130,7 @@ mod tests {
             claude_candidates: vec![],
             login_shell: None,
             node_name: "t".into(),
+        show_setup: false,
         })
         .unwrap()
     }

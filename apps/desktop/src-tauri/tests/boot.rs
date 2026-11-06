@@ -105,6 +105,7 @@ impl Fixture {
             claude_candidates: vec![self.res.join("no-claude-here")],
             login_shell: None,
             node_name: "test".into(),
+        show_setup: false,
         })
         .unwrap()
     }

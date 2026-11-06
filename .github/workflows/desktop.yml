@@ -1,0 +1,196 @@
+name: desktop
+
+# The macOS DMGs (docs/M5-PLAN.md §5 M1, M2). Pushed only by scripts/ci-mac.sh, which enforces the
+# run and minute budget; the head commit's CI-Arches trailer says whether the Intel job runs.
+on:
+  push:
+    branches: [wip/m5]
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      arches: ${{ steps.trailer.outputs.arches }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - id: trailer
+        run: |
+          a=$(git log -1 --format='%(trailers:key=CI-Arches,valueonly)' | tr -d '[:space:]')
+          case "$a" in arm64|both) ;; *) echo "head commit has no CI-Arches: arm64|both trailer"; exit 1 ;; esac
+          echo "arches=$a" >> "$GITHUB_OUTPUT"
+
+  arm64:
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      ARCH: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+      - id: paths
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          echo "pnpm_store=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+          echo "name=$(node -p 'require("./product.json").name')" >> "$GITHUB_OUTPUT"
+          echo "version=$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ steps.paths.outputs.pnpm_store }}
+          key: m5-desktop-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
+          restore-keys: m5-desktop-${{ runner.arch }}-
+      - name: Rust 1.97.0
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          rustup default 1.97.0
+      - name: Install
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: pnpm install --frozen-lockfile
+      - name: Build the PWA, the control plane and the node
+        run: |
+          pnpm --filter @alethio/web build
+          pnpm --filter @alethio/control-plane build
+          cargo build --release --locked -p alethio-node
+      - name: Build the DMG
+        timeout-minutes: 15
+        run: node apps/desktop/build.mjs --bundle dmg
+      - name: Check the bundle, the signature and the app from the DMG
+        timeout-minutes: 10
+        run: |
+          node scripts/check-bundle.mjs apps/desktop/src-tauri/target-stage/resources --platform "darwin-$ARCH"
+          dmg=$(ls target/release/bundle/dmg/*.dmg)
+          mnt="$RUNNER_TEMP/mnt"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"
+          mkdir -p "$RUNNER_TEMP/apps"
+          cp -R "$mnt/${{ steps.paths.outputs.name }}.app" "$RUNNER_TEMP/apps/"
+          hdiutil detach "$mnt"
+          app="$RUNNER_TEMP/apps/${{ steps.paths.outputs.name }}.app"
+          find "$app/Contents" -maxdepth 2 | head -20
+          res=$(dirname "$(find "$app/Contents/Resources" -maxdepth 2 -name bundle-manifest.json | head -1)")
+          echo "resources in the app: $res"
+          node scripts/check-bundle.mjs "$res" --platform "darwin-$ARCH" --ignore-top icon.icns
+          codesign --verify --strict --deep "$app" && echo "codesign: valid on disk"
+          codesign -dv "$app" 2>&1 | grep -E '^(Signature|CodeDirectory)'
+          xattr -dr com.apple.quarantine "$app"
+          exe="$app/Contents/MacOS/$(ls "$app/Contents/MacOS")"
+          node apps/desktop/smoke-app.mjs --app "$exe" --logs "$RUNNER_TEMP/smoke-logs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.paths.outputs.name }}-${{ steps.paths.outputs.version }}-arm64.dmg
+          path: target/release/bundle/dmg/*.dmg
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: Node suite on macOS
+        timeout-minutes: 12
+        run: cargo test -p alethio-node --locked --features test-auto-allow --no-fail-fast
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-arm64
+          path: ${{ runner.temp }}/smoke-logs
+          retention-days: 7
+          if-no-files-found: ignore
+
+  x64:
+    needs: [plan, arm64]
+    if: needs.plan.outputs.arches == 'both'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      ARCH: x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+      - id: paths
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          echo "pnpm_store=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+          echo "name=$(node -p 'require("./product.json").name')" >> "$GITHUB_OUTPUT"
+          echo "version=$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ steps.paths.outputs.pnpm_store }}
+          key: m5-desktop-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
+          restore-keys: m5-desktop-${{ runner.arch }}-
+      - name: Rust 1.97.0
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          rustup default 1.97.0
+      - name: Install
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: pnpm install --frozen-lockfile
+      - name: Build the PWA, the control plane and the node
+        run: |
+          pnpm --filter @alethio/web build
+          pnpm --filter @alethio/control-plane build
+          cargo build --release --locked -p alethio-node
+      - name: Build the DMG
+        timeout-minutes: 15
+        run: node apps/desktop/build.mjs --bundle dmg
+      - name: Check the bundle, the signature and the app from the DMG
+        timeout-minutes: 10
+        run: |
+          node scripts/check-bundle.mjs apps/desktop/src-tauri/target-stage/resources --platform "darwin-$ARCH"
+          dmg=$(ls target/release/bundle/dmg/*.dmg)
+          mnt="$RUNNER_TEMP/mnt"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"
+          mkdir -p "$RUNNER_TEMP/apps"
+          cp -R "$mnt/${{ steps.paths.outputs.name }}.app" "$RUNNER_TEMP/apps/"
+          hdiutil detach "$mnt"
+          app="$RUNNER_TEMP/apps/${{ steps.paths.outputs.name }}.app"
+          find "$app/Contents" -maxdepth 2 | head -20
+          res=$(dirname "$(find "$app/Contents/Resources" -maxdepth 2 -name bundle-manifest.json | head -1)")
+          echo "resources in the app: $res"
+          node scripts/check-bundle.mjs "$res" --platform "darwin-$ARCH" --ignore-top icon.icns
+          codesign --verify --strict --deep "$app" && echo "codesign: valid on disk"
+          codesign -dv "$app" 2>&1 | grep -E '^(Signature|CodeDirectory)'
+          xattr -dr com.apple.quarantine "$app"
+          exe="$app/Contents/MacOS/$(ls "$app/Contents/MacOS")"
+          node apps/desktop/smoke-app.mjs --app "$exe" --logs "$RUNNER_TEMP/smoke-logs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.paths.outputs.name }}-${{ steps.paths.outputs.version }}-x64.dmg
+          path: target/release/bundle/dmg/*.dmg
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-x64
+          path: ${{ runner.temp }}/smoke-logs
+          retention-days: 7
+          if-no-files-found: ignore

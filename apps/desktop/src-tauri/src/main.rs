@@ -70,6 +70,13 @@ impl<R: Runtime> Windows for TauriWindows<R> {
     }
 
     fn navigate_main(&self, url: &str) {
+        // A new query makes this a new document: a fragment-only change would not reload the PWA,
+        // which reads `#view=` once at load.
+        let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+        let url = match url.split_once('#') {
+            Some((base, frag)) => format!("{base}?reload={fresh}#{frag}"),
+            None => format!("{url}?reload={fresh}"),
+        };
         if let (Some(w), Ok(u)) = (self.handle.get_webview_window("main"), url.parse()) {
             let _ = w.navigate(u);
         }
@@ -81,7 +88,11 @@ fn resources(app: &tauri::App) -> tauri::Result<PathBuf> {
         && let Some(dir) = std::env::var_os("ALETHIO_DESKTOP_RESOURCES") {
             return Ok(PathBuf::from(dir));
         }
-    app.path().resource_dir()
+    // build.mjs maps the staged resources to `resources/`; a bundler that flattens the mapping
+    // (macOS keeps them in Contents/Resources) leaves the manifest at the top instead.
+    let dir = app.path().resource_dir()?;
+    let nested = dir.join("resources");
+    Ok(if nested.join("bundle-manifest.json").is_file() { nested } else { dir })
 }
 
 fn host_name() -> String {
@@ -175,6 +186,7 @@ fn main() {
                 host,
                 test_limits: std::env::var(stack::TEST_LIMITS_VAR).ok(),
                 node_name: host_name(),
+                show_setup: std::env::var("ALETHIO_DESKTOP_SHOW_SETUP").is_ok_and(|v| v == "1"),
             })?;
             app.manage(core.clone());
             app.set_menu(menu(app)?)?;
