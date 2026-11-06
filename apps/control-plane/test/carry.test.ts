@@ -5,9 +5,10 @@
 import type { CpToNode, ForkRef, LeaseAmount, NodeCapabilities, NodeId, SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
+import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
 import { Gate, GateRefused, TICKET_LANE, type Hash } from "../src/pairing.ts";
-import { claimNode, freePort, paired, stack, writeSqlite, type Paired, type Stack } from "./lib.ts";
+import { ulid } from "../src/util.ts";
+import { claimNode, freePort, paired, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
 const CAPS: NodeCapabilities = {
   ...AGENT_CAPABILITIES,
@@ -17,6 +18,32 @@ const CAPS: NodeCapabilities = {
   ],
   features: ["agents", "leases"],
 };
+const modelCall = (nanousd: number): Draft => ({
+  type: "model_call",
+  payload: {
+    call_id: `mc_${ulid()}`,
+    wire: "anthropic_messages",
+    provider: "deepseek",
+    requested_model: "deepseek-flash",
+    upstream_model: "deepseek-flash",
+    served_model: "deepseek-flash",
+    stream: true,
+    request_effort: null,
+    request_tools: [],
+    status: 200,
+    outcome: "ok",
+    partial: false,
+    tokens: { input_total: 100, input_cache_hit: 0, input_cache_miss: 100, input_cache_write: 0, output: 10, reasoning: null },
+    cost: { nanousd, price_id: "deepseek-flash", tier: "off_peak" },
+    usage_raw: null,
+    started_at: new Date().toISOString(),
+    ttfb_ms: 1,
+    duration_ms: 2,
+    request_bytes: 1,
+    response_bytes: 1,
+    error: null,
+  },
+});
 const FORK = { repo: "app", base: "0123456789abcdef0123456789abcdef01234567" } as ForkRef;
 const LIMITS = (cap: { tokens: number | null; nanousd: number | null }) => ({
   budget: { ...cap, wall_ms: 3_600_000 },
@@ -225,6 +252,21 @@ describe("carry-overs on workerd", () => {
     assert.equal(c.grant.nanousd, Math.floor((1_000_000 - 250_000 - 100_000) / 2), "the 400 000 n2 returned is leasable again");
     assert.equal(c.total_granted.nanousd, 250_000 + c.grant.nanousd);
     assert.equal(c.grant.tokens, 1, "a dimension with no cap grants what is asked");
+  });
+
+  test("lease: a return that under-reports spend gives back only what the gateway's charges leave", async () => {
+    const cap = { tokens: null, nanousd: 1_000_000 };
+    const lead = await root({ cap });
+    const far = await spawn(lead, "far", { node: "n2", on: n2 });
+    const a = await lease(n2, lead, { tokens: 0, nanousd: 1_000_000 });
+    assert.equal(a.grant.nanousd, 500_000);
+    await n2.emit(far, [modelCall(300_000)]);
+    const ulid = lead.slice(lead.indexOf(":") + 1);
+    await until("the charge on the tree", async () => (await s.api(`/api/trees/${ulid}`, { cookie: p.cookie })).body?.spent?.nanousd === 300_000);
+    const back = await lease(n2, lead, { tokens: 0, nanousd: 0 }, { tokens: 0, nanousd: 0 });
+    assert.equal(back.grant.nanousd, 0);
+    const b = await lease(n1, lead, { tokens: 0, nanousd: 1_000_000 });
+    assert.equal(b.grant.nanousd, Math.floor((1_000_000 - 300_000) / 2), "the 300 000 charged on n2 stays spent though n2 reported 0");
   });
 
   test("lease: a fake two-node tree spending its leases flat out ends at or under the cap", async () => {
