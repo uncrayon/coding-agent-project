@@ -24,7 +24,12 @@ run secret-scan scripts/secret-scan.sh --self-test
 run script-tests node --test scripts/*.test.mjs
 run typecheck pnpm -r --if-present typecheck
 run protocol scripts/protocol-check.sh
-run cargo cargo test --workspace --locked -q --features alethio-node/test-auto-allow
+run cargo cargo test --locked -q --features alethio-node/test-auto-allow
+if pkg-config --exists webkit2gtk-4.1; then
+  run desktop cargo test -p alethio-desktop --locked -q
+else
+  echo "SKIP desktop: webkit2gtk-4.1 missing"
+fi
 if docker info >/dev/null 2>&1; then
   run cargo-docker cargo test -p alethio-node --locked -q --features docker,test-auto-allow --test container --test dolt
 else
@@ -33,6 +38,10 @@ fi
 run pnpm-test pnpm -r --if-present test
 [ -x scripts/dev-local.sh ] && run dev-local scripts/dev-local.sh --check
 [ -f scripts/e2e/view.mjs ] && run web-view node scripts/e2e/view.mjs --screens --settings --session --tree --machines --replication --inbox
+[ -f scripts/e2e/view.mjs ] && run web-view-desktop node scripts/e2e/view.mjs --screens --settings --session --tree --machines --desktop --design
+run workflow node scripts/check-workflow.mjs .github/workflows/desktop.yml
+run check-bundle node scripts/check-bundle.mjs --self-test
+run product-name bash -c '! rg -n --fixed-strings "$(node -p "require(\"./product.json\").name")" apps/web/src apps/web/public apps/desktop/ui apps/desktop/src-tauri/src apps/desktop/src-tauri/tauri.conf.json'
 
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILED ${failed[*]}"
