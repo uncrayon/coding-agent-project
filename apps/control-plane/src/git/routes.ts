@@ -66,7 +66,8 @@ async function refs(c: Ctx): Promise<Response> {
 
 export const REPO_ROUTES: RepoRoute[] = [
   ["GET", new RegExp(`^/git/${NAME}/a/([^/]+)/info/refs$`), "node", false, git],
-  ["POST", new RegExp(`^/git/${NAME}/a/([^/]+)/git-(?:upload|receive)-pack$`), "node", false, git],
+  ["POST", new RegExp(`^/git/${NAME}/a/([^/]+)/git-upload-pack$`), "node", false, git],
+  ["POST", new RegExp(`^/git/${NAME}/a/([^/]+)/git-receive-pack$`), "node", true, git],
   ["GET", /^\/api\/repos$/, "device", false, list],
   ["GET", new RegExp(`^/api/repos/${NAME}/refs$`), "device", false, refs],
   ["PUT", new RegExp(`^/api/repos/${NAME}$`), "device", true, put],
