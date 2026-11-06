@@ -42,6 +42,8 @@ fn a_connection_from_its_own_group_resolves_to_that_session() {
     let got = resolve(peer, l.local_addr().unwrap(), &groups);
     println!("OBSERVE peer_resolve_us {}", t.elapsed().as_micros());
     assert_eq!(got, Peer::Session(mine));
+    // peer_pid is for logs only; on macOS the test process may still hold its copy of the fd.
+    #[cfg(target_os = "linux")]
     assert_eq!(peer_pid(peer, l.local_addr().unwrap()), Some(child.id() as i32), "the peer pid is the connecting process");
     stop(child);
     stop(other);

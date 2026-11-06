@@ -182,7 +182,10 @@ pub fn holds(pid: i32, s: &Socket) -> bool {
         }
         // SAFETY: soi_kind says the union holds tcp_sockinfo.
         let ini = unsafe { info.psi.soi_proto.pri_tcp.tcpsi_ini };
-        addr(ini.insi_vflag, &ini.insi_laddr, ini.insi_lport) == Some(s.peer) && addr(ini.insi_vflag, &ini.insi_faddr, ini.insi_fport) == Some(s.local)
+        // A wildcard listener ([::] or 0.0.0.0) names no address of its own: match its port.
+        let foreign = addr(ini.insi_vflag, &ini.insi_faddr, ini.insi_fport);
+        let local_ok = foreign == Some(s.local) || (s.local.ip().is_unspecified() && foreign.is_some_and(|f| f.port() == s.local.port() && f.ip().is_loopback()));
+        addr(ini.insi_vflag, &ini.insi_laddr, ini.insi_lport) == Some(s.peer) && local_ok
     })
 }
 

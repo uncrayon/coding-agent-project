@@ -128,7 +128,12 @@ impl WorkspaceProvider for RepoProvider {
             self.git().run(&wt, &["checkout", "-q", "-b", &branch, &format!("{start}^{{commit}}")]).map_err(|e| format!("base {start}: {e}"))?;
             let origin = self.origin_url(repo);
             self.git().run(&wt, &["remote", "set-url", "origin", &origin])?;
-            self.git().run(&wt, &["config", "--local", &format!("credential.{origin}.helper"), HELPER])?;
+            // An empty helper first clears the ones system and global config name (on macOS the
+            // system config names osxkeychain, which would store the session token in the user's
+            // keychain, or wait on a keychain prompt); then only ours answers.
+            let key = format!("credential.{origin}.helper");
+            self.git().run(&wt, &["config", "--local", &key, ""])?;
+            self.git().run(&wt, &["config", "--local", "--add", &key, HELPER])?;
             self.git().run(&wt, &["config", "--local", "user.name", AUTHOR_NAME])?;
             self.git().run(&wt, &["config", "--local", "user.email", AUTHOR_EMAIL])?;
         }

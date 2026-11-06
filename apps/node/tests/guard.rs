@@ -28,10 +28,16 @@ fn wait_for(what: &str, limit: Duration, mut f: impl FnMut() -> bool) -> Duratio
 fn guarded_child(guard_pid: i32) -> i32 {
     let mut child = 0;
     wait_for("the guard's child", Duration::from_secs(5), || {
-        child = group_members(guard_pid).into_iter().map(|m| m.0).find(|p| *p != guard_pid).unwrap_or(0);
+        // The guard's own child, not a short-lived grandchild such as the script's `sleep`.
+        child = group_members(guard_pid).into_iter().map(|m| m.0).find(|p| *p != guard_pid && ppid(*p) == Some(guard_pid)).unwrap_or(0);
         child != 0
     });
     child
+}
+
+fn ppid(pid: i32) -> Option<i32> {
+    let out = Command::new("ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 fn kill9(pid: i32) {
@@ -101,7 +107,7 @@ fn guard_spawned_from_an_exited_thread_keeps_its_child_10_s_then_dies_within_3_s
 
 #[test]
 fn guard_whose_parent_is_already_gone_exits_at_once_without_running_the_program() {
-    let mut gone = Command::new("/bin/true").spawn().unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
     let gone_pid = gone.id();
     gone.wait().unwrap();
     let marker = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("guard-ran-{}", ulid::Ulid::generate()));
