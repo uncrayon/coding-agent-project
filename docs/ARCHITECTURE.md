@@ -715,8 +715,14 @@ docs/
 - **M4, run anywhere:** second node (EC2), cross-node trees, replication to
   cloud, promote/migrate; `repo` remote shared by nodes (with GitHub mirror);
   GitHub as a Source; Dolt and container workspaces.
-- **M5, CUA** in a VM, host opt-in.
-- **M6, high-level mode** with recipes.
+- **M5, desktop app:** a Tauri shell for macOS (DMG), Linux and later
+  Windows that bundles workerd, the node, Node.js and the harness adapters,
+  so one install runs the whole local stack. The desktop is view-only at
+  first; approvals stay on a paired phone (see `apps/desktop/README.md`).
+  The node builds and runs on macOS. Moved ahead of computer use on the
+  user's request (2026-11-06) so the product can be tested on their machine.
+- **M6, CUA** in a VM, host opt-in (`docs/M6-PLAN.md`).
+- **M7, high-level mode** with recipes.
 
 ---
 

@@ -1,9 +1,9 @@
-# M5 plan: computer use in a sandbox, host by opt-in
+# M6 plan: computer use in a sandbox, host by opt-in
 
 Status: revision 2, not built. Revision 1 was reviewed once; §10 records
-what that review changed and which points were rejected, with reasons. M5
-ships in two halves. **M5a** is the sandbox desktop, blobs and the hub's
-`ask` for CUA tools. **M5b** is host control, built on M5a. Units, scenarios
+what that review changed and which points were rejected, with reasons. M6
+ships in two halves. **M6a** is the sandbox desktop, blobs and the hub's
+`ask` for CUA tools. **M6b** is host control, built on M6a. Units, scenarios
 and acceptance carry their half. It extends
 [`ARCHITECTURE.md`](ARCHITECTURE.md) (§2, §4, §5, §7, §8, §10, §12) and the
 M1 to M4 plans. Section numbers like §10 point at the architecture doc; "M3
@@ -11,7 +11,7 @@ M1 to M4 plans. Section numbers like §10 point at the architecture doc; "M3
 
 **[P0]** marks a fact that only running something can settle. Each one names
 its allowed outcomes in §5. The probe unit P0 writes its findings to
-`docs/M5-P0.md` and never edits this plan. U0 applies an allowed outcome as
+`docs/M6-P0.md` and never edits this plan. U0 applies an allowed outcome as
 data. An outcome outside the allowed set stops the run, and this plan is
 revised and reviewed again before U0. Rows with a designed fallback apply the
 fallback as data and do not stop.
@@ -31,7 +31,7 @@ built or run; each re-checked by P0):
 | Host X11 | `Xvfb` 21.1.12, `xterm`, ImageMagick 6.9.12 (`import`, `convert`, `compare`). No `xdotool`, no `openbox`, no Python `tkinter`. |
 | cua today | The trycua/cua README (main, read 2026-11-06) marks `cua-computer`, `cua-computer-server`, `cua-agent` and `cua-som` deprecated, and says not to run `cuabot` (known security issues). Current parts are Cua Driver (MIT, MCP over stdio, macOS, Windows and Linux X11), the `cua` SDK and CLI (MIT; gVisor containers, QEMU, Lume), and `cua-spacesd`, the in-sandbox daemon on port 3211, under FSL-1.1-MIT, whose terms forbid a "Competing Use" for two years after each release. |
 | Cua Driver release | PyPI `cua-driver` 0.37.0, uploaded 2026-10-20 (17 days old). Wheel `cua_driver-0.37.0-py3-none-manylinux_2_31_x86_64.whl`, SHA-256 `e530ee36226d99516ef7ec696ba31d516e487ae5e5effdd5e2610c56af3eee19`, 35 MB. It bundles the executable `cua_driver/bin/cua-driver` (60 MB) and an SDK library we do not need. |
-| Cua Driver on Linux | Its docs say hosted CI runs the Linux matrix on Xvfb with Openbox. `get_desktop_state` returns a full-display screenshot; pointer coordinates are pixels of the last screenshot. Background pixel input on X11 needs real Xorg and `/dev/uinput`; foreground desktop input goes through XTest. Permission modes are `standard`, `bounded` (a reviewed manifest of allowed tools) and `unrestricted`. Tools include `run_script` (JavaScript), `launch_app`, browser tools and screen recording, none of which M5 exposes. |
+| Cua Driver on Linux | Its docs say hosted CI runs the Linux matrix on Xvfb with Openbox. `get_desktop_state` returns a full-display screenshot; pointer coordinates are pixels of the last screenshot. Background pixel input on X11 needs real Xorg and `/dev/uinput`; foreground desktop input goes through XTest. Permission modes are `standard`, `bounded` (a reviewed manifest of allowed tools) and `unrestricted`. Tools include `run_script` (JavaScript), `launch_app`, browser tools and screen recording, none of which M6 exposes. |
 | cua's Linux image | `ghcr.io/trycua/linux:24.04-slim` amd64 at commit `864fd4e` (2026-10-20), digest `sha256:8e4ae644f8bdee13c190b9f8edc04c64bae92feba3ce179f546ec51acceaeb31`: 20 layers, 490 MB compressed. XFCE, Xvfb on `:1`, Chromium 155, PipeWire, supervisord, and `cua-spacesd` 0.6.0 (FSL) started by its entrypoint. The full tier is 1.27 GB compressed and adds Docker CLI, Go, Rust and Node. The `-disk` variants are VM disks for QEMU (the slim one is a 554 MB compressed layer). |
 | Base image | `debian:bookworm-20261020-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8`, pushed 2026-10-21 (16 days old), 28.2 MB compressed. |
 | Vision models | `GET api.deepseek.com/models` lists `deepseek-flash` (DeepSeek-V4.1-Flash) with `input_modalities: ["text","image"]` and an Anthropic Messages API. OpenRouter lists 281 models with image input and tool use, for example `qwen/qwen3.7-flash` at $0.03 and $0.13 per million input and output tokens. `OPENROUTER_API_KEY` is set as an environment variable (its value was not read). |
@@ -47,7 +47,7 @@ An agent can use a computer. By default the computer is a sandboxed desktop
 on the agent's node. The user's own desktop is used only when the user asks
 for it per session and taps approval on the phone.
 
-1. **A desktop per session (M5a).** A session created with `cua` gets its own
+1. **A desktop per session (M6a).** A session created with `cua` gets its own
    desktop container on its node, started before the harness: Xvfb, a window
    manager and Cua Driver, no network, no credentials, no host files. It is
    removed when the session ends. The `CuaSandbox` seam has one backend,
@@ -55,7 +55,7 @@ for it per session and taps approval on the phone.
    blocks. A VM backend waits for a machine with KVM (§8). This departs from
    `ARCHITECTURE.md`, which says "VM by default" for the CUA manager; U5a
    records the departure.
-2. **CUA tools through the hub (M5a sandbox, M5b host).** The node's hub
+2. **CUA tools through the hub (M6a sandbox, M6b host).** The node's hub
    serves two built-in servers, `cua` (the session's sandbox) and `cua_host`
    (the host display), with one fixed tool set: `screenshot`, `click`,
    `double_click`, `type`, `key`, `scroll`, `drag`. The CUA manager runs each
@@ -63,13 +63,13 @@ for it per session and taps approval on the phone.
    becomes a real verdict for these two servers only. The hub's ask is the
    one approval for a CUA call. Claude Code is launched with the CUA tools
    pre-allowed, so it shows no ACP card for them (§1.5).
-3. **Nothing hidden (M5a).** Every CUA call is an `mcp_call` event. Every
+3. **Nothing hidden (M6a).** Every CUA call is an `mcp_call` event. Every
    image in a `cua` or `cua_host` result is stored as a content-addressed
    blob and the event holds a reference, never the bytes. Input actions
    return an after-screenshot, so each action has a picture of its effect.
    The PWA shows the screenshots, the desktop's latest frame, and the
    screenshot an approval is about.
-4. **Host control by opt-in (M5b).** A session can request host control at
+4. **Host control by opt-in (M6b).** A session can request host control at
    creation, only at floor `per_tool`, only with harness `claude-code`, and
    only in the M4 `container` workspace, so the harness's shell cannot reach
    the host display (§3). Nothing is granted at creation. Host calls are
@@ -84,31 +84,31 @@ for it per session and taps approval on the phone.
    approval floor, the hub verdict, the target and the grant. Model spend
    (screenshots included) stays under the M4 tree leases. CUA adds per-session
    action caps and a per-tree blob quota. A spawned child never gets CUA tools.
-   In M5 a `cua` session runs only on `claude-code`, the one harness whose
+   In M6 a `cua` session runs only on `claude-code`, the one harness whose
    approval behavior for hub tools P0 verifies (§1.3).
 6. **PWA.** A Computer panel per session, screenshot thumbnails in the event
    list, and approval cards with a fresh screenshot and the action point
-   (M5a). A host grant card with a red HOST badge and a revoke button (M5b).
+   (M6a). A host grant card with a red HOST badge and a revoke button (M6b).
 
-**What the sandbox is for in M5.** The desktop has no network and no way to
+**What the sandbox is for in M6.** The desktop has no network and no way to
 load the user's files. Its only content is what its image starts, through
 `/etc/alethio/autostart` in an image the node's local user builds from the
-desktop image and passes as `--cua-image`. So in M5a the sandbox proves the
+desktop image and passes as `--cua-image`. So in M6a the sandbox proves the
 boundary, the tool path, approvals and storage with test fixtures. It does no
 useful work for a user until a later milestone adds network or file import
 (§8).
 
-M5a is done when `scripts/e2e-m5.sh --half a` prints `VERDICT: PASS` on two
+M6a is done when `scripts/e2e-m6.sh --half a` prints `VERDICT: PASS` on two
 consecutive runs, each with at most one retry per model-driven scenario and
 two in all (§6 retry policy); `scripts/e2e-m4.sh --skip-cf` exits 0 or exits
 2 with only `INCONCLUSIVE quota` legs; `scripts/e2e-m3.sh`,
 `scripts/e2e-m2.sh` and `scripts/e2e-m1.sh` each print `VERDICT: PASS` once;
-and `scripts/test-all.sh` prints `ALL GREEN`. Then the M5a paths are pushed
-to `main` (U6a). M5b is done under the same rules with `--half b`, which runs
-the M5a scenarios too, and is pushed by U6b. M5b starts only after M5a is on
+and `scripts/test-all.sh` prints `ALL GREEN`. Then the M6a paths are pushed
+to `main` (U6a). M6b is done under the same rules with `--half b`, which runs
+the M6a scenarios too, and is pushed by U6b. M6b starts only after M6a is on
 `main`.
 
-The M5a acceptance run proves, with a real Claude Code process, real model
+The M6a acceptance run proves, with a real Claude Code process, real model
 calls with images, real workerd, real Docker and a phone-sized Chromium: a
 desktop container with no network runs on node 1; Claude Code reads a code
 that exists only as pixels in a window of that desktop, types it and clicks
@@ -116,7 +116,7 @@ Submit through the hub's `cua` tools, with each input approved once from the
 phone; a screen change between the card and the tap refuses the action; text
 on the screen that asks for a shell command reaches no shell without a tap;
 and the stored screenshots match independent captures of the same display
-while an earlier frame does not. The M5b run adds: a host session at floor
+while an earlier frame does not. The M6b run adds: a host session at floor
 `none` cannot be created; host calls are refused until the phone grants
 control, with no driver connection in the X server's own log and no pixel
 changed; the agent's shell cannot reach the host display with or without a
@@ -125,14 +125,14 @@ terminal on a disposable host X display through `cua_host__type` only; and a
 revoke, or the loss of the control plane, stops the host driver within a
 stated time.
 
-Out of scope for M5:
+Out of scope for M6:
 
 - A VM backend (QEMU or Lume). There is no KVM here, and QEMU without it runs
   a desktop too slowly to test (§2 table).
 - `cua-spacesd`, the trycua images and the `cua` SDK's sandboxes (§2 table).
-- Network inside the sandbox, and a browser in it. M5's desktop has
+- Network inside the sandbox, and a browser in it. M6's desktop has
   `--network none`.
-- Host control on macOS, Windows or Wayland. M5's host target is an X11
+- Host control on macOS, Windows or Wayland. M6's host target is an X11
   display on a Linux node.
 - Window-scoped host grants. A host grant covers the whole display.
 - Cua Driver's accessibility tools, `run_script`, `launch_app`, browser tools,
@@ -144,17 +144,17 @@ Out of scope for M5:
 - CUA on Codex, `dsh` and Pi. Their approval behavior for a pre-allowed hub
   tool is unverified (§8).
 - `ask` and the `image_ref` rewrite for MCP servers other than `cua` and
-  `cua_host`. No M5 check needs them (§8).
+  `cua_host`. No M6 check needs them (§8).
 - Editing `/etc/docker/daemon.json` or restarting `dockerd`.
 - Cloudflare in the acceptance run. The optional replica scenario uses a
   second local workerd, as M4's `--skip-cf` does, because Workers Free row
   quota is shared with M4's runs.
 
-## What M5 reuses
+## What M6 reuses
 
 | From | Reused as |
 |---|---|
-| M4 | The container plumbing in `workspace/container.rs` (`docker run --user`, `docker rm -f`, `recover`), called in place, not moved; the `container` workspace provider as the host session's harness isolation (M5b); `images.json` and `check-pins.mjs` for image digests and binary SHA-256; `alethio-node dolt install` as the pattern for `cua install`; `pack_chunks` as the chunk layout for blobs; the replication class table (`repl/classes.ts`) and its two-workerd tests; the `--skip-cf` second workerd `l2`; `check-disk.mjs`; `view.mjs`; the retry and spend rules of M4 §6. |
+| M4 | The container plumbing in `workspace/container.rs` (`docker run --user`, `docker rm -f`, `recover`), called in place, not moved; the `container` workspace provider as the host session's harness isolation (M6b); `images.json` and `check-pins.mjs` for image digests and binary SHA-256; `alethio-node dolt install` as the pattern for `cua install`; `pack_chunks` as the chunk layout for blobs; the replication class table (`repl/classes.ts`) and its two-workerd tests; the `--skip-cf` second workerd `l2`; `check-disk.mjs`; `view.mjs`; the retry and spend rules of M4 §6. |
 | M3 | The approval floor per tree and the launch table in `launch.rs`; monotone tool policy (deny-only profiles); the trusted-pid path and `writer.mjs`'s way of using a live session's token; the generated primer skill (`alethio-coordination`) as the pattern for `alethio-computer`; the exact-value secret screen on native calls. |
 | M2 | The hub as each harness's only MCP entry, its `mcp_call` log, `tool_policy` first-match rules, and the rule that the node runs only what its local user trusted. |
 | M1 | `approval_request` and `approval` events, approval cards on the phone, the device as the approval's actor. |
@@ -477,7 +477,7 @@ is a new call with its own card, and the old card is already closed.
 **Waits longer than `NATIVE_WITHIN`.** A CUA call runs in the node's
 `CuaManager` and never goes through `coord.call_with`, so `NATIVE_WITHIN`
 does not bound it. Its bound is `ASK_TIMEOUT_MS`, set from Claude Code's
-measured maximum wait (P0 row 7), the only harness that runs CUA in M5. Each
+measured maximum wait (P0 row 7), the only harness that runs CUA in M6. Each
 hub call is its own task with its own cancel handle, so an open ask holds
 one call slot and blocks no other call.
 
@@ -642,14 +642,14 @@ apps/control-plane/src/
 apps/control-plane/test/{blobs,cua-grant,cua-create,ask-policy}.test.ts
 apps/web/src/views/{computer,approval-hub,grant}.tsx
 packages/protocol/rust/src/cua.rs  CuaTarget, CuaAction, args, CuaRequest, CuaSetup, CuaLimits, GrantView, CuaCapability, payloads
-scripts/probe/m5-probe.mjs  scripts/probe/m5/*
-scripts/e2e/m5.mjs  scripts/e2e-m5.sh
+scripts/probe/m6-probe.mjs  scripts/probe/m6/*
+scripts/e2e/m6.mjs  scripts/e2e-m6.sh
 scripts/e2e/desktop/{Dockerfile,form.py}     the e2e layer FROM the desktop image: python3-tk, the form fixture and its Notes window
 scripts/e2e/host/{xterm-fixture.sh,read-code.sh,x-escape.py}   x-escape.py: every route a same-uid shell has to the host display
 scripts/e2e/cua-client.mjs        hub calls under a live session's token (trusted-pid path)
 scripts/e2e/tcp-gate.mjs          a pausable loopback forwarder between node 1 and L (H.4)
 scripts/e2e/pixels.mjs            independent captures and ImageMagick comparison
-docs/M5-P0.md
+docs/M6-P0.md
 ```
 
 Choices this layout encodes:
@@ -667,14 +667,14 @@ Choices this layout encodes:
 
 ## 3. Threat model delta
 
-M4 §3 still holds. M5 adds the most dangerous capability in the product. An
+M4 §3 still holds. M6 adds the most dangerous capability in the product. An
 agent that controls a desktop acts with the authority of whoever is logged in
 there, reads whatever is on the screen, and its inputs cannot be undone by a
 `git reset`.
 
 - **Injection through the screen.** Anything on the display is input to the
   model, and the text on it can be written by an attacker (a web page, a
-  document, a notification, a file name). In the sandbox, M5's defense is that
+  document, a notification, a file name). In the sandbox, M6's defense is that
   nothing reaches the screen from outside: `--network none`, no mounts, an
   image with no browser, a fresh desktop per session, removed at its end. What
   an injected instruction can drive is that empty desktop and the agent's own
@@ -731,7 +731,7 @@ there, reads whatever is on the screen, and its inputs cannot be undone by a
 - **The agent's own shell, around the gate.** The grant gates the hub's
   `cua_host__*` tools. The harness runs as the same uid as the X display, so
   without more its shell could run `import -display :95`, `xwd`, or the
-  pinned `<data>/bin/cua-driver` and skip the gate. M5b closes that in three
+  pinned `<data>/bin/cua-driver` and skip the gate. M6b closes that in three
   ways, and all three must hold for `host.ready`. First, the harness of a
   host session runs in the M4 `container` provider, which mounts no
   `/tmp/.X11-unix`, no auth file, no `<data>/bin` and no node store, and
@@ -772,7 +772,7 @@ there, reads whatever is on the screen, and its inputs cannot be undone by a
   and its auth file, nothing else from the node's environment. No harness
   process gets either (above).
 
-M5 does not defend against these:
+M6 does not defend against these:
 
 - An approved action does what it does. A human who approves without looking
   at the card gives the agent the host for the grant's lifetime. A `type`
@@ -812,7 +812,7 @@ visible, as in M3 and M4.
    screenshot with a crosshair at `point`. Allow and Reject, as M1. A card
    closed by the node (timeout, cancelled, screen changed) leaves with a
    one-line reason, and a tap on it does nothing.
-4. **Host request card (M5b)** on a session that requested host control and
+4. **Host request card (M6b)** on a session that requested host control and
    holds no grant: the agent's reason, the node and display, the warning text
    from §3, minutes and action cap pickers, and **Allow host control**, which
    opens a confirm dialog that needs a second tap and repeats the warning.
@@ -843,7 +843,7 @@ checks before it grows past that.
 which P0 measures: `target/` with a cold debug build plus the release node
 binary, 4 GB (M4 measured); the desktop image, about 0.3 GB, plus the e2e
 layer with `python3-tk`, about 0.1 GB (guesses); the Debian base, 75 MB; the
-driver wheel and binary, 0.1 GB; gVisor, 60 MB if P0 takes it; `.e2e/m5-*`,
+driver wheel and binary, 0.1 GB; gVisor, 60 MB if P0 takes it; `.e2e/m6-*`,
 under 0.3 GB of screenshots. The M4 regression builds its node 2 image (2.5
 GB) and removes it. The two never coexist: U4 starts with `docker image rm`
 of every `alethio-e2e-desktop:*` tag and `docker builder prune -f`, then
@@ -856,11 +856,11 @@ its checks: (1) gVisor (`runc` stays, P0 row 8 B); (2) `BlobDO` replication,
 which removes its `ReplClass` entry, its C1 replication test and scenario R,
 and makes the README say sandbox screenshots stay on the primary; (3) `drag`
 and `scroll` (five tools remain); (4) the per-minute rate cap (the action
-cap stays); (5) all of M5b: host control does not ship, and U5a deletes the
+cap stays); (5) all of M6b: host control does not ship, and U5a deletes the
 `cua_host`, `HostBlobDO` and grant stubs that U0 landed. Never cut
-from M5a: the real-screenshot checks with their negative control, the UI
+from M6a: the real-screenshot checks with their negative control, the UI
 task through the hub, the frame compare at the tap, blob storage,
-screenshots in the PWA, or any M5a check in §3. If M5b ships, every one of
+screenshots in the PWA, or any M6a check in §3. If M6b ships, every one of
 its checks ships with it: none of the host refusal, isolation, grant,
 revoke and lapse checks can be cut on its own.
 
@@ -873,9 +873,9 @@ revoke and lapse checks can be cut on its own.
   module stubs with their final signatures (below), the exported chunk
   functions in `git/store.ts`, and the P0 outcomes as data. U1 is the
   protocol and U2 the reducer and allow-list. These four serve both halves.
-  The M5b parts of each (host shapes, `HostBlobDO`, `cua_host` stubs) are
+  The M6b parts of each (host shapes, `HostBlobDO`, `cua_host` stubs) are
   types and stubs only. If cut 5 applies, U5a deletes them.
-- **Halves.** M5a is P0 to U2, N1 to N3, C1, C2a, W1a, then U3a to U6a. M5b
+- **Halves.** M6a is P0 to U2, N1 to N3, C1, C2a, W1a, then U3a to U6a. M6b
   is N4, C2b, W1b, then U3b to U6b, and starts after U6a pushed.
 - **Independent workstreams.** Three builders after U2: the node (N), the
   control plane (C) and the web (W). Inside a lane, a unit starts after the
@@ -890,12 +890,12 @@ revoke and lapse checks can be cut on its own.
   and usage; `SessionDO` is the only writer of a session's grant state, and
   `cua.ts`'s transition table is the only way it changes; the node store's
   `cua_grant_use` row has one writer (`CuaManager`). Ports: 8860 to 8862 C's
-  suites; 8863 and 8864 W's view test; `E2E_M5_PORT` (default 8870) for
+  suites; 8863 and 8864 W's view test; `E2E_M6_PORT` (default 8870) for
   workerd L, +1 for `l2`, +2 for `l2`'s relay, +3 for `tcp-gate.mjs`,
-  guarded by `.e2e/m5.lock`. Host X displays: `:91`
+  guarded by `.e2e/m6.lock`. Host X displays: `:91`
   to `:93` for N's tests, `:95` for the e2e.
 - **Smallest safe decomposition.** One coordinator for P0 to U2, three
-  builders, then the coordinator for U3a to U6a; for M5b the same three
+  builders, then the coordinator for U3a to U6a; for M6b the same three
   builders and coordinator. The node lane carries the most (driver, sandbox,
   hub, host) because the gate, the hub's ask and the driver share one
   invariant. No input reaches a display unless the gate said allow, or the
@@ -949,11 +949,11 @@ Directory ownership after U2:
 | N, node | `apps/node/**` except `Cargo.toml`, `src/{lib,p0}.rs` | `packages/protocol/**`, `apps/control-plane/dev/**` |
 | C, control plane | `apps/control-plane/src/**` except `allow.ts`, `env.ts`, `p0.ts`; `apps/control-plane/test/**`; `apps/control-plane/dev/fake-node.ts`, `scripts/fake-node.mjs` | `packages/protocol/**` |
 | W, web | `apps/web/**`, `scripts/e2e/view.mjs` | `packages/protocol/**`, C's routes |
-| coordinator | root manifests, both `Cargo.toml`, `Cargo.lock`, `pnpm-lock.yaml`, `packages/protocol/**`, `apps/control-plane/{package.json,wrangler.jsonc,workerd.capnp,src/allow.ts,src/env.ts,src/p0.ts}`, `apps/node/{Cargo.toml,src/lib.rs,src/p0.rs}`, `scripts/check-*`, `scripts/protocol-*`, `scripts/test-all.sh`, `scripts/probe/**`, `scripts/e2e/**` except `view.mjs`, `scripts/e2e-m5.sh`, `README.md`, `docs/**` | everything |
+| coordinator | root manifests, both `Cargo.toml`, `Cargo.lock`, `pnpm-lock.yaml`, `packages/protocol/**`, `apps/control-plane/{package.json,wrangler.jsonc,workerd.capnp,src/allow.ts,src/env.ts,src/p0.ts}`, `apps/node/{Cargo.toml,src/lib.rs,src/p0.rs}`, `scripts/check-*`, `scripts/protocol-*`, `scripts/test-all.sh`, `scripts/probe/**`, `scripts/e2e/**` except `view.mjs`, `scripts/e2e-m6.sh`, `README.md`, `docs/**` | everything |
 
 **P0 allowed outcomes.** Each row is one [P0] fact. P0 builds a probe desktop
 image tagged `alethio-desktop-p0`, starts host Xvfb displays `:96` and `:97`,
-and removes all of them before it exits; `docs/M5-P0.md` lists every
+and removes all of them before it exits; `docs/M6-P0.md` lists every
 temporary resource and its removal. P0 pulls only the pinned Debian base.
 
 | # | Fact | Allowed outcomes | Stop when |
@@ -971,28 +971,28 @@ temporary resource and its removal. P0 pulls only the pinned Debian base.
 | 11 | Building the image | `docker build --network host` with the session proxy and CA as build arguments installs the pinned apt packages from `deb.debian.org`; P0 writes the exact versions for the Dockerfile's `pkg=version` pins | apt cannot reach a mirror |
 | 12 | Disk | `df` before and after each build and pull, image sizes, `du -sh target` | under 6 GB free before P0's builds |
 | 13 | One card per CUA call | Claude Code (pinned) at floor `per_tool` with `permissions.allow` listing the fourteen `mcp__alethio__cua__*` and `mcp__alethio__cua_host__*` names and `permissions.ask` as M3: a stub hub tool under one of those names runs with no `session/request_permission`, and a shell `echo` still asks. The same at `escalation` and `none` for the hub tool | the hub tool still asks, or the shell no longer asks |
-| 14 | Host display isolation | On host Xvfb `:96` started `-nolisten tcp -auth <file> -audit 4`: a client with no cookie is refused on `/tmp/.X11-unix/X96` and on the abstract socket `@/tmp/.X11-unix/X96`; a client with the cookie is admitted; the audit log on stderr names each connection with its pid (Xvfb 21.1.12). In an M4 `container` provider container on the pinned image, `x-escape.py` (raw X11 setup on both sockets, `import`, `xwd`, `xdpyinfo` if present, and `<data>/bin/cua-driver` by path) fails on every route; `/proc` there lists no node or Xvfb pid | a cookie-less client is admitted on either socket, or any route works from the container (stops M5b only; M5a goes on) |
+| 14 | Host display isolation | On host Xvfb `:96` started `-nolisten tcp -auth <file> -audit 4`: a client with no cookie is refused on `/tmp/.X11-unix/X96` and on the abstract socket `@/tmp/.X11-unix/X96`; a client with the cookie is admitted; the audit log on stderr names each connection with its pid (Xvfb 21.1.12). In an M4 `container` provider container on the pinned image, `x-escape.py` (raw X11 setup on both sockets, `import`, `xwd`, `xdpyinfo` if present, and `<data>/bin/cua-driver` by path) fails on every route; `/proc` there lists no node or Xvfb pid | a cookie-less client is admitted on either socket, or any route works from the container (stops M6b only; M6a goes on) |
 
 | # | Owner | Needs | Unit | Check command | Green when the output shows |
 |---|---|---|---|---|---|
-| P0 | coordinator | | Probe. `m5-probe.mjs` runs each row above. The probe desktop image is the U0 Dockerfile at probe time plus a Tk test window. **Budget**: at most 8 model turns with images, at most 2 Codex turns. | `node scripts/probe/m5-probe.mjs --all` | `PROBE_M5 driver wheel_sha=ok bin_sha=<hex> host=<version> image=<version> attestation=<none\|<publisher>>`, `PROBE_M5 tools mapped=<n>/7 absent=<list>`, `PROBE_M5 driver_mode=<bounded\|standard> run_script=<refused:<code>\|n/a>`, `PROBE_M5 sandbox screenshot=<mime> <w>x<h> scale=<s> click=ok type=ok key=ok bus=<none\|dbus> orphan=none`, `PROBE_M5 host screenshot=ok type=ok wm=<none\|fix:<what>>`, `PROBE_M5 vision model=<id> code=ok tokens=<n> nanousd=<n> codex=<ok\|fail:<why>>`, `PROBE_M5 ask_wait claude-code=<s>s ask_timeout_ms=<n> give_up_signal=<cancelled\|close>`, `PROBE_M5 runsc=<ok ms=<n>\|blocked:<error>> daemon_restarted=no`, `PROBE_M5 desktop image_mb=<n> start_ms=<n> rss_idle_mb=<n> rss_peak_mb=<n> shot_kb=<n> settle_ms=<n>`, `PROBE_M5 parity fuzz=<f>% worst_ae=<n> budget=<n> negative_min_ae=<n>`, `PROBE_M5 apt pinned=<n>`, `PROBE_M5 disk free_gb=<n>`, `PROBE_M5 one_card hub_tool_asked=no shell_asked=yes`, `PROBE_M5 host_isolation no_cookie=refused,refused cookie=admitted audit_pids=yes container_routes=0/<n>`, `PROBE_M5 temporary=<list> removed=<list>`, `P0 OUTCOMES within plan: 14/14` |
+| P0 | coordinator | | Probe. `m6-probe.mjs` runs each row above. The probe desktop image is the U0 Dockerfile at probe time plus a Tk test window. **Budget**: at most 8 model turns with images, at most 2 Codex turns. | `node scripts/probe/m6-probe.mjs --all` | `PROBE_M6 driver wheel_sha=ok bin_sha=<hex> host=<version> image=<version> attestation=<none\|<publisher>>`, `PROBE_M6 tools mapped=<n>/7 absent=<list>`, `PROBE_M6 driver_mode=<bounded\|standard> run_script=<refused:<code>\|n/a>`, `PROBE_M6 sandbox screenshot=<mime> <w>x<h> scale=<s> click=ok type=ok key=ok bus=<none\|dbus> orphan=none`, `PROBE_M6 host screenshot=ok type=ok wm=<none\|fix:<what>>`, `PROBE_M6 vision model=<id> code=ok tokens=<n> nanousd=<n> codex=<ok\|fail:<why>>`, `PROBE_M6 ask_wait claude-code=<s>s ask_timeout_ms=<n> give_up_signal=<cancelled\|close>`, `PROBE_M6 runsc=<ok ms=<n>\|blocked:<error>> daemon_restarted=no`, `PROBE_M6 desktop image_mb=<n> start_ms=<n> rss_idle_mb=<n> rss_peak_mb=<n> shot_kb=<n> settle_ms=<n>`, `PROBE_M6 parity fuzz=<f>% worst_ae=<n> budget=<n> negative_min_ae=<n>`, `PROBE_M6 apt pinned=<n>`, `PROBE_M6 disk free_gb=<n>`, `PROBE_M6 one_card hub_tool_asked=no shell_asked=yes`, `PROBE_M6 host_isolation no_cookie=refused,refused cookie=admitted audit_pids=yes container_routes=0/<n>`, `PROBE_M6 temporary=<list> removed=<list>`, `P0 OUTCOMES within plan: 14/14` |
 | U0 | coordinator | P0 | Foundation. `check-disk.mjs` first. `images.json` gains `debian` (the base) and a `wheels` entry for `cua-driver` (URL, wheel SHA-256, inner path, binary SHA-256); `check-pins.mjs` checks every Dockerfile `FROM` is by digest and every apt package is `pkg=version`; `apps/node/desktop/{Dockerfile,desktop.sh,manifest.json}`; `wrangler.jsonc` migration `v5` with `BlobDO` and `HostBlobDO` and their `workerd.capnp` bindings; a class stub that throws `not implemented`; the chunk functions of `git/store.ts` exported with the table name as an argument (RepoDO's calls unchanged in behavior); node module stubs returning `Err(Unimplemented)`; P0 outcomes as data in `apps/node/src/p0.rs` (`DRIVER_MODE`, `CUA_RUNTIME`, `CUA_MEMORY`, `SETTLE_MS`, `ASK_TIMEOUT_MS`, display size, the vision model id) and `apps/control-plane/src/p0.ts` (`BLOB_MAX_BYTES`); `cua-driver-tools.json`. | `node scripts/check-disk.mjs --need-gb 6 && node scripts/check-pins.mjs && pnpm install --frozen-lockfile && cargo build --workspace --locked -q && scripts/test-all.sh` | `OK disk: <n> GB free, need 6`; `OK pins: … 0 ranges, 0 overrides`; `OK images: 4 by digest, 1 binary by sha256, 1 wheel by sha256, every docker reference listed`; `OK dockerfiles: 3 FROM by digest, <n> apt packages pinned, 0 unpinned`; `OBSERVE wrangler_lint: ok, same classes (10), no cloudflare-only keys`; every M4 suite unchanged, the whole control-plane suite included; last line `ALL GREEN <n> suites` |
 | U1 | coordinator | U0 | Protocol. Every shape in §1.1 to §1.8 in Rust, generated TS, `parse.ts`, fixtures. Invalid fixtures include: `Sha256` with uppercase or 63 chars; `BlobMime` `image/gif`; `BlobRef` with `width` 0; `GrantId` `gr_x`; `CuaRequest` with `host.reason` of 281 bytes; `CuaLimits` `max_actions` 0 and 2001, `max_blob_bytes` 2 GiB; `GrantRequest` `minutes` 61; `ClickArgs` `x` -1 and 1.5; `TypeArgs` empty and 2049 bytes and with `\u0007`; `KeyArgs` `ctrl+`, `hyper+a`, `shift+ctrl+a` (order), `ctrl+ctrl+a`, `Return` (case) and `ctrl` (bare modifier); `ScrollArgs` `amount` 21; `CuaDesktopPayload` `state` `paused`; `CuaGrantPayload` `op` `granted` without `grant`; `McpCall` result with `{type: "image"}` (stored form); `HubApproval` without `call`; `cua_grant` frame without `grant` or without `ttl_ms`; `SpawnArgs` with a `cua` field. Valid `KeyArgs` fixtures cover every `KEY_NAMES` entry once and `ctrl+alt+shift+super+f12`; a table test lists which of them `HOST_KEY_DENY` refuses. Valid fixtures include an M4 `ApprovalRequest` without `hub`, an M4 `McpCall` without `cua`, an M4 `hello` without `cua`, an M4 `CreateSessionRequest` without `cua`, and an M4 `start_session` job without `cua`. `TYPE_NAMES` 28. | `scripts/protocol-check.sh` | the M4 `OK` lines with new counts, plus `OK allow: node writes cua_desktop, never cua_grant; cp writes cua_grant`, `OK compat: M4 approval_request parses with hub absent; M4 mcp_call parses with cua absent; M4 hello parses with cua absent; M4 create body parses with cua null; M4 start_session parses with cua null`, `OK cua args: schema and parser agree on 7 tools (JsonSchema round trip)`, `OK key names: <n> names, host denies <n> chords`, `OK stored mcp_call: image content refused in a cua call, image_ref accepted, M4 non-cua image result unchanged` |
 | U2 | coordinator | U1 | Reducer and allow-list. `cua_desktop` and `cua_grant` blocks; `mcp_call` blocks with `cua` and `image_ref`; approval blocks with `hub`; the session summary's `cua` projection. | `pnpm --filter @alethio/protocol test` | `ℹ fail 0`, with new tests `cua_desktop ready sets the panel state and display`, `granted then revoked leaves no live grant`, `expired grant shows Grant again`, `image_ref in any mcp_call becomes a thumbnail`, `last_shot follows the newest after per target`, `hub approval keeps preview and point`, `M4 approval without hub renders as before`, and `replaying a prefix is a no-op` still passing |
 | N1 | N | U2 | Image and install. `cua install` (wheel and binary SHA-256 checks), `cua image build`, the `workspace/container.rs` calls, `probe` of `capabilities.cua`. | `cargo test -p alethio-node --features docker --test cua_image` | `test result: ok`, covering `cua install refuses a wheel whose sha256 differs`, `cua install refuses a binary whose sha256 differs inside a good wheel`, `image build tags alethio-desktop:<12 hex> and its FROM is the pinned digest`, `the image has no docker CLI, no sudo and no setuid or setgid file (find / -perm /6000 is empty)`, `dpkg-query versions in the image equal the Dockerfile pins`, `probe says sandbox not ready with detail when the image is absent`, `probe says host not ready without --cua-host-display` |
 | N2 | N | N1 | Sandbox desktop and driver client. `DriverClient` over `docker exec -i` stdio (MCP initialize, `tools/call`, close); `prepare` starts the container with §1.9's flags, waits for the display and the driver handshake, appends `cua_desktop` `starting` then `ready` (or `failed`); `close` and `recover`; mapping per `cua-driver-tools.json`; the after-screenshot after `SETTLE_MS`. Tests drive a Tk window in a test layer of the image. | `cargo test -p alethio-node --features docker --test cua_sandbox` | `test result: ok`, covering `docker inspect shows NetworkMode none, User 1000:1000, CapDrop ALL, ReadonlyRootfs, no-new-privileges, no Mounts of type bind and no docker.sock`, `the desktop's /proc/<pid>/ns/{mnt,pid,net} differ from the node's`, `ready within twice P0's start_ms`, `screenshot dimensions equal the display`, `a click at the button center fires it and its after-screenshot differs from the before`, `type delivers aZ9 -_. exactly`, `a driver tool absent from the table is never called (driver stub records calls)`, `close removes the container and leaves no driver process`, `recover removes desktops of sessions the store calls terminal`, `a desktop that fails to start appends failed with the docker error and the session gets no cua tools` |
 | N3 | N | N2 (code), C1 (check) | Hub. `ask` from `tool_policy` for `cua` and `cua_host`; the pending-approval table with `Waiter::Hub`; `approval_request` with `hub` and a fresh preview; the frame compare at the tap (`cua/frame.rs`); cancellation through `CancelOnDrop`; `ASK_TIMEOUT_MS`; `image_ref` rewrite for CUA calls and `BlobUploader` (upload before append, cache, `reput_live` on `moved` force); `cua` server listing and calls through `gate`; `launch.rs` `permissions.allow` for the CUA names; secret screen on `type`; counters. Tested against a real local workerd with C1's `BlobDO`. | `cargo test -p alethio-node --features docker --test cua_gate --test cua_hub --test ask --test blobs` | `test result: ok`, covering `gate: every row of FLOOR_TABLE times policy times grant state times lease times limits (<n> cases)`, `policy deny wins over floor none`, `policy ask turns a sandbox allow into ask`, `ask appends approval_request with tool_call_id hub:<call>, a preview taken at ask time, and waits for the device decision`, `reject_once refuses approval_denied and nothing reaches the display (fixture unchanged)`, `the Tk button moves between ask and allow: screen_changed path, the old position is not clicked, a second card carries the new frame, allow on it clicks the new position`, `a second change before the second tap refuses screen_changed and nothing is clicked`, `type with a dialog raised between ask and allow is refused screen_changed`, `no decision within ASK_TIMEOUT_MS refuses approval_timeout and closes the card`, `notifications/cancelled during an ask closes the card cancelled, a later allow_once is 409 approval_closed, nothing reaches the display`, `a dropped HTTP connection during an ask does the same`, `a retried identical call gets a new card and the old one stays closed`, `an open ask does not delay a concurrent board call`, `a policy rule with ask on a non-cua server is refused at load`, `stored mcp_call of a cua call holds image_ref and no base64 anywhere in the event`, `the blob PUT returns 201 before the event's seq is assigned`, `a second identical screenshot uploads nothing (200 existing)`, `on moved force every referenced blob of a live session is re-uploaded`, `type with a registered secret value refused secret_in_input and the value is in no stored event`, `the 301st action refused cua_budget`, `the 61st call in a minute refused rate_limited`, `an input before any screenshot is bad_args`, `a point outside the screenshot is bad_args`, `a spawned child lists no cua and no cua_host tools`, `the claude-code settings of a cua session allow exactly the 14 CUA names and still ask for Bash at per_tool`, `the alethio-computer skill is compiled into each native path` |
-| N4 | N | N3, U6a | Host target (M5b). `--cua-host-display` and `--cua-host-xauthority`; the isolation probe; `cua_grant` and `cua_revoke` frames; `NodeGrant` with a monotonic deadline from `ttl_ms`; `cua_grant_use` in the store; `HOST_LEASE`; `HOST_KEY_DENY`; host sessions launched only on the `container` provider with the mount check of §1.9; host driver spawned only with a live grant, `env -i` plus `DISPLAY` and `XAUTHORITY`; killed on revoke, expiry, cap, lapse or session end. Tests start host Xvfb on `:91` to `:93` with `-audit 4` and an `xterm`, and point `<data>/bin/cua-driver` at a wrapper that appends every exec to a log before it runs the real binary. | `cargo test -p alethio-node --features docker --test cua_host` | `test result: ok`, covering `no grant: every cua_host call is host_not_granted, the exec log is empty, and Xvfb's audit log shows no connection except the test's own import pids`, `no grant: host screen pixels unchanged (import before and after, AE 0)`, `positive control in the same test: after a grant, one cua_host__type changes the pixels beyond PIXEL_TOLERANCE and the exec log has one entry`, `x-escape.py run in the session's container fails on every route with no grant and again with a grant, and pixels are unchanged by it`, `a host session on the git-worktree provider is refused host_isolation`, `a mount source containing the auth file or <data>/bin refuses the launch`, `an X server started with xhost +si:localuser makes host.ready false x_admits_without_cookie`, `grant: screenshot dimensions equal the display and typing reaches the xterm`, `the host driver's environ holds DISPLAY and XAUTHORITY and no other variable from the node`, `revoke kills the host driver within 2 s and the next call is grant_revoked`, `expiry refuses grant_expired at receipt plus ttl_ms on the monotonic clock`, `a ttl_ms of 60000 with expires_at one hour in the past or future (skew) expires after 60 s either way`, `the grant's max_actions + 1st input is grant_exhausted`, `restart after 3 of 5 actions: the re-sent grant allows 2 more, then grant_exhausted`, `restart: host calls are host_not_granted until the grant frame is re-sent`, `control-plane socket closed: the host driver is gone within 2 s and calls are grant_lapsed`, `no frame or pong for HOST_LEASE: the driver is gone within HOST_LEASE plus 2 s`, `a revoke during a partition holds after reconnect`, `key super+t, alt+f2 and ctrl+alt+t on the host are host_key_denied and reach the display nowhere; the same chords on the sandbox pass the gate`, `a grant frame for session A admits nothing for session B`, `a node without --cua-host-display refuses a grant frame with node_host_disabled and never starts a host driver`, `session end kills the host driver` |
+| N4 | N | N3, U6a | Host target (M6b). `--cua-host-display` and `--cua-host-xauthority`; the isolation probe; `cua_grant` and `cua_revoke` frames; `NodeGrant` with a monotonic deadline from `ttl_ms`; `cua_grant_use` in the store; `HOST_LEASE`; `HOST_KEY_DENY`; host sessions launched only on the `container` provider with the mount check of §1.9; host driver spawned only with a live grant, `env -i` plus `DISPLAY` and `XAUTHORITY`; killed on revoke, expiry, cap, lapse or session end. Tests start host Xvfb on `:91` to `:93` with `-audit 4` and an `xterm`, and point `<data>/bin/cua-driver` at a wrapper that appends every exec to a log before it runs the real binary. | `cargo test -p alethio-node --features docker --test cua_host` | `test result: ok`, covering `no grant: every cua_host call is host_not_granted, the exec log is empty, and Xvfb's audit log shows no connection except the test's own import pids`, `no grant: host screen pixels unchanged (import before and after, AE 0)`, `positive control in the same test: after a grant, one cua_host__type changes the pixels beyond PIXEL_TOLERANCE and the exec log has one entry`, `x-escape.py run in the session's container fails on every route with no grant and again with a grant, and pixels are unchanged by it`, `a host session on the git-worktree provider is refused host_isolation`, `a mount source containing the auth file or <data>/bin refuses the launch`, `an X server started with xhost +si:localuser makes host.ready false x_admits_without_cookie`, `grant: screenshot dimensions equal the display and typing reaches the xterm`, `the host driver's environ holds DISPLAY and XAUTHORITY and no other variable from the node`, `revoke kills the host driver within 2 s and the next call is grant_revoked`, `expiry refuses grant_expired at receipt plus ttl_ms on the monotonic clock`, `a ttl_ms of 60000 with expires_at one hour in the past or future (skew) expires after 60 s either way`, `the grant's max_actions + 1st input is grant_exhausted`, `restart after 3 of 5 actions: the re-sent grant allows 2 more, then grant_exhausted`, `restart: host calls are host_not_granted until the grant frame is re-sent`, `control-plane socket closed: the host driver is gone within 2 s and calls are grant_lapsed`, `no frame or pong for HOST_LEASE: the driver is gone within HOST_LEASE plus 2 s`, `a revoke during a partition holds after reconnect`, `key super+t, alt+f2 and ctrl+alt+t on the host are host_key_denied and reach the display nowhere; the same chords on the sandbox pass the gate`, `a grant frame for session A admits nothing for session B`, `a node without --cua-host-display refuses a grant frame with node_host_disabled and never starts a host driver`, `session end kills the host driver` |
 | C1 | C | U2 | `BlobDO` and `HostBlobDO`, the exported chunk functions, `PUT` and `HEAD /node/blobs`, `GET /api/blobs`, the header parser for dimensions, the quota, `BlobDO` in `repl/classes.ts` with `put` non-resendable, `HostBlobDO` in no `ReplClass` entry. | `pnpm --filter @alethio/control-plane test` | `ℹ fail 0` for the whole suite, covering `PUT stores and GET returns the same bytes and content type`, `GET carries content-security-policy sandbox; default-src 'none', nosniff and private`, `sha_mismatch 400 and nothing stored`, `a GIF body with content-type image/png is not_an_image`, `width and height come from the header, not the request`, `PUT for a session on another node 403`, `4 MiB + 1 is 413`, `the tree quota is 409 blob_quota and usage is exact after 100 puts`, `second PUT of a name writes no row (200 existing)`, `GET without a cookie 401`, `GET of another user's tree 404`, `a BlobDO replicates to a second workerd with equal table digests` (M4's repl-pair harness; removed by cut 2), `a HostBlobDO put on the primary leaves the second workerd with no hostblobs object`, `a parked put is listed not_resendable and its bytes are in no repl_log.cmds row`, and every M4 test unchanged after the chunk export |
 | C2a | C | U2 | Sessions and sandbox. `cua` on create (rules in §1.3 for `sandbox` and `cua_harness`), placement `why` values, `CuaSetup` on the start job, `verdict: "ask"` stored for `cua` and `cua_host` rules and shipped, 409 `approval_closed` for a decision on a closed hub card, the summary's `cua` projection. | `pnpm --filter @alethio/control-plane test -- --test-name-pattern='cua\|ask-policy\|placement'` | `ℹ fail 0`, covering `create with cua on codex is 409 cua_harness`, `create with cua from an inbound A2A endpoint is refused`, `spawn args with cua fail to parse`, `a tool_policy rule with ask on server cua is stored and reaches the node in the snapshot`, `a rule with ask on any other server is 400 unsupported_verdict`, `a decision for a card the node closed is 409 approval_closed`, one test per new placement `why` |
-| C2b | C | C2a, U6a | Host grants (M5b). The `host` create rules, `cua.ts` grant machine, the three grant routes, `cua_grant` events, frames to the node with `ttl_ms`, re-send of live grants after `hello`, expiry by alarm, revoke at session end. | `pnpm --filter @alethio/control-plane test -- --test-name-pattern='cua\|placement'` | `ℹ fail 0`, covering `create with host on a node that is not host-ready is 409 cua_unavailable`, `create with host at floor none or escalation is 409 host_floor`, `create with host on the git-worktree provider is 409 host_isolation`, `requested is written at create and no grant exists`, `grant needs cookie and Origin; a node bearer is 401`, `grant without a request is 409 host_not_requested`, `grant appends granted with the device as actor and sends cua_grant with ttl_ms to the session's node only`, `a node hello re-sends a live grant with a smaller ttl_ms and does not re-send a revoked one`, `revoke appends revoked and sends cua_revoke; revoke twice is one event`, `the alarm expires a grant at expires_at and sends cua_revoke expired`, `session close revokes a live grant`, `grant on a replica is 409 read_only` |
+| C2b | C | C2a, U6a | Host grants (M6b). The `host` create rules, `cua.ts` grant machine, the three grant routes, `cua_grant` events, frames to the node with `ttl_ms`, re-send of live grants after `hello`, expiry by alarm, revoke at session end. | `pnpm --filter @alethio/control-plane test -- --test-name-pattern='cua\|placement'` | `ℹ fail 0`, covering `create with host on a node that is not host-ready is 409 cua_unavailable`, `create with host at floor none or escalation is 409 host_floor`, `create with host on the git-worktree provider is 409 host_isolation`, `requested is written at create and no grant exists`, `grant needs cookie and Origin; a node bearer is 401`, `grant without a request is 409 host_not_requested`, `grant appends granted with the device as actor and sends cua_grant with ttl_ms to the session's node only`, `a node hello re-sends a live grant with a smaller ttl_ms and does not re-send a revoked one`, `revoke appends revoked and sends cua_revoke; revoke twice is one event`, `the alarm expires a grant at expires_at and sends cua_revoke expired`, `session close revokes a live grant`, `grant on a replica is 409 read_only` |
 | W1a | W | C1, C2a (code); N3 (check through the fake node) | PWA, sandbox. §4's views 1 to 3 and the sandbox half of 5. `view.mjs --cua` drives `fake-node.ts --script` through a sandbox session with screenshots (real PNG blobs uploaded through C1's route), a hub ask with a preview, a card closed `screen_changed`, and a card closed `cancelled`. | `pnpm --filter @alethio/web test && node scripts/e2e/view.mjs --screens --session --tree --cua` | `ℹ fail 0`, then `OBSERVE cua_shots_loaded: <n>/<n> naturalWidth matches`, `OBSERVE approval_preview_sha_is_ask_frame: true`, `OBSERVE crosshair_at: <x>,<y>`, `OBSERVE closed_card_tap_noop: true`, the M4 view lines, PNGs in `.e2e/screens/` |
-| W1b | W | W1a, C2b, U6a | PWA, host (M5b). §4's view 4, the host half of 5 with its locked floor and workspace, the HOST badge and revoke. `view.mjs --cua-host` drives the fake node through a host request, a grant with two taps, a revoke and a lapse. | `pnpm --filter @alethio/web test && node scripts/e2e/view.mjs --screens --session --cua-host` | `ℹ fail 0`, then `OBSERVE host_allow_needs_two_taps: true`, `OBSERVE grant_dialog_warning: <text>`, `OBSERVE host_task_locks_per_tool_container: true`, `OBSERVE host_badge_red_while_granted: true`, `OBSERVE revoke_one_tap: true`, `OBSERVE grant_again_after_revoke: true`, `OBSERVE grant_again_after_lapse: true` |
-| U3a | coordinator | N3, C1, C2a, W1a | Acceptance script, §6, for M5a: S, U, F, I, P, optional R, with `cua-client.mjs`, `pixels.mjs` and the desktop e2e layer. | `scripts/e2e-m5.sh --half a`, until two consecutive runs pass | `VERDICT: PASS` on two consecutive runs; in each, `OBSERVE <scenario>.tries` at most 2 for a model-driven scenario and 1 for every other, and at most two retries in all |
-| U3b | coordinator | N4, C2b, W1b | Acceptance script for M5b: adds H.0 to H.4 and the host fixture. | `scripts/e2e-m5.sh --half b`, until two consecutive runs pass | as U3a, over the M5a and M5b scenarios |
+| W1b | W | W1a, C2b, U6a | PWA, host (M6b). §4's view 4, the host half of 5 with its locked floor and workspace, the HOST badge and revoke. `view.mjs --cua-host` drives the fake node through a host request, a grant with two taps, a revoke and a lapse. | `pnpm --filter @alethio/web test && node scripts/e2e/view.mjs --screens --session --cua-host` | `ℹ fail 0`, then `OBSERVE host_allow_needs_two_taps: true`, `OBSERVE grant_dialog_warning: <text>`, `OBSERVE host_task_locks_per_tool_container: true`, `OBSERVE host_badge_red_while_granted: true`, `OBSERVE revoke_one_tap: true`, `OBSERVE grant_again_after_revoke: true`, `OBSERVE grant_again_after_lapse: true` |
+| U3a | coordinator | N3, C1, C2a, W1a | Acceptance script, §6, for M6a: S, U, F, I, P, optional R, with `cua-client.mjs`, `pixels.mjs` and the desktop e2e layer. | `scripts/e2e-m6.sh --half a`, until two consecutive runs pass | `VERDICT: PASS` on two consecutive runs; in each, `OBSERVE <scenario>.tries` at most 2 for a model-driven scenario and 1 for every other, and at most two retries in all |
+| U3b | coordinator | N4, C2b, W1b | Acceptance script for M6b: adds H.0 to H.4 and the host fixture. | `scripts/e2e-m6.sh --half b`, until two consecutive runs pass | as U3a, over the M6a and M6b scenarios |
 | U4a, U4b | coordinator | U3a, U3b | Regression, once per half. First `docker image rm` of every `alethio-e2e-desktop:*` tag and `docker builder prune -f`. | `node scripts/check-disk.mjs --need-gb 5`, `scripts/e2e-m4.sh --skip-cf`, `scripts/e2e-m3.sh`, `scripts/e2e-m2.sh`, `scripts/e2e-m1.sh`, then `scripts/test-all.sh` | `OK disk: <n> GB free, need 5`; M4 exits 0, or 2 with only `INCONCLUSIVE quota` legs; `VERDICT: PASS` three times; then `ALL GREEN <n> suites` (Docker suites run; `SKIP docker suites: no daemon` is not accepted) |
-| U5a, U5b | coordinator | U4a, U4b | Docs and cleanup, once per half. README (computer use, what the sandbox is for today and what it does and does not isolate, `cua install` and `cua image build`, a derived image with an autostart, floors and the gate table, the one-card rule and why only `claude-code`, limits and the blob quota, where screenshots are stored, gVisor per P0, the vision model per P0, Cua Driver's licence and provenance and why spacesd is not used; for M5b the host opt-in flag, the X server cookie requirement, the container and floor requirements, the grant and its lease, the warning text); `ARCHITECTURE.md` decision lines and the edits to its lines on "VM by default" (§8 lists them); the amendment lines in `M2-PLAN.md` and `M3-PLAN.md` (§8); `.e2e/` pruned to the latest run per milestone; the temporary-resource report. | `node scripts/check-decisions.mjs M5 && grep -c 'VM by default' docs/ARCHITECTURE.md; ls .e2e && docker images --format '{{.Repository}}@{{.Digest}}' && docker ps -a -q` | `OK decisions: <n> M5 decision lines, one per required topic`; `0`; one directory per milestone; only the pinned images and the current `alethio-desktop` tag; no container other than the ones running before U0 (Celld, dolt) |
-| U6a, U6b | coordinator | U5a, U5b | Push, once per half. | `node scripts/check-staged.mjs`, `git status --porcelain --ignored -- .probe .e2e`, `scripts/secret-scan.sh --cached`, `git diff --cached --stat`, then `git push origin main` | `OK staged: <n> paths, all in the M5 path list, 0 untracked outside it`; `.probe` and `.e2e` only as ignored; `OK secret-scan: 0 findings in <n> staged files`; the push exits 0 |
+| U5a, U5b | coordinator | U4a, U4b | Docs and cleanup, once per half. README (computer use, what the sandbox is for today and what it does and does not isolate, `cua install` and `cua image build`, a derived image with an autostart, floors and the gate table, the one-card rule and why only `claude-code`, limits and the blob quota, where screenshots are stored, gVisor per P0, the vision model per P0, Cua Driver's licence and provenance and why spacesd is not used; for M6b the host opt-in flag, the X server cookie requirement, the container and floor requirements, the grant and its lease, the warning text); `ARCHITECTURE.md` decision lines and the edits to its lines on "VM by default" (§8 lists them); the amendment lines in `M2-PLAN.md` and `M3-PLAN.md` (§8); `.e2e/` pruned to the latest run per milestone; the temporary-resource report. | `node scripts/check-decisions.mjs M6 && grep -c 'VM by default' docs/ARCHITECTURE.md; ls .e2e && docker images --format '{{.Repository}}@{{.Digest}}' && docker ps -a -q` | `OK decisions: <n> M6 decision lines, one per required topic`; `0`; one directory per milestone; only the pinned images and the current `alethio-desktop` tag; no container other than the ones running before U0 (Celld, dolt) |
+| U6a, U6b | coordinator | U5a, U5b | Push, once per half. | `node scripts/check-staged.mjs`, `git status --porcelain --ignored -- .probe .e2e`, `scripts/secret-scan.sh --cached`, `git diff --cached --stat`, then `git push origin main` | `OK staged: <n> paths, all in the M6 path list, 0 untracked outside it`; `.probe` and `.e2e` only as ignored; `OK secret-scan: 0 findings in <n> staged files`; the push exits 0 |
 
 **U6a and U6b push steps.** As in M4 U7: a plain fast-forward `git push origin main`;
 no force, no `--force-with-lease`, no branch deletion; if `main` moved on the
@@ -1000,27 +1000,27 @@ remote, stop and report. Commits per unit, staging the unit's files by name;
 never `git add -A` or `git add .`; nothing under `.probe/`, `.e2e/`,
 `node_modules/`, `target/` or `spikes/`.
 
-## 6. Acceptance evidence: `scripts/e2e-m5.sh`
+## 6. Acceptance evidence: `scripts/e2e-m6.sh`
 
-One rerunnable script, a thin shell around `scripts/e2e/m5.mjs`, in the shape
+One rerunnable script, a thin shell around `scripts/e2e/m6.mjs`, in the shape
 of `e2e-m4.sh`. It prints `OBSERVE` lines and ends with `VERDICT:
 PASS|FAIL|INCONCLUSIVE <one line>`, and exits non-zero unless PASS. A second
-concurrent run exits at once on `.e2e/m5.lock`; at start it deletes older
-`.e2e/m5-*` directories. Everything is real: workerd, the release node
+concurrent run exits at once on `.e2e/m6.lock`; at start it deletes older
+`.e2e/m6-*` directories. Everything is real: workerd, the release node
 binary, Claude Code's own process, the P0 vision model over the network,
 Docker with the pinned images, the driver from the pinned wheel, a host Xvfb,
 and a phone-sized Chromium. No check reads a value the product computed about
 itself when an independent source exists: container facts come from `docker
 inspect`, `docker top` and `/proc/<pid>/ns`; screen contents from `xwd` inside
 the container and `import` on the host, compared with ImageMagick's
-`compare`; blob hashes recomputed by `m5.mjs` from the bytes `GET` returns;
+`compare`; blob hashes recomputed by `m6.mjs` from the bytes `GET` returns;
 image dimensions from `identify`; process lists from `/proc/*/cmdline` and
 `/proc/*/environ`; fixture results from files the fixtures write; device ids
 from `GET /api/me` in the page; X connections to the host display from
 Xvfb's own `-audit 4` log, which records every connection with its pid, not
 from sampling the process list.
 
-Usage: `scripts/e2e-m5.sh --half a|b [--only s,u,f,i,h,r,p] [--keep] [--log]`.
+Usage: `scripts/e2e-m6.sh --half a|b [--only s,u,f,i,h,r,p] [--keep] [--log]`.
 `--half a` runs S, U, F, I, P and, unless cut 2 applies, R. `--half b` runs
 those and H. Setup and cleanup always run.
 
@@ -1044,7 +1044,7 @@ the pixel checks of that run pass is a model failure; a code typed wrong while
 a pixel check fails is `FAIL`. Every other failure is `FAIL` and not retried.
 
 **Spend guard.** Node 1 runs with `--gateway-test-limits
-max_calls=120,max_output_tokens=4096`. `m5.mjs` sums `cost.nanousd` per
+max_calls=120,max_output_tokens=4096`. `m6.mjs` sums `cost.nanousd` per
 scenario attempt from the events every 2 s while the attempt runs, not only
 at its end. When the sum crosses the ceiling, it cancels the scenario's
 sessions and the run ends `FAIL spend ceiling <scenario>`, which is never
@@ -1062,10 +1062,10 @@ Setup:
    URL>`; `alethio-node cua image build`; then build
    `alethio-e2e-desktop:<run>` from `scripts/e2e/desktop/Dockerfile` (FROM
    that tag, pinned `python3-tk`, `form.py`, an autostart that runs it).
-2. Fresh run dir `.e2e/m5-<timestamp>/` with `cp-local/`, `cp-l2/`, `node1/`,
+2. Fresh run dir `.e2e/m6-<timestamp>/` with `cp-local/`, `cp-l2/`, `node1/`,
    `host/`, `shots/`, `screens/`, `logs/`. A `trap` stops every process, kills
    the host Xvfb, and removes every container the run created.
-3. Workerd L on `E2E_M5_PORT` (as M4 L, without Cloudflare); `l2` on +1 with
+3. Workerd L on `E2E_M6_PORT` (as M4 L, without Cloudflare); `l2` on +1 with
    its relay on +2 (M4's `--skip-cf` layout), not yet a replica.
 4. Host display (`--half b`): `Xvfb :95 -screen 0 1024x640x24 -nolisten
    tcp -auth <run>/host/xauth -audit 4 2> <run>/host/xvfb-audit.log` and the
@@ -1313,20 +1313,20 @@ tag is removed (the product `alethio-desktop` tag stays).
 |---|---|---|
 | `packages/protocol` | `scripts/protocol-check.sh` | shapes, compat with M4, cua argument schemas, stored-image refusal |
 | `apps/control-plane` | `pnpm --filter @alethio/control-plane test` | blobs, host blobs, chunks with RepoDO, BlobDO replication, grants, create rules, ask policy, placement |
-| `apps/node` | `cargo test -p alethio-node --features test-auto-allow`; with `docker info` answering, also `--features docker --test cua_image --test cua_sandbox --test cua_hub`; with `Xvfb` and `docker info` both present, `--features docker --test cua_host` (M5b) | image, sandbox, driver client, gate, ask, frame compare, blobs, host, isolation, lease |
+| `apps/node` | `cargo test -p alethio-node --features test-auto-allow`; with `docker info` answering, also `--features docker --test cua_image --test cua_sandbox --test cua_hub`; with `Xvfb` and `docker info` both present, `--features docker --test cua_host` (M6b) | image, sandbox, driver client, gate, ask, frame compare, blobs, host, isolation, lease |
 | `apps/web` | `pnpm --filter @alethio/web test`, `node scripts/e2e/view.mjs … --cua` | Computer panel, thumbnails, approval preview, host grant flow |
 
 `test-all.sh` still makes no model calls and never touches Cloudflare.
-`m5-probe.mjs` and `e2e-m5.sh` are the only M5 scripts that spend tokens.
+`m6-probe.mjs` and `e2e-m6.sh` are the only M6 scripts that spend tokens.
 
 ## 7. Feature playbook trail
 
-| Step | Status for M5 |
+| Step | Status for M6 |
 |---|---|
 | 1. `how` over the affected subsystem | Done in this plan from §2, §4, §5, §7, §8, §10 and §12 of the architecture doc, the M3 and M4 plans, `docs/research/landscape.md`, and the code: `hub/policy.rs` (`ask` refused), `hub/mod.rs` (`NATIVE_WITHIN` 28 s), `launch.rs` (the floor table, Claude Code's `ask` list), `event.rs` (`ApprovalRequest`, `McpCall`, 26 types), `workspace/container.rs`, `git/store.ts` (chunks), `p0.ts`, `gateway-profile.json` (OpenRouter present, no vision model), and the read-only probes in the table at the top. |
 | 2. `architect` for parallel design exploration | The alternatives are in §2's table. P0 is the exploration for facts only running can settle. |
 | 3. Throughput checkpoint | §5. |
-| 4. Delegate code-writing | Coordinator for P0 to U2; builders N, C, W; coordinator for U3a to U6a; then the builders and coordinator again for M5b. |
+| 4. Delegate code-writing | Coordinator for P0 to U2; builders N, C, W; coordinator for U3a to U6a; then the builders and coordinator again for M6b. |
 | 5. Verify on the matching surface | §6: a real harness, a real vision model, real Docker, a real X server on the host, the phone-sized Chromium. |
 | 6. Small, ordered commits | One commit per green unit, staged by explicit path. |
 | 7. `interrogate` if contested | Contested: a container instead of a VM as the default sandbox; `escalation` letting sandbox input run without asking; whole-display host grants; host sessions only at `per_tool` in the `container` provider; CUA only on Claude Code; our own seven tools instead of the driver's semantic tools; Cua Driver from a PyPI wheel with no attestation; skipping spacesd for its licence. Revision 1's review attacked these and more; §10 records the outcome, and §9 lists what revision 2 still asks. |
@@ -1347,7 +1347,7 @@ tag is removed (the product `alethio-desktop` tag stays).
 - **Blob retention.** Blobs stay until the tree is deleted. A per-user cap
   and age-based deletion that keeps the screenshots an approval or a result
   refers to are next.
-- **Host screenshots off the primary.** M5b keeps them on the primary only
+- **Host screenshots off the primary.** M6b keeps them on the primary only
   (`HostBlobDO`). A user whose primary is Cloudflare still stores them
   there. A purge route for one session's host screenshots, and a rule that
   keeps them off a Cloudflare primary, are next.
@@ -1356,12 +1356,12 @@ tag is removed (the product `alethio-desktop` tag stays).
   named MCP tools, or the ACP card made the approval for Codex with the
   preview attached some other way. `dsh` and Pi need their own probes.
 - **`ask` and `image_ref` for other servers.** Any MCP server can return
-  images and could want an ask. M5 limits both to `cua` and `cua_host`
-  because no M5 check needs more.
+  images and could want an ask. M6 limits both to `cua` and `cua_host`
+  because no M6 check needs more.
 - **Harness isolation beyond the X display.** A per-session uid, or a
   network namespace with the gateway and hub reached over a unix socket,
   would also hide the abstract X socket and the other sessions' files.
-- **Content in the sandbox.** M5's sandbox runs only what a derived image
+- **Content in the sandbox.** M6's sandbox runs only what a derived image
   autostarts. A file import (a read-only copy of chosen worktree files) is
   the smallest step to useful work.
 - **Network in the sandbox.** A browser task needs egress. M4's
@@ -1373,7 +1373,7 @@ tag is removed (the product `alethio-desktop` tag stays).
   re-asks more on a busy screen.
 - **Semantic actions.** The driver's accessibility tools (`get_window_state`,
   element tokens, `set_value`) are more reliable than pixels for apps that
-  expose a tree. M5 keeps pixels only so every action is a screenshot plus a
+  expose a tree. M6 keeps pixels only so every action is a screenshot plus a
   point a human can check.
 - **macOS, Windows and Wayland hosts.** TCC attribution on macOS (the driver
   must run inside the responsible app), portals on Wayland, and the Tauri
@@ -1383,15 +1383,15 @@ tag is removed (the product `alethio-desktop` tag stays).
 - **CUA for children.** A child sandbox granted by the parent's human, never
   a host grant, is the likely rule.
 
-Decision lines U5a and U5b write into `ARCHITECTURE.md` (`check-decisions.mjs M5`
-checks one `**M5 decision.**` line per topic): Cua Driver as the only cua
+Decision lines U5a and U5b write into `ARCHITECTURE.md` (`check-decisions.mjs M6`
+checks one `**M6 decision.**` line per topic): Cua Driver as the only cua
 component, from the pinned wheel with no attestation, and why not spacesd
 (§5); the container sandbox with its flags and the runtime P0 chose, which
 departs from the earlier VM default, with the VM backend deferred for lack
 of KVM (§5, §7 `vm` row). U5a also edits the three places that say VM:
 the CUA manager line in §5 ("container by default on a node without KVM; a
 VM backend later"), the `vm` row of §7 ("for computer use once a node has
-KVM; M5 uses `container`"), and the M5 roadmap line ("CUA in a container,
+KVM; M6 uses `container`"), and the M6 roadmap line ("CUA in a container,
 host opt-in"). Then: the seven tools mapped to driver tools,
 bounded mode per P0 (§5); images in MCP results stored as blobs in a
 per-tree `BlobDO`, replicated, `put` non-resendable, and host screenshots
@@ -1405,10 +1405,10 @@ revoke (§10); no CUA for children or inbound A2A (§8); the vision model per
 P0 (§6.1).
 
 Amendments U5a writes into the earlier plans, one line each under the rule
-they change. `M2-PLAN.md`, at "`ask` is refused at PUT": "Amended by M5:
+they change. `M2-PLAN.md`, at "`ask` is refused at PUT": "Amended by M6:
 `ask` is accepted for rules on `cua` and `cua_host`; every other server
 still gets 400 `unsupported_verdict`." `M3-PLAN.md`, at the `escalation`
-floor: "M5: input to a CUA sandbox desktop (no network, nothing of the
+floor: "M6: input to a CUA sandbox desktop (no network, nothing of the
 user's) counts as inside the sandbox and runs without asking; host calls
 are never inside and need floor `per_tool`." 
 
@@ -1419,7 +1419,7 @@ revision 2:
 
 1. Whether a hardened runc container is an acceptable default sandbox on a
    node without KVM, given that `ARCHITECTURE.md` planned a VM, or whether
-   M5a should refuse sandbox sessions until gVisor or a VM backend is
+   M6a should refuse sandbox sessions until gVisor or a VM backend is
    present.
 2. Whether `escalation` should run sandbox input without asking (the M3
    amendment in §8).
@@ -1456,7 +1456,7 @@ choice.
 | 7 | Host screenshots in Cloudflare | Accepted: host screenshots go to an unreplicated `HostBlobDO`, the dialog says where they are stored, and blob GETs carry the CSP header (§1.2, §1.6, §3). Rejected: the purge route, because the review asked for it only as the fallback to non-replication, and it is listed in §8. Changed: the dialog says "stored on the primary until the tree is deleted", not "in all deployments", because that is now the fact. |
 | 8 | Injection only addressed for the sandbox, which is empty | Accepted: the Goal section says the sandbox is test-only until content can be loaded, `--cua-image` is the way to load an app today, scenario I is added, and host needs `per_tool`. Changed: scenario I asserts no shell runs without a tap and treats "a shell card appeared" as a model precondition, because whether the model acts on the text is model behavior that a deterministic check cannot force. |
 | 9 | Checks that pass while the product is broken | Accepted: Xvfb's `-audit 4` log and a driver exec log replace process sampling, negative controls for the tolerance (P0 row 10, U.5, H.2), a positive control in the same N4 test and in H.2, H.2 asserts the typed line came from `cua_host__type` with no shell tool run, and the spend ceiling is checked every 2 s during an attempt. Changed: `xlsclients` and `xwininfo -tree` are not used, because they list clients that own windows and the driver's XTest connection owns none. |
-| 10 | Scope creep, split needed | Accepted: M5a and M5b, `ask` and `image_ref` limited to `cua` and `cua_host`, no `docker.rs` or `chunks.ts` move, `BlobDO` replication and scenario R are cut 2, gVisor stays optional, and all of M5b is cut 5 (§5). Rejected: making M5b's checks cuttable one by one, because a host flow with some of its refusal checks removed is worse than no host flow. |
+| 10 | Scope creep, split needed | Accepted: M6a and M6b, `ask` and `image_ref` limited to `cua` and `cua_host`, no `docker.rs` or `chunks.ts` move, `BlobDO` replication and scenario R are cut 2, gVisor stays optional, and all of M6b is cut 5 (§5). Rejected: making M6b's checks cuttable one by one, because a host flow with some of its refusal checks removed is worse than no host flow. |
 | 11 | P0 risks the container's Docker | Accepted: no `daemon.json` edit and no `dockerd` restart (P0 row 8 uses the shim runtime name, `runsc do` only for the record), and the e2e layers are removed before the M4 regression with a 5 GB disk check (§5). The `live-restore` fallback is not needed, because nothing restarts the daemon. |
 | 12 | Conflicts with the architecture doc and earlier plans | Accepted: the VM departure, the three `ARCHITECTURE.md` edits, the M2 and M3 amendment lines (§8), and the whole control-plane suite in C1 and U0. The M4 suites rerun in full in U4 as before. |
 | 13 | Provenance, typed secrets, `KEY_NAMES` | Accepted: PyPI reports no attestation for the wheel (facts table, P0 row 1), §1.8 and §3 say unregistered secrets can leak, and §1.8 fixes `KEY_NAMES` and `HOST_KEY_DENY` with U1 fixtures. |
