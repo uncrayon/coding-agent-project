@@ -728,6 +728,28 @@ pub struct HandoffProgress {
     pub remaining: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HandoffOutcome {
+    Assumed,
+    Cancelled,
+}
+
+/// The last hand-off this deployment ran as its source: every phase it entered, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct HandoffRecord {
+    pub to: CpId,
+    pub phases: Vec<HandoffPhase>,
+    pub outcome: HandoffOutcome,
+    #[serde(deserialize_with = "rfc3339")]
+    pub started_at: String,
+    #[serde(deserialize_with = "rfc3339")]
+    pub ended_at: String,
+}
+
 /// On the sync replica only: the primary silent for at least `force_after_ms`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(remote = "Self")]
@@ -756,6 +778,8 @@ pub struct ReplicationStatus {
     #[ts(type = "number")]
     pub objects: u64,
     pub handoff: Option<HandoffProgress>,
+    #[serde(default)]
+    pub last_handoff: Option<HandoffRecord>,
     pub force: ForceStatus,
     /// The sync replica, while it is unreachable.
     pub claims_paused: Option<CpId>,
@@ -842,4 +866,4 @@ pub struct ReplicateResponse {
 crate::object_only!(CpEndpoint, CpLink, CpMember, Tip, RoleView, RowChange, ReplEntry, ForcedFrom, EpochEntryBody, ShipBatch, TipOnly, ShipFailure);
 crate::object_only!(PullRequest, PullOk, PullFailure, SnapshotCursor, SnapshotRequest, SnapshotPage, TableDigest, DigestReply, CpProbe, HelloRequest, HelloReply);
 crate::object_only!(AssumeRequest, ReleaseRequest, EpochOnly, HandoffFailure, EntryRef, ResendRequest, ResendOk, ResendFailure, SelfStatus, DeploymentStatus, HandoffProgress, ForceStatus);
-crate::object_only!(ReplicationStatus, Reissue, PeerProgress, ObjectReplState, ReplicateRequest, HandoffRequest, ForceRequest, SyncRequest, ReplicateResponse);
+crate::object_only!(ReplicationStatus, HandoffRecord, Reissue, PeerProgress, ObjectReplState, ReplicateRequest, HandoffRequest, ForceRequest, SyncRequest, ReplicateResponse);

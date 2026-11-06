@@ -9,6 +9,9 @@ import type {
   CpMember,
   DeploymentStatus,
   Epoch,
+  HandoffOutcome,
+  HandoffPhase,
+  HandoffRecord,
   HelloReply,
   ObjectName,
   ObjectReplState,
@@ -40,9 +43,10 @@ export const USER_TABLES = [
 type Fail = { status: number; error: Record<string, unknown> };
 const fail = (status: number, error: string, extra: Record<string, unknown> = {}): Fail => ({ status, error: { error, ...extra } });
 
-/** One user-wide operation in progress on this deployment. */
+/** One user-wide operation in progress on this deployment; a hand-off keeps every phase it entered. */
+type Handoff = { op: "handoff"; to: CpId; phase: HandoffPhase; phases: HandoffPhase[]; started: number; assumed: boolean };
 type Op =
-  | { op: "handoff"; to: CpId; phase: "fence" | "drain" | "assume"; started: number; assumed: boolean }
+  | Handoff
   | { op: "force"; started: number }
   | null;
 
@@ -313,6 +317,7 @@ export class Orchestrator {
       links: this.links(),
       objects: this.objects().length,
       handoff: op?.op === "handoff" ? { to: op.to, phase: op.phase, started_at: new Date(op.started).toISOString(), remaining: this.objects().length } : null,
+      last_handoff: this.lastHandoff(),
       force: {
         allowed: v.role === "replica" && sync?.cp === this.self.cp && silent >= this.forceAfterMs,
         silent_ms: v.role === "primary" ? 0 : silent,
@@ -344,6 +349,25 @@ export class Orchestrator {
     return now !== null && now.op === op.op && now.started === op.started;
   }
 
+  /** The hand-off moves to `phase`, recorded in its history in the same write. */
+  private enter(op: Handoff, phase: HandoffPhase): void {
+    this.setOp({ ...op, phase, phases: [...op.phases, phase] });
+  }
+
+  /** The hand-off in progress ends: its history, as stored now, becomes `last_handoff` in the write that clears it. */
+  private endHandoff(outcome: HandoffOutcome): void {
+    const op = this.op();
+    if (op?.op !== "handoff") return;
+    const record: HandoffRecord = { to: op.to, phases: op.phases, outcome, started_at: new Date(op.started).toISOString(), ended_at: new Date(this.o.now()).toISOString() };
+    this.sql.exec("INSERT INTO local_meta(key, value) VALUES ('repl.last_handoff', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(record));
+    this.setOp(null);
+  }
+
+  lastHandoff(): HandoffRecord | null {
+    const raw = this.sql.exec<{ value: string }>("SELECT value FROM local_meta WHERE key = 'repl.last_handoff'").toArray()[0]?.value;
+    return raw ? (JSON.parse(raw) as HandoffRecord) : null;
+  }
+
   private setOp(op: Op): void {
     if (op === null) this.sql.exec("DELETE FROM local_meta WHERE key = 'repl.op'");
     else this.sql.exec("INSERT INTO local_meta(key, value) VALUES ('repl.op', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(op));
@@ -358,7 +382,7 @@ export class Orchestrator {
       this.o.ensureCreated();
       this.o.transition({ on: "handoff", target: to, since: new Date(this.o.now()).toISOString() });
       stateSet(this.sql, "handoff_go", null);
-      this.setOp({ op: "handoff", to, phase: "fence", started: this.o.now(), assumed: false });
+      this.setOp({ op: "handoff", to, phase: "fence", phases: ["fence"], started: this.o.now(), assumed: false });
     });
     return { ok: true };
   }
@@ -372,7 +396,7 @@ export class Orchestrator {
     this.o.store.tx(() => {
       this.o.transition({ on: "cancel" });
       stateSet(this.sql, "handoff_go", null);
-      this.setOp(null);
+      this.endHandoff("cancelled");
     });
     return { ok: true };
   }
@@ -419,7 +443,7 @@ export class Orchestrator {
         const r = (await this.call(x.cls, x.name, "handoff", { target: op.to, go: false })) as { ok: boolean };
         replies.set(x.name, r.ok);
       });
-      if (rest.every((x) => replies.get(x.name))) this.o.store.tx(() => this.still(op) && this.setOp({ ...op, phase: "drain" }));
+      if (rest.every((x) => replies.get(x.name))) this.o.store.tx(() => this.still(op) && this.enter(op, "drain"));
       return true;
     }
     if (op.phase === "drain") {
@@ -431,7 +455,7 @@ export class Orchestrator {
       });
       await this.user.tick();
       const own = this.o.peer(op.to).acked?.sha === this.o.tip().sha;
-      if (own && rest.every((x) => drained.get(x.name))) this.o.store.tx(() => this.still(op) && this.setOp({ ...op, phase: "assume" }));
+      if (own && rest.every((x) => drained.get(x.name))) this.o.store.tx(() => this.still(op) && this.enter(op, "assume"));
       return true;
     }
     const roles = new Map<string, string>();
@@ -445,7 +469,7 @@ export class Orchestrator {
     if (rest.every((x) => roles.get(x.name) === "replica")) {
       this.o.store.tx(() => stateSet(this.sql, "handoff_go", "1"));
       await this.user.tick();
-      if (this.o.role()?.role === "replica") this.o.store.tx(() => this.setOp(null));
+      if (this.o.role()?.role === "replica") this.o.store.tx(() => this.endHandoff("assumed"));
     }
     return true;
   }

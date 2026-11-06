@@ -54,7 +54,7 @@ export async function promote(state: string, cp: string, to: string, force: bool
   if (r.status !== 200) fail("handoff", r);
   for (;;) {
     const s = await call("/api/replication");
-    if (s.status === 200 && s.body.primary?.cp === to && s.body.self.role === "replica") return { to, ms: Date.now() - t0 };
+    if (s.status === 200 && s.body.primary?.cp === to && s.body.self.role === "replica") return { to, ms: Date.now() - t0, phases: s.body.last_handoff?.phases ?? null };
     if (Date.now() - t0 > 120_000) throw new Error(`hand-off to ${to} did not finish: ${JSON.stringify(s.body)}`);
     await sleep(250);
   }
@@ -65,7 +65,7 @@ export async function migrate(state: string, from: string, to: string): Promise<
   const rep = await replicate(state, from, to, true);
   const cp = rep.deployment.cp as string;
   const moved = await promote(state, from, cp, false, null);
-  return { to: cp, objects: rep.objects, write_pause_ms: moved.ms };
+  return { to: cp, objects: rep.objects, write_pause_ms: moved.ms, phases: moved.phases };
 }
 
 /** DigestReply per registered object, read with the replication secret. */

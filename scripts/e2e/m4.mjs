@@ -969,29 +969,18 @@ async function scenarioM() {
   await sleep(5000);
 
   // Migrate while the writer runs.
-  const phases = [];
-  let polling = true;
-  const poller = (async () => {
-    while (polling) {
-      const s = await statusOn(DEP.local.url).catch(() => null);
-      const p = s?.handoff?.phase;
-      if (p && phases.at(-1) !== p) phases.push(p);
-      await sleep(100);
-    }
-  })();
   const t0 = Date.now();
   const mig = await agentctl(["migrate", "--from", DEP.local.url, "--to", R.url]);
-  polling = false;
-  await poller;
   observe("m.migrate", mig);
   observe("m.write_pause_ms", w.longestGapMs(t0 - 10_000));
-  observe("m.handoff_phases", phases.join(","));
+  const handoff = (await statusOn(DEP.local.url))?.last_handoff;
+  observe("m.handoff_phases", handoff?.phases?.join(","));
   await sleep(5000);
   await w.pause();
   const cfStatus = await statusOn(R.url);
   const lStatus = await statusOn(DEP.local.url);
   expect("m.roles", cfStatus?.self?.role === "primary" && cfStatus.primary?.cp === R.cp && lStatus?.self?.role === "replica", `cf ${JSON.stringify(cfStatus?.self)}, local ${JSON.stringify(lStatus?.self)}`);
-  expect("m.phases", phases.join(",").replace(/(fence,)?(drain,)?/, "") === "assume" || phases.join(",") === "fence,drain,assume" || phases.every((p, i) => ["fence", "drain", "assume"].indexOf(p) >= i - 0), phases.join(","));
+  expect("m.phases", handoff?.to === R.cp && handoff.outcome === "assumed" && handoff.phases.join(",") === "fence,drain,assume" && mig.phases?.join(",") === "fence,drain,assume", `${JSON.stringify(handoff)} migrate ${mig.phases}`);
   const objStates = (await call(R.url, "/api/replication/objects")).body ?? [];
   expect("m.every_object_primary_on_replica", objStates.length >= objects.length && objStates.every((o) => o.role === "primary"), `${objStates.length} objects, roles ${[...new Set(objStates.map((o) => o.role))]}`);
   const onL = await call(DEP.local.url, "/api/sessions", { body: { client_request_id: rid(), prompt: "x", node: ids.n1, harness: "pi", model: MODEL, effort: null, repo: { provider: "node_local", node: ids.n1, name: "scratch" }, nodes: null, on_offline: null, move_after_ms: null } });
@@ -1211,6 +1200,8 @@ async function scenarioH() {
     throw e;
   });
   observe("h.write_pause_ms", w.longestGapMs(t0 - 10_000));
+  const hh = (await statusOn(R.url))?.last_handoff;
+  expect("h.phases", hh?.to === "local" && hh.outcome === "assumed" && hh.phases.join(",") === "fence,drain,assume", JSON.stringify(hh));
   await sleep(5000);
   await w.pause();
   const ls = await statusOn(DEP.local.url);

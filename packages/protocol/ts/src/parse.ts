@@ -1432,6 +1432,19 @@ function replicationStatus(v: unknown): P.ReplicationStatus {
         remaining: uint(h.remaining, `${p}.remaining`),
       };
     }),
+    last_handoff:
+      o.last_handoff === undefined
+        ? null
+        : nullable(o.last_handoff, "$.last_handoff", (x, p): P.HandoffRecord => {
+            const h = obj(x, p);
+            return {
+              to: cpId(h.to, `${p}.to`),
+              phases: arr(h.phases, `${p}.phases`, (y, q) => oneOf<P.HandoffPhase>(["fence", "drain", "assume"])(y, q)),
+              outcome: oneOf<P.HandoffOutcome>(["assumed", "cancelled"])(h.outcome, `${p}.outcome`),
+              started_at: timestamp(h.started_at, `${p}.started_at`),
+              ended_at: timestamp(h.ended_at, `${p}.ended_at`),
+            };
+          }),
     force: { allowed: bool(f.allowed, "$.force.allowed"), silent_ms: uint(f.silent_ms, "$.force.silent_ms"), lag_entries: uint(f.lag_entries, "$.force.lag_entries"), not_resendable: uint(f.not_resendable, "$.force.not_resendable") },
     claims_paused: nullable(o.claims_paused, "$.claims_paused", cpId),
     reissue: o.reissue === undefined ? [] : arr(o.reissue, "$.reissue", (x, p) => {

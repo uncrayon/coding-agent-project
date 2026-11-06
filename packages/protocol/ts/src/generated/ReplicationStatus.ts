@@ -6,6 +6,7 @@ import type { DeploymentStatus } from "./DeploymentStatus.ts";
 import type { Epoch } from "./Epoch.ts";
 import type { ForceStatus } from "./ForceStatus.ts";
 import type { HandoffProgress } from "./HandoffProgress.ts";
+import type { HandoffRecord } from "./HandoffRecord.ts";
 import type { Reissue } from "./Reissue.ts";
 import type { SelfStatus } from "./SelfStatus.ts";
 
@@ -13,7 +14,7 @@ export type ReplicationStatus = { self: SelfStatus, primary: CpEndpoint | null,
 /**
  * `UserDO`'s epoch.
  */
-epoch: Epoch, deployments: Array<DeploymentStatus>, links: Array<CpLink>, objects: number, handoff: HandoffProgress | null, force: ForceStatus, 
+epoch: Epoch, deployments: Array<DeploymentStatus>, links: Array<CpLink>, objects: number, handoff: HandoffProgress | null, last_handoff: HandoffRecord | null, force: ForceStatus, 
 /**
  * The sync replica, while it is unreachable.
  */
