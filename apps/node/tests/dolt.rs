@@ -236,3 +236,33 @@ fn no_binary_provider_not_ready() {
     assert_eq!((info.provider, info.ready), (WorkspaceProviderId::Dolt, false));
     assert!(info.detail.unwrap().starts_with("no dolt binary at"));
 }
+
+#[test]
+fn the_node_dolt_writes_no_config_through_a_shared_temp_path() {
+    let planted = temp_dir("dolt-planted");
+    let shared = std::env::temp_dir().join(format!("alethio-dolt-home-{}", std::process::id()));
+    std::os::unix::fs::symlink(&planted, &shared).expect("the shared temp path is free to plant");
+    let dir = temp_dir("dolt-home");
+    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    let _p = DoltProvider::new(&dir.join("work"), node, &dir.join("data/bin/dolt"));
+    let _ = std::fs::remove_file(&shared);
+    assert_eq!(std::fs::read_dir(&planted).unwrap().count(), 0, "the node wrote its dolt config into a directory another user planted");
+}
+
+#[cfg_attr(not(feature = "docker"), ignore = "needs Docker; run with --features docker")]
+#[test]
+fn a_last_checkpoint_that_is_not_a_dolt_commit_commits_nothing() {
+    let r = rig("dolt-since");
+    let ulid = ulid::Ulid::generate().to_string();
+    let s = SessionId::parse(format!("session:{ulid}")).unwrap();
+    let clone = r.provider.prepare(&PrepareReq { repo: r.repo(), ulid, spawner: None }).unwrap().worktree;
+    r.store.put_session(&SessionRow { session: s.to_string(), state: "running".into(), ..Default::default() }).unwrap();
+    r.store.set_last_checkpoint(&s, "x') union all select 41 -- ").unwrap();
+    r.provider.dolt().run(&clone, &["sql", "-q", "create table t(id int primary key); insert into t values (1)"]).unwrap();
+    let head = r.provider.dolt().value(&clone, "select hashof('HEAD')").unwrap();
+    assert_eq!(r.end(&s), None, "no checkpoint");
+    let types: Vec<&str> = r.store.events(&s).unwrap().iter().map(|e| e.body.type_name()).collect();
+    assert_eq!(&types[types.len() - 2..], ["error", "status"]);
+    assert_eq!(r.provider.dolt().value(&clone, "select hashof('HEAD')").unwrap(), head, "nothing was committed");
+    assert_ne!(r.provider.dolt().value(&clone, "select count(*) from dolt_status").unwrap(), "0", "the change is still in the working set");
+}
