@@ -1,0 +1,32 @@
+{
+  "seq": 13,
+  "epoch": 34,
+  "ts": "2026-11-05T08:00:00.123Z",
+  "kind": "changes",
+  "cmds": [
+    {
+      "method": "appendCp",
+      "args": {
+        "key": "k1",
+        "events": []
+      },
+      "key": "k1"
+    },
+    {
+      "method": "mintA2aToken",
+      "key": "k2",
+      "args_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "resend": false
+    }
+  ],
+  "changes": [
+    {
+      "op": "put",
+      "t": "events",
+      "row": {
+        "r": 0.5
+      }
+    }
+  ],
+  "sha": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

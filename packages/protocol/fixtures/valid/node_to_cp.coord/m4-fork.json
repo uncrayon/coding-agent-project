@@ -1,0 +1,14 @@
+{
+  "t": "coord",
+  "call": "hc_01JC2G7Q8M3X9K4T5V6W7Y8Z9H",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "tool": "agents__spawn",
+  "args": {
+    "name": "alpha",
+    "node": "n2"
+  },
+  "fork": {
+    "repo": "demo",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

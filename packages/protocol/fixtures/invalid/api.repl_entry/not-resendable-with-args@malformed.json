@@ -1,0 +1,44 @@
+{
+  "seq": 13,
+  "epoch": 34,
+  "ts": "2026-11-05T08:00:00.123Z",
+  "kind": "changes",
+  "cmds": [
+    {
+      "method": "mintA2aToken",
+      "key": "k2",
+      "args_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "resend": false,
+      "args": {
+        "token": "sentinel"
+      }
+    }
+  ],
+  "changes": [
+    {
+      "op": "put",
+      "t": "events",
+      "row": {
+        "id": 1,
+        "big": {
+          "$int": "9223372036854775807"
+        },
+        "r": {
+          "$real": "0.1"
+        },
+        "blob": {
+          "$hex": ""
+        },
+        "text": "hé 😀"
+      }
+    },
+    {
+      "op": "del",
+      "t": "agents",
+      "key": {
+        "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A"
+      }
+    }
+  ],
+  "sha": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

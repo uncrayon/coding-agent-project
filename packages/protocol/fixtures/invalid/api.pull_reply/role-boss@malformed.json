@@ -1,0 +1,20 @@
+{
+  "ok": true,
+  "role": {
+    "role": "boss",
+    "epoch": 34,
+    "primary": "cf",
+    "tip": {
+      "seq": 12,
+      "epoch": 34,
+      "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  "entries": [],
+  "tip": {
+    "seq": 12,
+    "epoch": 34,
+    "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "handoff_to": null
+}

@@ -1,0 +1,36 @@
+[
+  {
+    "name": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+    "class": "SessionDO",
+    "role": "replica",
+    "epoch": 34,
+    "tip": {
+      "seq": 12,
+      "epoch": 34,
+      "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "peers": [
+      {
+        "cp": "local",
+        "acked": {
+          "seq": 12,
+          "epoch": 34,
+          "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "last_ok_at": "2026-11-05T08:00:00.123Z"
+      }
+    ]
+  },
+  {
+    "name": "repo:default:demo",
+    "class": "RepoDO",
+    "role": "primary",
+    "epoch": 34,
+    "tip": {
+      "seq": 12,
+      "epoch": 34,
+      "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "peers": []
+  }
+]

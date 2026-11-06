@@ -1,0 +1,15 @@
+{
+  "t": "budget_grant",
+  "root": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "lease": {
+    "grant": {
+      "tokens": 500000,
+      "nanousd": 12500000
+    },
+    "total_granted": {
+      "tokens": 500000,
+      "nanousd": 12500000
+    },
+    "lease_id": "ls_1"
+  }
+}

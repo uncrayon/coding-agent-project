@@ -1,0 +1,16 @@
+{
+  "t": "budget_lease",
+  "root": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "want": {
+    "tokens": -1,
+    "nanousd": 0
+  },
+  "held": {
+    "tokens": 0,
+    "nanousd": 0
+  },
+  "spent": {
+    "tokens": 0,
+    "nanousd": 0
+  }
+}

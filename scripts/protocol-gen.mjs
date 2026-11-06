@@ -18,6 +18,18 @@ for (const path of walk(raw)) {
   files.set(name, readFileSync(path, 'utf8'));
 }
 
+// A `#[ts(type = "...")]` override names other generated types without importing them.
+function importReferenced(name, text) {
+  const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/^import .*$/gm, '');
+  const have = new Set([...text.matchAll(/^import type \{ (\w+) \}/gm)].map((m) => m[1]));
+  const missing = [...new Set(code.match(/\b[A-Z]\w*\b/g) ?? [])].filter((t) => t !== name && files.has(t) && !have.has(t)).sort();
+  if (!missing.length) return text;
+  const lines = text.split('\n');
+  const at = lines.findIndex((l) => !l.startsWith('//'));
+  lines.splice(at, 0, ...missing.map((t) => `import type { ${t} } from "./${t}.ts";`));
+  return lines.join('\n');
+}
+
 const brands = [];
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
@@ -27,6 +39,7 @@ for (const [name, src] of [...files].sort(([a], [b]) => a.localeCompare(b))) {
     brands.push(name);
     return `export type ${name} = ${prim} & { readonly __brand: "${name}" };`;
   });
+  text = importReferenced(name, text);
   writeFileSync(join(out, `${name}.ts`), text);
 }
 const index = [...files.keys()].sort().map((n) => `export type * from "./${n}.ts";`).join('\n');

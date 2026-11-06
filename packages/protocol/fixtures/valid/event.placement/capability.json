@@ -1,0 +1,38 @@
+{
+  "v": 1,
+  "seq": 3,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/placement/1",
+  "ts": "2026-11-05T08:00:00.123Z",
+  "epoch": 16,
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "actor": {
+    "kind": "control_plane"
+  },
+  "causation_id": null,
+  "node_seq": null,
+  "type": "placement",
+  "payload": {
+    "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "previous": null,
+    "reason": "capability",
+    "need": {
+      "harness": "codex",
+      "model": "deepseek-flash",
+      "provider": "repo"
+    },
+    "candidates": [
+      {
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+        "name": "n1",
+        "eligible": true,
+        "why": null
+      },
+      {
+        "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9E",
+        "name": "n2",
+        "eligible": false,
+        "why": "harness_missing"
+      }
+    ]
+  }
+}

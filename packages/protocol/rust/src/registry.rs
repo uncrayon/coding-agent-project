@@ -200,6 +200,39 @@ pub enum RegistryItem {
         card_url: String,
         auth: A2aAuth,
     },
+    /// A GitHub repository whose signed comments open work items (M4 §1.9).
+    GithubSource {
+        name: SourceName,
+        /// `owner/name`, matched exactly against `repository.full_name`.
+        #[serde(deserialize_with = "github_repo")]
+        repo: String,
+        #[serde(deserialize_with = "github_events")]
+        events: Vec<crate::sources::GithubEvent>,
+        /// A comment must start with it; 1 to 32 bytes.
+        #[serde(deserialize_with = "source_trigger")]
+        trigger: String,
+        /// GitHub logins; empty lets nobody in.
+        allow_authors: Vec<String>,
+    },
+}
+
+fn github_repo<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    let part = |p: &str| !p.is_empty() && p.len() <= 100 && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    match s.split_once('/') {
+        Some((owner, name)) if part(owner) && part(name) => Ok(s),
+        _ => Err(D::Error::custom(format!("repo is owner/name, got {s:?}"))),
+    }
+}
+
+fn github_events<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<crate::sources::GithubEvent>, D::Error> {
+    let v = Vec::<crate::sources::GithubEvent>::deserialize(d)?;
+    if v.is_empty() || (v.len() == 2 && v[0] == v[1]) || v.len() > 2 { Err(D::Error::custom("events lists each event at most once, at least one")) } else { Ok(v) }
+}
+
+fn source_trigger<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if (1..=32).contains(&s.len()) && !s.chars().any(char::is_control) { Ok(s) } else { Err(D::Error::custom("trigger is 1 to 32 bytes")) }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -230,6 +263,7 @@ impl RegistryItem {
             Self::Profile { .. } => "profile",
             Self::A2aEndpoint { .. } => "a2a_endpoint",
             Self::A2aAgent { .. } => "a2a_agent",
+            Self::GithubSource { .. } => "github_source",
         }
     }
 
@@ -240,6 +274,7 @@ impl RegistryItem {
             Self::McpServer { name, .. } => name.as_str(),
             Self::Profile { name, .. } => name.as_str(),
             Self::A2aEndpoint { name, .. } | Self::A2aAgent { name, .. } => name.as_str(),
+            Self::GithubSource { name, .. } => name.as_str(),
         }
     }
 
@@ -280,7 +315,7 @@ impl RegistryItem {
             Self::A2aAgent { card_url, .. } => {
                 if card_url.starts_with("http://") || card_url.starts_with("https://") { Ok(()) } else { Err("card_url must be http(s)".into()) }
             }
-            Self::Instruction { .. } => Ok(()),
+            Self::Instruction { .. } | Self::GithubSource { .. } => Ok(()),
         }
     }
 }

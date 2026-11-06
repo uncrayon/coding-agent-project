@@ -1,0 +1,19 @@
+{
+  "client_request_id": "cr_4",
+  "prompt": "x",
+  "harness": "codex",
+  "model": "deepseek-flash",
+  "effort": "low",
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9E",
+  "repo": {
+    "provider": "remote",
+    "repo": "demo",
+    "base": "refs/heads/main"
+  },
+  "nodes": [
+    "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9E"
+  ],
+  "on_offline": "wait",
+  "move_after_ms": null
+}

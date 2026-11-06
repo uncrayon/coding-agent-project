@@ -1,0 +1,11 @@
+{
+  "from": "local",
+  "schema": 4,
+  "seen": 34,
+  "after": {
+    "seq": 12,
+    "epoch": 34,
+    "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "max_bytes": 4194305
+}

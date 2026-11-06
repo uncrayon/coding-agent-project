@@ -1,0 +1,96 @@
+[
+  {
+    "seq": 1,
+    "epoch": 18,
+    "ts": "2026-11-05T08:00:00.123Z",
+    "kind": "epoch",
+    "cmds": [],
+    "changes": [
+      {
+        "op": "put",
+        "t": "epochs",
+        "row": {
+          "epoch": 18,
+          "body": "{\"epoch\":18,\"primary\":\"cf\",\"mode\":\"initial\",\"previous\":null,\"forced_from\":null}"
+        }
+      }
+    ],
+    "sha": "c5041a0a370673f27099c9fb5148432c828550dd6b5eb5ca9f227dfd1ab438d2"
+  },
+  {
+    "seq": 2,
+    "epoch": 18,
+    "ts": "2026-11-05T08:00:00.123Z",
+    "kind": "changes",
+    "cmds": [
+      {
+        "method": "appendCp",
+        "args": {
+          "key": "k1",
+          "events": []
+        },
+        "key": "k1"
+      },
+      {
+        "method": "mintA2aToken",
+        "key": "k2",
+        "args_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "resend": false
+      }
+    ],
+    "changes": [
+      {
+        "op": "put",
+        "t": "events",
+        "row": {
+          "id": 1,
+          "big": {
+            "$int": "9223372036854775807"
+          },
+          "r": {
+            "$real": "0.1"
+          },
+          "blob": {
+            "$hex": ""
+          },
+          "text": "hé 😀",
+          "😀": "non-BMP key",
+          "｡": "BMP key above the surrogates",
+          "esc": "q\"\\\n\u0001"
+        }
+      },
+      {
+        "op": "del",
+        "t": "agents",
+        "key": {
+          "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A"
+        }
+      }
+    ],
+    "sha": "0d61c7a9b87c9e5aa2b58fb818266a06d92e3d07c92f887261b685c5b933496a"
+  },
+  {
+    "seq": 3,
+    "epoch": 18,
+    "ts": "2026-11-05T08:00:00.123Z",
+    "kind": "changes",
+    "cmds": [],
+    "changes": [
+      {
+        "op": "tbl",
+        "t": "settings",
+        "rows": [
+          {
+            "key": "trunk",
+            "value": "main"
+          },
+          {
+            "key": "mirror",
+            "value": null
+          }
+        ]
+      }
+    ],
+    "sha": "7a4cb5b0869c38641bf5c3081f6605834196afeab93ebb50c5bb5c14e394feb0"
+  }
+]

@@ -1,0 +1,13 @@
+{
+  "t": "job",
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "seq": 3,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/mirror/1",
+  "body": {
+    "kind": "mirror_push",
+    "repo": "demo",
+    "url": "https://github.com/acme/widgets.git",
+    "ref": "main",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

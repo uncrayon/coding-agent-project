@@ -201,6 +201,99 @@ string_id!(
     A2aName, is_lower_name
 );
 
+fn is_cp_id(s: &str) -> bool {
+    ascii_name(s, 16, |c| c.is_ascii_lowercase(), lower_digit_dash)
+}
+
+fn is_dolt_db(s: &str) -> bool {
+    ascii_name(s, 32, |c| c.is_ascii_lowercase(), |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn is_dolt_hash(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'v').contains(&c))
+}
+
+pub fn is_sha1(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+pub fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// `git check-ref-format --branch` for the part after `refs/heads/`, the whole ref at most 200 bytes.
+pub fn is_branch_ref(s: &str) -> bool {
+    let Some(name) = s.strip_prefix("refs/heads/") else { return false };
+    if s.len() > 200 || name.is_empty() || name == "@" || name.ends_with('/') || name.ends_with('.') || name.contains("..") || name.contains("@{") || name.contains("//") {
+        return false;
+    }
+    if name.bytes().any(|c| c < 0x20 || c == 0x7f || b" ~^:?*[\\".contains(&c)) {
+        return false;
+    }
+    name.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
+}
+
+const OBJECT_KINDS: [&str; 7] = ["user", "registry", "session", "swarm", "board", "topic", "repo"];
+
+/// A DO name as `UserDO` registers it: `<kind>:<rest>`, printable ASCII, at most 160 bytes.
+fn is_object_name(s: &str) -> bool {
+    s.len() <= 160 && s.bytes().all(|c| c.is_ascii_graphic()) && s.split_once(':').is_some_and(|(k, rest)| OBJECT_KINDS.contains(&k) && !rest.is_empty())
+}
+
+fn is_work_item_id(s: &str) -> bool {
+    prefixed_ulid(s, "wi_")
+}
+
+string_id!(
+    /// `^[a-z][a-z0-9-]{0,15}$`: one deployment of the user's control plane ("local", "cf", "celld").
+    CpId, is_cp_id
+);
+string_id!(
+    /// A DO name as `UserDO` registers it: "session:<ulid>", "repo:default:<repo>", ...
+    ObjectName, is_object_name
+);
+string_id!(
+    /// `^[a-z][a-z0-9-]{0,31}$`, a repo on the repo remote.
+    RepoName, is_lower_name
+);
+string_id!(
+    /// `refs/heads/<name>`, the name valid for `git check-ref-format --branch`, at most 200 bytes.
+    GitRef, is_branch_ref
+);
+string_id!(
+    /// 40 lowercase hex.
+    Sha1, is_sha1
+);
+string_id!(
+    /// `^[a-z][a-z0-9_]{0,31}$`, a Dolt database on a node.
+    DoltDb, is_dolt_db
+);
+string_id!(
+    /// 32 chars of `[0-9a-v]`, a Dolt commit.
+    DoltHash, is_dolt_hash
+);
+string_id!(
+    /// `^[a-z][a-z0-9-]{0,31}$`, a registry `github_source`.
+    SourceName, is_lower_name
+);
+string_id!(
+    /// `wi_<ulid>`.
+    WorkItemId, is_work_item_id
+);
+
+/// 1..15, unique in the user's deployment set: the low 4 bits of every epoch the deployment mints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, TS)]
+#[serde(transparent)]
+#[ts(export)]
+pub struct CpIndex(#[ts(type = "number")] pub u8);
+
+impl<'de> Deserialize<'de> for CpIndex {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let n = u64::deserialize(d)?;
+        if (1..=15).contains(&n) { Ok(Self(n as u8)) } else { Err(serde::de::Error::custom(format!("CpIndex {n} is not 1 to 15"))) }
+    }
+}
+
 pub enum EventOrigin<'a> {
     ControlPlane,
     Node(&'a str),

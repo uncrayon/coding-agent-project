@@ -7,12 +7,14 @@ import type { Budget } from "./Budget.ts";
 import type { DefaultVerdict } from "./DefaultVerdict.ts";
 import type { Effort } from "./Effort.ts";
 import type { EnvName } from "./EnvName.ts";
+import type { GithubEvent } from "./GithubEvent.ts";
 import type { HarnessId } from "./HarnessId.ts";
 import type { McpServerName } from "./McpServerName.ts";
 import type { NodeId } from "./NodeId.ts";
 import type { ProfileName } from "./ProfileName.ts";
 import type { SkillFile } from "./SkillFile.ts";
 import type { SkillName } from "./SkillName.ts";
+import type { SourceName } from "./SourceName.ts";
 import type { ToolRule } from "./ToolRule.ts";
 import type { TreeLimits } from "./TreeLimits.ts";
 
@@ -48,4 +50,16 @@ allow_tools: Array<McpServerName>,
 /**
  * Concurrent live inbound trees; null is 2.
  */
-max_live_trees: number | null, } | { "kind": "a2a_agent", name: A2aName, card_url: string, auth: A2aAuth, };
+max_live_trees: number | null, } | { "kind": "a2a_agent", name: A2aName, card_url: string, auth: A2aAuth, } | { "kind": "github_source", name: SourceName, 
+/**
+ * `owner/name`, matched exactly against `repository.full_name`.
+ */
+repo: string, events: Array<GithubEvent>, 
+/**
+ * A comment must start with it; 1 to 32 bytes.
+ */
+trigger: string, 
+/**
+ * GitHub logins; empty lets nobody in.
+ */
+allow_authors: Array<string>, };

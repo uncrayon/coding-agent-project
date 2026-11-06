@@ -1,0 +1,10 @@
+{
+  "repo": "demo",
+  "trunk": "main",
+  "refs": [
+    {
+      "name": "main",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}

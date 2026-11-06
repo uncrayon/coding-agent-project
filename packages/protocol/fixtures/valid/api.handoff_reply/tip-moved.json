@@ -1,0 +1,9 @@
+{
+  "ok": false,
+  "reason": "tip_moved",
+  "tip": {
+    "seq": 12,
+    "epoch": 34,
+    "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  }
+}

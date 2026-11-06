@@ -1,0 +1,10 @@
+{
+  "repo": "demo",
+  "trunk": "main",
+  "refs": [
+    {
+      "name": "refs/heads/main",
+      "tip": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+  ]
+}

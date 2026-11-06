@@ -8,6 +8,7 @@ use crate::api::*;
 use crate::event::{Event, EventBody};
 use crate::frames::*;
 use crate::parse::*;
+use crate::replication::*;
 
 macro_rules! api_bodies {
     ($($name:literal => $ty:ty),* $(,)?) => {
@@ -41,10 +42,42 @@ api_bodies! {
     "registry_item" => crate::registry::RegistryItem,
     "registry_snapshot" => crate::registry::RegistrySnapshot,
     "registry_write_response" => crate::registry::RegistryWriteResponse,
+    "node_view_list" => Vec<NodeView>,
+    "me_links_request" => MeLinksRequest,
+    "me_links_response" => MeLinksResponse,
+    "login_request" => LoginRequest,
+    "repo_put_request" => RepoPutRequest,
+    "repo_put_response" => RepoPutResponse,
+    "work_item" => crate::sources::WorkItem,
+    "webhook_outcome" => crate::sources::WebhookOutcome,
+    "repl_entry" => ReplEntry,
+    "epoch_entry_body" => EpochEntryBody,
+    "ship_batch" => ShipBatch,
+    "ship_reply" => ShipReply,
+    "pull_request" => PullRequest,
+    "pull_reply" => PullReply,
+    "snapshot_request" => SnapshotRequest,
+    "snapshot_page" => SnapshotPage,
+    "digest_reply" => DigestReply,
+    "hello_request" => HelloRequest,
+    "hello_reply" => HelloReply,
+    "assume_request" => AssumeRequest,
+    "release_request" => ReleaseRequest,
+    "handoff_reply" => HandoffReply,
+    "resend_request" => ResendRequest,
+    "resend_reply" => ResendReply,
+    "cp_link" => CpLink,
+    "replication_status" => ReplicationStatus,
+    "object_repl_states" => Vec<ObjectReplState>,
+    "replicate_request" => ReplicateRequest,
+    "replicate_response" => ReplicateResponse,
+    "handoff_request" => HandoffRequest,
+    "force_request" => ForceRequest,
+    "sync_request" => SyncRequest,
 }
 
-const NODE_TO_CP: &[&str] = &["hello", "events", "job_ack", "coord"];
-const CP_TO_NODE: &[&str] = &["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "coord_reply"];
+const NODE_TO_CP: &[&str] = &["hello", "events", "job_ack", "coord", "budget_lease"];
+const CP_TO_NODE: &[&str] = &["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant"];
 
 pub fn variants() -> Vec<String> {
     let mut out = Vec::new();

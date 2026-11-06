@@ -7,8 +7,11 @@ pub mod corpus;
 pub mod event;
 pub mod frames;
 pub mod ids;
+pub mod jcs;
 pub mod parse;
 pub mod registry;
+pub mod replication;
+pub mod sources;
 
 pub use agents::*;
 pub use api::*;
@@ -16,4 +19,6 @@ pub use event::*;
 pub use frames::*;
 pub use ids::*;
 pub use registry::*;
+pub use replication::*;
+pub use sources::*;
 pub use parse::{ParseError, ParseErrorCode, parse_cp_to_node, parse_event, parse_json, parse_node_to_cp};

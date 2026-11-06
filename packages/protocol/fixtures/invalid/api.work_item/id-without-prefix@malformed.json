@@ -1,0 +1,14 @@
+{
+  "id": "01JC2G7Q8M3X9K4T5V6W7Y8Z9W",
+  "source": "gh",
+  "event": "issue_comment",
+  "repo": "acme/widgets",
+  "number": 7,
+  "title": "Widgets fail",
+  "url": "https://github.com/acme/widgets/issues/7#issuecomment-1",
+  "author": "octo-dev",
+  "body": "please fix the flaky test",
+  "delivery": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
+  "created_at": "2026-11-05T08:00:00.123Z",
+  "state": "open"
+}

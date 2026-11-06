@@ -1,0 +1,15 @@
+{
+  "as_of": {
+    "seq": 12,
+    "epoch": 34,
+    "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "schema": 4,
+  "table": "events",
+  "rows": [
+    {
+      "r": 1.5
+    }
+  ],
+  "next": null
+}

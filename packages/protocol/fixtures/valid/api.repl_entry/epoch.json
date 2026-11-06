@@ -1,0 +1,18 @@
+{
+  "seq": 1,
+  "epoch": 34,
+  "ts": "2026-11-05T08:00:00.123Z",
+  "kind": "epoch",
+  "cmds": [],
+  "changes": [
+    {
+      "op": "put",
+      "t": "epochs",
+      "row": {
+        "epoch": 34,
+        "body": "{\"epoch\":34,\"primary\":\"cf\",\"mode\":\"handoff\",\"previous\":17,\"forced_from\":null}"
+      }
+    }
+  ],
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}

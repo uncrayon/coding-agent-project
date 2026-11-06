@@ -64,7 +64,55 @@ pub enum NodeToCp {
         result: JobResult,
     },
     /// A native tool call from a harness, forwarded by the hub (M3). Idempotent by `call`.
-    Coord { call: HubCallId, session: SessionId, tool: String, args: serde_json::Value },
+    /// `fork` is set by the node for a repo-backed spawner's cross-node fork, never by the model.
+    Coord {
+        call: HubCallId,
+        session: SessionId,
+        tool: String,
+        args: serde_json::Value,
+        #[serde(default)]
+        fork: Option<ForkRef>,
+    },
+    /// Ask for more of a tree's budget; report what this node holds and has spent (§1.13 (f)).
+    BudgetLease { root: SessionId, want: LeaseAmount, held: LeaseAmount, spent: LeaseAmount },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct ForkRef {
+    pub repo: RepoName,
+    pub base: Sha1,
+}
+
+/// Tokens and nano-USD of a tree's budget lease.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct LeaseAmount {
+    #[ts(type = "number")]
+    pub tokens: u64,
+    #[ts(type = "number")]
+    pub nanousd: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct BudgetLease {
+    pub grant: LeaseAmount,
+    /// This node's lifetime grant for the tree.
+    pub total_granted: LeaseAmount,
+    pub lease_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MovedReason {
+    Handoff,
+    Force,
+    Replica,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -116,6 +164,14 @@ pub enum Job {
     },
     /// End the session: tear down, checkpoint, terminal status.
     Close { reason: crate::agents::CloseReason },
+    /// Push trunk's `commit` to the GitHub mirror; only to a node whose hello names `mirror`.
+    MirrorPush {
+        repo: RepoName,
+        url: String,
+        #[serde(rename = "ref")]
+        git_ref: GitRef,
+        commit: Sha1,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -129,6 +185,14 @@ pub enum CpToNode {
         node: NodeId,
         #[serde(deserialize_with = "rfc3339")]
         server_time: String,
+        /// Sent to a node whose hello names feature `endpoints`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cp: Option<CpId>,
+        /// The user's other deployments, public URLs only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        endpoints: Option<Vec<crate::replication::CpEndpoint>>,
     },
     Ack { session: SessionId, acks: Vec<AckEntry> },
     Reject {
@@ -138,6 +202,17 @@ pub enum CpToNode {
     },
     Job { session: SessionId, seq: Seq, eid: EventId, body: Job },
     CoordReply { call: HubCallId, reply: crate::agents::CoordReply },
+    /// Then close 4409: reconnect to `to`.
+    Moved {
+        to: CpId,
+        reason: MovedReason,
+        /// `to`'s public URL, for a node that has not yet been welcomed with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        url: Option<String>,
+    },
+    /// Only to a node whose hello names feature `leases`.
+    BudgetGrant { root: SessionId, lease: BudgetLease },
 }
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -172,6 +247,7 @@ pub fn node_may_write(body: &EventBody) -> bool {
         | EventBody::Prompt(_)
         | EventBody::CancelRequest(_)
         | EventBody::Approval(_)
+        | EventBody::Placement(_)
         | EventBody::Unknown(_) => false,
     }
 }
@@ -198,4 +274,4 @@ pub fn check_node_event(e: &NodeEvent) -> Result<(), String> {
     Ok(())
 }
 
-crate::object_only!(NodeToCp, AckEntry, RejectReason, Job, CpToNode);
+crate::object_only!(NodeToCp, AckEntry, RejectReason, Job, CpToNode, ForkRef, LeaseAmount, BudgetLease);

@@ -141,6 +141,36 @@ const agentName = branded<P.AgentName>("AgentName", ascii(/^[a-z][a-z0-9-]{0,23}
 const profileName = branded<P.ProfileName>("ProfileName", ascii(/^[a-z][a-z0-9-]{0,31}$/));
 const a2aName = branded<P.A2aName>("A2aName", ascii(/^[a-z][a-z0-9-]{0,31}$/));
 const gitSha = branded<string>("git sha", (s) => GIT_SHA.test(s));
+const cpId = branded<P.CpId>("CpId", ascii(/^[a-z][a-z0-9-]{0,15}$/));
+const repoName = branded<P.RepoName>("RepoName", ascii(/^[a-z][a-z0-9-]{0,31}$/));
+const sourceName = branded<P.SourceName>("SourceName", ascii(/^[a-z][a-z0-9-]{0,31}$/));
+const sha1 = branded<P.Sha1>("Sha1", ascii(/^[0-9a-f]{40}$/));
+const doltDb = branded<P.DoltDb>("DoltDb", ascii(/^[a-z][a-z0-9_]{0,31}$/));
+const doltHash = branded<P.DoltHash>("DoltHash", ascii(/^[0-9a-v]{32}$/));
+const workItemId = branded<P.WorkItemId>("WorkItemId", prefixedUlid("wi_"));
+const hex64 = branded<string>("sha256", ascii(/^[0-9a-f]{64}$/));
+const OBJECT_KINDS = ["user", "registry", "session", "swarm", "board", "topic", "repo"];
+const objectName = branded<P.ObjectName>("ObjectName", (s) => {
+  const i = s.indexOf(":");
+  return s.length <= 160 && /^[\x21-\x7e]+$/.test(s) && i > 0 && i < s.length - 1 && OBJECT_KINDS.includes(s.slice(0, i));
+});
+
+/** `git check-ref-format --branch` for the part after `refs/heads/`; mirrors `is_branch_ref`. */
+export function isBranchRef(s: string): boolean {
+  if (!s.startsWith("refs/heads/")) return false;
+  const name = s.slice("refs/heads/".length);
+  if (new TextEncoder().encode(s).length > 200 || name === "" || name === "@" || name.endsWith("/") || name.endsWith(".")) return false;
+  if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
+  if ([...name].some((c) => c.charCodeAt(0) < 0x20 || c === "\x7f" || " ~^:?*[\\".includes(c))) return false;
+  return name.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
+}
+const gitRef = branded<P.GitRef>("GitRef", isBranchRef);
+
+function cpIndex(v: unknown, p: string): P.CpIndex {
+  const n = uint(v, p);
+  if (n < 1 || n > 15) fail(p, `CpIndex ${n} is not 1 to 15`);
+  return n as P.CpIndex;
+}
 
 function asId<T>(parse: (v: unknown, p: string) => T) {
   return (s: string): T => parse(s, "id");
@@ -164,6 +194,13 @@ export const ids = {
   profile: asId(profileName),
   a2a: asId(a2aName),
   hubCall: asId(hubCallId),
+  cp: asId(cpId),
+  object: asId(objectName),
+  repo: asId(repoName),
+  gitRef: asId(gitRef),
+  sha1: asId(sha1),
+  source: asId(sourceName),
+  workItem: asId(workItemId),
 };
 
 function actor(v: unknown, path: string): P.Actor {
@@ -183,19 +220,48 @@ function actor(v: unknown, path: string): P.Actor {
   }
 }
 
+function repoBase(v: unknown, path: string): P.RepoBase {
+  const s = str(v, path);
+  if (isBranchRef(s) || /^[0-9a-f]{40}$/.test(s)) return s as P.RepoBase;
+  return fail(path, "expected a branch ref or a 40-hex commit");
+}
+
 function repoRef(v: unknown, path: string): P.RepoRef {
   const o = obj(v, path);
   const provider = str(o.provider, `${path}.provider`);
-  const node = nodeId(o.node, `${path}.node`);
+  const node = () => nodeId(o.node, `${path}.node`);
   switch (provider) {
     case "node_local":
-      return { provider, node, name: str(o.name, `${path}.name`) };
+    case "container":
+      return { provider, node: node(), name: str(o.name, `${path}.name`) };
     case "session_fork":
     case "session_share":
-      return { provider, node, parent: sessionId(o.parent, `${path}.parent`) };
+      return { provider, node: node(), parent: sessionId(o.parent, `${path}.parent`) };
+    case "remote":
+      if (o.node !== undefined) fail(`${path}.node`, "a remote workspace names no node");
+      return { provider, repo: repoName(o.repo, `${path}.repo`), base: repoBase(o.base, `${path}.base`) };
+    case "dolt":
+      return { provider, node: node(), db: doltDb(o.db, `${path}.db`) };
     default:
       return fail(`${path}.provider`, `unknown provider ${JSON.stringify(provider)}`);
   }
+}
+
+export const WORKSPACE_PROVIDERS: readonly P.WorkspaceProviderId[] = ["git-worktree", "repo", "container", "dolt"];
+const workspaceProvider = oneOf<P.WorkspaceProviderId>(WORKSPACE_PROVIDERS);
+/** `PROVIDER_OF` (§1.7): the one table from a workspace to its provider. */
+export const PROVIDER_OF: Record<P.RepoRef["provider"], P.WorkspaceProviderId> = {
+  node_local: "git-worktree",
+  session_fork: "git-worktree",
+  session_share: "git-worktree",
+  remote: "repo",
+  container: "container",
+  dolt: "dolt",
+};
+
+function workspaceInfo(v: unknown, p: string): P.WorkspaceInfo {
+  const o = obj(v, p);
+  return { provider: workspaceProvider(o.provider, `${p}.provider`), ready: bool(o.ready, `${p}.ready`), detail: nullable(o.detail, `${p}.detail`, str) };
 }
 
 export const EFFORTS: readonly P.Effort[] = ["low", "medium", "high", "max"];
@@ -208,6 +274,7 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
   return pick({
     features: nullable(o.features, `${path}.features`, (x, xp) => arr(x, xp, str)),
     max_live_sessions: nullable(o.max_live_sessions, `${path}.max_live_sessions`, uint),
+    workspaces: nullable(o.workspaces, `${path}.workspaces`, (x, xp) => arr(x, xp, workspaceInfo)),
     os: str(o.os, `${path}.os`),
     harnesses: arr(o.harnesses, `${path}.harnesses`, (h, p): P.HarnessInfo => {
       const x = obj(h, p);
@@ -241,7 +308,7 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
         };
       }),
     },
-  }, ["features", "max_live_sessions"]);
+  }, ["features", "max_live_sessions", "workspaces"]);
 }
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
@@ -363,6 +430,17 @@ const REGISTRY_ITEMS: Record<string, (o: Obj, p: string) => P.RegistryItem> = {
     const card_url = str(o.card_url, `${p}.card_url`);
     if (!/^https?:\/\//.test(card_url)) fail(`${p}.card_url`, "card_url must be http(s)");
     return { kind: "a2a_agent", name: a2aName(o.name, `${p}.name`), card_url, auth: oneOf<P.A2aAuth>(["none", "bearer_secret"])(o.auth, `${p}.auth`) };
+  },
+  github_source: (o, p) => {
+    const repo = str(o.repo, `${p}.repo`);
+    const i = repo.indexOf("/");
+    const part = (x: string) => x.length >= 1 && x.length <= 100 && /^[A-Za-z0-9._-]+$/.test(x);
+    if (i < 0 || !part(repo.slice(0, i)) || !part(repo.slice(i + 1))) fail(`${p}.repo`, `repo is owner/name, got ${JSON.stringify(repo)}`);
+    const events = arr(o.events, `${p}.events`, githubEvent);
+    if (events.length === 0 || events.length > 2 || (events.length === 2 && events[0] === events[1])) fail(`${p}.events`, "events lists each event at most once, at least one");
+    const trigger = str(o.trigger, `${p}.trigger`);
+    if (utf8Len(trigger) < 1 || utf8Len(trigger) > 32 || CONTROL.test(trigger)) fail(`${p}.trigger`, "trigger is 1 to 32 bytes");
+    return { kind: "github_source", name: sourceName(o.name, `${p}.name`), repo, events, trigger, allow_authors: arr(o.allow_authors, `${p}.allow_authors`, str) };
   },
 };
 
@@ -496,10 +574,23 @@ function agentSetup(v: unknown, p: string): P.AgentSetup {
 }
 
 /** The one table from wire `type` to payload parser. Mirrors `EventBody::from_parts`. */
+const githubEvent = oneOf<P.GithubEvent>(["issue_comment", "pull_request_review_comment"]);
+const epochMode = oneOf<P.EpochMode>(["initial", "handoff", "force"]);
+
+function pushedRef(v: unknown, p: string): P.PushedRef {
+  const o = obj(v, p);
+  return { repo: repoName(o.repo, `${p}.repo`), ref: gitRef(o.ref, `${p}.ref`), commit: sha1(o.commit, `${p}.commit`) };
+}
+
 const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
   ["epoch", (v, p): P.EpochMarker => {
     const o = obj(v, p);
-    return { epoch: epoch(o.epoch, `${p}.epoch`), primary: str(o.primary, `${p}.primary`) };
+    return pick({
+      epoch: epoch(o.epoch, `${p}.epoch`),
+      primary: str(o.primary, `${p}.primary`),
+      mode: nullable(o.mode, `${p}.mode`, epochMode),
+      previous: nullable(o.previous, `${p}.previous`, epoch),
+    }, ["mode", "previous"]);
   }],
   ["prompt", (v, p): P.PromptPayload => {
     const o = obj(v, p);
@@ -561,13 +652,15 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
   ["workspace", (v, p): P.Checkpoint => {
     const o = obj(v, p);
     const t = obj(o.trailers, `${p}.trailers`);
-    return {
+    const vcs = nullable(o.vcs, `${p}.vcs`, oneOf<P.Vcs>(["git", "dolt"]));
+    const commitOf = vcs === "dolt" ? doltHash : gitSha;
+    return pick({
       op: oneOf<P.CheckpointOp>(["checkpoint"])(o.op, `${p}.op`),
       node: nodeId(o.node, `${p}.node`),
       repo: repoRef(o.repo, `${p}.repo`),
       branch: str(o.branch, `${p}.branch`),
-      commit: gitSha(o.commit, `${p}.commit`),
-      parent: gitSha(o.parent, `${p}.parent`),
+      commit: commitOf(o.commit, `${p}.commit`) as string,
+      parent: commitOf(o.parent, `${p}.parent`) as string,
       files_changed: uint(o.files_changed, `${p}.files_changed`),
       agent_commits: uint(o.agent_commits, `${p}.agent_commits`),
       trailers: {
@@ -576,7 +669,9 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
         harness: harnessId(t.harness, `${p}.trailers.harness`),
         model: str(t.model, `${p}.trailers.model`),
       },
-    };
+      vcs,
+      pushed: nullable(o.pushed, `${p}.pushed`, pushedRef),
+    }, ["vcs", "pushed"]);
   }],
   ["status", (v, p): P.StatusChange => {
     const o = obj(v, p);
@@ -789,6 +884,25 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
     const o = obj(v, p);
     return { reason: closeReason(o.reason, `${p}.reason`), by: obj(o.by, `${p}.by`) as Json };
   }],
+  ["placement", (v, p): P.PlacementPayload => {
+    const o = obj(v, p);
+    const n = obj(o.need, `${p}.need`);
+    return {
+      node: nodeId(o.node, `${p}.node`),
+      previous: nullable(o.previous, `${p}.previous`, nodeId),
+      reason: oneOf<P.PlacementReason>(["requested", "same_as_spawner", "capability", "moved_offline"])(o.reason, `${p}.reason`),
+      need: { harness: harnessId(n.harness, `${p}.need.harness`), model: str(n.model, `${p}.need.model`), provider: workspaceProvider(n.provider, `${p}.need.provider`) },
+      candidates: arr(o.candidates, `${p}.candidates`, (c, cp): P.PlacementCandidate => {
+        const x = obj(c, cp);
+        return {
+          node: nodeId(x.node, `${cp}.node`),
+          name: str(x.name, `${cp}.name`),
+          eligible: bool(x.eligible, `${cp}.eligible`),
+          why: nullable(x.why, `${cp}.why`, oneOf<P.IneligibleWhy>(["harness_missing", "harness_not_ready", "workspace_missing", "workspace_not_ready", "busy", "not_allowed", "offline"])),
+        };
+      }),
+    };
+  }],
 ]);
 
 function body(v: number, type: string, payload: unknown, path: string): P.EventBody {
@@ -915,10 +1029,32 @@ function nodeToCp(v: unknown): P.NodeToCp {
       };
     }
     case "coord":
-      return { t, call: hubCallId(o.call, "$.call"), session: sessionId(o.session, "$.session"), tool: str(o.tool, "$.tool"), args: present(o.args, "$.args") };
+      return {
+        t,
+        call: hubCallId(o.call, "$.call"),
+        session: sessionId(o.session, "$.session"),
+        tool: str(o.tool, "$.tool"),
+        args: present(o.args, "$.args"),
+        fork: nullable(o.fork, "$.fork", (x, p) => {
+          const f = obj(x, p);
+          return { repo: repoName(f.repo, `${p}.repo`), base: sha1(f.base, `${p}.base`) };
+        }),
+      };
+    case "budget_lease":
+      return { t, root: sessionId(o.root, "$.root"), want: leaseAmount(o.want, "$.want"), held: leaseAmount(o.held, "$.held"), spent: leaseAmount(o.spent, "$.spent") };
     default:
       return fail("$.t", `unknown frame ${JSON.stringify(t)}`);
   }
+}
+
+function leaseAmount(v: unknown, p: string): P.LeaseAmount {
+  const o = obj(v, p);
+  return { tokens: uint(o.tokens, `${p}.tokens`), nanousd: uint(o.nanousd, `${p}.nanousd`) };
+}
+
+function cpEndpoint(v: unknown, p: string): P.CpEndpoint {
+  const o = obj(v, p);
+  return { cp: cpId(o.cp, `${p}.cp`), index: cpIndex(o.index, `${p}.index`), url: str(o.url, `${p}.url`) };
 }
 
 function rejectReason(o: Obj): P.RejectReason {
@@ -959,6 +1095,8 @@ function job(v: unknown, path: string): P.Job {
       return { kind, text: str(o.text, `${path}.text`), turn: uint(o.turn, `${path}.turn`) };
     case "close":
       return { kind, reason: closeReason(o.reason, `${path}.reason`) };
+    case "mirror_push":
+      return { kind, repo: repoName(o.repo, `${path}.repo`), url: str(o.url, `${path}.url`), ref: gitRef(o.ref, `${path}.ref`), commit: sha1(o.commit, `${path}.commit`) };
     default:
       return fail(`${path}.kind`, `unknown job ${JSON.stringify(kind)}`);
   }
@@ -969,7 +1107,14 @@ function cpToNode(v: unknown): P.CpToNode {
   const t = str(o.t, "$.t");
   switch (t) {
     case "welcome":
-      return { t, protocol: uint(o.protocol, "$.protocol"), node: nodeId(o.node, "$.node"), server_time: timestamp(o.server_time, "$.server_time") };
+      return pick({
+        t,
+        protocol: uint(o.protocol, "$.protocol"),
+        node: nodeId(o.node, "$.node"),
+        server_time: timestamp(o.server_time, "$.server_time"),
+        cp: nullable(o.cp, "$.cp", cpId),
+        endpoints: nullable(o.endpoints, "$.endpoints", (x, p) => arr(x, p, cpEndpoint)),
+      }, ["cp", "endpoints"]);
     case "ack":
       return {
         t,
@@ -989,6 +1134,16 @@ function cpToNode(v: unknown): P.CpToNode {
         t,
         call: hubCallId(o.call, "$.call"),
         reply: { ok: bool(r.ok, "$.reply.ok"), code: nullable(r.code, "$.reply.code", str), text: str(r.text, "$.reply.text"), data: present(r.data, "$.reply.data") },
+      };
+    }
+    case "moved":
+      return { t, to: cpId(o.to, "$.to"), reason: oneOf<P.MovedReason>(["handoff", "force", "replica"])(o.reason, "$.reason"), ...(o.url === undefined ? {} : { url: str(o.url, "$.url") }) };
+    case "budget_grant": {
+      const l = obj(o.lease, "$.lease");
+      return {
+        t,
+        root: sessionId(o.root, "$.root"),
+        lease: { grant: leaseAmount(l.grant, "$.lease.grant"), total_granted: leaseAmount(l.total_granted, "$.lease.total_granted"), lease_id: str(l.lease_id, "$.lease.lease_id") },
       };
     }
     default:
@@ -1055,8 +1210,28 @@ function apiError(v: unknown): P.ApiError {
     case "floor_unenforceable":
     case "busy":
       return { error };
+    case "unknown_outcome":
+    case "no_route":
+    case "already_member":
+    case "index_taken":
+    case "identity_mismatch":
+    case "not_sync":
+    case "primary_reachable":
+    case "lag_changed":
+    case "name_taken":
+    case "no_capable_node":
+    case "expired":
+    case "used":
+    case "wrong_deployment":
+    case "revoked":
+      return { error };
+    case "read_only":
+      return { error, primary: nullable(o.primary, "$.primary", cpEndpoint) };
+    case "draining":
+      return { error, retry_after_ms: uint(o.retry_after_ms, "$.retry_after_ms") };
     case "bad_item":
     case "bad_limits":
+    case "not_allowed":
       return { error, message: str(o.message, "$.message") };
     default:
       return fail("$.error", `unknown error ${JSON.stringify(error)}`);
@@ -1070,6 +1245,236 @@ function pairClaimResponse(v: unknown): P.PairClaimResponse {
   } catch {
     return { device: deviceId(o.device, "$.device") };
   }
+}
+
+// ---------- M4: replication (§1.3 to §1.5), nodes, sources, links, repos ----------
+
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+const REAL_TEXT = /^-?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+export const REPL_CLASSES: readonly P.ReplClass[] = ["UserDO", "RegistryDO", "SessionDO", "SwarmDO", "TaskBoardDO", "TopicDO", "RepoDO"];
+export const SHIP_MAX_ENTRIES = 256;
+export const PULL_MAX_BYTES = 4 << 20;
+
+function isBigInt(s: string): boolean {
+  if (!/^-?(0|[1-9][0-9]*)$/.test(s)) return false;
+  const n = BigInt(s);
+  return n >= I64_MIN && n <= I64_MAX && (n > MAX_SAFE || n < -MAX_SAFE);
+}
+
+/** One SQLite value; mirrors `SqlJson::from_value`. */
+export function sqlJson(v: unknown, p: string): P.SqlJson {
+  if (v === null || typeof v === "string") return v;
+  if (typeof v === "number") {
+    if (!Number.isSafeInteger(v)) fail(p, `${v} is not a safe integer; reals travel as $real and large integers as $int`);
+    return v;
+  }
+  const o = obj(v, p);
+  const keys = Object.keys(o);
+  if (keys.length !== 1) fail(p, "not an SQL value");
+  const k = keys[0] as string;
+  const x = o[k];
+  if (typeof x !== "string") fail(p, `${k} needs a string`);
+  if (k === "$int" && isBigInt(x)) return { $int: x };
+  if (k === "$real" && REAL_TEXT.test(x)) return { $real: x };
+  if (k === "$hex" && /^([0-9a-f]{2})*$/.test(x)) return { $hex: x };
+  return fail(p, `invalid ${k}: ${JSON.stringify(x)}`);
+}
+
+function sqlRow(v: unknown, p: string): Record<string, P.SqlJson> {
+  const o = obj(v, p);
+  return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, sqlJson(x, `${p}.${k}`)]));
+}
+
+const tableName = branded<string>("table name", ascii(/^[a-z_][a-z0-9_]{0,63}$/));
+
+function rowChange(v: unknown, p: string): P.RowChange {
+  const o = obj(v, p);
+  const op = str(o.op, `${p}.op`);
+  switch (op) {
+    case "put":
+      return { op, t: tableName(o.t, `${p}.t`), row: sqlRow(o.row, `${p}.row`) };
+    case "del":
+      return { op, t: tableName(o.t, `${p}.t`), key: sqlRow(o.key, `${p}.key`) };
+    case "tbl":
+      return { op, t: tableName(o.t, `${p}.t`), rows: arr(o.rows, `${p}.rows`, sqlRow) };
+    default:
+      return fail(`${p}.op`, `unknown op ${JSON.stringify(op)}`);
+  }
+}
+
+/** Mirrors `ResendCmd`'s deserializer: a non-resendable command never stores arguments. */
+function resendCmd(v: unknown, p: string): P.ResendCmd {
+  const o = obj(v, p);
+  const text = (k: string): string => {
+    const x = o[k];
+    if (typeof x !== "string" || x === "") fail(`${p}.${k}`, `ResendCmd needs a non-empty string ${k}`);
+    return x;
+  };
+  const method = text("method");
+  const key = text("key");
+  if (o.resend === undefined) {
+    if (o.args === undefined || o.args_sha256 !== undefined) fail(p, "a resendable command has args and no args_sha256");
+    return { method, args: o.args as Json, key };
+  }
+  if (o.resend !== false) fail(`${p}.resend`, "resend is false or absent");
+  if (o.args !== undefined) fail(`${p}.args`, "a non-resendable command stores no args");
+  const args_sha256 = text("args_sha256");
+  if (!/^[0-9a-f]{64}$/.test(args_sha256)) fail(`${p}.args_sha256`, "args_sha256 is 64 lowercase hex");
+  return { method, key, args_sha256, resend: false };
+}
+
+function tip(v: unknown, p: string): P.Tip {
+  const o = obj(v, p);
+  return { seq: uint(o.seq, `${p}.seq`), epoch: epoch(o.epoch, `${p}.epoch`), sha: hex64(o.sha, `${p}.sha`) };
+}
+
+const roleName = oneOf<P.RoleName>(["primary", "draining", "replica", "deposed", "fresh"]);
+const replClass = oneOf<P.ReplClass>(REPL_CLASSES);
+
+function roleView(v: unknown, p: string): P.RoleView {
+  const o = obj(v, p);
+  return { role: roleName(o.role, `${p}.role`), epoch: epoch(o.epoch, `${p}.epoch`), primary: nullable(o.primary, `${p}.primary`, cpId), tip: tip(o.tip, `${p}.tip`) };
+}
+
+export function replEntry(v: unknown, p: string): P.ReplEntry {
+  const o = obj(v, p);
+  const s = uint(o.seq, `${p}.seq`);
+  if (s < 1) fail(`${p}.seq`, "seq starts at 1");
+  return {
+    seq: s,
+    epoch: epoch(o.epoch, `${p}.epoch`),
+    ts: timestamp(o.ts, `${p}.ts`),
+    kind: oneOf<P.EntryKind>(["changes", "epoch"])(o.kind, `${p}.kind`),
+    cmds: arr(o.cmds, `${p}.cmds`, resendCmd),
+    changes: arr(o.changes, `${p}.changes`, rowChange),
+    sha: hex64(o.sha, `${p}.sha`),
+  };
+}
+
+/** `{ ok: true, ...ok }` or `{ ok: false, ...fail }`. */
+function okOrFail<A, B>(v: unknown, ok: (o: Obj) => A, failed: (o: Obj) => B): ({ ok: true } & A) | ({ ok: false } & B) {
+  const o = obj(v, "$");
+  if (o.ok === true) return { ok: true, ...ok(o) };
+  if (o.ok === false) return { ok: false, ...failed(o) };
+  return fail("$.ok", "ok must be true or false");
+}
+
+function shipFailure(o: Obj): P.ShipFailure {
+  const reason = str(o.reason, "$.reason");
+  switch (reason) {
+    case "stale_epoch":
+      return { reason, epoch: epoch(o.epoch, "$.epoch"), primary: cpId(o.primary, "$.primary") };
+    case "mismatch":
+      return { reason, tip: tip(o.tip, "$.tip") };
+    case "need_snapshot":
+      return { reason };
+    case "schema_mismatch":
+      return { reason, schema: uint(o.schema, "$.schema") };
+    default:
+      return fail("$.reason", `unknown reason ${JSON.stringify(reason)}`);
+  }
+}
+
+function snapshotCursor(v: unknown, p: string): P.SnapshotCursor {
+  const o = obj(v, p);
+  return { table: tableName(o.table, `${p}.table`), after: arr(o.after, `${p}.after`, sqlJson) };
+}
+
+function cpProbe(v: unknown, p: string): P.CpProbe {
+  const o = obj(v, p);
+  return { cp: cpId(o.cp, `${p}.cp`), url: str(o.url, `${p}.url`) };
+}
+
+function cpLink(v: unknown, p: string): P.CpLink {
+  const o = obj(v, p);
+  return { from: cpId(o.from, `${p}.from`), to: cpId(o.to, `${p}.to`), url: str(o.url, `${p}.url`), checked_at: timestamp(o.checked_at, `${p}.checked_at`) };
+}
+
+function cpMember(v: unknown, p: string): P.CpMember {
+  const o = obj(v, p);
+  return { cp: cpId(o.cp, `${p}.cp`), index: cpIndex(o.index, `${p}.index`), url: str(o.url, `${p}.url`), sync: bool(o.sync, `${p}.sync`) };
+}
+
+function replicationStatus(v: unknown): P.ReplicationStatus {
+  const o = obj(v, "$");
+  const me = obj(o.self, "$.self");
+  const f = obj(o.force, "$.force");
+  return {
+    self: {
+      cp: cpId(me.cp, "$.self.cp"),
+      index: cpIndex(me.index, "$.self.index"),
+      url: str(me.url, "$.self.url"),
+      role: oneOf<P.SelfRole>(["primary", "replica", "draining", "deposed", "mixed"])(me.role, "$.self.role"),
+    },
+    primary: nullable(o.primary, "$.primary", cpEndpoint),
+    epoch: epoch(o.epoch, "$.epoch"),
+    deployments: arr(o.deployments, "$.deployments", (x, p): P.DeploymentStatus => {
+      const d = obj(x, p);
+      return {
+        cp: cpMember(d.cp, `${p}.cp`),
+        role: oneOf<P.MemberRole>(["primary", "draining", "replica", "deposed", "fresh", "detached", "unknown"])(d.role, `${p}.role`),
+        lag_entries: uint(d.lag_entries, `${p}.lag_entries`),
+        lagging_objects: uint(d.lagging_objects, `${p}.lagging_objects`),
+        last_contact_at: nullable(d.last_contact_at, `${p}.last_contact_at`, str),
+        last_error: nullable(d.last_error, `${p}.last_error`, str),
+      };
+    }),
+    links: arr(o.links, "$.links", cpLink),
+    objects: uint(o.objects, "$.objects"),
+    handoff: nullable(o.handoff, "$.handoff", (x, p): P.HandoffProgress => {
+      const h = obj(x, p);
+      return {
+        to: cpId(h.to, `${p}.to`),
+        phase: oneOf<P.HandoffPhase>(["fence", "drain", "assume"])(h.phase, `${p}.phase`),
+        started_at: timestamp(h.started_at, `${p}.started_at`),
+        remaining: uint(h.remaining, `${p}.remaining`),
+      };
+    }),
+    force: { allowed: bool(f.allowed, "$.force.allowed"), silent_ms: uint(f.silent_ms, "$.force.silent_ms"), lag_entries: uint(f.lag_entries, "$.force.lag_entries"), not_resendable: uint(f.not_resendable, "$.force.not_resendable") },
+    claims_paused: nullable(o.claims_paused, "$.claims_paused", cpId),
+    reissue: o.reissue === undefined ? [] : arr(o.reissue, "$.reissue", (x, p) => {
+      const r = obj(x, p);
+      return { method: str(r.method, `${p}.method`), key: str(r.key, `${p}.key`) };
+    }),
+  };
+}
+
+function nodeView(v: unknown, p: string): P.NodeView {
+  const o = obj(v, p);
+  return {
+    node: nodeId(o.node, `${p}.node`),
+    name: str(o.name, `${p}.name`),
+    online: bool(o.online, `${p}.online`),
+    last_seen: timestamp(o.last_seen, `${p}.last_seen`),
+    capabilities: capabilities(o.capabilities, `${p}.capabilities`),
+    cp: nullable(o.cp, `${p}.cp`, cpId),
+    live_sessions: uint(o.live_sessions, `${p}.live_sessions`),
+    max_live_sessions: nullable(o.max_live_sessions, `${p}.max_live_sessions`, uint),
+    agents: arr(o.agents, `${p}.agents`, (x, ap): P.NodeAgent => {
+      const a = obj(x, ap);
+      return { session: sessionId(a.session, `${ap}.session`), name: nullable(a.name, `${ap}.name`, agentName), root: nullable(a.root, `${ap}.root`, sessionId), state: sessionState(a.state, `${ap}.state`) };
+    }),
+  };
+}
+
+function workItem(v: unknown, p: string): P.WorkItem {
+  const o = obj(v, p);
+  return {
+    id: workItemId(o.id, `${p}.id`),
+    source: sourceName(o.source, `${p}.source`),
+    event: githubEvent(o.event, `${p}.event`),
+    repo: str(o.repo, `${p}.repo`),
+    number: uint(o.number, `${p}.number`),
+    title: str(o.title, `${p}.title`),
+    url: str(o.url, `${p}.url`),
+    author: str(o.author, `${p}.author`),
+    body: str(o.body, `${p}.body`),
+    delivery: str(o.delivery, `${p}.delivery`),
+    created_at: timestamp(o.created_at, `${p}.created_at`),
+    state: oneOf<P.WorkItemState>(["open", "dismissed"])(o.state, `${p}.state`),
+  };
 }
 
 const API = {
@@ -1094,13 +1499,20 @@ const API = {
     return pick({
       client_request_id: str(o.client_request_id, "$.client_request_id"),
       prompt: str(o.prompt, "$.prompt"),
-      node: nodeId(o.node, "$.node"),
+      node: nullable(o.node, "$.node", nodeId),
       harness: harnessId(o.harness, "$.harness"),
       model: str(o.model, "$.model"),
       repo: repoRef(o.repo, "$.repo"),
       effort: nullable(o.effort, "$.effort", effort),
       limits: nullable(o.limits, "$.limits", treeLimits),
       approval_floor: nullable(o.approval_floor, "$.approval_floor", approvalFloor),
+      nodes: nullable(o.nodes, "$.nodes", (x, p): P.NodeAllow => (x === "any" ? "any" : Array.isArray(x) ? arr(x, p, nodeId) : fail(p, 'nodes is "any" or a list of node ids'))),
+      on_offline: nullable(o.on_offline, "$.on_offline", oneOf<P.OnOffline>(["wait", "move"])),
+      move_after_ms: nullable(o.move_after_ms, "$.move_after_ms", (x, p) => {
+        const n = uint(x, p);
+        if (n < 10_000 || n > 3_600_000) fail(p, `move_after_ms ${n} is not 10000 to 3600000`);
+        return n;
+      }),
     }, ["limits", "approval_floor"]);
   },
   create_session_response: (v: unknown): P.CreateSessionResponse => ({ session: sessionId(obj(v, "$").session, "$.session") }),
@@ -1126,6 +1538,167 @@ const API = {
   registry_item: (v: unknown): P.RegistryItem => registryItem(v, "$"),
   registry_snapshot: (v: unknown): P.RegistrySnapshot => registrySnapshot(v, "$"),
   registry_write_response: (v: unknown): P.RegistryWriteResponse => ({ version: registryVersion(obj(v, "$").version, "$.version") }),
+  node_view_list: (v: unknown): P.NodeView[] => arr(v, "$", nodeView),
+  me_links_request: (v: unknown): P.MeLinksRequest => ({ cp: cpId(obj(v, "$").cp, "$.cp") }),
+  me_links_response: (v: unknown): P.MeLinksResponse => {
+    const o = obj(v, "$");
+    return { link: str(o.link, "$.link"), expires_at: timestamp(o.expires_at, "$.expires_at") };
+  },
+  login_request: (v: unknown): P.LoginRequest => ({ ticket: str(obj(v, "$").ticket, "$.ticket") }),
+  repo_put_request: (v: unknown): P.RepoPutRequest => {
+    const o = obj(v, "$");
+    const out: P.RepoPutRequest = pick({ trunk: nullable(o.trunk, "$.trunk", str) }, ["trunk"]);
+    if (o.mirror !== undefined) out.mirror = nullable(o.mirror, "$.mirror", (x, p) => ({ url: str(obj(x, p).url, `${p}.url`) }));
+    return out;
+  },
+  repo_put_response: (v: unknown): P.RepoPutResponse => {
+    const o = obj(v, "$");
+    return {
+      repo: repoName(o.repo, "$.repo"),
+      trunk: str(o.trunk, "$.trunk"),
+      refs: arr(o.refs, "$.refs", (x, p) => {
+        const r = obj(x, p);
+        return { name: gitRef(r.name, `${p}.name`), tip: sha1(r.tip, `${p}.tip`) };
+      }),
+    };
+  },
+  work_item: (v: unknown): P.WorkItem => workItem(v, "$"),
+  webhook_outcome: (v: unknown): P.WebhookOutcome => {
+    const o = obj(v, "$");
+    if (o.accepted === true) {
+      if (o.work_item === undefined) fail("$.work_item", "missing work_item");
+      return { accepted: true, work_item: workItemId(o.work_item, "$.work_item") };
+    }
+    if (o.accepted === false) {
+      if (o.ignored === undefined) fail("$.ignored", "missing ignored");
+      return { accepted: false, ignored: oneOf<P.WebhookIgnored>(["event", "action", "repo", "trigger", "author", "duplicate"])(o.ignored, "$.ignored") };
+    }
+    return fail("$.accepted", "accepted must be true or false");
+  },
+  repl_entry: (v: unknown): P.ReplEntry => replEntry(v, "$"),
+  epoch_entry_body: (v: unknown): P.EpochEntryBody => {
+    const o = obj(v, "$");
+    return {
+      epoch: epoch(o.epoch, "$.epoch"),
+      primary: cpId(o.primary, "$.primary"),
+      mode: epochMode(o.mode, "$.mode"),
+      previous: nullable(o.previous, "$.previous", epoch),
+      forced_from: nullable(o.forced_from, "$.forced_from", (x, p) => {
+        const f = obj(x, p);
+        return { cp: cpId(f.cp, `${p}.cp`), seq: uint(f.seq, `${p}.seq`), sha: hex64(f.sha, `${p}.sha`) };
+      }),
+    };
+  },
+  ship_batch: (v: unknown): P.ShipBatch => {
+    const o = obj(v, "$");
+    const out = { from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), epoch: epoch(o.epoch, "$.epoch"), prev: tip(o.prev, "$.prev"), entries: arr(o.entries, "$.entries", replEntry) };
+    if (out.entries.length > SHIP_MAX_ENTRIES) fail("$.entries", `${out.entries.length} entries in one ship; at most ${SHIP_MAX_ENTRIES}`);
+    return out;
+  },
+  ship_reply: (v: unknown): P.ShipReply => okOrFail(v, (o) => ({ tip: tip(o.tip, "$.tip") }), shipFailure),
+  pull_request: (v: unknown): P.PullRequest => {
+    const o = obj(v, "$");
+    const out = { from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), seen: epoch(o.seen, "$.seen"), after: tip(o.after, "$.after"), max_bytes: uint(o.max_bytes, "$.max_bytes") };
+    if (out.max_bytes < 1 || out.max_bytes > PULL_MAX_BYTES) fail("$.max_bytes", `max_bytes ${out.max_bytes} is not 1 to ${PULL_MAX_BYTES}`);
+    return out;
+  },
+  pull_reply: (v: unknown): P.PullReply =>
+    okOrFail(
+      v,
+      (o) => ({ role: roleView(o.role, "$.role"), entries: arr(o.entries, "$.entries", replEntry), tip: tip(o.tip, "$.tip"), handoff_to: nullable(o.handoff_to, "$.handoff_to", cpId) }),
+      (o) => ({ reason: oneOf<P.PullFailReason>(["mismatch", "need_snapshot", "schema_mismatch"])(o.reason, "$.reason"), tip: nullable(o.tip, "$.tip", tip), schema: nullable(o.schema, "$.schema", uint) }),
+    ),
+  snapshot_request: (v: unknown): P.SnapshotRequest => {
+    const o = obj(v, "$");
+    return { from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), cursor: nullable(o.cursor, "$.cursor", snapshotCursor) };
+  },
+  snapshot_page: (v: unknown): P.SnapshotPage => {
+    const o = obj(v, "$");
+    return { as_of: tip(o.as_of, "$.as_of"), schema: uint(o.schema, "$.schema"), table: tableName(o.table, "$.table"), rows: arr(o.rows, "$.rows", sqlRow), next: nullable(o.next, "$.next", snapshotCursor) };
+  },
+  digest_reply: (v: unknown): P.DigestReply => {
+    const o = obj(v, "$");
+    return {
+      tip: tip(o.tip, "$.tip"),
+      tables: arr(o.tables, "$.tables", (x, p) => {
+        const t = obj(x, p);
+        return { table: tableName(t.table, `${p}.table`), rows: uint(t.rows, `${p}.rows`), sha: hex64(t.sha, `${p}.sha`) };
+      }),
+    };
+  },
+  hello_request: (v: unknown): P.HelloRequest => ({ probe: arr(obj(v, "$").probe, "$.probe", cpProbe) }),
+  hello_reply: (v: unknown): P.HelloReply => {
+    const o = obj(v, "$");
+    const schema: Partial<Record<P.ReplClass, number>> = {};
+    for (const [k, x] of Object.entries(obj(o.schema, "$.schema"))) schema[replClass(k, `$.schema.${k}`)] = uint(x, `$.schema.${k}`);
+    return {
+      cp: cpId(o.cp, "$.cp"),
+      index: cpIndex(o.index, "$.index"),
+      url: str(o.url, "$.url"),
+      schema,
+      bundle_sha256: hex64(o.bundle_sha256, "$.bundle_sha256"),
+      reached: arr(o.reached, "$.reached", cpProbe),
+    };
+  },
+  assume_request: (v: unknown): P.AssumeRequest => {
+    const o = obj(v, "$");
+    return { from: cpId(o.from, "$.from"), tip: tip(o.tip, "$.tip"), mode: oneOf<P.AssumeMode>(["handoff"])(o.mode, "$.mode") };
+  },
+  release_request: (v: unknown): P.ReleaseRequest => {
+    const o = obj(v, "$");
+    return { from: cpId(o.from, "$.from"), tip: tip(o.tip, "$.tip") };
+  },
+  handoff_reply: (v: unknown): P.HandoffReply =>
+    okOrFail(
+      v,
+      (o) => ({ epoch: epoch(o.epoch, "$.epoch") }),
+      (o) => ({ reason: oneOf<P.HandoffFailReason>(["tip_moved", "not_draining", "stale_epoch"])(o.reason, "$.reason"), tip: tip(o.tip, "$.tip") }),
+    ),
+  resend_request: (v: unknown): P.ResendRequest => {
+    const o = obj(v, "$");
+    const e = obj(o.entry, "$.entry");
+    return { from: cpId(o.from, "$.from"), entry: { seq: uint(e.seq, "$.entry.seq"), epoch: epoch(e.epoch, "$.entry.epoch") }, cmd: resendCmd(o.cmd, "$.cmd") };
+  },
+  resend_reply: (v: unknown): P.ResendReply =>
+    okOrFail(
+      v,
+      (o) => ({ outcome: oneOf<P.ResendOutcome>(["applied", "already_present"])(o.outcome, "$.outcome") }),
+      (o) => ({ reason: oneOf<P.ResendFailReason>(["not_primary", "not_resendable", "rejected"])(o.reason, "$.reason"), detail: str(o.detail, "$.detail") }),
+    ),
+  cp_link: (v: unknown): P.CpLink => cpLink(v, "$"),
+  replication_status: replicationStatus,
+  object_repl_states: (v: unknown): P.ObjectReplState[] =>
+    arr(v, "$", (x, p) => {
+      const o = obj(x, p);
+      return {
+        name: objectName(o.name, `${p}.name`),
+        class: replClass(o.class, `${p}.class`),
+        role: roleName(o.role, `${p}.role`),
+        epoch: epoch(o.epoch, `${p}.epoch`),
+        tip: tip(o.tip, `${p}.tip`),
+        peers: arr(o.peers, `${p}.peers`, (y, pp) => {
+          const q = obj(y, pp);
+          return { cp: cpId(q.cp, `${pp}.cp`), acked: nullable(q.acked, `${pp}.acked`, tip), last_ok_at: nullable(q.last_ok_at, `${pp}.last_ok_at`, str) };
+        }),
+      };
+    }),
+  replicate_request: (v: unknown): P.ReplicateRequest => {
+    const o = obj(v, "$");
+    return { url: str(o.url, "$.url"), sync: nullable(o.sync, "$.sync", bool), client_request_id: str(o.client_request_id, "$.client_request_id") };
+  },
+  replicate_response: (v: unknown): P.ReplicateResponse => {
+    const o = obj(v, "$");
+    return { deployment: cpMember(o.deployment, "$.deployment"), links: arr(o.links, "$.links", cpLink), objects: uint(o.objects, "$.objects") };
+  },
+  handoff_request: (v: unknown): P.HandoffRequest => {
+    const o = obj(v, "$");
+    return { to: cpId(o.to, "$.to"), client_request_id: str(o.client_request_id, "$.client_request_id") };
+  },
+  force_request: (v: unknown): P.ForceRequest => {
+    const o = obj(v, "$");
+    return { client_request_id: str(o.client_request_id, "$.client_request_id"), acknowledge_lag: uint(o.acknowledge_lag, "$.acknowledge_lag") };
+  },
+  sync_request: (v: unknown): P.SyncRequest => ({ cp: cpId(obj(v, "$").cp, "$.cp") }),
 };
 
 export type ApiBody = keyof typeof API;
@@ -1157,8 +1730,8 @@ export function parseApi<K extends ApiBody>(name: K, text: string): Parsed<Retur
 }
 
 export const EVENT_TYPES = [...BODIES.keys(), "unknown"];
-const NODE_TO_CP = ["hello", "events", "job_ack", "coord"];
-const CP_TO_NODE = ["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "coord_reply"];
+const NODE_TO_CP = ["hello", "events", "job_ack", "coord", "budget_lease"];
+const CP_TO_NODE = ["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant"];
 
 /** Every variant the fixture corpus must cover; equal to the Rust `list-variants` output. */
 export const VARIANTS = [

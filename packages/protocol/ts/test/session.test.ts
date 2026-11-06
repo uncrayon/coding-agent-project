@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Event, SessionId } from "../src/index.ts";
 import { emptyView, pendingApprovals, reduceSession, type SessionView } from "../src/index.ts";
-import { approval, approvalRequest, checkpoint, chunk, ev, mcpCall, modelCall, opening, REQ1, REQ2, SESSION, status, tool, toolResult } from "./events.ts";
+import { approval, approvalRequest, checkpoint, chunk, ev, mcpCall, modelCall, NODE, opening, REQ1, REQ2, SESSION, status, tool, toolResult } from "./events.ts";
 
 const fold = (events: Event[], from: SessionView = emptyView(SESSION as SessionId)) => events.reduce(reduceSession, from);
 
@@ -174,4 +174,69 @@ test("agent_message, ping and swarm fold into blocks", () => {
     ev(8, "swarm", { kind: "deadlock", cycle: ["g1", "g2"] }),
   ]);
   assert.deepEqual(v.blocks.slice(-3).map((b) => b.kind), ["agent_message", "ping", "swarm"]);
+});
+
+const N2 = "node:01JC0000000000000000000005";
+const placement = (seq: number, node: string, reason: string, previous: string | null = null) =>
+  ev(seq, "placement", {
+    node,
+    previous,
+    reason,
+    need: { harness: "codex", model: "deepseek-flash", provider: "repo" },
+    candidates: [
+      { node: NODE, name: "n1", eligible: node === NODE, why: node === NODE ? null : "offline" },
+      { node: N2, name: "n2", eligible: node === N2, why: node === N2 ? null : "harness_missing" },
+    ],
+  });
+
+test("placement block names node and reason", () => {
+  const v = fold([...opening(), placement(6, NODE, "capability")]);
+  const b = v.blocks.at(-1);
+  assert.equal(b?.kind, "placement");
+  assert.ok(b?.kind === "placement" && b.node === NODE && b.reason === "capability" && b.previous === null);
+  assert.deepEqual(b?.kind === "placement" && b.candidates.map((c) => c.why), [null, "harness_missing"]);
+  assert.equal(v.node, NODE);
+});
+
+test("moved_offline placement changes the session node", () => {
+  const v = fold([...opening(), placement(6, N2, "requested"), placement(7, NODE, "moved_offline", N2)]);
+  assert.equal(v.node, NODE);
+  assert.deepEqual(v.blocks.filter((b) => b.kind === "placement").map((b) => b.kind === "placement" && [b.reason, b.previous]), [["requested", null], ["moved_offline", N2]]);
+});
+
+test("epoch block keeps mode and primary", () => {
+  const v = fold([...opening(), ev(6, "epoch", { epoch: 34, primary: "cf", mode: "handoff", previous: 17 })]);
+  const b = v.blocks.at(-1);
+  assert.deepEqual(b, { kind: "epoch", seq: 6, epoch: 34, primary: "cf", mode: "handoff", previous: 17 });
+  assert.deepEqual(v.epochs.map((e) => [e.epoch, e.mode]), [[16, "initial"], [34, "handoff"]]);
+});
+
+test("M1 epoch without mode renders as initial", () => {
+  const v = fold(opening());
+  assert.deepEqual(v.epochs, [{ seq: 1, epoch: 16, primary: NODE, mode: "initial", previous: null }]);
+  assert.equal(v.blocks.some((b) => b.kind === "epoch"), false);
+});
+
+test("dolt checkpoint keeps its hash", () => {
+  const dolt = ev(
+    6,
+    "workspace",
+    {
+      ...checkpoint(6).payload,
+      repo: { provider: "dolt", node: NODE, db: "notes" },
+      commit: "t5hojom25qsj5sraacjg1d91qct00dfd",
+      parent: "u5hojom25qsj5sraacjg1d91qct00dfd",
+      vcs: "dolt",
+    },
+    { actor: "node" },
+  );
+  const v = fold([...opening(), dolt]);
+  assert.deepEqual(v.blocks.at(-1), { kind: "checkpoint", seq: 6, commit: "t5hojom25qsj5sraacjg1d91qct00dfd", vcs: "dolt", pushed: null });
+  assert.equal(v.checkpoints[0]?.commit, "t5hojom25qsj5sraacjg1d91qct00dfd");
+});
+
+test("pushed checkpoint names the ref", () => {
+  const pushed = { repo: "demo", ref: `refs/heads/alethio/${SESSION.slice("session:".length)}`, commit: "a".repeat(40) };
+  const v = fold([...opening(), ev(6, "workspace", { ...checkpoint(6).payload, repo: { provider: "remote", repo: "demo", base: "refs/heads/main" }, pushed }, { actor: "node" })]);
+  assert.deepEqual(v.blocks.at(-1), { kind: "checkpoint", seq: 6, commit: "a".repeat(40), vcs: "git", pushed });
 });

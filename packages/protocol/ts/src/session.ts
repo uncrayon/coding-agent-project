@@ -14,10 +14,16 @@ import type {
   ApprovalRequest,
   Checkpoint,
   Compiled,
+  Epoch,
+  EpochMode,
   Event,
   McpCall,
   ModelCall,
   JsonValue,
+  NodeId,
+  PlacementCandidate,
+  PlacementReason,
+  PushedRef,
   RequestId,
   Seq,
   SessionId,
@@ -26,6 +32,7 @@ import type {
   ToolCallPatch,
   ToolStatus,
   Usage,
+  Vcs,
 } from "./generated/index.ts";
 
 export interface ToolCallState {
@@ -59,7 +66,9 @@ export type Block =
   | { kind: "message"; channel: "answer" | "thought"; seqs: [Seq, Seq]; text: string }
   | { kind: "tool"; tool_call_id: ToolCallId; first_seq: Seq }
   | { kind: "approval"; request_id: RequestId; seq: Seq }
-  | { kind: "checkpoint"; seq: Seq; commit: string }
+  | { kind: "checkpoint"; seq: Seq; commit: string; vcs: Vcs; pushed: PushedRef | null }
+  | { kind: "placement"; seq: Seq; node: NodeId; previous: NodeId | null; reason: PlacementReason; candidates: PlacementCandidate[] }
+  | { kind: "epoch"; seq: Seq; epoch: Epoch; primary: string; mode: EpochMode; previous: Epoch | null }
   | { kind: "error"; seq: Seq; message: string };
 
 export interface SessionView {
@@ -85,6 +94,10 @@ export interface SessionView {
   killing: boolean;
   /** Tool calls the harness flagged as its own sub-agents: visible only partly. */
   native_subagents: ToolCallId[];
+  /** The node of the latest `placement`; null before any (M1 to M3 sessions name theirs in the summary). */
+  node: NodeId | null;
+  /** Every `epoch` event; one without `mode` (M1 to M3) reads as `initial`. Hand-offs and forces also get a block. */
+  epochs: { seq: Seq; epoch: Epoch; primary: string; mode: EpochMode; previous: Epoch | null }[];
 }
 
 /** Gateway truth, folded from `model_call`. A `harness_login` session (M3) reports `harness_reported`. */
@@ -141,6 +154,8 @@ export function emptyView(session: SessionId): SessionView {
     children: [],
     killing: false,
     native_subagents: [],
+    node: null,
+    epochs: [],
   };
 }
 
@@ -182,7 +197,11 @@ type Step = { [T in Event["type"]]: (v: SessionView, e: Extract<Event, { type: T
 
 /** One row per event type; `state` changes only in `status`, `approval_request` and `approval`. */
 const STEP: Step = {
-  epoch: (v) => v,
+  epoch: (v, e) => {
+    const mark = { seq: e.seq, epoch: e.payload.epoch, primary: e.payload.primary, mode: e.payload.mode ?? "initial", previous: e.payload.previous ?? null };
+    const next = { ...v, epochs: [...v.epochs, mark] };
+    return mark.mode === "initial" ? next : { ...next, blocks: [...v.blocks, { kind: "epoch", ...mark }] };
+  },
   prompt: (v, e) => ({
     ...v,
     title: v.title || (e.payload.text.split("\n")[0] ?? "").slice(0, 80),
@@ -223,7 +242,7 @@ const STEP: Step = {
   workspace: (v, e) => ({
     ...v,
     checkpoints: [...v.checkpoints, e.payload],
-    blocks: [...v.blocks, { kind: "checkpoint", seq: e.seq, commit: e.payload.commit }],
+    blocks: [...v.blocks, { kind: "checkpoint", seq: e.seq, commit: e.payload.commit, vcs: e.payload.vcs ?? "git", pushed: e.payload.pushed ?? null }],
   }),
   status: (v, e) => {
     const to = e.payload.state;
@@ -249,6 +268,11 @@ const STEP: Step = {
     ...v,
     killing: v.killing || e.payload.reason === "killed" || e.payload.reason === "limit",
     blocks: [...v.blocks, { kind: "close_request", seq: e.seq, close: e.payload }],
+  }),
+  placement: (v, e) => ({
+    ...v,
+    node: e.payload.node,
+    blocks: [...v.blocks, { kind: "placement", seq: e.seq, node: e.payload.node, previous: e.payload.previous, reason: e.payload.reason, candidates: e.payload.candidates }],
   }),
   unknown: (v) => v,
 };

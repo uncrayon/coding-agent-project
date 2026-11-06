@@ -2,11 +2,17 @@
 import type { ApprovalFloor } from "./ApprovalFloor.ts";
 import type { Effort } from "./Effort.ts";
 import type { HarnessId } from "./HarnessId.ts";
+import type { NodeAllow } from "./NodeAllow.ts";
 import type { NodeId } from "./NodeId.ts";
+import type { OnOffline } from "./OnOffline.ts";
 import type { RepoRef } from "./RepoRef.ts";
 import type { TreeLimits } from "./TreeLimits.ts";
 
-export type CreateSessionRequest = { client_request_id: string, prompt: string, node: NodeId, harness: HarnessId, model: string, repo: RepoRef, 
+export type CreateSessionRequest = { client_request_id: string, prompt: string, 
+/**
+ * Null places by capability (§1.6); an M1 to M3 body always names one.
+ */
+node: NodeId | null, harness: HarnessId, model: string, repo: RepoRef, 
 /**
  * Absent (an M1 body) parses as null: the harness's default.
  */
@@ -18,4 +24,16 @@ limits?: TreeLimits,
 /**
  * Absent: `escalation`.
  */
-approval_floor?: ApprovalFloor, };
+approval_floor?: ApprovalFloor, 
+/**
+ * The tree's machine allow-list; null is [the root's node].
+ */
+nodes: NodeAllow | null, 
+/**
+ * Null is `wait`.
+ */
+on_offline: OnOffline | null, 
+/**
+ * 10 000 to 3 600 000; null is 60 000.
+ */
+move_after_ms: number | null, };

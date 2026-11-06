@@ -1,0 +1,13 @@
+{
+  "kind": "github_source",
+  "name": "gh",
+  "repo": "acme/widgets",
+  "events": [
+    "issue_comment",
+    "pull_request_review_comment"
+  ],
+  "trigger": "/alethio",
+  "allow_authors": [
+    "octo-dev"
+  ]
+}

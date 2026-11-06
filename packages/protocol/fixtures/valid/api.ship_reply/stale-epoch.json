@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "reason": "stale_epoch",
+  "epoch": 50,
+  "primary": "cf"
+}

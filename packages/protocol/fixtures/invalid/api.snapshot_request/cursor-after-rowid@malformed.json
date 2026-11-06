@@ -1,0 +1,8 @@
+{
+  "from": "cf",
+  "schema": 4,
+  "cursor": {
+    "table": "agents",
+    "after_rowid": 5
+  }
+}

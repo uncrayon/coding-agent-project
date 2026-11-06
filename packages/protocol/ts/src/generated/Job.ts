@@ -3,9 +3,12 @@ import type { AgentSetup } from "./AgentSetup.ts";
 import type { ApprovalDecision } from "./ApprovalDecision.ts";
 import type { CloseReason } from "./CloseReason.ts";
 import type { Effort } from "./Effort.ts";
+import type { GitRef } from "./GitRef.ts";
 import type { HarnessId } from "./HarnessId.ts";
 import type { RegistrySnapshot } from "./RegistrySnapshot.ts";
+import type { RepoName } from "./RepoName.ts";
 import type { RepoRef } from "./RepoRef.ts";
+import type { Sha1 } from "./Sha1.ts";
 
 export type Job = { "kind": "start_session", prompt: string, harness: HarnessId, model: string, 
 /**
@@ -19,4 +22,4 @@ registry: RegistrySnapshot,
 /**
  * Present only for a node whose hello names `agents`; absent runs the M2 one-turn path.
  */
-agent?: AgentSetup, } | { "kind": "approval_decision", decision: ApprovalDecision, } | { "kind": "cancel" } | { "kind": "prompt", text: string, turn: number, } | { "kind": "close", reason: CloseReason, };
+agent?: AgentSetup, } | { "kind": "approval_decision", decision: ApprovalDecision, } | { "kind": "cancel" } | { "kind": "prompt", text: string, turn: number, } | { "kind": "close", reason: CloseReason, } | { "kind": "mirror_push", repo: RepoName, url: string, ref: GitRef, commit: Sha1, };

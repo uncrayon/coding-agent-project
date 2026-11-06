@@ -41,14 +41,77 @@ pub enum RepoRef {
     SessionFork { node: NodeId, parent: SessionId },
     /// The worktree of `parent`, its owner (M3 `workspace: share`); no checkpoint of its own.
     SessionShare { node: NodeId, parent: SessionId },
+    /// The repo provider: cloned from `RepoDO`, so it runs on any node. Carries no `node`.
+    Remote { repo: RepoName, base: RepoBase },
+    /// A `node_local` repo whose harness runs in its own container.
+    Container { node: NodeId, name: String },
+    /// A Dolt database on the node; the session works on branch `alethio/<ulid>`.
+    Dolt { node: NodeId, db: DoltDb },
+}
+
+/// A branch or a commit of the repo remote.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(export)]
+pub enum RepoBase {
+    Ref(GitRef),
+    Commit(Sha1),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum WorkspaceProviderId {
+    GitWorktree,
+    Repo,
+    Container,
+    Dolt,
 }
 
 impl RepoRef {
-    pub fn node(&self) -> &NodeId {
+    /// The node a workspace is bound to; `None` only for `remote`.
+    pub fn node(&self) -> Option<&NodeId> {
         match self {
-            Self::NodeLocal { node, .. } | Self::SessionFork { node, .. } | Self::SessionShare { node, .. } => node,
+            Self::NodeLocal { node, .. } | Self::SessionFork { node, .. } | Self::SessionShare { node, .. } | Self::Container { node, .. } | Self::Dolt { node, .. } => Some(node),
+            Self::Remote { .. } => None,
         }
     }
+
+    /// `PROVIDER_OF` (§1.7): the one table from a workspace to its provider.
+    pub fn provider(&self) -> WorkspaceProviderId {
+        match self {
+            Self::NodeLocal { .. } | Self::SessionFork { .. } | Self::SessionShare { .. } => WorkspaceProviderId::GitWorktree,
+            Self::Remote { .. } => WorkspaceProviderId::Repo,
+            Self::Container { .. } => WorkspaceProviderId::Container,
+            Self::Dolt { .. } => WorkspaceProviderId::Dolt,
+        }
+    }
+}
+
+impl Serialize for RepoRef {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        RepoRef::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RepoRef {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let map = serde_json::Map::<String, Value>::deserialize(d)?;
+        if map.get("provider").and_then(Value::as_str) == Some("remote") && map.contains_key("node") {
+            return Err(D::Error::custom("a remote workspace names no node"));
+        }
+        RepoRef::deserialize(Value::Object(map)).map_err(D::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct WorkspaceInfo {
+    pub provider: WorkspaceProviderId,
+    pub ready: bool,
+    /// The image digest, or why it is not ready.
+    pub detail: Option<String>,
 }
 
 /// Ours, not a harness's: each launch profile maps it to the harness's own setting.
@@ -172,7 +235,10 @@ pub struct NodeCapabilities {
     pub features: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
-    pub max_live_sessions: Option<u64>,
+    pub max_live_sessions: Option<u64>,    /// Absent in an M3 hello: `[git-worktree ready]` is implied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspaces: Option<Vec<WorkspaceInfo>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -180,7 +246,19 @@ pub struct NodeCapabilities {
 #[ts(export)]
 pub struct EpochMarker {
     pub epoch: Epoch,
+    /// M4 writes the deployment's `CpId`.
     pub primary: String,
+    /// Absent in M1 to M3 events, which read as `initial`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<crate::replication::EpochMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Epoch | null")]
+    pub previous: Option<Epoch>,
+    /// A force-promote's: the deposed primary and the tip this deployment held when it took over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub forced_from: Option<crate::replication::ForcedFrom>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -417,24 +495,67 @@ pub struct Checkpoint {
     pub node: NodeId,
     pub repo: RepoRef,
     pub branch: String,
-    #[serde(deserialize_with = "git_sha")]
+    /// A git sha, or a `DoltHash` when `vcs` is `dolt`.
     pub commit: String,
-    #[serde(deserialize_with = "git_sha")]
     pub parent: String,
     #[ts(type = "number")]
     pub files_changed: u64,
     #[ts(type = "number")]
     pub agent_commits: u64,
     pub trailers: Trailers,
+    /// Absent is git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub vcs: Option<Vcs>,
+    /// The repo provider pushed this commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "PushedRef | null")]
+    pub pushed: Option<PushedRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Vcs {
+    Git,
+    Dolt,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct PushedRef {
+    pub repo: RepoName,
+    #[serde(rename = "ref")]
+    pub git_ref: GitRef,
+    pub commit: Sha1,
+}
+
+impl Serialize for Checkpoint {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Checkpoint::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Checkpoint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let map = serde_json::Map::<String, Value>::deserialize(d)?;
+        let c = Checkpoint::deserialize(Value::Object(map)).map_err(D::Error::custom)?;
+        let valid: fn(&str) -> bool = match c.vcs {
+            Some(Vcs::Dolt) => |s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'v').contains(&b)),
+            _ => is_git_sha,
+        };
+        for (field, v) in [("commit", &c.commit), ("parent", &c.parent)] {
+            if !valid(v) {
+                return Err(D::Error::custom(format!("invalid {field} for vcs {:?}: {v:?}", c.vcs.unwrap_or(Vcs::Git))));
+            }
+        }
+        Ok(c)
+    }
 }
 
 pub fn is_git_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn git_sha<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    let s = String::deserialize(d)?;
-    if is_git_sha(&s) { Ok(s) } else { Err(D::Error::custom(format!("invalid git sha: {s:?}"))) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -777,6 +898,61 @@ pub struct UnknownPayload {
     pub original_payload: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PlacementReason {
+    Requested,
+    SameAsSpawner,
+    Capability,
+    MovedOffline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum IneligibleWhy {
+    HarnessMissing,
+    HarnessNotReady,
+    WorkspaceMissing,
+    WorkspaceNotReady,
+    Busy,
+    NotAllowed,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct PlacementNeed {
+    pub harness: HarnessId,
+    /// Recorded for the user; plays no part in eligibility.
+    pub model: String,
+    pub provider: WorkspaceProviderId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct PlacementCandidate {
+    pub node: NodeId,
+    pub name: String,
+    pub eligible: bool,
+    pub why: Option<IneligibleWhy>,
+}
+
+/// Event `placement`, written by the control plane only (§1.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct PlacementPayload {
+    pub node: NodeId,
+    pub previous: Option<NodeId>,
+    pub reason: PlacementReason,
+    pub need: PlacementNeed,
+    pub candidates: Vec<PlacementCandidate>,
+}
+
 /// Serialized as adjacent `type` + `payload` keys of the envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -806,6 +982,7 @@ pub enum EventBody {
     Board(crate::agents::BoardOp),
     Swarm(crate::agents::SwarmNotice),
     CloseRequest(crate::agents::CloseRequest),
+    Placement(PlacementPayload),
     /// A type this reader does not know, or an envelope version above 1. Kept verbatim.
     Unknown(UnknownPayload),
 }
@@ -854,6 +1031,7 @@ impl EventBody {
             "board" => Self::Board(decode(payload)?),
             "swarm" => Self::Swarm(decode(payload)?),
             "close_request" => Self::CloseRequest(decode(payload)?),
+            "placement" => Self::Placement(decode(payload)?),
             _ => Self::Unknown(UnknownPayload { original_type: ty, original_payload: payload }),
         })
     }
@@ -884,11 +1062,12 @@ impl EventBody {
             Self::Board(_) => "board",
             Self::Swarm(_) => "swarm",
             Self::CloseRequest(_) => "close_request",
+            Self::Placement(_) => "placement",
             Self::Unknown(_) => "unknown",
         }
     }
 
-    pub const TYPE_NAMES: [&'static str; 25] = [
+    pub const TYPE_NAMES: [&'static str; 26] = [
         "epoch",
         "prompt",
         "cancel_request",
@@ -913,6 +1092,7 @@ impl EventBody {
         "board",
         "swarm",
         "close_request",
+        "placement",
         "unknown",
     ];
 }
@@ -1008,4 +1188,5 @@ impl<'de> Deserialize<'de> for NodeEvent {
 
 crate::object_only!(GatewayPrice, GatewayModel, GatewayInfo, TokenCounts, Cost, UsageObject, UsageRaw, ModelCall, McpPolicy, McpCall, CompiledFile, CompiledHomeFile, SkippedFile, UntrustedServer, DroppedTool, CompiledMcp, Compiled);
 crate::object_only!(PromptOrigin, PromptNotices);
-crate::object_only!(Actor, RepoRef, HarnessInfo, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, Checkpoint, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);
+crate::object_only!(WorkspaceInfo, PushedRef, PlacementNeed, PlacementCandidate, PlacementPayload);
+crate::object_only!(Actor, HarnessInfo, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);

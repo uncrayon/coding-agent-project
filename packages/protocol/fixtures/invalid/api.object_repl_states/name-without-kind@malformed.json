@@ -1,0 +1,14 @@
+[
+  {
+    "name": "01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+    "class": "SessionDO",
+    "role": "replica",
+    "epoch": 34,
+    "tip": {
+      "seq": 12,
+      "epoch": 34,
+      "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "peers": []
+  }
+]

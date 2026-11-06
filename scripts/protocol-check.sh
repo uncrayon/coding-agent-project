@@ -27,6 +27,8 @@ node "$proto/ts/test/parse-corpus.ts" "${fixtures[@]}" >"$tmp/ts.jsonl"
 target/debug/list-variants >"$tmp/rust-variants.txt"
 node --input-type=module -e "import { VARIANTS } from '$root/$proto/ts/src/parse.ts'; console.log(VARIANTS.join('\n'))" >"$tmp/ts-variants.txt"
 node scripts/protocol-compare.mjs "$tmp/rust.jsonl" "$tmp/ts.jsonl" "$tmp/rust-variants.txt" "$tmp/ts-variants.txt"
+target/debug/jcs-check "$proto/fixtures/replication/log.json" >"$tmp/jcs.json"
+node scripts/protocol-m4.mjs "$tmp/rust.jsonl" "$tmp/ts.jsonl" "$tmp/jcs.json" "$proto/fixtures/replication/log.json"
 
 brands_file=$proto/ts/test/brands.check.ts
 expected=$(grep -c '@ts-expect-error' "$brands_file")

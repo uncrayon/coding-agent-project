@@ -1,0 +1,40 @@
+{
+  "seq": 5,
+  "epoch": 16,
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "v": 1,
+  "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z93",
+  "ts": "2026-11-05T08:00:00.123Z",
+  "actor": {
+    "kind": "agent",
+    "harness": "claude-code"
+  },
+  "causation_id": null,
+  "node_seq": 3,
+  "type": "workspace",
+  "payload": {
+    "op": "checkpoint",
+    "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "repo": {
+      "provider": "remote",
+      "repo": "demo",
+      "base": "refs/heads/main"
+    },
+    "branch": "alethio/01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "parent": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "files_changed": 1,
+    "agent_commits": 0,
+    "trailers": {
+      "agent_session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+      "causation_id": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z99",
+      "harness": "claude-code",
+      "model": "deepseek-flash"
+    },
+    "pushed": {
+      "repo": "demo",
+      "ref": "refs/heads/alethio/01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "client_request_id": "cr_4",
+  "prompt": "x",
+  "harness": "codex",
+  "model": "deepseek-flash",
+  "effort": "low",
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "repo": {
+    "provider": "dolt",
+    "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "db": "Bad"
+  }
+}

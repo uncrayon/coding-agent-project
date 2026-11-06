@@ -1,0 +1,13 @@
+{
+  "client_request_id": "cr_4",
+  "prompt": "x",
+  "harness": "codex",
+  "model": "deepseek-flash",
+  "effort": "low",
+  "node": null,
+  "repo": {
+    "provider": "remote",
+    "repo": "demo",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

@@ -113,7 +113,8 @@ pub struct TreeRef {
 pub struct CreateSessionRequest {
     pub client_request_id: String,
     pub prompt: String,
-    pub node: NodeId,
+    /// Null places by capability (§1.6); an M1 to M3 body always names one.
+    pub node: Option<NodeId>,
     pub harness: HarnessId,
     pub model: String,
     pub repo: RepoRef,
@@ -127,6 +128,155 @@ pub struct CreateSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub approval_floor: Option<crate::agents::ApprovalFloor>,
+    /// The tree's machine allow-list; null is [the root's node].
+    #[serde(default)]
+    pub nodes: Option<NodeAllow>,
+    /// Null is `wait`.
+    #[serde(default)]
+    pub on_offline: Option<OnOffline>,
+    /// 10 000 to 3 600 000; null is 60 000.
+    #[serde(default, deserialize_with = "move_after_ms")]
+    #[ts(type = "number | null")]
+    pub move_after_ms: Option<u64>,
+}
+
+fn move_after_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = Option::<u64>::deserialize(d)?;
+    match v {
+        Some(n) if !(10_000..=3_600_000).contains(&n) => Err(serde::de::Error::custom(format!("move_after_ms {n} is not 10000 to 3600000"))),
+        v => Ok(v),
+    }
+}
+
+/// `"any"`, or the nodes a tree may place agents on.
+#[derive(Clone, Debug, PartialEq, TS)]
+#[ts(export, type = "NodeId[] | \"any\"")]
+pub enum NodeAllow {
+    Any,
+    List(Vec<NodeId>),
+}
+
+impl Serialize for NodeAllow {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Any => s.serialize_str("any"),
+            Self::List(v) => v.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeAllow {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::String(s) if s == "any" => Ok(Self::Any),
+            v @ serde_json::Value::Array(_) => serde_json::from_value(v).map(Self::List).map_err(serde::de::Error::custom),
+            _ => Err(serde::de::Error::custom("nodes is \"any\" or a list of node ids")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum OnOffline {
+    Wait,
+    Move,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct NodeAgent {
+    pub session: SessionId,
+    pub name: Option<AgentName>,
+    pub root: Option<SessionId>,
+    pub state: SessionState,
+}
+
+/// `GET /api/nodes` (§1.6): the M1 `NodeSummary` fields plus where the node is linked and what it runs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct NodeView {
+    pub node: NodeId,
+    pub name: String,
+    pub online: bool,
+    #[serde(deserialize_with = "rfc3339")]
+    pub last_seen: String,
+    pub capabilities: NodeCapabilities,
+    /// The deployment the node is linked to.
+    pub cp: Option<CpId>,
+    #[ts(type = "number")]
+    pub live_sessions: u64,
+    #[ts(type = "number | null")]
+    pub max_live_sessions: Option<u64>,
+    pub agents: Vec<NodeAgent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct MeLinksRequest {
+    pub cp: CpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct MeLinksResponse {
+    /// `<member url>/#login=<ticket>`, single use, two minutes.
+    pub link: String,
+    #[serde(deserialize_with = "rfc3339")]
+    pub expires_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct LoginRequest {
+    pub ticket: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct MirrorSettings {
+    /// `https://github.com/<owner>/<repo>.git` and nothing else; checked by the control plane and the node.
+    pub url: String,
+}
+
+/// `PUT /api/repos/:name`. An absent `mirror` keeps the setting; null removes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct RepoPutRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trunk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_or_null")]
+    #[ts(optional, type = "MirrorSettings | null")]
+    pub mirror: Option<Option<MirrorSettings>>,
+}
+
+fn present_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<MirrorSettings>>, D::Error> {
+    Option::<MirrorSettings>::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct RepoRefTip {
+    pub name: GitRef,
+    pub tip: Sha1,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct RepoPutResponse {
+    pub repo: RepoName,
+    pub trunk: String,
+    pub refs: Vec<RepoRefTip>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -196,7 +346,30 @@ pub enum ApiError {
     Busy,
     UnsupportedVerdict,
     TooLarge,
+    /// 409 on any writing route of a deployment that is not primary.
+    ReadOnly { primary: Option<crate::replication::CpEndpoint> },
+    /// 503 while a hand-off fences this deployment.
+    Draining {
+        #[ts(type = "number")]
+        retry_after_ms: u64,
+    },
+    /// 503: the write committed locally but the sync replica did not confirm it in time.
+    UnknownOutcome,
+    NoRoute,
+    AlreadyMember,
+    IndexTaken,
+    IdentityMismatch,
+    NotSync,
+    PrimaryReachable,
+    LagChanged,
+    NameTaken,
+    NoCapableNode,
+    NotAllowed { message: String },
+    Expired,
+    Used,
+    WrongDeployment,
+    Revoked,
 }
 
-crate::object_only!(TreeRef);
+crate::object_only!(TreeRef, NodeAgent, NodeView, MeLinksRequest, MeLinksResponse, LoginRequest, MirrorSettings, RepoPutRequest, RepoRefTip, RepoPutResponse);
 crate::object_only!(PairClaimRequest, PairClaimResponse, PairCodesRequest, PairCodesResponse, MeResponse, NodeSummary, SessionSummary, CreateSessionRequest, CreateSessionResponse, EventsPage, SeqResponse, StreamFrame, DecideRequest, CancelSessionRequest, ApiError);

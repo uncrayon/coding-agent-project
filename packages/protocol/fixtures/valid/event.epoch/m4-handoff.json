@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "seq": 20,
+  "eid": "cp/01JC2G7Q8M3X9K4T5V6W7Y8Z9A/epoch/34",
+  "ts": "2026-11-05T08:00:00.123Z",
+  "epoch": 16,
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "actor": {
+    "kind": "control_plane"
+  },
+  "causation_id": null,
+  "node_seq": null,
+  "type": "epoch",
+  "payload": {
+    "epoch": 34,
+    "primary": "cf",
+    "mode": "handoff",
+    "previous": 17
+  }
+}

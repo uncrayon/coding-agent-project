@@ -506,6 +506,205 @@ add('api.registry_snapshot', { canonical: SNAPSHOT, empty: { version: 0, sha256:
 });
 add('api.registry_write_response', { canonical: { version: 5 } }, { 'version-string': { version: '5' } });
 
+// ---------- M4 (docs/M4-PLAN.md §1) ----------
+
+const HEX = (c) => c.repeat(64);
+const TIP = { seq: 12, epoch: 34, sha: HEX('d') };
+const ENDPOINT = { cp: 'cf', index: 2, url: 'https://alethio-dev.uliarp15.workers.dev' };
+const LINK = { from: 'local', to: 'cf', url: ENDPOINT.url, checked_at: TS };
+const MEMBER = { ...ENDPOINT, sync: true };
+const CMD = { method: 'appendCp', args: { key: 'k1', events: [] }, key: 'k1' };
+const SECRET_CMD = { method: 'mintA2aToken', key: 'k2', args_sha256: HEX('e'), resend: false };
+const ROW = { id: 1, big: { $int: '9223372036854775807' }, r: { $real: '0.1' }, blob: { $hex: '' }, text: 'hé \u{1F600}' };
+const ENTRY = { seq: 13, epoch: 34, ts: TS, kind: 'changes', cmds: [CMD, SECRET_CMD], changes: [{ op: 'put', t: 'events', row: ROW }, { op: 'del', t: 'agents', key: { session: SESSION } }], sha: HEX('f') };
+const EPOCH_BODY = { epoch: 34, primary: 'cf', mode: 'handoff', previous: 17, forced_from: null };
+const REMOTE = { provider: 'remote', repo: 'demo', base: 'refs/heads/main' };
+const WS_INFO = [{ provider: 'git-worktree', ready: true, detail: null }, { provider: 'container', ready: false, detail: 'image node:22.23.3-bookworm not present' }];
+const PLACEMENT = { node: NODE, previous: null, reason: 'capability', need: { harness: 'codex', model: 'deepseek-flash', provider: 'repo' }, candidates: [{ node: NODE, name: 'n1', eligible: true, why: null }, { node: OTHER_NODE, name: 'n2', eligible: false, why: 'harness_missing' }] };
+const WORK_ITEM = { id: `wi_${U('W')}`, source: 'gh', event: 'issue_comment', repo: 'acme/widgets', number: 7, title: 'Widgets fail', url: 'https://github.com/acme/widgets/issues/7#issuecomment-1', author: 'octo-dev', body: 'please fix the flaky test', delivery: '72d3162e-cc78-11e3-81ab-4c9367dc0958', created_at: TS, state: 'open' };
+const GH_SOURCE = { kind: 'github_source', name: 'gh', repo: 'acme/widgets', events: ['issue_comment', 'pull_request_review_comment'], trigger: '/alethio', allow_authors: ['octo-dev'] };
+const STATUS = {
+  self: { ...ENDPOINT, role: 'replica' }, primary: { cp: 'local', index: 1, url: 'http://127.0.0.1:8820' }, epoch: 17,
+  deployments: [{ cp: MEMBER, role: 'replica', lag_entries: 0, lagging_objects: 0, last_contact_at: TS, last_error: null }],
+  links: [LINK], objects: 9, handoff: null, force: { allowed: false, silent_ms: 1200, lag_entries: 0, not_resendable: 0 }, claims_paused: null,
+};
+const NODE_VIEW = { ...nodeSummary, capabilities: { ...CAPS, workspaces: WS_INFO }, cp: 'local', live_sessions: 1, max_live_sessions: 4, agents: [{ session: SESSION, name: 'root', root: SESSION, state: 'running' }] };
+const CREATE = { client_request_id: 'cr_4', prompt: 'x', harness: 'codex', model: 'deepseek-flash', effort: 'low' };
+
+add('event.placement', { capability: cpEnv(3, 'placement/1', 'placement', PLACEMENT), moved: cpEnv(9, 'placement/2', 'placement', set(PLACEMENT, { previous: OTHER_NODE, reason: 'moved_offline' })) }, {
+  'reason-teleport': cpEnv(3, 'placement/1', 'placement', set(PLACEMENT, { reason: 'teleport' })),
+  'why-unknown': cpEnv(3, 'placement/1', 'placement', set(PLACEMENT, { candidates: [{ node: NODE, name: 'n1', eligible: false, why: 'tired' }] })),
+});
+fixtures['event.epoch'].valid['m4-handoff'] = cpEnv(20, 'epoch/34', 'epoch', { epoch: 34, primary: 'cf', mode: 'handoff', previous: 17 });
+fixtures['event.epoch'].invalid['mode-teleport'] = cpEnv(20, 'epoch/34', 'epoch', { epoch: 34, primary: 'cf', mode: 'teleport' });
+fixtures['event.workspace'].valid['dolt'] = ev('workspace', set(P.workspace, { repo: { provider: 'dolt', node: NODE, db: 'notes' }, commit: 't5hojom25qsj5sraacjg1d91qct00dfd', parent: 'u5hojom25qsj5sraacjg1d91qct00dfd', vcs: 'dolt' }));
+fixtures['event.workspace'].valid['pushed'] = ev('workspace', set(P.workspace, { repo: REMOTE, pushed: { repo: 'demo', ref: `refs/heads/alethio/${U('A')}`, commit: SHA } }));
+fixtures['event.workspace'].invalid['dolt-with-git-sha'] = ev('workspace', set(P.workspace, { vcs: 'dolt' }));
+fixtures['event.workspace'].invalid['pushed-ref-main'] = ev('workspace', set(P.workspace, { pushed: { repo: 'demo', ref: 'main', commit: SHA } }));
+fixtures['node_to_cp.events'].invalid['node-sends-placement@forbidden'] = batch([nodeEvent(1, 'placement', PLACEMENT)]);
+fixtures['node_to_cp.hello'].valid['m4-workspaces'] = set(fixtures['node_to_cp.hello'].valid.canonical, { capabilities: { ...CAPS, workspaces: WS_INFO, features: ['agents', 'endpoints', 'leases'] } });
+fixtures['node_to_cp.hello'].invalid['workspace-provider-git'] = set(fixtures['node_to_cp.hello'].valid.canonical, { capabilities: { ...CAPS, workspaces: [{ provider: 'git', ready: true, detail: null }] } });
+fixtures['node_to_cp.coord'].valid['m4-fork'] = { t: 'coord', call: HC, session: SESSION, tool: 'agents__spawn', args: { name: 'alpha', node: 'n2' }, fork: { repo: 'demo', base: SHA } };
+fixtures['node_to_cp.coord'].invalid['fork-base-ref'] = { t: 'coord', call: HC, session: SESSION, tool: 'agents__spawn', args: {}, fork: { repo: 'demo', base: 'refs/heads/main' } };
+add('node_to_cp.budget_lease', { canonical: { t: 'budget_lease', root: SESSION, want: { tokens: 1000000, nanousd: 25000000 }, held: { tokens: 0, nanousd: 0 }, spent: { tokens: 0, nanousd: 0 } } }, {
+  'negative-want': { t: 'budget_lease', root: SESSION, want: { tokens: -1, nanousd: 0 }, held: { tokens: 0, nanousd: 0 }, spent: { tokens: 0, nanousd: 0 } },
+});
+fixtures['cp_to_node.welcome'].valid['m4-endpoints'] = { t: 'welcome', protocol: 1, node: NODE, server_time: TS, cp: 'local', endpoints: [{ cp: 'local', index: 1, url: 'http://127.0.0.1:8820' }, ENDPOINT] };
+fixtures['cp_to_node.welcome'].invalid['endpoint-index-16'] = { t: 'welcome', protocol: 1, node: NODE, server_time: TS, cp: 'local', endpoints: [set(ENDPOINT, { index: 16 })] };
+add('cp_to_node.moved', { handoff: { t: 'moved', to: 'cf', reason: 'handoff' }, replica: { t: 'moved', to: 'local', reason: 'replica' } }, {
+  'without-to': { t: 'moved', reason: 'force' },
+  'reason-other': { t: 'moved', to: 'cf', reason: 'bored' },
+});
+add('cp_to_node.budget_grant', { canonical: { t: 'budget_grant', root: SESSION, lease: { grant: { tokens: 500000, nanousd: 12500000 }, total_granted: { tokens: 500000, nanousd: 12500000 }, lease_id: 'ls_1' } } }, {
+  'missing-lease-id': { t: 'budget_grant', root: SESSION, lease: { grant: { tokens: 1, nanousd: 1 }, total_granted: { tokens: 1, nanousd: 1 } } },
+});
+add('cp_to_node.job.mirror_push', { canonical: { t: 'job', session: SESSION, seq: 3, eid: CP_EID('mirror/1'), body: { kind: 'mirror_push', repo: 'demo', url: 'https://github.com/acme/widgets.git', ref: 'refs/heads/main', commit: SHA } } }, {
+  'ref-not-branch': { t: 'job', session: SESSION, seq: 3, eid: CP_EID('mirror/1'), body: { kind: 'mirror_push', repo: 'demo', url: 'https://github.com/acme/widgets.git', ref: 'main', commit: SHA } },
+});
+Object.assign(fixtures['api.create_session_request'].valid, {
+  'm4-placed-by-capability': { ...CREATE, node: null, repo: REMOTE, nodes: 'any', on_offline: 'move', move_after_ms: 15000 },
+  'm4-allow-list': { ...CREATE, node: OTHER_NODE, repo: REMOTE, nodes: [NODE, OTHER_NODE], on_offline: 'wait', move_after_ms: null },
+  'm4-container': { ...CREATE, node: NODE, repo: { provider: 'container', node: NODE, name: 'scratch' } },
+  'm4-dolt': { ...CREATE, node: NODE, repo: { provider: 'dolt', node: NODE, db: 'notes' } },
+  'm4-remote-at-commit': { ...CREATE, node: null, repo: { provider: 'remote', repo: 'demo', base: SHA } },
+});
+Object.assign(fixtures['api.create_session_request'].invalid, {
+  'move-after-5000': { ...CREATE, node: null, repo: REMOTE, on_offline: 'move', move_after_ms: 5000 },
+  'remote-with-node': { ...CREATE, node: null, repo: { ...REMOTE, node: NODE } },
+  'dolt-db-bad': { ...CREATE, node: NODE, repo: { provider: 'dolt', node: NODE, db: 'Bad' } },
+  'remote-base-main': { ...CREATE, node: null, repo: { ...REMOTE, base: 'main' } },
+  'nodes-all': { ...CREATE, node: null, repo: REMOTE, nodes: 'all' },
+});
+Object.assign(fixtures['api.api_error'].valid, {
+  'read-only': { error: 'read_only', primary: ENDPOINT },
+  'read-only-unknown-primary': { error: 'read_only', primary: null },
+  draining: { error: 'draining', retry_after_ms: 200 },
+  'unknown-outcome': { error: 'unknown_outcome' },
+  'index-taken': { error: 'index_taken' },
+  'not-allowed': { error: 'not_allowed', message: 'this workspace is not on a shared remote' },
+});
+fixtures['api.api_error'].invalid['draining-without-retry'] = { error: 'draining' };
+fixtures['api.registry_item'].valid['github-source'] = GH_SOURCE;
+Object.assign(fixtures['api.registry_item'].invalid, {
+  'github-trigger-empty': set(GH_SOURCE, { trigger: '' }),
+  'github-repo-no-owner': set(GH_SOURCE, { repo: 'widgets' }),
+  'github-events-repeated': set(GH_SOURCE, { events: ['issue_comment', 'issue_comment'] }),
+});
+add('api.node_view_list', { two: [NODE_VIEW, set(NODE_VIEW, { node: OTHER_NODE, name: 'n2', online: false, cp: null, agents: [], capabilities: CAPS })] }, {
+  'agent-state-paused': [set(NODE_VIEW, { agents: [{ session: SESSION, name: 'root', root: SESSION, state: 'paused' }] })],
+  'cp-uppercase': [set(NODE_VIEW, { cp: 'Local' })],
+});
+add('api.me_links_request', { canonical: { cp: 'cf' } }, { 'cp-uppercase': { cp: 'Cf' } });
+add('api.me_links_response', { canonical: { link: `${ENDPOINT.url}/#login=eyJ2IjoxfQ.sig`, expires_at: TS } }, { 'missing-expiry': { link: 'x' } });
+add('api.login_request', { canonical: { ticket: 'eyJ2IjoxfQ.sig' } }, { 'ticket-number': { ticket: 5 } });
+add('api.repo_put_request', { trunk: { trunk: 'main' }, 'mirror-set': { mirror: { url: 'https://github.com/acme/widgets.git' } }, 'mirror-cleared': { mirror: null }, empty: {} }, {
+  'mirror-without-url': { mirror: {} },
+});
+add('api.repo_put_response', { canonical: { repo: 'demo', trunk: 'main', refs: [{ name: 'refs/heads/main', tip: SHA }, { name: `refs/heads/alethio/${U('A')}/snap/hc_1`, tip: SHA2 }] } }, {
+  'ref-dotdot': { repo: 'demo', trunk: 'main', refs: [{ name: 'refs/heads/a..b', tip: SHA }] },
+  'ref-bare-main': { repo: 'demo', trunk: 'main', refs: [{ name: 'main', tip: SHA }] },
+  'sha-uppercase': { repo: 'demo', trunk: 'main', refs: [{ name: 'refs/heads/main', tip: 'A'.repeat(40) }] },
+  'ref-lock': { repo: 'demo', trunk: 'main', refs: [{ name: 'refs/heads/x.lock', tip: SHA }] },
+});
+add('api.work_item', { canonical: WORK_ITEM, dismissed: set(WORK_ITEM, { state: 'dismissed', event: 'pull_request_review_comment' }) }, {
+  'state-closed': set(WORK_ITEM, { state: 'closed' }),
+  'id-without-prefix': set(WORK_ITEM, { id: U('W') }),
+});
+add('api.webhook_outcome', { accepted: { accepted: true, work_item: WORK_ITEM.id }, duplicate: { accepted: false, ignored: 'duplicate' } }, {
+  'ignored-other': { accepted: false, ignored: 'weather' },
+  'accepted-without-item': { accepted: true },
+});
+add('api.repl_entry', {
+  changes: ENTRY,
+  epoch: { seq: 1, epoch: 34, ts: TS, kind: 'epoch', cmds: [], changes: [{ op: 'put', t: 'epochs', row: { epoch: 34, body: JSON.stringify(EPOCH_BODY) } }], sha: HEX('a') },
+  'tbl-fallback': set(ENTRY, { changes: [{ op: 'tbl', t: 'settings', rows: [{ key: 'trunk', value: 'main' }] }] }),
+}, {
+  'kind-snapshot': set(ENTRY, { kind: 'snapshot' }),
+  'put-without-row': set(ENTRY, { changes: [{ op: 'put', t: 'events' }] }),
+  'hex-zz': set(ENTRY, { changes: [{ op: 'put', t: 'events', row: { b: { $hex: 'zz' } } }] }),
+  'hex-uppercase': set(ENTRY, { changes: [{ op: 'put', t: 'events', row: { b: { $hex: 'FF' } } }] }),
+  'bare-float': set(ENTRY, { changes: [{ op: 'put', t: 'events', row: { r: 0.5 } }] }),
+  'bare-unsafe-integer': raw(JSON.stringify(set(ENTRY, { changes: [{ op: 'put', t: 'events', row: { n: 'UNSAFE' } }] })).replace('"UNSAFE"', '9007199254740992')),
+  'int-exponent': set(ENTRY, { changes: [{ op: 'put', t: 'events', row: { n: { $int: '1e3' } } }] }),
+  'int-safe-range': set(ENTRY, { changes: [{ op: 'put', t: 'events', row: { n: { $int: '42' } } }] }),
+  'not-resendable-with-args': set(ENTRY, { cmds: [{ ...SECRET_CMD, args: { token: 'sentinel' } }] }),
+  'resend-true': set(ENTRY, { cmds: [{ ...SECRET_CMD, resend: true }] }),
+  'seq-zero': set(ENTRY, { seq: 0 }),
+  'table-uppercase': set(ENTRY, { changes: [{ op: 'put', t: 'Events', row: {} }] }),
+});
+add('api.epoch_entry_body', {
+  handoff: EPOCH_BODY,
+  force: { epoch: 50, primary: 'cf', mode: 'force', previous: 34, forced_from: { cp: 'local', seq: 120, sha: HEX('c') } },
+  initial: { epoch: 17, primary: 'local', mode: 'initial', previous: null, forced_from: null },
+}, { 'mode-missing': without(EPOCH_BODY, 'mode') });
+const shipBatch = (n) => ({ from: 'local', schema: 4, epoch: 17, prev: TIP, entries: Array.from({ length: n }, (_, i) => set(ENTRY, { seq: 13 + i, changes: [] })) });
+add('api.ship_batch', { one: shipBatch(1), 'at-cap-256': shipBatch(256) }, { 'over-cap-257': shipBatch(257), 'prev-sha-short': set(shipBatch(1), { prev: set(TIP, { sha: 'd' }) }) });
+add('api.ship_reply', {
+  ok: { ok: true, tip: TIP },
+  'stale-epoch': { ok: false, reason: 'stale_epoch', epoch: 50, primary: 'cf' },
+  mismatch: { ok: false, reason: 'mismatch', tip: TIP },
+  'need-snapshot': { ok: false, reason: 'need_snapshot' },
+  'schema-mismatch': { ok: false, reason: 'schema_mismatch', schema: 5 },
+}, { 'ok-string': { ok: 'true', tip: TIP }, 'reason-unknown': { ok: false, reason: 'tired' } });
+add('api.pull_request', { canonical: { from: 'local', schema: 4, seen: 34, after: TIP, max_bytes: 4194304 } }, { 'max-bytes-over': { from: 'local', schema: 4, seen: 34, after: TIP, max_bytes: 4194305 } });
+add('api.pull_reply', {
+  ok: { ok: true, role: { role: 'primary', epoch: 34, primary: 'cf', tip: TIP }, entries: [ENTRY], tip: TIP, handoff_to: null },
+  handoff: { ok: true, role: { role: 'draining', epoch: 34, primary: 'cf', tip: TIP }, entries: [], tip: TIP, handoff_to: 'local' },
+  'need-snapshot': { ok: false, reason: 'need_snapshot', tip: null, schema: null },
+}, { 'role-boss': { ok: true, role: { role: 'boss', epoch: 34, primary: 'cf', tip: TIP }, entries: [], tip: TIP, handoff_to: null } });
+const CURSOR = { table: 'agents', after: [SESSION, 3] };
+add('api.snapshot_request', { first: { from: 'cf', schema: 4, cursor: null }, next: { from: 'cf', schema: 4, cursor: CURSOR } }, {
+  'cursor-after-rowid': { from: 'cf', schema: 4, cursor: { table: 'agents', after_rowid: 5 } },
+});
+add('api.snapshot_page', { canonical: { as_of: TIP, schema: 4, table: 'events', rows: [ROW], next: CURSOR }, last: { as_of: TIP, schema: 4, table: 'events', rows: [], next: null } }, {
+  'row-float': { as_of: TIP, schema: 4, table: 'events', rows: [{ r: 1.5 }], next: null },
+});
+add('api.digest_reply', { canonical: { tip: TIP, tables: [{ table: 'events', rows: 10, sha: HEX('9') }] } }, { 'sha-short': { tip: TIP, tables: [{ table: 'events', rows: 10, sha: 'abc' }] } });
+add('api.hello_request', { canonical: { probe: [{ cp: 'local', url: 'http://127.0.0.1:8820' }] }, empty: { probe: [] } }, { 'probe-cp-uppercase': { probe: [{ cp: 'Cf', url: ENDPOINT.url }] } });
+const HELLO = { cp: 'cf', index: 2, url: ENDPOINT.url, schema: { UserDO: 9, SessionDO: 7, RepoDO: 1 }, bundle_sha256: HEX('b'), reached: [] };
+add('api.hello_reply', { canonical: HELLO }, {
+  'cp-uppercase': set(HELLO, { cp: 'Cf' }),
+  'index-0': set(HELLO, { index: 0 }),
+  'index-16': set(HELLO, { index: 16 }),
+  'schema-class-unknown': set(HELLO, { schema: { NodeDO: 1 } }),
+});
+add('api.assume_request', { canonical: { from: 'local', tip: TIP, mode: 'handoff' } }, { 'mode-force': { from: 'local', tip: TIP, mode: 'force' } });
+add('api.release_request', { canonical: { from: 'cf', tip: TIP } }, { 'missing-tip': { from: 'cf' } });
+add('api.handoff_reply', { ok: { ok: true, epoch: 34 }, 'tip-moved': { ok: false, reason: 'tip_moved', tip: TIP } }, { 'fail-without-tip': { ok: false, reason: 'not_draining' } });
+add('api.resend_request', { canonical: { from: 'local', entry: { seq: 14, epoch: 33 }, cmd: CMD } }, { 'cmd-without-key': { from: 'local', entry: { seq: 14, epoch: 33 }, cmd: without(CMD, 'key') } });
+add('api.resend_reply', { applied: { ok: true, outcome: 'applied' }, 'not-resendable': { ok: false, reason: 'not_resendable', detail: 'mintA2aToken' } }, { 'outcome-maybe': { ok: true, outcome: 'maybe' } });
+add('api.cp_link', { canonical: LINK }, { 'without-url': without(LINK, 'url'), 'checked-at-number': set(LINK, { checked_at: 5 }) });
+add('api.replication_status', { canonical: STATUS, handoff: set(STATUS, { self: { cp: 'local', index: 1, url: 'http://127.0.0.1:8820', role: 'mixed' }, handoff: { to: 'cf', phase: 'drain', started_at: TS, remaining: 3 } }) }, {
+  'self-role-boss': set(STATUS, { self: { ...ENDPOINT, role: 'boss' } }),
+  'force-missing': without(STATUS, 'force'),
+});
+add('api.object_repl_states', { canonical: [{ name: SESSION, class: 'SessionDO', role: 'replica', epoch: 34, tip: TIP, peers: [{ cp: 'local', acked: TIP, last_ok_at: TS }] }, { name: 'repo:default:demo', class: 'RepoDO', role: 'primary', epoch: 34, tip: TIP, peers: [] }] }, {
+  'class-node': [{ name: SESSION, class: 'NodeDO', role: 'replica', epoch: 34, tip: TIP, peers: [] }],
+  'name-without-kind': [{ name: U('A'), class: 'SessionDO', role: 'replica', epoch: 34, tip: TIP, peers: [] }],
+});
+add('api.replicate_request', { canonical: { url: ENDPOINT.url, sync: null, client_request_id: 'rp_1' } }, { 'sync-string': { url: ENDPOINT.url, sync: 'yes', client_request_id: 'rp_1' } });
+add('api.replicate_response', { canonical: { deployment: MEMBER, links: [LINK], objects: 9 } }, { 'missing-objects': { deployment: MEMBER, links: [LINK] } });
+add('api.handoff_request', { canonical: { to: 'cf', client_request_id: 'ho_1' } }, { 'to-uppercase': { to: 'CF', client_request_id: 'ho_1' } });
+add('api.force_request', { canonical: { client_request_id: 'fo_1', acknowledge_lag: 3 } }, { 'without-acknowledge-lag': { client_request_id: 'fo_1' } });
+add('api.sync_request', { canonical: { cp: 'cf' } }, { 'missing-cp': {} });
+
+// The JCS fixture log (§1.3): a non-BMP key, $int 2^63 - 1, $real 0.1, an empty BLOB and a tbl change.
+// Its shas are computed here with the TypeScript JCS; protocol-check.sh recomputes them in Rust.
+const { entryHashInput, GENESIS_SHA } = await import('../packages/protocol/ts/src/jcs.ts');
+const { createHash } = await import('node:crypto');
+const LOG = [
+  { seq: 1, epoch: 18, ts: TS, kind: 'epoch', cmds: [], changes: [{ op: 'put', t: 'epochs', row: { epoch: 18, body: JSON.stringify({ epoch: 18, primary: 'cf', mode: 'initial', previous: null, forced_from: null }) } }] },
+  { seq: 2, epoch: 18, ts: TS, kind: 'changes', cmds: [CMD, SECRET_CMD], changes: [{ op: 'put', t: 'events', row: { ...ROW, '\u{1F600}': 'non-BMP key', '\u{FF61}': 'BMP key above the surrogates', esc: 'q"\\\n\u0001' } }, { op: 'del', t: 'agents', key: { session: SESSION } }] },
+  { seq: 3, epoch: 18, ts: TS, kind: 'changes', cmds: [], changes: [{ op: 'tbl', t: 'settings', rows: [{ key: 'trunk', value: 'main' }, { key: 'mirror', value: null }] }] },
+];
+let prev = GENESIS_SHA;
+for (const e of LOG) {
+  e.sha = createHash('sha256').update(entryHashInput(prev, e)).digest('hex');
+  prev = e.sha;
+}
+mkdirSync(join(root, 'replication'), { recursive: true });
+writeFileSync(join(root, 'replication', 'log.json'), `${JSON.stringify(LOG, null, 2)}\n`);
+
 rmSync(join(root, 'valid'), { recursive: true, force: true });
 rmSync(join(root, 'invalid'), { recursive: true, force: true });
 let nValid = 0;

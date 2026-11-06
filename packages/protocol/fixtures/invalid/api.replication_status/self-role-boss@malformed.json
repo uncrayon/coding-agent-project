@@ -1,0 +1,46 @@
+{
+  "self": {
+    "cp": "cf",
+    "index": 2,
+    "url": "https://alethio-dev.uliarp15.workers.dev",
+    "role": "boss"
+  },
+  "primary": {
+    "cp": "local",
+    "index": 1,
+    "url": "http://127.0.0.1:8820"
+  },
+  "epoch": 17,
+  "deployments": [
+    {
+      "cp": {
+        "cp": "cf",
+        "index": 2,
+        "url": "https://alethio-dev.uliarp15.workers.dev",
+        "sync": true
+      },
+      "role": "replica",
+      "lag_entries": 0,
+      "lagging_objects": 0,
+      "last_contact_at": "2026-11-05T08:00:00.123Z",
+      "last_error": null
+    }
+  ],
+  "links": [
+    {
+      "from": "local",
+      "to": "cf",
+      "url": "https://alethio-dev.uliarp15.workers.dev",
+      "checked_at": "2026-11-05T08:00:00.123Z"
+    }
+  ],
+  "objects": 9,
+  "handoff": null,
+  "force": {
+    "allowed": false,
+    "silent_ms": 1200,
+    "lag_entries": 0,
+    "not_resendable": 0
+  },
+  "claims_paused": null
+}
