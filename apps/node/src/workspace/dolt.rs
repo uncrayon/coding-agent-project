@@ -110,6 +110,11 @@ impl Dolt {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     }
 
+    /// The commit `HEAD` names in `dir`.
+    pub fn head(&self, dir: &Path) -> Result<DoltHash, String> {
+        DoltHash::parse(self.value(dir, "select hashof('HEAD')")?)
+    }
+
     /// One value from a one-row, one-column query.
     pub fn value(&self, dir: &Path, sql: &str) -> Result<String, String> {
         let csv = self.run(dir, &["sql", "-r", "csv", "-q", sql])?;
@@ -127,7 +132,7 @@ pub struct DoltProvider {
 impl DoltProvider {
     /// `bin` is `<data>/bin/dolt`, the binary `dolt install` put there.
     pub fn new(work_root: &Path, node: NodeId, bin: &Path) -> Self {
-        let home = std::env::temp_dir().join(format!("alethio-dolt-home-{}", std::process::id()));
+        let home = work_root.join("dolt-home");
         DoltProvider { root: work_root.to_path_buf(), node, bin: bin.to_path_buf(), dolt: Dolt::new(bin, &home) }
     }
 
@@ -208,7 +213,7 @@ impl WorkspaceProvider for DoltProvider {
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&self.bin, &link).map_err(|e| e.to_string())?;
         }
-        let base = self.dolt.value(&clone, "select hashof('HEAD')")?;
+        let base = self.dolt.head(&clone)?.to_string();
         Ok(Prepared { worktree: clone, base, fork: None, share: false })
     }
 
@@ -235,6 +240,19 @@ impl WorkspaceProvider for DoltProvider {
         if !dirty {
             return Ok(finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None)?);
         }
+        let last = store.session(&end.session).map_err(|e| e.to_string())?.and_then(|r| r.last_checkpoint);
+        let since = match last.map(DoltHash::parse).transpose() {
+            Ok(since) => since,
+            Err(e) => {
+                let e = Draft {
+                    eid: store.mint_eid(),
+                    actor: Actor::Node { node: self.node.clone() },
+                    causation_id: None,
+                    body: EventBody::Error(ErrorPayload { location: "workspace".into(), message: format!("the last checkpoint is not a dolt commit ({e}); no checkpoint committed"), raw: None }),
+                };
+                return Ok(finish(store, &end.session, vec![e], status_eid, status, state, None).map(|_| None)?);
+            }
+        };
         store
             .put_pending_checkpoint(&PendingCheckpoint { session: end.session.clone(), status_eid: status_eid.clone(), stop_reason: end.stop_reason.clone(), state: state.into() })
             .map_err(|e| e.to_string())?;
@@ -249,7 +267,7 @@ impl WorkspaceProvider for DoltProvider {
             };
             return Ok(finish(store, &end.session, vec![e], status_eid, status, state, None).map(|_| None)?);
         }
-        let parent = self.dolt.value(&clone, "select hashof('HEAD')")?;
+        let parent = self.dolt.head(&clone)?;
         let trailers = [("Agent-Session", end.session.as_str()), ("Causation-Id", status_eid.as_str()), ("Harness", end.harness.as_str()), ("Model", end.model.as_str())];
         let mut message = format!("Checkpoint {}\n\n", end.session);
         message.push_str(&trailers.iter().map(|(k, v)| format!("{k}: {}", trailer_value(v))).collect::<Vec<_>>().join("\n"));
@@ -259,16 +277,16 @@ impl WorkspaceProvider for DoltProvider {
         self.dolt.run(&clone, &["add", "-A"])?;
         self.dolt.run(&clone, &["commit", "--author", &format!("{AUTHOR_NAME} <{AUTHOR_EMAIL}>"), "-m", &message])?;
         self.dolt.run(&clone, &["push", "origin", &branch])?;
-        let commit = self.dolt.value(&clone, "select hashof('HEAD')")?;
-        let since = store.session(&end.session).map_err(|e| e.to_string())?.and_then(|r| r.last_checkpoint).unwrap_or_else(|| parent.clone());
+        let commit = self.dolt.head(&clone)?;
+        let since = since.unwrap_or_else(|| parent.clone());
         let count = |sql: String| -> Result<u64, WsError> { self.dolt.value(&clone, &sql)?.parse().map_err(|e| WsError::Failed(format!("{e}"))) };
         let checkpoint = Checkpoint {
             op: CheckpointOp::Checkpoint,
             node: self.node.clone(),
             repo: end.repo.clone(),
             branch,
-            commit: commit.clone(),
-            parent: parent.clone(),
+            commit: commit.to_string(),
+            parent: parent.to_string(),
             files_changed: count("select count(*) from dolt_diff_summary('HEAD~1', 'HEAD')".into())?,
             agent_commits: count(format!("select count(*) from dolt_log('{parent}', '--not', '{since}')"))?,
             trailers: Trailers {
@@ -281,7 +299,7 @@ impl WorkspaceProvider for DoltProvider {
             pushed: None,
         };
         let ws = Draft { eid: store.mint_eid(), actor: Actor::Node { node: self.node.clone() }, causation_id: Some(status_eid.clone()), body: EventBody::Workspace(checkpoint.clone()) };
-        finish(store, &end.session, vec![ws], status_eid, status, state, Some(&commit))?;
+        finish(store, &end.session, vec![ws], status_eid, status, state, Some(commit.as_str()))?;
         Ok(Some(checkpoint))
     }
 
