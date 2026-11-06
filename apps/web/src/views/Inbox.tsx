@@ -8,10 +8,12 @@ import type { Navigate } from "../main.tsx";
 import { usePoll, useReplication } from "../poll.ts";
 import { setDraft } from "./NewTask.tsx";
 import { Tabs } from "./SessionList.tsx";
+import { useViewOnly } from "../scope.ts";
 
 export function Inbox({ nav }: { nav: Navigate }) {
   const { value: items } = usePoll<WorkItem[]>(() => api.workItems(), []);
   const { readOnly } = useReplication();
+  const viewOnly = useViewOnly();
   const [open, setOpen] = useState<string | null>(null);
   const [gone, setGone] = useState<Set<string>>(new Set());
   const shown = items?.filter((i) => i.state === "open" && !gone.has(i.id)) ?? null;
@@ -49,7 +51,7 @@ export function Inbox({ nav }: { nav: Navigate }) {
                   <a class="small" href={w.url} target="_blank" rel="noopener noreferrer">
                     Open on GitHub
                   </a>
-                  <div class="chips">
+                  {!viewOnly && <div class="chips">
                     <button
                       class="btn primary"
                       data-testid="work-item-start"
@@ -71,7 +73,7 @@ export function Inbox({ nav }: { nav: Navigate }) {
                     >
                       Dismiss
                     </button>
-                  </div>
+                  </div>}
                 </div>
               )}
             </li>

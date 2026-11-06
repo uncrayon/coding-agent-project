@@ -1,9 +1,10 @@
-import type { ApprovalModel, AuthMode, GatewayModel, HarnessInfo, NodeView } from "@alethio/protocol";
+import type { ApprovalModel, AuthMode, GatewayModel, NodeView } from "@alethio/protocol";
 import { useState } from "preact/hooks";
 import { api } from "../api.ts";
 import type { Navigate } from "../main.tsx";
 import { useReplication } from "../poll.ts";
 import { useDirectory } from "./SessionList.tsx";
+import { harnessView, HARNESS_VIEW_LABEL, useViewOnly, type Harness } from "../scope.ts";
 
 const APPROVAL: Record<ApprovalModel, string> = {
   per_tool: "asks per tool",
@@ -25,13 +26,14 @@ function price(m: GatewayModel): string {
   return m.price.tiered ? `${p}, peak/off-peak` : p;
 }
 
-function HarnessRow({ h }: { h: HarnessInfo }) {
+function HarnessRow({ h }: { h: Harness }) {
+  const view = harnessView(h);
   return (
     <li class="setting-row" data-testid="harness-row" data-harness={h.id} data-state={h.state}>
       <div class="setting-head">
         <span class="mono">{h.id}</span>
-        <span class="pill" data-state={h.state}>
-          {h.state.replace("_", " ")}
+        <span class="pill" data-testid="harness-chip" data-harness={h.id} data-view={view} data-state={view === "starting" || view === "retrying" ? "running" : h.state}>
+          {HARNESS_VIEW_LABEL[view]}
         </span>
       </div>
       {h.state !== "not_installed" && (
@@ -42,6 +44,7 @@ function HarnessRow({ h }: { h: HarnessInfo }) {
       <span class="muted small">
         {APPROVAL[h.approval_model]}; {AUTH[h.auth]}
       </span>
+      {view === "retrying" && h.probe?.next_at && <span class="muted small">next try {new Date(h.probe.next_at).toLocaleTimeString()}</span>}
       {h.state !== "ready" && h.detail && <span class="muted small detail">{h.detail}</span>}
     </li>
   );
@@ -151,6 +154,7 @@ function Links({ nav }: { nav: Navigate }) {
 
 export function Settings({ nav }: { nav: Navigate }) {
   const { nodes } = useDirectory();
+  const viewOnly = useViewOnly();
   return (
     <main class="list" data-testid="settings">
       <header class="topbar">
@@ -166,7 +170,7 @@ export function Settings({ nav }: { nav: Navigate }) {
       ) : (
         nodes.map((n) => <NodeSection key={n.node} n={n} />)
       )}
-      <Links nav={nav} />
+      {!viewOnly && <Links nav={nav} />}
     </main>
   );
 }

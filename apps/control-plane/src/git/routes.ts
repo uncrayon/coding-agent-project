@@ -3,19 +3,11 @@
 // session's own token before it forwarded the request (§1.7).
 import { parseApi } from "@alethio/protocol";
 import { repo, user, type Env } from "../env.ts";
+import { FULL, VIEW, type Ctx, type Route } from "../scope.ts";
 import { fail, failure, json } from "../util.ts";
 import { MIRROR_URL } from "./mirror.ts";
 import { PUSHER, trunkOk } from "./receive.ts";
 
-type Auth = "none" | "device" | "node";
-interface Ctx {
-  req: Request;
-  env: Env;
-  url: URL;
-  params: string[];
-  who: string;
-}
-export type RepoRoute = [method: string, path: RegExp, auth: Auth, writes: boolean, run: (c: Ctx) => Promise<Response>];
 
 const NAME = "([a-z][a-z0-9-]{0,31})";
 /** Headers git's smart HTTP needs on the way to RepoDO; everything else, credentials included, stays behind. */
@@ -64,11 +56,11 @@ async function refs(c: Ctx): Promise<Response> {
   return view ? json(view.refs) : failure(fail(404, { error: "not_found" }));
 }
 
-export const REPO_ROUTES: RepoRoute[] = [
+export const REPO_ROUTES: Route[] = [
   ["GET", new RegExp(`^/git/${NAME}/a/([^/]+)/info/refs$`), "node", false, git],
   ["POST", new RegExp(`^/git/${NAME}/a/([^/]+)/git-upload-pack$`), "node", false, git],
   ["POST", new RegExp(`^/git/${NAME}/a/([^/]+)/git-receive-pack$`), "node", true, git],
-  ["GET", /^\/api\/repos$/, "device", false, list],
-  ["GET", new RegExp(`^/api/repos/${NAME}/refs$`), "device", false, refs],
-  ["PUT", new RegExp(`^/api/repos/${NAME}$`), "device", true, put],
+  ["GET", /^\/api\/repos$/, VIEW, false, list],
+  ["GET", new RegExp(`^/api/repos/${NAME}/refs$`), VIEW, false, refs],
+  ["PUT", new RegExp(`^/api/repos/${NAME}$`), FULL, true, put],
 ];

@@ -57,5 +57,6 @@ const worker :Workerd.Worker = (
     (name = "ALETHIO_FORCE_AFTER_MS", fromEnvironment = "ALETHIO_FORCE_AFTER_MS"),
     (name = "ALETHIO_REPL_TICK_MS", fromEnvironment = "ALETHIO_REPL_TICK_MS"),
     (name = "ALETHIO_OUTBOUND_VIA", fromEnvironment = "ALETHIO_OUTBOUND_VIA"),
+    (name = "ALETHIO_PAIRING_EPOCH", fromEnvironment = "ALETHIO_PAIRING_EPOCH"),
   ],
 );

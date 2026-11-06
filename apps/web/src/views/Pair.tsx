@@ -19,7 +19,8 @@ function deviceName(): string {
   return "Browser";
 }
 
-export function Pair({ onPaired, link = null }: { onPaired: () => void; link?: { code: string; ticket: string } | null }) {
+/** `link`: a code from the address (`#pair=<code>`, or with M4's `.<ticket>`), filled in for the person to confirm. */
+export function Pair({ onPaired, link = null }: { onPaired: () => void; link?: { code: string; ticket: string | null } | null }) {
   const [digits, setDigits] = useState(() => (link ? link.code.replace(/\D/g, "").slice(0, DIGITS) : ""));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

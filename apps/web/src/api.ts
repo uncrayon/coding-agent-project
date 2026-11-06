@@ -22,7 +22,8 @@ async function call<K extends ApiBody>(method: "GET" | "POST", path: string, rep
   const text = await res.text();
   if (res.ok) {
     const parsed = parseApi(reply, text);
-    return parsed.ok ? { ok: true, value: parsed.value as Value<K> } : { ok: false, status: res.status, failure: { error: "malformed", status: res.status } };
+    if (!parsed.ok) return { ok: false, status: res.status, failure: { error: "malformed", status: res.status } };
+    return { ok: true, value: parsed.value as Value<K> };
   }
   const err = parseApi("api_error", text);
   return { ok: false, status: res.status, failure: err.ok ? err.value : { error: "malformed", status: res.status } };
@@ -86,7 +87,8 @@ export const api = {
     }
   },
   me: () => call("GET", "/api/me", "me_response"),
-  claim: (code: string, name: string, ticket: string | null = null) => call("POST", "/api/pair/claim", "pair_claim_response", { code, kind: "device", name, ...(ticket ? { ticket } : {}) }),
+  claim: (code: string, name: string, ticket: string | null = null, kind: "device" | "viewer" = "device") =>
+    call("POST", "/api/pair/claim", "pair_claim_response", { code, kind, name, ...(ticket ? { ticket } : {}) }),
   pairLink: () => send("POST", "/api/pair/codes", { kind: "device" }),
   nodes: () => call("GET", "/api/nodes", "node_view_list"),
   replication: () => call("GET", "/api/replication", "replication_status"),

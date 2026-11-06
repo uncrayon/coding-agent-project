@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { bootstrapCodes } from "../../control-plane/dev/codes.ts";
+import { bootstrapCodes, mintCode } from "../../control-plane/dev/codes.ts";
 import { onFreePort } from "../../control-plane/dev/workerd.ts";
 
 const web = join(import.meta.dirname, "..");
@@ -44,18 +44,20 @@ function startWorkerd(capnp, data, port, env) {
 }
 
 /**
- * A running control plane on a free port with fresh storage and one node and one device bootstrap
- * code. `o.env` adds bindings (a deployment's identity, the shared secrets; `ALETHIO_CP_URL` is the
- * stack's own URL); `o.capnp` reuses a bundle another stack built, so two deployments run the same Worker.
+ * A running control plane on a free port with fresh storage and one node, one device and one
+ * viewer bootstrap code (the desktop's, M5). `o.env` adds bindings (a deployment's identity, the
+ * shared secrets; `ALETHIO_CP_URL` is the stack's own URL); `o.capnp` reuses a bundle another
+ * stack built, so two deployments run the same Worker.
  */
 export async function stack(dir, o = {}) {
   const { capnp } = o.capnp ? { capnp: o.capnp } : await bundle(dir);
   const codes = bootstrapCodes();
+  const viewer = mintCode("viewer", [codes.node.id, codes.device.id]);
   const started = await onFreePort(async (port) => {
     const data = join(dir, `data-${port}`);
     mkdirSync(data, { recursive: true });
     const origin = `http://127.0.0.1:${port}`;
-    const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: codes.env, ...(o.env?.ALETHIO_CP_ID ? { ALETHIO_CP_URL: origin } : {}), ...(o.env ?? {}) };
+    const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: `${codes.env},${viewer.entry}`, ...(o.env?.ALETHIO_CP_ID ? { ALETHIO_CP_URL: origin } : {}), ...(o.env ?? {}) };
     const wd = startWorkerd(capnp, data, port, env);
     await wd.listening;
     return { port, data, origin, env, wd };
@@ -66,7 +68,7 @@ export async function stack(dir, o = {}) {
     url: origin,
     capnp,
     data,
-    codes: { node: codes.node.code, device: codes.device.code },
+    codes: { node: codes.node.code, device: codes.device.code, viewer: viewer.code },
     async kill(signal = "SIGKILL") {
       wd.proc.kill(signal);
       await wd.exited;

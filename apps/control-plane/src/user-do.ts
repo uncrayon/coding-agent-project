@@ -7,7 +7,6 @@ import type {
   MeResponse,
   NodeId,
   PairCodesResponse,
-  PairKind,
   SessionId,
   Effort,
   RoleName,
@@ -37,8 +36,9 @@ import { evaluate, type GithubSource } from "./sources.ts";
 import { DEFAULT_LIMITS, enforces, limitsProblem } from "./limits.ts";
 import { SwarmDO, type TreeInit } from "./swarm-do.ts";
 import type { InitArgs } from "./session-do.ts";
-import { formatCode, Gate, GateRefused, HASH_GAP_MS, ID_DIGITS, isLive, MAX_LIVE_PER_KIND, newSalt, parseCode, pbkdf2, randomDigits, sameHex, SECRET_DIGITS, verify, type CodeRow, type Source } from "./pairing.ts";
+import { DIES_AT_FIRST_CLAIM, formatCode, Gate, GateRefused, HASH_GAP_MS, ID_DIGITS, isLive, MAX_LIVE_PER_KIND, newSalt, parseCode, pbkdf2, randomDigits, sameHex, SECRET_DIGITS, verify, type CodeRow, type Source } from "./pairing.ts";
 import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend, sealed } from "./repl/hooks.ts";
+import { scopeOf, type DeviceScope, type Kind } from "./scope.ts";
 import { fail, iso, Meta, randomToken, sha256Hex, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
@@ -80,6 +80,20 @@ const SCHEMA = [
     "CREATE TABLE login_nonces(nonce TEXT PRIMARY KEY, exp INTEGER)",
   ],
   ["ALTER TABLE pairing_codes ADD COLUMN ticket_sha256 TEXT"],
+  // M5: the desktop's view-only device (§1.2). SQLite cannot alter a CHECK, so both tables are rebuilt.
+  [
+    `CREATE TABLE devices_m5(device_id TEXT PRIMARY KEY, kind TEXT CHECK (kind IN ('node','device','viewer')), name TEXT,
+       credential_kind TEXT CHECK (credential_kind IN ('token_sha256','ed25519')), credential TEXT UNIQUE,
+       created_at TEXT, last_seen TEXT, revoked_at TEXT)`,
+    "INSERT INTO devices_m5 SELECT * FROM devices",
+    "DROP TABLE devices",
+    "ALTER TABLE devices_m5 RENAME TO devices",
+    `CREATE TABLE pairing_codes_m5(id TEXT PRIMARY KEY, kind TEXT CHECK (kind IN ('node','device','viewer')), salt TEXT, hash TEXT,
+       created_by TEXT, expires_at INTEGER, closed_by TEXT, ticket_sha256 TEXT)`,
+    "INSERT INTO pairing_codes_m5(id, kind, salt, hash, created_by, expires_at, closed_by, ticket_sha256) SELECT id, kind, salt, hash, created_by, expires_at, closed_by, ticket_sha256 FROM pairing_codes",
+    "DROP TABLE pairing_codes",
+    "ALTER TABLE pairing_codes_m5 RENAME TO pairing_codes",
+  ],
 ];
 
 /** Stands in for the device of sessions no device started (inbound A2A); never authenticated. */
@@ -89,7 +103,7 @@ const TERMINAL = "('done','failed','cancelled')";
 const LAST_SEEN_EVERY_MS = 60_000;
 const INIT_RETRY_MS = 1_000;
 
-export type ClaimResult = { ok: true; kind: PairKind; id: string; token: string } | ({ ok: false } & Failure);
+export type ClaimResult = { ok: true; kind: Kind; id: string; token: string } | ({ ok: false } & Failure);
 
 type Row = Record<string, SqlValue>;
 
@@ -143,13 +157,19 @@ function queuedSummary(a: InitArgs): SessionSummary {
 /** A device row as a successful claim writes it: only the token's hash. */
 interface Enrollment {
   device_id: string;
-  kind: PairKind;
+  kind: Kind;
   name: string;
   credential: string;
   at: string;
 }
 
 /** The single user's registry: credentials, pairing codes, session list and object names. */
+/** `GET /api/pair/state` (§1.3): whether the shell should show a phone code, and until when the code works. */
+export interface PairState {
+  phone: "unpaired" | "paired" | "locked";
+  code_expires_at: string | null;
+}
+
 export class UserDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private meta: Meta;
@@ -166,6 +186,7 @@ export class UserDO extends DurableObject<Env> {
     this.repl = new Repl(ctx, env, "UserDO", this.alarms);
     void ctx.blockConcurrencyWhile(async () => {
       migrateReplicated(this.sql, SCHEMA, "UserDO");
+      this.applyPairingEpoch();
       await this.scheduleAlarm();
     });
   }
@@ -189,7 +210,28 @@ export class UserDO extends DurableObject<Env> {
     }
   }
 
-  private bootstrapAlive(kind: PairKind): boolean {
+  /**
+   * A pairing reset (§1.3): workerd's epoch above the stored one revokes every phone and viewer
+   * and revives the device bootstrap, keeping sessions, nodes and trees. The environment is fixed
+   * for a workerd process, so applying it once per object start is applying it before any call.
+   */
+  private applyPairingEpoch(): void {
+    const raw = this.env.ALETHIO_PAIRING_EPOCH;
+    const epoch = Number(raw);
+    if (!raw || !Number.isSafeInteger(epoch) || epoch <= this.meta.num("pairing_epoch") || this.repl.writable()) return;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("UPDATE devices SET revoked_at = ? WHERE kind IN ('device', 'viewer') AND revoked_at IS NULL", iso());
+        this.sql.exec("DELETE FROM meta WHERE key = 'bootstrap_dead_device'");
+        this.meta.set("pairing_epoch", epoch);
+      });
+    } finally {
+      this.repl.commit(null);
+    }
+  }
+
+  private bootstrapAlive(kind: Kind): boolean {
+    if (!DIES_AT_FIRST_CLAIM[kind]) return true;
     if (this.meta.get(`bootstrap_dead_${kind}`)) return false;
     return !this.one("SELECT 1 FROM devices WHERE kind = ? AND revoked_at IS NULL", kind);
   }
@@ -203,7 +245,7 @@ export class UserDO extends DurableObject<Env> {
    * One claim costs at most one PBKDF2, run outside the transaction behind the hash gate; the
    * transaction then re-reads the row, so a code claimed meanwhile is not claimed twice.
    */
-  async claim(code: string, kind: PairKind, name: string, source: Source = "unknown", ticket: string | null = null): Promise<ClaimResult> {
+  async claim(code: string, kind: Kind, name: string, source: Source = "unknown", ticket: string | null = null): Promise<ClaimResult> {
     const readOnly = this.repl.writable();
     if (readOnly) return { ok: false, ...readOnly };
     const done: { enrolled?: Enrollment } = {};
@@ -229,7 +271,7 @@ export class UserDO extends DurableObject<Env> {
         const row = this.code(verdict.row.id);
         if (!row || !isLive(row, Date.now())) return unauthorized;
         if (kind === "node" && this.one("SELECT 1 FROM devices WHERE kind = 'node' AND name = ? AND revoked_at IS NULL", name)) return { ok: false, ...fail(409, { error: "name_taken" }) };
-        const e: Enrollment = { device_id: `${kind}:${ulid(now)}`, kind, name, credential, at: iso(now) };
+        const e: Enrollment = { device_id: `${kind === "node" ? "node" : "device"}:${ulid(now)}`, kind, name, credential, at: iso(now) };
         this.writeEnrollment(e);
         this.sql.exec("UPDATE pairing_codes SET closed_by = ? WHERE id = ?", e.device_id, row.id);
         done.enrolled = e;
@@ -262,12 +304,12 @@ export class UserDO extends DurableObject<Env> {
       e.at,
       e.at,
     );
-    this.meta.set(`bootstrap_dead_${e.kind}`, 1);
+    if (DIES_AT_FIRST_CLAIM[e.kind]) this.meta.set(`bootstrap_dead_${e.kind}`, 1);
     if (e.kind === "node") this.sql.exec("INSERT INTO objects VALUES (?, 'NodeDO', ?) ON CONFLICT(name) DO NOTHING", e.device_id, e.at);
   }
 
   /** A fresh code with an id no row holds. At most MAX_LIVE_PER_KIND minted codes of a kind are live at once. */
-  async mintCode(by: DeviceId, kind: PairKind): Promise<(PairCodesResponse & { link: string }) | Failure> {
+  async mintCode(by: DeviceId, kind: Kind): Promise<(PairCodesResponse & { link: string }) | Failure> {
     const readOnly = this.repl.writable();
     if (readOnly) return readOnly;
     try {
@@ -299,23 +341,45 @@ export class UserDO extends DurableObject<Env> {
     }
   }
 
-  /** The credential's owner when it is an unrevoked token of `kind`, else null. */
-  authenticate(credentialSha256: string, kind: PairKind): string | null {
+  /**
+   * The credential's owner and kind when it is an unrevoked token a `holder` may present: a node
+   * token for `node`, a phone's or a viewer's cookie for `device`. Else null.
+   */
+  authenticate(credentialSha256: string, holder: "node" | "device"): { id: string; kind: Kind } | null {
     try {
       const row = this.one(
-        "SELECT device_id, last_seen FROM devices WHERE credential = ? AND credential_kind = 'token_sha256' AND kind = ? AND revoked_at IS NULL",
+        `SELECT device_id, kind, last_seen FROM devices WHERE credential = ? AND credential_kind = 'token_sha256' AND revoked_at IS NULL
+           AND kind IN ${holder === "node" ? "('node')" : "('device', 'viewer')"}`,
         credentialSha256,
-        kind,
       );
       if (!row) return null;
       const now = Date.now();
       if (now - Date.parse(String(row.last_seen)) > LAST_SEEN_EVERY_MS && this.repl.role() === "primary") {
         this.sql.exec("UPDATE devices SET last_seen = ? WHERE device_id = ?", iso(now), String(row.device_id));
       }
-      return String(row.device_id);
+      return { id: String(row.device_id), kind: row.kind as Kind };
     } finally {
       this.repl.commit(null);
     }
+  }
+
+  /**
+   * The phone side of pairing as the shell shows it. Sees the bootstrap codes first, so the
+   * code's hour starts no later than the shell's first poll.
+   */
+  pairState(): PairState {
+    const now = Date.now();
+    if (!this.repl.writable()) {
+      try {
+        this.ctx.storage.transactionSync(() => this.seeBootstrap(now));
+      } finally {
+        this.repl.commit(null);
+      }
+    }
+    if (this.one("SELECT 1 FROM devices WHERE kind = 'device' AND revoked_at IS NULL")) return { phone: "paired", code_expires_at: null };
+    if (!this.bootstrapAlive("device")) return { phone: "locked", code_expires_at: null };
+    const at = this.one("SELECT max(expires_at) AS at FROM pairing_codes WHERE kind = 'device' AND created_by = 'bootstrap' AND closed_by IS NULL AND expires_at > ?", now)?.at;
+    return { phone: "unpaired", code_expires_at: at === null || at === undefined ? null : iso(Number(at)) };
   }
 
   /** An enrolled, unrevoked device: what a signed cookie or login ticket also needs. */
@@ -446,9 +510,9 @@ export class UserDO extends DurableObject<Env> {
     return this.sql.exec<{ name: string }>("SELECT name FROM objects WHERE class = ? ORDER BY name", cls).toArray().map((r) => r.name);
   }
 
-  me(device: DeviceId): MeResponse {
-    const row = this.one("SELECT name FROM devices WHERE device_id = ?", device);
-    return { device, name: String(row?.name ?? "") };
+  me(device: DeviceId): MeResponse & { scope: DeviceScope } {
+    const row = this.one("SELECT name, kind FROM devices WHERE device_id = ?", device);
+    return { device, name: String(row?.name ?? ""), scope: scopeOf((row?.kind ?? "device") as Kind) };
   }
 
   listNodes(): { node: NodeId; name: string; last_seen: string }[] {

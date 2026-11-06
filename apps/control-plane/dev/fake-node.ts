@@ -122,6 +122,14 @@ export class FakeNode {
     return welcome;
   }
 
+  /**
+   * The whole capability set after a harness changed state (M5 §1.4). A node sends it only after a
+   * welcome with `capability_updates`; the fake sends it whenever asked, so tests can send it early.
+   */
+  capabilities(capabilities: NodeCapabilities): void {
+    this.send({ t: "capabilities", capabilities });
+  }
+
   /** A native tool call as a hub forwards it (M3 §1.6), and its reply. */
   async coord(session: SessionId, tool: string, args: unknown, call = `hc_${ulid()}`, ms = 30_000, fork: ForkRef | null = null): Promise<Extract<Frame, { t: "coord_reply" }>["reply"] & { call: string }> {
     const reply = this.next<Extract<Frame, { t: "coord_reply" }>>((f) => f.t === "coord_reply" && f.call === call, ms, true);

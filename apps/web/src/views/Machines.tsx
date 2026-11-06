@@ -7,6 +7,7 @@ import { relTime } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { usePoll } from "../poll.ts";
 import { Tabs } from "./SessionList.tsx";
+import { harnessView, HARNESS_VIEW_LABEL, type Harness } from "../scope.ts";
 
 function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
   const [open, setOpen] = useState(false);
@@ -40,11 +41,15 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
         {n.cp ? ` · linked to ${n.cp}` : ""}
       </span>
       <div class="chips">
-        {n.capabilities.harnesses.map((h) => (
-          <span key={h.id} class={`chip mono ${h.state === "ready" ? "" : "dim"}`} title={h.detail ?? h.state}>
-            {h.id}
-          </span>
-        ))}
+        {(n.capabilities.harnesses as Harness[]).map((h) => {
+          const view = harnessView(h);
+          return (
+            <span key={h.id} class={`chip mono ${view === "ready" ? "" : "dim"}`} data-testid="harness-chip" data-harness={h.id} data-view={view} title={h.detail ?? HARNESS_VIEW_LABEL[view]}>
+              {h.id}
+              {view !== "ready" && <span class="chip-note"> · {HARNESS_VIEW_LABEL[view]}</span>}
+            </span>
+          );
+        })}
       </div>
       <div class="chips">
         {workspaces.map((w) => (

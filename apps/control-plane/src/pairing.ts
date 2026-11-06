@@ -4,7 +4,7 @@
 // exactly one. A wrong secret changes no stored state, so a stranger who sweeps ids cannot close a
 // code. Guessing is bounded by the hash gate instead: one PBKDF2 at a time, at most
 // 1000 / HASH_GAP_MS per second, so a 10-minute code faces at most 12,000 guesses at 10^12 secrets.
-import type { PairKind } from "@alethio/protocol";
+import { isKind, type Kind } from "./scope.ts";
 
 export const ID_DIGITS = 4;
 export const SECRET_DIGITS = 12;
@@ -12,9 +12,17 @@ export const PBKDF2_ITERATIONS = 100_000;
 export const HASH_GAP_MS = 50;
 export const MAX_LIVE_PER_KIND = 8;
 
+/**
+ * Every bootstrap code is single-use and expires an hour after UserDO first sees it. For a kind
+ * marked here, the first claim of the kind also kills every later bootstrap code of that kind, and
+ * none works while a credential of the kind is live (M1 §3.5). A viewer's does not die: the shell
+ * hands the webview a fresh viewer code on each launch (docs/M5-PLAN.md §1.3).
+ */
+export const DIES_AT_FIRST_CLAIM: Record<Kind, boolean> = { node: true, device: true, viewer: false };
+
 export interface CodeRow {
   id: string;
-  kind: PairKind;
+  kind: Kind;
   salt: string;
   hash: string;
   created_by: string;
@@ -210,9 +218,9 @@ export async function verify(
   find: (id: string) => CodeRow | undefined,
   hash: Hash,
   code: string,
-  kind: PairKind,
+  kind: Kind,
   now: number,
-  bootstrapAlive: (kind: PairKind) => boolean,
+  bootstrapAlive: (kind: Kind) => boolean,
 ): Promise<Verdict> {
   const parsed = parseCode(code);
   const row = parsed && find(parsed.id);
@@ -226,16 +234,37 @@ export interface BootstrapCode {
   id: string;
   salt: string;
   hash: string;
-  kind: PairKind;
+  kind: Kind;
 }
 
 export function parseBootstrap(raw: string | undefined): BootstrapCode[] {
   const out: BootstrapCode[] = [];
   for (const entry of (raw ?? "").split(",")) {
     const [id, salt, hash, kind] = entry.trim().split(":");
-    if (id && /^\d{4}$/.test(id) && salt && /^[0-9a-f]{32}$/.test(salt) && hash && /^[0-9a-f]{64}$/.test(hash) && (kind === "node" || kind === "device")) {
+    if (id && /^\d{4}$/.test(id) && salt && /^[0-9a-f]{32}$/.test(salt) && hash && /^[0-9a-f]{64}$/.test(hash) && isKind(kind)) {
       out.push({ id, salt, hash, kind });
     }
   }
   return out;
+}
+
+/** `POST /api/pair/claim` and `/api/pair/codes` bodies; a claim may carry M4's pairing `ticket`. */
+export function claimRequest(text: string): { code: string; kind: Kind; name: string; ticket: string | null } | null {
+  const o = jsonObject(text);
+  if (!o || typeof o.code !== "string" || !isKind(o.kind) || typeof o.name !== "string") return null;
+  return { code: o.code, kind: o.kind, name: o.name, ticket: typeof o.ticket === "string" && o.ticket.length <= 64 ? o.ticket : null };
+}
+
+export function codesRequest(text: string): { kind: Kind } | null {
+  const o = jsonObject(text);
+  return o && isKind(o.kind) ? { kind: o.kind } : null;
+}
+
+function jsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(text);
+    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }

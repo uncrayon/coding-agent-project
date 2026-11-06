@@ -37,7 +37,19 @@
   --radius-sm: 4px; --radius-md: 8px; --radius-lg: 12px;
   --font-sans: "Instrument Sans", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
-  color-scheme: dark;
+  /* Native controls (checkboxes, selects, scrollbars) follow the theme the tokens below pick. */
+  color-scheme: light dark;
+}
+/* M5: the desktop window follows the system theme, so the tokens have a light set too. */
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f6f6; --surface: #ffffff; --raised: #eaefef; --sunken: #e3e9e9;
+    --line: #d3dbdb; --line-strong: #687474;
+    --ink: #101b1b; --ink-muted: #4a5757;
+    --accent: #8f600c; --on-accent: #ffffff;
+    --status-running: #0a6699; --status-waiting: #7f5c00;
+    --status-done: #1d7347; --status-failed: #b02a22;
+  }
 }
 * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 ::-webkit-scrollbar { width: 6px; height: 6px; }

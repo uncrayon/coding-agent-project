@@ -8,20 +8,20 @@ import { usd } from "../spend.ts";
 import { endedReason, initialStream, openStream, streamUrl, type Ended, type RawRow, type Stream, type StreamState } from "../store.ts";
 import { StatePill } from "./SessionList.tsx";
 import { useReplication } from "../poll.ts";
+import { Clip } from "./Clip.tsx";
+import { useViewOnly } from "../scope.ts";
 
 type Obj = { [k: string]: JsonValue };
 const isObj = (v: JsonValue | undefined): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
-const firstLines = (s: string, n: number) => s.split("\n").slice(0, n).join("\n");
-
-/** What a phone needs to judge a tool call: the path and the first lines for writes, the command for shells. */
+/** What a phone needs to judge a tool call: the path and the text for writes, the command for shells. The card cuts it with Show all. */
 function inputSummary(input: JsonValue | undefined): { path?: string; body?: string } {
   if (input === undefined || input === null) return {};
-  if (!isObj(input)) return { body: firstLines(JSON.stringify(input), 6) };
+  if (!isObj(input)) return { body: JSON.stringify(input) };
   if (typeof input.$truncated === "number") return { body: `(${input.$truncated} bytes, truncated)` };
   const path = typeof input.file_path === "string" ? input.file_path : typeof input.path === "string" ? input.path : undefined;
   const text = [input.content, input.new_string, input.command].find((v) => typeof v === "string") as string | undefined;
   const body = text ?? (path ? undefined : JSON.stringify(input, null, 1));
-  return { ...(path ? { path } : {}), ...(body ? { body: firstLines(body, 6) } : {}) };
+  return { ...(path ? { path } : {}), ...(body ? { body } : {}) };
 }
 
 function ToolCard({ tool }: { tool: ToolCallState }) {
@@ -36,7 +36,7 @@ function ToolCard({ tool }: { tool: ToolCallState }) {
         </span>
       </div>
       {path && <span class="mono muted">{path}</span>}
-      {body && <pre>{body}</pre>}
+      {body && <Clip text={body} />}
     </div>
   );
 }
@@ -65,6 +65,7 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
   };
 
   const { readOnly } = useReplication();
+  const viewOnly = useViewOnly();
   const chosen = a.decision && a.request.options.find((o) => o.option_id === a.decision?.option_id);
   return (
     <div class="card approval" data-testid="approval-card" data-request-id={a.request.request_id} data-pending={String(pending)}>
@@ -73,8 +74,12 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
         {tool?.kind && <span class="tag">{tool.kind}</span>}
       </div>
       {path && <span class="mono muted">{path}</span>}
-      {body && <pre>{body}</pre>}
-      {pending ? (
+      {body && <Clip text={body} />}
+      {pending && viewOnly ? (
+        <p class="muted small" data-testid="approve-on-phone">
+          Approve on your phone
+        </p>
+      ) : pending ? (
         <div class="approval-actions">
           {a.request.options.map((o) => (
             <button
@@ -152,7 +157,7 @@ function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionV
             <span class="card-title">{ORIGIN_LABEL[b.origin.kind] ?? b.origin.kind}</span>
             <span class="tag">not from you</span>
           </summary>
-          <pre>{b.text}</pre>
+          <Clip text={b.text} />
         </details>
       );
     case "spawn":
@@ -184,7 +189,7 @@ function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionV
             <span class="card-title">Result, turn {b.result.turn}</span>
             <span class="tag">{b.result.stop_reason}</span>
           </div>
-          <pre>{b.result.text || "(no answer)"}</pre>
+          <Clip text={b.result.text || "(no answer)"} />
           {b.result.checks.map((c) => (
             <span key={c.criterion} class={`check ${c.ok ? "ok" : "bad"}`}>
               {c.ok ? "✓" : "✗"} {c.criterion}
@@ -204,7 +209,7 @@ function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionV
             <span class="tag">{kind}</span>
             {m.label && <span class="tag warn">flagged</span>}
           </div>
-          <pre>{messageText(m.message)}</pre>
+          <Clip text={messageText(m.message)} />
         </div>
       );
     }
@@ -264,7 +269,7 @@ function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionV
       ) : (
         <details class="thought">
           <summary>Thought</summary>
-          <pre>{b.text}</pre>
+          <Clip text={b.text} />
         </details>
       );
     case "tool": {
@@ -353,6 +358,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
   const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [names, setNames] = useState<Map<string, string>>(new Map());
   const { readOnly } = useReplication();
+  const viewOnly = useViewOnly();
   const [rawOpen, setRawOpen] = useState(false);
   const [stopId, setStopId] = useState<string | null>(null);
   const stream = useRef<Stream | null>(null);
@@ -404,7 +410,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           ‹
         </button>
         <span class="session-title">{v.title || summary?.title || "Session"}</span>
-        {live && v.last_seq > 0 ? (
+        {live && v.last_seq > 0 && !viewOnly ? (
           <button class="btn danger" data-testid="stop" disabled={stopId !== null || v.cancel_requested || readOnly} onClick={stop}>
             {v.cancel_requested || stopId ? "Stopping" : "Stop"}
           </button>

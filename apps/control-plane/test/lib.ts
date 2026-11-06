@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bootstrapCodes } from "../dev/codes.ts";
+import { bootstrapCodes, mintCode } from "../dev/codes.ts";
 import { onFreePort, startWorkerd, type Workerd } from "../dev/workerd.ts";
 
 export interface Stack {
@@ -10,7 +10,7 @@ export interface Stack {
   port: number;
   origin: string;
   env: Record<string, string>;
-  codes: { node: string; device: string };
+  codes: { node: string; device: string; viewer: string };
   wd: Workerd;
   url: string;
   restart(signal?: NodeJS.Signals): Promise<void>;
@@ -40,9 +40,10 @@ export interface Res {
 export async function stack(env: Record<string, string> = {}): Promise<Stack> {
   const data = mkdtempSync(join(tmpdir(), "cp-test-"));
   const { node, device, env: bootstrap } = bootstrapCodes();
+  const viewer = mintCode("viewer", [node.id, device.id]);
   const { port, origin, fullEnv, wd } = await onFreePort(async (port) => {
     const origin = `http://127.0.0.1:${port}`;
-    const fullEnv = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: bootstrap, ...(env.ALETHIO_CP_ID ? { ALETHIO_CP_URL: origin } : {}), ...env };
+    const fullEnv = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: `${bootstrap},${viewer.entry}`, ...(env.ALETHIO_CP_ID ? { ALETHIO_CP_URL: origin } : {}), ...env };
     return { port, origin, fullEnv, wd: await startWorkerd({ data, port, env: fullEnv, quiet: true }) };
   });
   const s: Stack = {
@@ -50,7 +51,7 @@ export async function stack(env: Record<string, string> = {}): Promise<Stack> {
     port,
     origin,
     env: fullEnv,
-    codes: { node: node.code, device: device.code },
+    codes: { node: node.code, device: device.code, viewer: viewer.code },
     wd,
     url: origin,
     async restart(signal = "SIGTERM") {
@@ -124,6 +125,13 @@ for f in os.listdir(sys.argv[1]):
 
 export async function claimDevice(s: Stack, code = s.codes.device, name = "phone"): Promise<{ device: string; cookie: string; res: Res }> {
   const res = await s.api("/api/pair/claim", { body: { code, kind: "device", name } });
+  const cookie = res.headers.get("set-cookie")?.split(";")[0] ?? "";
+  return { device: res.body.device, cookie, res };
+}
+
+/** The desktop's claim: a viewer, whose cookie has scope `view`. */
+export async function claimViewer(s: Stack, code = s.codes.viewer, name = "Desktop"): Promise<{ device: string; cookie: string; res: Res }> {
+  const res = await s.api("/api/pair/claim", { body: { code, kind: "viewer", name } });
   const cookie = res.headers.get("set-cookie")?.split(";")[0] ?? "";
   return { device: res.body.device, cookie, res };
 }

@@ -10,6 +10,7 @@ import { Inbox } from "./views/Inbox.tsx";
 import { Machines } from "./views/Machines.tsx";
 import { Replication } from "./views/Replication.tsx";
 import { useReplication } from "./poll.ts";
+import { ScopeContext, type Scope } from "./scope.ts";
 
 export type Route =
   | { name: "sessions" }
@@ -42,17 +43,31 @@ function routeOf(path: string): Route {
 
 type Auth = "loading" | "paired" | "unpaired" | "offline";
 
+type Fragment = { login: string } | { pair: { code: string; ticket: string | null } } | { view: string };
+
 /**
  * A link in the fragment, which browsers never send to a server: `#login=<ticket>` (a login link
- * for this deployment, §1.11) or `#pair=<code>.<ticket>` (a pairing link, carry-over a). Read once
- * and removed from the address bar and history.
+ * for this deployment, M4 §1.11), `#pair=<code>` with an optional `.<ticket>` (a pairing link, filled
+ * in for the person to confirm), or `#view=<code>` (the desktop's viewer code, M5 §1.3, claimed with
+ * no tap). Read once and removed from the address bar and history.
  */
-function takeFragment(): { login: string } | { pair: { code: string; ticket: string } } | null {
+function takeFragment(): Fragment | null {
   const login = location.hash.match(/^#login=([A-Za-z0-9_.-]+)$/)?.[1];
-  const pair = location.hash.match(/^#pair=([\d-]+)\.([A-Za-z0-9_-]+)$/);
-  if (!login && !pair) return null;
+  const pair = location.hash.match(/^#pair=([\d-]+)(?:\.([A-Za-z0-9_-]+))?$/);
+  const view = location.hash.match(/^#view=([\d-]+)$/)?.[1];
+  if (!login && !pair && !view) return null;
   history.replaceState(null, "", location.pathname);
-  return login ? { login } : { pair: { code: pair![1]!, ticket: pair![2]! } };
+  if (login) return { login };
+  return pair ? { pair: { code: pair[1]!, ticket: pair[2] ?? null } } : { view: view! };
+}
+
+/** Under the top bar in view mode: what this window is for and where the actions are. */
+function ViewOnlyBanner() {
+  return (
+    <div class="banner view-only" data-testid="view-only-banner">
+      View only. Approvals and new tasks are on your phone.
+    </div>
+  );
 }
 
 /** On any copy that is not the primary: where the primary is, and a login link to open it. */
@@ -81,15 +96,28 @@ function ReadOnlyBanner() {
 
 function App() {
   const [auth, setAuth] = useState<Auth>("loading");
+  const [scope, setScope] = useState<Scope>("full");
   const [route, setRoute] = useState(() => routeOf(location.pathname));
   const [fragment] = useState(takeFragment);
 
-  const check = () =>
-    void api.me().then((r) => setAuth(r.ok ? "paired" : r.failure.error === "unauthorized" ? "unpaired" : "offline"));
+  const check = async () => {
+    const r = await api.me();
+    if (r.ok) setScope(r.value.scope);
+    setAuth(r.ok ? "paired" : r.failure.error === "unauthorized" ? "unpaired" : "offline");
+    return r;
+  };
   useEffect(() => {
     if (fragment && "login" in fragment) void api.login(fragment.login).then(check);
-    else check();
+    else if (fragment && "view" in fragment)
+      void check().then(async (r) => {
+        // Already paired: the code is not needed and expires unused within the hour.
+        if (!r.ok && r.failure.error === "unauthorized" && (await api.claim(fragment.view, "Desktop", null, "viewer")).ok) await check();
+      });
+    else void check();
   }, []);
+  useEffect(() => {
+    document.documentElement.dataset.scope = scope;
+  }, [scope]);
   useEffect(() => {
     const onPop = () => setRoute(routeOf(location.pathname));
     addEventListener("popstate", onPop);
@@ -106,17 +134,17 @@ function App() {
     return (
       <main class="center">
         <p class="muted">Can't reach the control plane.</p>
-        <button class="btn secondary" onClick={check}>
+        <button class="btn secondary" onClick={() => void check()}>
           Retry
         </button>
       </main>
     );
-  if (auth === "unpaired") return <Pair onPaired={() => setAuth("paired")} link={fragment && "pair" in fragment ? fragment.pair : null} />;
+  if (auth === "unpaired") return <Pair onPaired={() => void check()} link={fragment && "pair" in fragment ? fragment.pair : null} />;
   return (
-    <>
-      <ReadOnlyBanner />
+    <ScopeContext.Provider value={scope}>
+      {scope === "view" ? <ViewOnlyBanner /> : <ReadOnlyBanner />}
       <Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} />
-    </>
+    </ScopeContext.Provider>
   );
 }
 

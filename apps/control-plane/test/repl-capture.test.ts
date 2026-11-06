@@ -175,6 +175,7 @@ const FIXTURES: Record<string, { name: string; calls: Record<string, unknown[]> 
       placementNodes: [],
       nodeViews: [],
       deviceLive: ["device:00000000000000000000000001"],
+      pairState: [],
       useLoginNonce: ["0".repeat(32), 4102444800],
       member: ["cf"],
       mintSourceSecret: ["gh"],

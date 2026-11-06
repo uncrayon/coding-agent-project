@@ -85,17 +85,18 @@ describe("pairing", () => {
     const second = await claimDevice(s, deviceCode.body.code, "second phone");
     assert.equal(second.res.status, 200);
     const me = await s.api("/api/me", { cookie: second.cookie });
-    assert.deepEqual(me.body, { device: second.device, name: "second phone" });
+    assert.deepEqual(me.body, { device: second.device, name: "second phone", scope: "full" });
     assert.equal((await claimDevice(s, nodeCode.body.code)).res.status, 401, "a node code does not enroll a device");
     await done(s);
   });
 
-  test("claim sets HttpOnly SameSite=Strict cookie", async () => {
+  test("claim sets HttpOnly SameSite=Strict cookie, Secure only over https", async () => {
     const s = await fresh();
     const { res, device } = await claimDevice(s);
     const set = res.headers.get("set-cookie") ?? "";
     assert.match(set, /^alethio_device=[A-Za-z0-9_-]{43};/);
-    for (const attr of ["HttpOnly", "SameSite=Strict", "Path=/", "Secure"]) assert.ok(set.includes(attr), `${attr} in ${set}`);
+    for (const attr of ["HttpOnly", "SameSite=Strict", "Path=/"]) assert.ok(set.includes(attr), `${attr} in ${set}`);
+    assert.ok(!set.includes("Secure"), `WebKit drops a Secure cookie set over plain http (docs/M5-P0.md §4): ${set}`);
     assert.deepEqual(res.body, { device });
     await done(s);
   });

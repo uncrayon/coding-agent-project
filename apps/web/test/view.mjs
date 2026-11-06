@@ -18,6 +18,11 @@
 //                be force-promoted while its primary answers.
 // --inbox        a signed GitHub webhook replayed into a source opens a work item; Start pre-fills
 //                New task with its body.
+// --desktop      the desktop window (M5): a viewer claimed from `#view=<code>` sees every screen with
+//                no action control and "Approve on your phone", harness chips by probe state that a
+//                capabilities frame updates, `#pair=<code>` filled in, `#view=` ignored once paired.
+// --design       the design follow-ups on those screens: cut text has Show all, native controls take
+//                the tokens in both themes, and every sticky or fixed bar clears the safe area.
 // Prints OBSERVE lines, then RESULT PASS or RESULT FAIL; exits non-zero unless PASS.
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -28,7 +33,7 @@ import { ulid } from "ulid";
 import { AGENT_CAPABILITIES, FakeNode } from "../../control-plane/dev/fake-node.ts";
 import { stack } from "./stack.mjs";
 
-const MODES = ["screens", "settings", "session", "tree", "machines", "replication", "inbox"];
+const MODES = ["screens", "settings", "session", "tree", "machines", "replication", "inbox", "desktop", "design"];
 const { values: flags } = parseArgs({ options: Object.fromEntries(MODES.map((m) => [m, { type: "boolean" }])) });
 const runAll = MODES.every((m) => !flags[m]);
 const repo = join(import.meta.dirname, "../../..");
@@ -41,8 +46,8 @@ function expect(name, ok, detail = "") {
   if (!ok) failures.push(`${name}${detail ? ` (${detail})` : ""}`);
 }
 
-async function phone(browser, s) {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, baseURL: s.url });
+async function phone(browser, s, colorScheme = "dark") {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, baseURL: s.url, colorScheme });
   const page = await context.newPage();
   const seen = { thirdParty: [], eventsGets: 0, sessionPosts: 0, sockets: [] };
   page.on("request", (r) => {
@@ -693,6 +698,280 @@ async function inbox(browser) {
   }
 }
 
+/** Controls a view credential must never be offered: each would be a 403 view_only. */
+const ACTIONS = ["new-task", "new-task-sheet", "approval-option", "stop", "kill-agent", "mint-pair-link", "mint-login-link", "work-item-start", "work-item-dismiss", "repl-handoff", "repl-make-sync", "repl-force", "repl-confirm"];
+const actionCount = (page) => page.evaluate((ids) => ids.reduce((n, id) => n + document.querySelectorAll(`[data-testid="${id}"]`).length, 0), ACTIONS);
+
+/** A node whose harnesses are mid-probe (M5 §1.4): codex on its first probe, dsh waiting to retry, claude-code ready. */
+function probingCaps(codex = { state: "broken", probe: { attempt: 0, next_at: null, last_error: null } }) {
+  const harnesses = AGENT_CAPABILITIES.harnesses.map((h) => {
+    if (h.id === "codex") return { ...h, state: codex.state, detail: codex.state === "ready" ? null : "probing", ...(codex.probe ? { probe: codex.probe } : {}) };
+    if (h.id === "dsh") return { ...h, state: "broken", detail: "initialize timed out after 30 s", probe: { attempt: 1, next_at: new Date(Date.now() + 60_000).toISOString(), last_error: "initialize timed out after 30 s" } };
+    return h;
+  });
+  return { ...AGENT_CAPABILITIES, harnesses, workspaces: WORKSPACES, features: ["agents", "capabilities"] };
+}
+
+/** A session on `fake` started by the phone's cookie, its node events sent, an approval left pending. */
+async function pendingSession(s, cookie, fake, node, tool) {
+  const created = await http(s, cookie, "/api/sessions", { client_request_id: `crq-${ulid()}`, prompt: "write the notes", node, harness: "claude-code", model: "deepseek-flash", repo: REMOTE });
+  if (created.status !== 200) throw new Error(`create: ${created.status} ${JSON.stringify(created.body)}`);
+  const sid = created.body.session;
+  fake.ack(await fake.job(sid));
+  const ev = nodeScript(node, sid);
+  const send = async (e) => {
+    const r = await fake.batch(sid, [e]);
+    if (r.t !== "ack") throw new Error(`node batch rejected: ${JSON.stringify(r)}`);
+  };
+  await send(ev("status", { state: "starting" }));
+  await send(ev("status", { state: "running" }));
+  await send(ev("tool_call", { tool_call_id: "toolu_1", op: "create", title: "Write notes.md", kind: "edit", status: "pending", raw_input: tool, raw: {} }));
+  const request = `apr_${ulid()}`;
+  await send(ev("approval_request", { request_id: request, tool_call_id: "toolu_1", options: OPTIONS, raw: {} }));
+  return { sid, ulid: sid.slice("session:".length), request };
+}
+
+async function desktop(browser) {
+  const dir = join(root, `view-desktop-${Date.now()}`);
+  const s = await stack(dir);
+  try {
+    const ph = await phone(browser, s);
+    await pair(ph.page, s.codes.device);
+    const cookie = await cookieHeader(ph.context);
+    const { node, token } = await s.claimNode("laptop");
+    const fake = await FakeNode.connect(s.url, token, node);
+    const welcome = await fake.hello("laptop", probingCaps());
+    expect("welcome_capability_updates", welcome.capability_updates === true, JSON.stringify(welcome));
+    const work = await pendingSession(s, cookie, fake, node, { file_path: "notes.md", content: "one\ntwo\n" });
+
+    const desk = await browser.newContext({ viewport: { width: 1200, height: 800 }, baseURL: s.url });
+    const page = await desk.newPage();
+    const forbidden = [];
+    page.on("response", (r) => {
+      if (r.status() === 403) forbidden.push(new URL(r.url()).pathname);
+    });
+    page.on("pageerror", (e) => failures.push(`desktop page error: ${e.message}`));
+    await page.goto(`/#view=${s.codes.viewer}`);
+    await page.getByTestId("view-only-banner").waitFor();
+    const me = await page.evaluate(async () => (await fetch("/api/me")).json());
+    const claimed = me.scope === "view" ? "viewer" : me.scope;
+    observe("view_fragment_claims", claimed);
+    expect("view_fragment_claims", claimed === "viewer", JSON.stringify(me));
+    expect("view_fragment_removed", (await page.evaluate(() => location.hash)) === "");
+    expect("root_scope_view", (await page.evaluate(() => document.documentElement.dataset.scope)) === "view");
+    await page.reload();
+    await page.getByTestId("view-only-banner").waitFor();
+    expect("viewer_survives_reload", true);
+
+    const counts = {};
+    const visit = async (name, path, ready) => {
+      await page.goto(path);
+      await page.locator(ready).first().waitFor();
+      counts[name] = await actionCount(page);
+      await page.screenshot({ path: join(shots, `desktop-${name}.png`) });
+    };
+    await visit("sessions", "/", "[data-testid=session-row]");
+    await visit("session", `/s/${work.ulid}`, "[data-testid=approve-on-phone]");
+    const approveShown = await page.getByTestId("approve-on-phone").isVisible();
+    await visit("tree", `/trees/${work.ulid}`, "[data-testid=tree-agent]");
+    await visit("machines", "/machines", "[data-testid=machine]");
+    await visit("settings", "/settings", "[data-testid=harness-row]");
+    await visit("inbox", "/inbox", "[data-testid=inbox]");
+    await visit("new", "/new", "[data-testid=view-only-banner]");
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    observe("view_mode_actions_rendered", total);
+    expect("view_mode_actions_rendered", total === 0, JSON.stringify(counts));
+    observe("approve_on_phone_shown", approveShown);
+    expect("approve_on_phone_shown", approveShown);
+    observe("viewer_403_responses", forbidden.length);
+    expect("viewer_403_responses", forbidden.length === 0, forbidden.join(","));
+
+    await ph.page.goto(`/s/${work.ulid}`);
+    await ph.page.locator(`[data-testid=approval-card][data-request-id="${work.request}"] [data-testid=approval-option]`).first().waitFor();
+    const phoneActions = await actionCount(ph.page);
+    observe("phone_actions_rendered", phoneActions);
+    expect("phone_actions_rendered", phoneActions > 0, "the selectors find the phone's controls");
+
+    await page.goto("/machines");
+    const chips = async () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll("[data-testid=harness-chip]")].map((e) => [e.dataset.harness, e.dataset.view])));
+    await page.locator("[data-testid=harness-chip][data-harness=dsh][data-view=retrying]").waitFor();
+    const views = await chips();
+    const shown = ["codex", "dsh", "claude-code"].map((h) => views[h]).join(",");
+    observe("harness_view", shown);
+    expect("harness_view", shown === "starting,retrying,ready", JSON.stringify(views));
+    fake.capabilities(probingCaps({ state: "ready", probe: { attempt: 1, next_at: null, last_error: null } }));
+    await page.locator("[data-testid=harness-chip][data-harness=codex][data-view=ready]").waitFor({ timeout: 10_000 });
+    observe("harness_view_after_frame", (await chips()).codex);
+    await page.screenshot({ path: join(shots, "desktop-machines-probed.png") });
+
+    const minted = await http(s, cookie, "/api/pair/codes", { kind: "device" });
+    const fresh = await phone(browser, s);
+    await fresh.page.goto(`/#pair=${minted.body.code}`);
+    await fresh.page.getByTestId("pair-code").waitFor();
+    const typed = (await fresh.page.getByTestId("pair-code").inputValue()).replace(/\D/g, "");
+    const prefilled = typed === minted.body.code.replace(/\D/g, "") && (await fresh.page.evaluate(() => location.hash)) === "";
+    observe("pair_fragment_prefills", prefilled);
+    expect("pair_fragment_prefills", prefilled, typed);
+    await fresh.page.getByTestId("pair-submit").click();
+    await fresh.page.getByTestId("new-task").waitFor();
+    expect("pair_fragment_pairs", (await fresh.page.evaluate(async () => (await fetch("/api/me")).json())).scope === "full");
+
+    const spare = (await http(s, cookie, "/api/pair/codes", { kind: "viewer" })).body.code;
+    await ph.page.goto(`/#view=${spare}`);
+    await ph.page.getByTestId("new-task").waitFor();
+    const phoneScope = (await ph.page.evaluate(async () => (await fetch("/api/me")).json())).scope;
+    const spareClaim = await fetch(`${s.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: s.url }, body: JSON.stringify({ code: spare, kind: "viewer", name: "x" }) });
+    observe("view_fragment_on_paired_phone", `scope=${phoneScope} code_unused=${spareClaim.status === 200}`);
+    expect("view_fragment_on_paired_phone", phoneScope === "full" && spareClaim.status === 200);
+
+    fake.close();
+    await Promise.all([ph.context.close(), desk.close(), fresh.context.close()]);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Every sticky or fixed bar on the page: top bars need the top inset, bottom bars the bottom one. */
+const barPadding = (page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll("body *")].flatMap((e) => {
+      const cs = getComputedStyle(e);
+      if ((cs.position !== "sticky" && cs.position !== "fixed") || e.getBoundingClientRect().height === 0) return [];
+      if (cs.top === "0px" && cs.bottom === "0px") return [];
+      const edge = cs.top === "0px" ? "top" : cs.bottom === "0px" ? "bottom" : null;
+      if (!edge) return [];
+      const pad = parseFloat(edge === "top" ? cs.paddingTop : cs.paddingBottom);
+      return [{ bar: `${e.tagName.toLowerCase()}.${[...e.classList].join(".")}`, edge, pad }];
+    }),
+  );
+
+/** Blocks cut by a max-height with hidden overflow whose text is longer than the cut, and whether a Show all is beside each. */
+const cutBlocks = (page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll("body *")].flatMap((e) => {
+      const cs = getComputedStyle(e);
+      if (cs.maxHeight === "none" || !["hidden", "clip"].includes(cs.overflowY) || e.scrollHeight <= e.clientHeight + 1) return [];
+      return [{ cls: e.className, toggle: !!e.closest(".clip")?.querySelector(":scope > [data-testid=expand]") }];
+    }),
+  );
+
+async function design(browser) {
+  const dir = join(root, `view-design-${Date.now()}`);
+  const s = await stack(dir);
+  try {
+    const ph = await phone(browser, s);
+    const { page } = ph;
+    const cdp = await ph.context.newCDPSession(page);
+    await pair(page, s.codes.device);
+    const cookie = await cookieHeader(ph.context);
+    const { node, token } = await s.claimNode("laptop");
+    const fake = await FakeNode.connect(s.url, token, node);
+    await fake.hello("laptop", probingCaps());
+    const long = Array.from({ length: 40 }, (_, i) => `line ${i + 1} of the notes, long enough to wrap on a phone screen at this width`).join("\n");
+    const work = await pendingSession(s, cookie, fake, node, { file_path: "notes.md", content: long });
+
+    await page.goto(`/s/${work.ulid}`);
+    await page.getByTestId("approval-card").waitFor();
+    await page.getByTestId("expand").first().waitFor();
+    const cut = await cutBlocks(page);
+    const without = cut.filter((c) => !c.toggle).length;
+    observe("cut_blocks_without_toggle", without);
+    expect("cut_blocks_without_toggle", cut.length > 0 && without === 0, JSON.stringify(cut));
+    const pre = page.locator("[data-testid=approval-card] .clip pre");
+    await page.locator("[data-testid=approval-card] [data-testid=expand]").click();
+    const fully = await pre.evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.textContent.includes("line 40 of the notes"));
+    observe("expanded_fully_visible", fully);
+    expect("expanded_fully_visible", fully);
+    await page.screenshot({ path: join(shots, "design-expanded.png") });
+
+    const other = await secondNode(s, cookie, "n2", agentCaps(["codex"]));
+    await page.goto("/new");
+    const box = page.getByTestId("new-task-allow-machines");
+    await box.waitFor();
+    const native = await page.evaluate(() => {
+      const root = getComputedStyle(document.documentElement);
+      const probe = document.createElement("span");
+      probe.style.color = "var(--accent)";
+      document.body.append(probe);
+      const accent = getComputedStyle(probe).color;
+      probe.remove();
+      const box = getComputedStyle(document.querySelector("[data-testid=new-task-allow-machines]")).accentColor;
+      const sel = document.createElement("select");
+      sel.append(new Option("DeepSeek"), new Option("OpenRouter"));
+      document.body.append(sel);
+      const scs = getComputedStyle(sel);
+      const out = { accent: box === accent ? "--accent" : box, scheme: root.colorScheme, selectPx: Math.round(sel.getBoundingClientRect().height), selectBg: scs.backgroundColor, selectAppearance: scs.appearance };
+      sel.remove();
+      return out;
+    });
+    observe("native_controls", `accent=${native.accent} color_scheme=${native.scheme} select_min_px=${native.selectPx}`);
+    expect("native_controls", native.accent === "--accent" && native.scheme === "light dark" && native.selectPx >= 44 && native.selectAppearance === "none", JSON.stringify(native));
+    const themes = {};
+    for (const scheme of ["dark", "light"]) {
+      await page.emulateMedia({ colorScheme: scheme });
+      themes[scheme] = await page.evaluate(() => {
+        const sel = document.createElement("select");
+        document.body.append(sel);
+        const bg = getComputedStyle(sel).backgroundColor;
+        sel.remove();
+        return { body: getComputedStyle(document.body).backgroundColor, select: bg };
+      });
+    }
+    observe("themes", `dark body=${themes.dark.body} select=${themes.dark.select}; light body=${themes.light.body} select=${themes.light.select}`);
+    expect("themes", themes.dark.body !== themes.light.body && themes.dark.select !== themes.light.select, JSON.stringify(themes));
+    await page.screenshot({ path: join(shots, "design-new-task-light.png") });
+    await page.emulateMedia({ colorScheme: "dark" });
+
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
+    const bars = [];
+    const screensToCheck = [
+      ["sessions", "/", "[data-testid=session-row]"],
+      ["new", "/new", "[data-testid=new-task-sheet]"],
+      ["session", `/s/${work.ulid}`, "[data-testid=approval-tray]"],
+      ["tree", `/trees/${work.ulid}`, "[data-testid=tree-agent]"],
+      ["machines", "/machines", "[data-testid=machine]"],
+      ["settings", "/settings", "[data-testid=harness-row]"],
+      ["inbox", "/inbox", "[data-testid=inbox]"],
+      ["replication", "/replication", "[data-testid=replication]"],
+    ];
+    for (const [name, path, ready] of screensToCheck) {
+      await page.goto(path);
+      await page.locator(ready).first().waitFor();
+      for (const b of await barPadding(page)) bars.push({ screen: name, ...b, ok: b.pad >= (b.edge === "top" ? 47 : 34) });
+    }
+    await page.goto(`/s/${work.ulid}`);
+    await page.getByTestId("approval-tray").waitFor();
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    const padded = bars.filter((b) => b.ok).length;
+    observe("safe_area_bars", `${padded} of ${bars.length} padded`);
+    expect("safe_area_bars", bars.length >= 8 && padded === bars.length, JSON.stringify(bars.filter((b) => !b.ok)));
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, bottom: 21, left: 47, right: 47 } });
+    await page.goto("/");
+    await page.getByTestId("session-row").waitFor();
+    const sides = await page.evaluate(() => ["topbar", "row", "thumb", "tabs"].map((c) => [c, parseFloat(getComputedStyle(document.querySelector(`.${c}`)).paddingLeft)]));
+    observe("landscape_insets", sides.map(([c, px]) => `${c}=${px}`).join(" "));
+    expect("landscape_insets", sides.every(([, px]) => px >= 47), JSON.stringify(sides));
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
+    await page.screenshot({ path: join(shots, "design-safe-area.png") });
+
+    const viewer = await phone(browser, s);
+    await viewer.page.goto(`/#view=${s.codes.viewer}`);
+    await viewer.page.getByTestId("view-only-banner").waitFor();
+    const vcdp = await viewer.context.newCDPSession(viewer.page);
+    await vcdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
+    const vbars = await barPadding(viewer.page);
+    expect("view_banner_safe_area", vbars.length > 0 && vbars.every((b) => b.pad >= (b.edge === "top" ? 47 : 34)), JSON.stringify(vbars));
+
+    fake.close();
+    other.fake.close();
+    await Promise.all([ph.context.close(), viewer.context.close()]);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 mkdirSync(shots, { recursive: true });
 const browser = await chromium.launch();
 try {
@@ -703,6 +982,8 @@ try {
   if (runAll || flags.machines) await machines(browser);
   if (runAll || flags.replication) await replication(browser);
   if (runAll || flags.inbox) await inbox(browser);
+  if (runAll || flags.desktop) await desktop(browser);
+  if (runAll || flags.design) await design(browser);
 } catch (e) {
   failures.push(`crashed: ${e.stack ?? e}`);
 } finally {

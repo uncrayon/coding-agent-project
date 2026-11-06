@@ -1,6 +1,6 @@
 {
-  "name": "Alethio",
-  "short_name": "Alethio",
+  "name": "%PRODUCT_NAME%",
+  "short_name": "%PRODUCT_NAME%",
   "description": "Run and approve coding agents on your own machines.",
   "start_url": "/",
   "scope": "/",

@@ -86,7 +86,9 @@ export class NodeDO extends DurableObject<Env> {
     const frame = parsed.value;
     switch (frame.t) {
       case "hello":
-        return this.hello(ws, frame, (JSON.parse(message) as { capabilities?: unknown }).capabilities);
+        return this.hello(ws, frame, frame.capabilities);
+      case "capabilities":
+        return this.capabilities(ws, frame.capabilities);
       case "events":
         return this.forward(ws, frame);
       case "job_ack":
@@ -148,23 +150,35 @@ export class NodeDO extends DurableObject<Env> {
     return { cp: self.id as CpId, endpoints };
   }
 
-  private async hello(ws: CfWebSocket, f: Frame<"hello">, rawCapabilities: unknown): Promise<void> {
+  /** What the node can run, from its hello or a later `capabilities` frame: one path for placement and the `nodes` projection. */
+  private async storeCapabilities(node: NodeId, caps: NodeCapabilities): Promise<void> {
+    this.meta.set("capabilities", JSON.stringify(caps));
+    try {
+      await user(this.env).nodeHello(node, caps, (config(this.env).cp?.id ?? null) as CpId | null);
+    } catch (e) {
+      console.log(`node ${node} projection not written: ${e}`);
+    }
+  }
+
+  private async hello(ws: CfWebSocket, f: Frame<"hello">, caps: NodeCapabilities): Promise<void> {
     if (f.protocol !== PROTOCOL_VERSION) return ws.close(CLOSE.badProtocol, `protocol ${f.protocol} not supported`);
     if (f.node !== this.meta.get("node")) return ws.close(CLOSE.badToken, "hello names another node");
     this.meta.set("name", f.name);
-    this.meta.set("capabilities", JSON.stringify(f.capabilities));
-    try {
-      await user(this.env).nodeHello(f.node, f.capabilities, (config(this.env).cp?.id ?? null) as CpId | null);
-    } catch (e) {
-      console.log(`node ${f.node} projection not written: ${e}`);
-    }
-    this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso(), ...(await this.whereAmI(f.capabilities)) });
+    await this.storeCapabilities(f.node, caps);
+    const updates = caps.features?.includes("capabilities") ? { capability_updates: true } : {};
+    this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso(), ...(await this.whereAmI(caps)), ...updates });
     this.meta.set("welcomed", this.meta.get("socket")!);
     this.sql.exec("UPDATE delivery SET in_flight_seq = NULL");
     const sessions = await user(this.env).nodeSessions(f.node);
     for (const s of sessions) this.sql.exec("INSERT OR IGNORE INTO delivery(session, acked_seq, in_flight_seq) VALUES (?, 0, NULL)", s);
     const all = this.sql.exec<{ session: SessionId }>("SELECT session FROM delivery").toArray();
     await Promise.all(all.map((r) => this.deliver(r.session)));
+  }
+
+  /** A harness changed state after the hello (docs/M5-PLAN.md §1.4): the whole set replaces the stored one. */
+  private async capabilities(ws: CfWebSocket, caps: NodeCapabilities): Promise<void> {
+    if (this.welcomed() !== ws) return ws.close(CLOSE.badProtocol, "capabilities before hello");
+    await this.storeCapabilities(this.meta.get("node") as NodeId, caps);
   }
 
   private forward(ws: CfWebSocket, f: Frame<"events">): Promise<void> {
@@ -278,3 +292,4 @@ function sessionOf(text: string): SessionId | null {
     return null;
   }
 }
+

@@ -32,6 +32,8 @@ export interface Env {
   ALETHIO_SEAL_KEY?: string;
   /** `/admin/wipe` answers only while now is before this ISO time. */
   ALETHIO_WIPE_UNTIL?: string;
+  /** M5: raised by the desktop shell's Reset pairing; revokes every phone and viewer (docs/M5-PLAN.md §1.3). */
+  ALETHIO_PAIRING_EPOCH?: string;
   ALETHIO_FORCE_AFTER_MS?: string;
   ALETHIO_REPL_TICK_MS?: string;
   /** The egress relay other deployments are reached through, as `<relay>/<encoded URL>`. */
