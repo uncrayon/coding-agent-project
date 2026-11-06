@@ -541,7 +541,12 @@ async function scenarioD(nodeId) {
   observe("d.runaway_nanousd", rSpent);
   observe("d.runaway_after_kill_status", afterKill);
   const terminalState = rLog.filter((e) => e.type === "status").at(-1).payload.state;
-  expect("d.budget_stops_runaway", terminalState === "cancelled" && rSpent >= 3_000_000 && rSpent <= 3_000_000 + 2 * cMax && after === 0 && [401, 429].includes(afterKill), `state ${terminalState} spent ${rSpent} cmax ${cMax} after ${after} then ${afterKill}`);
+  // Since M4 the node reserves each call before it goes upstream (carry-over f), so concurrent calls
+  // cannot overshoot together: r is stopped either when a call no longer fits (refused) or when one
+  // call's spend, above its estimate, reaches the cap. Either way at most one call's cost past it.
+  const refusedForBudget = rLog.some((e) => e.type === "model_call" && e.payload.outcome === "rejected_budget");
+  observe("d.runaway_stopped_by", refusedForBudget ? "refusal" : "cap");
+  expect("d.budget_stops_runaway", terminalState === "cancelled" && rCalls.length > 0 && (refusedForBudget || rSpent >= 3_000_000) && rSpent <= 3_000_000 + cMax && after === 0 && [401, 429].includes(afterKill), `state ${terminalState} spent ${rSpent} cmax ${cMax} refused ${refusedForBudget} after ${after} then ${afterKill}`);
 
   const wLog = await until("w to end", async () => {
     const log = await events(names.w.session);

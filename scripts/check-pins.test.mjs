@@ -28,7 +28,7 @@ function edit(dir, file, from, to) {
 }
 
 test('the repo itself passes', () => {
-  assert.match(execFileSync(process.execPath, [script, repo], { encoding: 'utf8' }), /^OK pins: \d+ npm exact, \d+ cargo "=", 0 ranges, 0 overrides, 5 harness packages with sha512, 0 harness build scripts, resolved @openai\/codex 0\.165\.\d+ in \^0\.165\.0, packageManager pnpm@10\.28\.0/);
+  assert.match(execFileSync(process.execPath, [script, repo], { encoding: 'utf8' }), /^OK pins: \d+ npm exact, \d+ cargo "=", 0 ranges, 0 overrides, 5 harness packages with sha512, 0 harness build scripts, 0 new build scripts, resolved @openai\/codex 0\.165\.\d+ in \^0\.165\.0, packageManager pnpm@10\.28\.0/);
 });
 
 for (const [name, file, from, to, expected] of [
@@ -57,6 +57,21 @@ test('fails on a missing lockfile', () => {
   try {
     rmSync(join(dir, 'Cargo.lock'));
     assert.deepEqual(run(dir), { code: 1, out: 'MISSING Cargo.lock' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fails on a FROM that images.json does not list', () => {
+  const dir = scratch();
+  try {
+    cpSync(join(repo, 'scripts/e2e/images.json'), join(dir, 'scripts/e2e/images.json'));
+    cpSync(join(repo, 'scripts/e2e/node2/Dockerfile'), join(dir, 'scripts/e2e/node2/Dockerfile'));
+    assert.match(run(dir).out, /^OK pins: .*\nOK images: 3 by digest, 1 binary by sha256, every docker reference listed/);
+    edit(dir, 'scripts/e2e/node2/Dockerfile', 'FROM node:22.23.3-bookworm@', 'FROM node:22.23.2-bookworm@');
+    const r = run(dir);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /^IMAGE scripts\/e2e\/node2\/Dockerfile names node:22\.23\.2-bookworm@sha256:[0-9a-f]{64}, which scripts\/e2e\/images.json does not list$/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

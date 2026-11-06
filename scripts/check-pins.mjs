@@ -94,8 +94,46 @@ if (existsSync(lockFile) && existsSync(workspace)) {
   if (!versions.length || !versions.every((v) => CODEX_RANGE.test(v))) problems.push(`CODEX resolved @openai/codex ${codex} not in ^0.165.0`);
 }
 
+const BUILD_SCRIPTS = new Set(['esbuild', 'workerd']);
+let newBuildScripts = 0;
+if (existsSync(workspace)) {
+  const built = readFileSync(workspace, 'utf8').split(/^onlyBuiltDependencies:\n/m)[1]?.split(/^\S/m)[0] ?? '';
+  for (const m of built.matchAll(/^\s+-\s+(\S+)/gm)) {
+    if (!BUILD_SCRIPTS.has(m[1])) {
+      newBuildScripts++;
+      problems.push(`BUILD_SCRIPT ${m[1]} is new in onlyBuiltDependencies`);
+    }
+  }
+}
+
+// Every Docker image the repo runs is pinned by digest in scripts/e2e/images.json, and every image
+// reference in scripts/ and apps/ (a FROM line, or an image@sha256 literal) is one of them.
+const imagesFile = join(root, 'scripts/e2e/images.json');
+let imagesLine = null;
+if (existsSync(imagesFile)) {
+  const { images, binaries } = JSON.parse(readFileSync(imagesFile, 'utf8'));
+  const refs = new Set(images.map((i) => i.ref));
+  for (const i of images) if (!/^[a-z0-9./-]+(:[\w.-]+)?@sha256:[0-9a-f]{64}$/.test(i.ref)) problems.push(`IMAGE ${i.id} not pinned by digest: ${i.ref}`);
+  for (const b of binaries) if (!/^[0-9a-f]{64}$/.test(b.sha256 ?? '')) problems.push(`BINARY ${b.id} has no sha256`);
+  const SOURCE = /\.(mjs|js|ts|tsx|sh|rs|json|capnp)$|^Dockerfile$/;
+  const files = (dir) =>
+    existsSync(dir)
+      ? readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? (SKIP.has(d.name) || d.name === 'harness' ? [] : files(join(dir, d.name))) : SOURCE.test(d.name) ? [join(dir, d.name)] : []))
+      : [];
+  for (const f of [...files(join(root, 'scripts')), ...files(join(root, 'apps'))]) {
+    if (f === imagesFile) continue;
+    const text = readFileSync(f, 'utf8');
+    const found = new Set([...text.matchAll(/^FROM\s+(\S+)/gm)].map((m) => m[1]).concat([...text.matchAll(/[a-z0-9./-]+(?::[\w.-]+)?@sha256:[0-9a-f]{64}/g)].map((m) => m[0])));
+    for (const ref of found) {
+      if (!refs.has(ref)) problems.push(`IMAGE ${rel(f)} names ${ref}, which scripts/e2e/images.json does not list`);
+    }
+  }
+  imagesLine = `OK images: ${images.length} by digest, ${binaries.length} binary by sha256, every docker reference listed`;
+}
+
 if (problems.length > 0) {
   for (const p of problems) console.log(p);
   process.exit(1);
 }
-console.log(`OK pins: ${npmExact} npm exact, ${cargoExact} cargo "=", 0 ranges, 0 overrides, ${harnessWithSha} harness packages with sha512, 0 harness build scripts, resolved @openai/codex ${codex} in ^0.165.0, packageManager ${PACKAGE_MANAGER}`);
+console.log(`OK pins: ${npmExact} npm exact, ${cargoExact} cargo "=", 0 ranges, 0 overrides, ${harnessWithSha} harness packages with sha512, 0 harness build scripts, ${newBuildScripts} new build scripts, resolved @openai/codex ${codex} in ^0.165.0, packageManager ${PACKAGE_MANAGER}`);
+if (imagesLine) console.log(imagesLine);

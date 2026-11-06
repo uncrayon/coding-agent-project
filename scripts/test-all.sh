@@ -24,10 +24,15 @@ run secret-scan scripts/secret-scan.sh --self-test
 run script-tests node --test scripts/*.test.mjs
 run typecheck pnpm -r --if-present typecheck
 run protocol scripts/protocol-check.sh
-run cargo cargo test --workspace --locked -q
+run cargo cargo test --workspace --locked -q --features alethio-node/test-auto-allow
+if docker info >/dev/null 2>&1; then
+  run cargo-docker cargo test -p alethio-node --locked -q --features docker,test-auto-allow --test container --test dolt
+else
+  echo "SKIP cargo-docker: docker info does not answer"
+fi
 run pnpm-test pnpm -r --if-present test
 [ -x scripts/dev-local.sh ] && run dev-local scripts/dev-local.sh --check
-[ -f scripts/e2e/view.mjs ] && run web-view node scripts/e2e/view.mjs --screens --settings --session
+[ -f scripts/e2e/view.mjs ] && run web-view node scripts/e2e/view.mjs --screens --settings --session --tree --machines --replication --inbox
 
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILED ${failed[*]}"

@@ -22,15 +22,26 @@ result, and kills subtrees. Profiles can be published as A2A endpoints, and
 agents can call registered external A2A agents. The phone shows the tree, the
 task board and every coordination event.
 
+Since M4 it runs anywhere. Agents run on any of your machines: each node
+advertises its harnesses and workspace providers, and sessions and spawns are
+placed by capability, so one tree can span a laptop and a second machine. The
+control plane is one bundle that runs on local workerd or on Cloudflare (and
+Celld), replicates every object's log to another deployment, and moves between
+them by a planned hand-off or a force-promote, driven by `agentctl` or the
+phone. Agents share code through the repo remote (`RepoDO`), and a GitHub
+comment can open a work item in the phone's Inbox.
+
 The design is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The build
 plans are [`docs/M1-PLAN.md`](docs/M1-PLAN.md),
-[`docs/M2-PLAN.md`](docs/M2-PLAN.md) and [`docs/M3-PLAN.md`](docs/M3-PLAN.md),
-with the harness probe results in [`docs/M2-P0.md`](docs/M2-P0.md) and
-[`docs/M3-P0.md`](docs/M3-P0.md).
+[`docs/M2-PLAN.md`](docs/M2-PLAN.md), [`docs/M3-PLAN.md`](docs/M3-PLAN.md) and
+[`docs/M4-PLAN.md`](docs/M4-PLAN.md), with the probe results in
+[`docs/M2-P0.md`](docs/M2-P0.md), [`docs/M3-P0.md`](docs/M3-P0.md) and
+[`docs/M4-P0.md`](docs/M4-P0.md).
 
 | Path | What it is |
 |---|---|
-| `apps/control-plane` | The Worker and its Durable Objects (`UserDO`, `SessionDO`, `NodeDO`, `RegistryDO`, and per tree `SwarmDO`, `TaskBoardDO`, `TopicDO`), run locally on workerd |
+| `apps/control-plane` | The Worker and its Durable Objects (`UserDO`, `SessionDO`, `NodeDO`, `RegistryDO`, per tree `SwarmDO`, `TaskBoardDO`, `TopicDO`, and per repo `RepoDO`), run on workerd, Cloudflare or Celld; `src/repl/` is replication, `src/git/` the repo remote |
+| `packages/agentctl` | `agentctl`: deploy to Cloudflare, replicate, promote, migrate, digest and wipe |
 | `apps/node` | `alethio-node`, the Rust execution node: node link, outbox, harness supervisor, git worktrees, model gateway, MCP hub, skills compiler |
 | `apps/node/harness` | The pinned harness packages: Claude Code's ACP adapter, Codex (`codex-acp`), `dsh`, Pi with `pi-acp` |
 | `apps/web` | The phone PWA (Preact), served by the Worker |
@@ -182,6 +193,144 @@ To pair a phone on your LAN, add `--listen <lan address>:8791` to
 the device cookie is not `Secure`, and the script prints a warning. To start
 over, stop both processes and delete `.data/`.
 
+## Run anywhere (M4)
+
+### A second machine
+
+Enroll another machine with a node code minted by a paired device
+(`POST /api/pair/codes {"kind":"node"}` with its cookie), the same way as the first:
+`alethio-node enroll --cp <url> --data <dir> --work-root <dir> --code-stdin
+--name <name>`. A machine without the `claude` CLI passes `--claude-bin` with
+any path and lists Claude Code as not installed. **Machines** on the phone
+shows every node, online or not, its ready harnesses and workspace providers,
+and the agents it runs.
+
+A new session with no machine picked is placed by capability: an online node
+with the harness ready, the workspace provider and the model. The `placement`
+event lists every other node and why it was ineligible. **Let agents use my
+other machines** in New task sets the tree's machine allow-list; an agent may
+then spawn a child on another listed machine (`agents__spawn` with
+`node: "<name>"`). Work for an offline node waits in the queue. With
+`on_offline: "move"` and `move_after_ms` (10 s to 1 h) it moves to another
+capable node, but only while no job for it has gone out.
+
+A tree's budget is shared across machines by leases: each node holds a part of
+the tree's remaining budget, reserves each model call's maximum cost before
+sending it, and returns what it did not spend when the tree's last session on
+that machine ends.
+
+### Workspace providers
+
+| Provider | Workspace | What it needs |
+|---|---|---|
+| `git-worktree` | a worktree of a node-local repo (M1 to M3) | git |
+| `repo` | a clone of a repo on the repo remote, on branch `alethio/<ulid>` | git |
+| `container` | a worktree, mounted into one container per agent | `serve --container-image <image>`, Docker for the node's user, and a self-contained harness tree (`--harness-dir`, below) |
+| `dolt` | a clone of a Dolt database on branch `alethio/<ulid>` | `alethio-node dolt install --from-image <dolt image> --data <dir>` |
+
+The container provider runs the harness in its own mount and pid namespaces,
+as your uid, with the worktree and session home mounted and the harness tree
+read-only. It is a filesystem and process boundary, not a network one: the
+container uses the host network, so the agent reaches what your machine
+reaches. No agent gets the Docker CLI or socket, but the node's user needs
+Docker access to start containers, and that user is, in effect, root on the
+machine. The container mounts the harness dir alone, so it must be
+self-contained: build it with `pnpm --filter @alethio/harness-<id> deploy
+--legacy --prod <dir>/<id>` for each harness and enroll with `--harness-dir
+<dir>` (pnpm's links in `apps/node/harness` point outside it). Codex cannot
+use its own sandbox inside a container, so it asks before each command; the
+phone answers.
+
+The Dolt provider copies the `dolt` binary out of the pinned
+`dolthub/dolt` image once, checks its SHA-256, and runs it on the host.
+Agents get `dolt` on their `PATH` and never touch Docker.
+
+### The repo remote
+
+`RepoDO` is a git remote inside the control plane. Create a repo from the
+phone or with `PUT /api/repos/<name> {"trunk":"main"}`, then import an
+existing history with `alethio-node repo push <name> --dir <git dir> --data
+<node dir>`; it pushes in batches under the 32 MiB pack limit P0 measured on
+Cloudflare (objects up to 16 MiB). Agents reach the remote only through their
+node, with the node's bearer and a pusher fixed by the session token: an agent
+sees trunk plus its own `alethio/<ulid>` refs, can push only those, and cannot
+move trunk. A forked child starts from its parent's snapshot ref
+`alethio/snap/<parent ulid>/<call>`. `alethio-node repo clone <name> <dest>`
+clones through the node. Mirroring trunk to GitHub is configured with
+`settings.mirror` and a node started with `--features mirror` and a
+`github/token` secret; it is tested only against a local bare repository,
+because there are no GitHub credentials here.
+
+Packs are stored as chunks in `RepoDO`'s own SQLite on every target. R2 is not
+used: the account answers `GET r2/buckets` with code 10042 "Please enable R2
+through the Cloudflare Dashboard".
+
+### Deployments and replication
+
+Each deployment has an id and an index: `local` is 1, `cf` (Cloudflare) 2,
+`celld` 3. They share a replication secret, which authenticates every
+`/repl/*` call between them, and a seal key, which seals webhook secrets and
+signs login links. Pass both on stdin, never in a file or argv:
+
+```sh
+printf '%s\n%s\n' "$REPL_SECRET" "$SEAL_KEY" | scripts/dev-local.sh --data .data/control-plane \
+  --cp-id local --cp-index 1 --repl-secret-stdin --seal-key-stdin --outbound-via http://127.0.0.1:8792/
+node scripts/egress-relay.mjs --port 8792          # local workerd's only way out
+printf '%s\n%s\n' "$REPL_SECRET" "$SEAL_KEY" | CLOUDFLARE_API_TOKEN=... \
+  node packages/agentctl/src/main.ts deploy cloudflare --name alethio-dev --cp-id cf --cp-index 2 \
+  --repl-secret-stdin --seal-key-stdin
+```
+
+`agentctl deploy cloudflare` uploads the same `dist/worker.js` local workerd
+runs and checks the module Cloudflare serves back has the same SHA-256.
+`--allow-wipe-for <minutes>` opens `/admin/wipe` (behind the replication
+secret) for that long; `agentctl wipe` uses it. Deploy again without the flag
+and `/admin/wipe` answers 404.
+
+With a device cookie saved by `agentctl login --cp <url> --code-stdin`:
+
+| Command | What it does |
+|---|---|
+| `agentctl replicate --from <primary> --to <replica> --sync` | Adds the replica; every object's log ships to it by `seq`. `--sync` makes it the sync replica: board claims and contracts answer only once it holds them. Returns once it has caught up. |
+| `agentctl status --cp <url> [--objects]` | Primary, epoch, each deployment's role and lag, the measured links, the force state and the re-issue list. |
+| `agentctl promote --to <cp> --cp <primary>` | Planned hand-off: fence every object, drain to the target, the target assumes; the old primary becomes the sync replica. |
+| `agentctl promote --to <cp> --cp <sync replica> --force --acknowledge-lag <n>` | Force-promote, only on the sync replica after the primary has been silent for `ALETHIO_FORCE_AFTER_MS`, with the lag `status` printed. |
+| `agentctl migrate --from <url> --to <url>` | Replicate, then hand off: moves every object of the user. |
+| `agentctl digest --cp <url> --repl-secret-stdin` | Each object's chain sha and per-table digests. |
+
+When a deposed primary comes back, it parks every write it acknowledged after
+the point the new primary holds, and re-sends each one by its command
+(`applied` or `already_present`). A write whose command carries a secret, such
+as minting an A2A token, cannot be re-sent; it is listed under **Re-issue** on
+the new primary's Replication view. Nodes follow the primary on their own:
+the old primary tells each node where it went (`moved`), and a node whose
+primary is gone for `--cp-failover-ms` tries the others it knows.
+
+On the phone, **Replication** shows each deployment's role, lag and sync
+flag, and offers **Hand off** (two taps) on the primary and **Force-promote**
+on the sync replica once the primary is silent. A replica is read-only: the
+phone shows a banner naming the primary. To open another deployment, use a
+login link from **Settings** or the read-only banner (`#login=<ticket>`); each
+link works once, for that deployment only.
+
+Cloudflare residuals: the account is on Workers Free (100 000 DO rows written
+a day, 10 ms of Worker CPU per request), so the acceptance run budgets 25 000
+rows. Celld runs the bundle as an async replica: its `inflateSync` lacks
+`info`, so it cannot index pushes, and it reads bindings only from `vars`, so
+its replication secret sits in the copied `wrangler.jsonc` (the acceptance run
+keeps that copy outside the run directory and deletes it).
+
+### GitHub sources
+
+Register a `github_source` in the registry (repo, events, trigger such as
+`/alethio`, allowed authors), then mint its webhook secret once with
+`POST /api/sources/<name>/secret` and give it to GitHub with the URL
+`<control plane>/hooks/github/<name>`. A signed `issue_comment` or
+`pull_request_review_comment` from an allowed author whose body starts with
+the trigger opens a work item in **Inbox**; **Start** opens New task with the
+text filled in. Duplicate deliveries, bad signatures and other authors are
+ignored. Real delivery from GitHub is BLOCKED here: no GitHub credentials.
+
 ## Test it
 
 | Command | What it checks | Model calls |
@@ -191,6 +340,7 @@ over, stop both processes and delete `.data/`.
 | `scripts/e2e-m1.sh` | The M1 acceptance run: real workerd, the release node, Claude Code on `deepseek-flash`, and a phone-sized Chromium. Ends with `VERDICT: PASS`. | four turns |
 | `scripts/e2e-m3.sh` | The M3 acceptance run: a Claude Code parent with Codex and `dsh` children coordinating through the board and a message, a send-back, caps, a deadlock, a budget kill, stuck and wall-time limits, stolen tokens and secrets, inbound and outbound A2A, and the tree on the phone. Ends with `VERDICT: PASS`. | several trees, at most $0.15 |
 | `scripts/e2e-m2.sh` | The M2 acceptance run: the same task, skill and MCP server on every harness from the phone, through the gateway and the hub, plus isolation, denial and revocation checks. Ends with `VERDICT: PASS`. | one turn per harness, at most $0.02 |
+| `scripts/e2e-m4.sh` | The M4 acceptance run: a second node in its own Docker container, placement and the offline queue, the container and dolt providers, a signed GitHub webhook, replication from local workerd to the `alethio-dev` Worker on Cloudflare (sync) and to Celld (async) with matching chain shas and table digests, the phone on the replica, a migration, a cross-node tree sharing code through the repo remote, a hand-off from the phone and a force-promote with park-and-resend, all under a deterministic writer. Ends with `VERDICT: PASS`. | a few turns per scenario, at most $0.10 |
 | `scripts/secret-scan.sh <paths>` | Looks for provider keys, session tokens and given literals in files; `--cached` scans staged files. | none |
 
 The acceptance scripts store the provider key the node uses as a node secret.
@@ -198,7 +348,14 @@ In a session whose egress proxy adds the real DeepSeek key, any value works
 (`e2e-m1.sh` uses `proxy-injected`, `e2e-m2.sh` a random sentinel it then
 looks for in every log and file). Each run writes its logs, data and
 screenshots to `.e2e/run-<timestamp>/`, `.e2e/m2-<timestamp>/` or
-`.e2e/m3-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
-(`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3). `e2e-m2.sh` also takes `--harnesses`, uses port `E2E_M2_PORT`
+`.e2e/m3-<timestamp>/` or `.e2e/m4-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
+(`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3, `k,n,w,g,m,x,h,f,p` for M4). `e2e-m4.sh` needs
+Docker and the Cloudflare token through the proxy; it deploys `alethio-dev`,
+wipes it at the end, redeploys it without the wipe window, and prints one
+`TEMPORARY` line per resource it created. With `--skip-cf` it puts a second
+local workerd (`l2`, on the Docker bridge, with its outbound closed as
+Cloudflare's is towards local) where Cloudflare would be, prints each
+Cloudflare leg as `INCONCLUSIVE quota` with the command that runs it later,
+and exits 2 when everything that ran passed. `e2e-m2.sh` also takes `--harnesses`, uses port `E2E_M2_PORT`
 (default 8805), and refuses a second concurrent run. To see the control plane
 and node logs, pass `--log`.

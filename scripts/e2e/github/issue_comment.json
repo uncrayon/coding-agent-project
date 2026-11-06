@@ -1,0 +1,31 @@
+{
+  "action": "created",
+  "issue": {
+    "url": "https://api.github.com/repos/acme/widgets/issues/7",
+    "html_url": "https://github.com/acme/widgets/issues/7",
+    "number": 7,
+    "title": "Service needs a health check",
+    "state": "open",
+    "user": { "login": "octo-dev", "id": 1001, "type": "User" }
+  },
+  "comment": {
+    "url": "https://api.github.com/repos/acme/widgets/issues/comments/9001",
+    "html_url": "https://github.com/acme/widgets/issues/7#issuecomment-9001",
+    "id": 9001,
+    "user": { "login": "octo-dev", "id": 1001, "type": "User" },
+    "created_at": "2026-11-05T08:00:00Z",
+    "updated_at": "2026-11-05T08:00:00Z",
+    "author_association": "OWNER",
+    "body": "/alethio add a health check"
+  },
+  "repository": {
+    "id": 501,
+    "name": "widgets",
+    "full_name": "acme/widgets",
+    "private": true,
+    "owner": { "login": "acme", "id": 500, "type": "Organization" },
+    "html_url": "https://github.com/acme/widgets",
+    "default_branch": "main"
+  },
+  "sender": { "login": "octo-dev", "id": 1001, "type": "User" }
+}

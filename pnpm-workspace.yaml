@@ -1,6 +1,7 @@
 packages:
   - apps/*
   - apps/node/harness/*
+  - packages/agentctl
   - packages/protocol/ts
   - scripts/e2e
 

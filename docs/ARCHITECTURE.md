@@ -111,6 +111,8 @@ Two modes over the same engine and the same event log:
   user allows, moves to another online node that has the required harness and
   workspace.
 
+**M4 decision.** Placement is one rule table in `placement.ts`: a session with `node: null` and every spawn go to an online node that lists the harness ready, the workspace provider and the model, inside the tree's machine allow-list (`nodes`, default the root's node), which stands in for §10's cross-node approval; a `placement` event records the choice and why each other node was ineligible. Work for an offline node queues; with `on_offline: move` it moves to another capable node after `move_after_ms` (10 s to 1 h, default 60 s), but only if no job for it ever went out.
+
 ---
 
 ## 3. Control plane: one bundle, three targets
@@ -142,6 +144,8 @@ Constraints:
   (`idFromName` / `getByName`); never persist raw IDs.
 - **Local mode + phone** needs Tailscale or a Cloudflare Tunnel in front of
   local workerd, or a replica in the cloud that the phone talks to.
+
+**M4 decision.** One `dist/worker.js` runs on local workerd, Cloudflare (`alethio-dev`, deployed by `agentctl deploy cloudflare`, the module's SHA-256 checked against the local file) and Celld; Cloudflare-only settings are deploy flags. Local workerd reaches other deployments only through `ALETHIO_OUTBOUND_VIA` (the egress relay), since workerd has no outbound network of its own. Celld runs the bundle as an async replica only: it cannot index a push (`inflateSync` lacks `info`), it takes bindings from `vars` alone (so its replication secret sits in its `wrangler.jsonc`), and its Litestream tables (`_litestream_*`) are internal, like `sqlite_*` and `_cf_*`. When Cloudflare's free-tier row quota is spent, the acceptance run's `--skip-cf` puts a second workerd with its outbound closed in Cloudflare's place and reports the Cloudflare legs as `INCONCLUSIVE quota`.
 
 ### 3.1 Event sourcing → replication → migration
 
@@ -180,6 +184,18 @@ CI from M1.
 Point-in-time restore: Cloudflare's SQLite DOs offer bookmarks for time travel;
 Celld and workerd [verify]. Our own guarantee comes from the event log, not
 from the backend.
+
+**M4 decision.** §3.1 amended: replication ships each object's replication log by `seq`, made of captured row changes (SQLite triggers writing `put`/`del` per table, `$hex`/`$real`/`$int` for values JSON cannot carry) plus the command that caused them, hashed as a JCS chain. Non-event tables are no longer projections rebuilt from the domain log; the domain event log stays the user's record and the source of `eid` idempotency. A class table (`repl/classes.ts`) names each class's local tables, its resend adapters and what it re-derives on promotion.
+
+**M4 decision.** The promotion unit is the user's whole object set (UserDO's `objects` registry: sessions, swarms, boards, topics, repos, the registry). A planned hand-off runs fence (every object stops taking writes), drain (every object's log acked by the target), assume (UserDO last); links between deployments are measured with `hello` probes per pair, and a deployment never needs a link back from Cloudflare.
+
+**M4 decision.** Hand-off is asked of the primary; force-promote is asked of the sync replica, only after the primary has been silent for `ALETHIO_FORCE_AFTER_MS`, and only with the replica's lag acknowledged by number. Epochs are `(floor(seen / 16) + 1) * 16 + index`, so each epoch names its deployment, and each starts with an epoch marker.
+
+**M4 decision.** A deposed primary does park-and-resend: every entry after the agreed `seq` goes to `repl_quarantine`, and its command is re-sent to the new primary, which applies it once by its key (`applied` or `already_present`). Commands carrying secrets or bulk (A2A and source secrets, webhook bodies, pushes) store only an argument hash; they come back `not_resendable` and are listed for re-issue in the new primary's Replication view. `TaskBoardDO` claims and contracts answer only after the sync replica holds them, so they are never parked as acked.
+
+**M4 decision.** Replicas are read-only (409 `read_only` naming the primary); the phone reaches another deployment through a single-use login link (`#login=<ticket>`, sealed with `ALETHIO_SEAL_KEY`, bound to that deployment, nonce burned on first use), never by copying a cookie.
+
+**M4 decision.** `NodeDO` is not replicated: it holds a deployment's live links and delivery cursors. A demoted primary sends every linked node `moved {to, url}`, and a replica answers a node's connect the same way, so nodes follow the primary without a welcome from it first. A welcome to a node whose hello names `endpoints` carries the deployment's id and the others' public URLs; a welcome received over the node's enrollment URL keeps that URL for the deployment. The target of a hand-off that has not assumed yet answers 4503 `not_yet` instead (it knows from its last pull that the primary drains towards it), so a node does not bounce between the two; a node backs off on a repeated `moved` all the same. An object with nothing to ship on a primary deposed by a force learns it from the next `attach` of the user's conf, whose newer epoch fences it.
 
 ---
 
@@ -330,6 +346,8 @@ nodes. Shared git history lives in the `repo` remote (and optionally mirrors to
 GitHub). The control plane stores **metadata as events** in `WorkspaceDO`:
 provider, branch, commit SHA, Dolt commit, diffstat, checkpoints, PR URL.
 
+**M4 decision.** The workspace interface has `prepare`, `checkpoint` and `discard`, and four providers: `git-worktree`, `repo` (a clone of a `RepoDO` repo through the node's `/git` proxy), `container` (one container of the pinned node image per agent: its own mount and pid namespaces, host network, the worktree and home mounted, the harness tree read-only, no Docker socket) and `dolt` (the pinned image's `dolt` binary, checked by SHA-256 and run on the host, with `DOLT_ROOT_PATH` inside the clone because a harness sandbox lets the agent write only its workspace). No agent gets Docker; a container is a filesystem and process boundary, not a network one.
+
 ### 7.1 Lessons from source control built for agents
 
 Three systems redesign source control for agent workloads:
@@ -445,6 +463,12 @@ small service on a node (with the same DO metadata), and loses only the
 - branch/fork → **attempt** (several attempts can run side by side)
 - merge → **accept**; discard → **drop**
 - PR → **ready for review** with a link
+
+**M4 decision.** Packs live in `RepoDO`'s own SQLite as immutable chunks on every target, because R2 is not enabled on the account (P0: `GET r2/buckets` code 10042, "Please enable R2 through the Cloudflare Dashboard"). `PACK_MAX_BYTES` is 32 MiB and `OBJECT_MAX_BYTES` 16 MiB, measured by indexing 4 to 64 MiB packs in a DO on Cloudflare (P0 row 13); `alethio-node repo push` imports larger histories in batches under the limit.
+
+**M4 decision.** Agents reach git only through their node: `/git/<repo>/a/<pusher>` with the node's bearer, the pusher segment fixed by the session token, so an agent pushes only `alethio/<its ulid>` and `alethio/snap/<its ulid>/...` and sees trunk plus its own refs. Refs move by compare-and-swap with the pack in the same transaction; a compaction alarm splices packs.
+
+**M4 decision.** TLA+ stays open: M4 checks the M0-4 invariants with a seeded simulation over the pure role machine (2000 seeds, nine invariants) instead.
 
 ---
 
@@ -592,6 +616,8 @@ verdict is a `validation` event.
 
 **M3 decision.** A2A v1.0 and v0.3 are served on one URL (disjoint method names, one card satisfies both SDK clients). An inbound message starts a root at floor `per_tool` with no native servers, `max_depth 0`, at most 2 live trees per endpoint and 10 sends a minute per token, unless the endpoint opts out; a rejected message becomes a failed session that never reaches a node. Outbound calls go only to registered agents, need an explicit registry allow rule, and the bearer is a node secret (`a2a/<name>/token`).
 
+**M4 decision.** A tree's budget is split across nodes by leases: a node asks its tree's `SwarmDO` for part of the remaining budget, spends inside what it holds (a hard reservation per call), reports absolute spend, and returns the unused part when the tree's last session on that node ends. A reservation counts input at three request bytes a token plus the call's output limit, and a capped call's `max_tokens` is lowered to its room (down to 256), so a call that fits is not refused for output it would not use. Concurrent calls can no longer overshoot together; one call can still pass its estimate (input that tokenizes denser than three bytes a token), so `SwarmDO` stops an agent when its spend reaches a cap, as in M3, and also when the node refuses one of its calls for budget. The inbound A2A tree's default budget rises from a cent to five cents: under the reservation a cent admits no Claude Code call.
+
 ---
 
 ## 9. High-level mode
@@ -608,6 +634,8 @@ a hurry.
 - **Attention budget**: notifications only when a person must act or can use
   a result.
 - **One click down** to the raw events of any step.
+
+**M4 decision.** A GitHub source opens work items only: a signed `issue_comment` or `pull_request_review_comment` whose body starts with the source's trigger, from an allowed author, becomes an Inbox item, deduplicated by delivery id; starting a session from it is the user's tap. The webhook secret is stored sealed.
 
 ---
 

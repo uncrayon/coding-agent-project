@@ -1,0 +1,28 @@
+{
+  "images": [
+    {
+      "id": "node",
+      "ref": "node:22.23.3-bookworm@sha256:69a5713e7f4997e96d579aafd78734810e0dac0dd5ee4621d72c27a2891a4088",
+      "use": "node 2 base, the container provider, and the build image of node 2's binary"
+    },
+    {
+      "id": "dolt",
+      "ref": "dolthub/dolt:2.5.0@sha256:033e43da185c01b9c44714dc7366d4087733ad2a430f83689fcbba049732ef4d",
+      "use": "source of the dolt binary; removed after `alethio-node dolt install`"
+    },
+    {
+      "id": "celld",
+      "ref": "ghcr.io/denoland/celld:0.6.3@sha256:22bca1b40a9e4c434cc149d8913d7eaafa9792961a8c05f9fecf921d416216dc",
+      "use": "the Celld replica"
+    }
+  ],
+  "binaries": [
+    {
+      "id": "dolt",
+      "image": "dolt",
+      "path": "/usr/local/bin/dolt",
+      "sha256": "a499444dc13400b9b8119a986ac3c749278f8b0f574c3ca6d72279eafe5d39a2",
+      "bytes": 127194280
+    }
+  ]
+}

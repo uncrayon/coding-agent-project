@@ -158,6 +158,8 @@ importers:
         specifier: 'catalog:'
         version: 1.20261104.1
 
+  packages/agentctl: {}
+
   packages/protocol/ts:
     devDependencies:
       '@types/node':

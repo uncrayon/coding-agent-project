@@ -3,7 +3,8 @@
 # long bearer values, and any literal passed with --literal. Prints each finding by file only,
 # never the matched value.
 #
-#   scripts/secret-scan.sh [--literal <s>]... <path>...   files and directories, recursively
+#   scripts/secret-scan.sh [--literal <s>]... <path>...   files and directories, recursively; a path
+#                                                          that does not exist (or vanishes mid-scan) is skipped silently
 #   scripts/secret-scan.sh --cached                        the staged version of every staged file
 #   scripts/secret-scan.sh --self-test                     plants one of each and expects to find them
 set -euo pipefail
@@ -26,13 +27,14 @@ files=0
 # Scans the file $2, reported as $1; prints one line per pattern or literal found.
 report() {
   local name=$1 src=$2 hits=() i=0
+  [ -f "$src" ] || return 0
   files=$((files + 1))
   for p in "${patterns[@]}"; do
-    grep -qaE -- "$p" "$src" && hits+=("pattern ${p%%[*}")
+    grep -sqaE -- "$p" "$src" && hits+=("pattern ${p%%[*}")
   done
   for l in "${literals[@]+"${literals[@]}"}"; do
     i=$((i + 1))
-    [ -n "$l" ] && grep -qaF -- "$l" "$src" && hits+=("literal #$i")
+    [ -n "$l" ] && grep -sqaF -- "$l" "$src" && hits+=("literal #$i")
   done
   for h in "${hits[@]+"${hits[@]}"}"; do
     echo "FOUND $name: $h"
@@ -54,11 +56,17 @@ case $mode in
     out=$("$0" --literal tok_planted_literal "$dir" || true)
     found=$(grep -c '^FOUND' <<<"$out" || true)
     clean=$(grep -c "^FOUND $dir/f" <<<"$out" || true)
-    if [ "$found" = 5 ] && [ "$clean" = 0 ]; then
-      echo "OK secret-scan: self-test found 5/5 planted"
+    if [ "$found" != 5 ] || [ "$clean" != 0 ]; then
+      echo "FAIL secret-scan: self-test found $found/5 planted, $clean in the clean file"
+      exit 1
+    fi
+    echo "OK secret-scan: self-test found 5/5 planted"
+    err=$("$0" "$dir/missing-file" "$dir/missing-dir/x" "$dir/f" 2>&1 >/dev/null) && out=ok || out=fail
+    if [ "$out" = ok ] && [ -z "$err" ]; then
+      echo "OK missing paths: skipped, no stderr"
       exit 0
     fi
-    echo "FAIL secret-scan: self-test found $found/5 planted, $clean in the clean file"
+    echo "FAIL missing paths: exit $out, stderr: ${err:0:200}"
     exit 1
     ;;
   cached)
@@ -72,9 +80,14 @@ case $mode in
     done < <(git diff --cached --name-only --diff-filter=ACMR)
     ;;
   paths)
+    existing=()
+    for p in "${paths[@]+"${paths[@]}"}"; do
+      [ -e "$p" ] && existing+=("$p")
+    done
+    [ ${#existing[@]} -gt 0 ] || { echo "OK secret-scan: 0 findings in 0 files"; exit 0; }
     while IFS= read -r -d '' f; do
       report "$f" "$f"
-    done < <(find "${paths[@]}" -type f -print0 2>/dev/null)
+    done < <(find "${existing[@]}" -type f -print0 2>/dev/null)
     ;;
 esac
 
