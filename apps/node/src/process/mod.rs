@@ -241,7 +241,8 @@ mod tests {
         let text = String::from_utf8(out.stdout).unwrap();
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("/"));
-        let env: Vec<&str> = lines.filter(|l| !l.starts_with("PWD=") && !l.starts_with("SHLVL=") && !l.starts_with("_=")).collect();
+        // The shell adds PWD, SHLVL and _ itself, and macOS's /bin/sh adds __CF_USER_TEXT_ENCODING.
+        let env: Vec<&str> = lines.filter(|l| !["PWD=", "SHLVL=", "_=", "__CF_USER_TEXT_ENCODING="].iter().any(|p| l.starts_with(p))).collect();
         assert_eq!(env, vec!["ONLY_THIS=1", "PATH=/usr/bin:/bin"]);
     }
 }

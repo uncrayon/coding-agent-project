@@ -413,6 +413,10 @@ impl Supervisor {
         for e in &opened.errors {
             self.error(&session, "hub", e.clone());
         }
+        if let Err(e) = std::fs::create_dir_all(home.join(crate::launch::SESSION_TMP)) {
+            self.teardown(&session).await;
+            return self.finish_failed(&session, report, &format!("launch: {}: {e}", crate::launch::SESSION_TMP));
+        }
         for f in &launched.home_files {
             let path = home.join(&f.path);
             let written = std::fs::create_dir_all(path.parent().expect("has parent")).and_then(|_| std::fs::write(&path, &f.content));

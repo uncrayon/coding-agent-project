@@ -315,6 +315,7 @@ async fn in_home(p: &Profile, paths: &HarnessPaths, home: &Path, timeout: Durati
         context_window: None,
     };
     let l = launch(&input).map_err(|e| ProbeError::Spawn(e.to_string()))?;
+    let _ = std::fs::create_dir_all(home.join(super::SESSION_TMP));
     for f in &l.home_files {
         let path = home.join(&f.path);
         let _ = std::fs::create_dir_all(path.parent().expect("has parent"));
