@@ -248,6 +248,10 @@ A Rust binary: embedded in the Tauri app on desktops, headless on servers.
 
 **M2 decision.** One loopback HTTP server per node carries both the model gateway and the MCP hub; a harness authenticates with a per-session token that lives as long as its process group and is revoked, not deleted, at the end of a turn. The gateway is pass-through (Anthropic Messages and OpenAI Responses, no translation) and prices calls itself in integer nano-USD; the hub runs only MCP servers whose launch hash the node's local user trusted.
 
+**M5 decision.** The desktop shell runs workerd and the node through `alethio-node guard`, which makes itself a process-group leader, waits on its parent with a pidfd (kqueue on macOS) and kills its group when the parent dies, never with `PR_SET_PDEATHSIG`, so a sidecar does not die with a shell thread and outlives neither the shell nor a crash of it. Sidecar state changes only through one pure transition function with backoff, a give-up after 10 crashes in 2 minutes and health checks; everything lives under the OS app-data directory.
+
+**M5 decision.** Harness probes retry: a 30 s first timeout, backoff 2 s to 5 minutes, at most 8 attempts; `hello` waits at most 15 s for the first round, so a warm start is ready at hello. Later transitions reach the control plane in a `capabilities` frame (after a welcome with `capability_updates`), or by one reconnect to an M4 control plane.
+
 ---
 
 ## 6. Harnesses, models, auth
@@ -315,6 +319,8 @@ refreshes, the other's copy can stop working. The broker is the single holder
 and refresher. Tokens never leave the node.
 
 **M2 decision.** The policy is a table in the node (`auth.rs`); only `gateway_api_key` launches. Provider keys are node secrets (`provider/<id>`) read only by the gateway; MCP secrets (`mcp/<server>/<VAR>`) only by the hub. Logins and the OAuth broker wait for M3+.
+
+**M5 decision.** The desktop bundle carries neither the Claude Code CLI nor the Claude Agent SDK (both under Anthropic's all-rights-reserved terms); `check-bundle.mjs` refuses their paths, their licence line and any unlisted executable. With the user's own supported `claude`, the shell fetches the pinned SDK tarball from the npm registry once, checks its sha512 and assembles the claude-code tree under app-data; the user's CLI runs through the gateway with a session home.
 
 ---
 
@@ -664,6 +670,18 @@ a hurry.
 
 **M3 decision.** Outbound `a2a.call` sends the bearer only to the registered card URL's origin: the card's JSON-RPC URL must share that origin, and redirects are not followed.
 
+**M5 decision.** The desktop's device is a `viewer`, whose scope `view` the control plane derives from the credential's kind. The route table is the only dispatch and every device route names a scope; a view credential gets `403 view_only` outside GET reads and the stream. The desktop does not start sessions: a session's floor is chosen at creation and Pi and `dsh` run at floor `none`, so any agent holding the desktop's cookie (readable in the webview store under app-data) could run commands no human approves. Approvals, new tasks and pairing stay on a paired phone until harnesses run isolated.
+
+**M5 decision.** workerd in the desktop starts with a closed environment: `ALETHIO_ORIGINS`, `ALETHIO_BOOTSTRAP_CODES` (salted PBKDF2 hashes), `ALETHIO_PAIRING_EPOCH`, `PATH`, `HOME`, `LANG`, `TMPDIR`. No seal key, replication secret or deployment id, so login links, the stateless cookie and source secrets are off there, and an agent reading workerd's environment finds nothing that signs or mints. The node's environment is closed the same way.
+
+**M5 decision.** A `viewer` bootstrap code works at every launch (no first-claim kill), while the `device` code is minted only by Pair a phone, shown only in the setup window, and dies at the first phone claim. LAN listening starts only at Pair a phone, `GET /api/pair/state` answers on loopback only, and the device cookie is `Secure` only over https (WebKit drops a `Secure` cookie set over http, M5 P0 row 3).
+
+**M5 decision.** Reset pairing raises `ALETHIO_PAIRING_EPOCH` (stored in `desktop.json`, the shell its only writer); the next `UserDO` call revokes every phone and viewer, revives the phone bootstrap code and keeps sessions and nodes. An agent that does the same is doing an approved write or an exec and gets a denial of service, not a credential.
+
+**M5 decision.** On macOS peer binding finds a socket's holder with `proc_pidfdinfo` among the members of the session groups only, and a failed self-test at `serve` start refuses every session token and stops advertising `agents` and `leases` (closed, never open). What `hello` advertises is one table of features with what each needs.
+
+**M5 decision.** Provider keys stay in `node.sqlite` (mode 0600, directories 0700), readable by any agent of the same OS user without an approval, as since M2; environments, command lines and logs never hold them (scanned by e2e-m5). This holds until harness isolation.
+
 ---
 
 ## 11. Repository layout (planned)
@@ -681,6 +699,8 @@ docs/
 ```
 
 **M2 decision.** The node gained `gateway/`, `hub/`, `compiler.rs`, `local_http.rs`, `tokens.rs`, `secrets.rs` and `auth.rs`; harness packages live under `apps/node/harness/<id>/` with exact pins checked by `scripts/check-pins.mjs`.
+
+**M5 decision.** The product's display name and identifier live only in `product.json`; the PWA build and the desktop build read it, and `test-all.sh` fails on the literal name in the UI sources.
 
 ---
 
@@ -725,6 +745,8 @@ docs/
   user's request (2026-11-06) so the product can be tested on their machine.
 - **M6, CUA** in a VM, host opt-in (`docs/M6-PLAN.md`).
 - **M7, high-level mode** with recipes.
+
+**M5 decision.** The desktop ships as a `.deb` built and tested in the Linux container and as per-arch DMGs, ad hoc signed, built by the `desktop` workflow on macOS runners and kept as run artifacts; `scripts/ci-mac.sh` is the only trigger and holds the milestone to 8 runs and 2,000 billed minutes. A universal app would need both Codex binaries.
 
 ---
 

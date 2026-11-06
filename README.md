@@ -193,6 +193,85 @@ To pair a phone on your LAN, add `--listen <lan address>:8791` to
 the device cookie is not `Secure`, and the script prints a warning. To start
 over, stop both processes and delete `.data/`.
 
+## The desktop app (M5)
+
+Since M5 the whole local stack installs as one app on a Mac (or a Linux
+desktop): the control plane on a bundled workerd, the node, a Node.js runtime
+and the Codex, Pi and `dsh` harnesses. The app's own window shows your
+sessions read-only. Approvals, new tasks and pairing stay on your phone,
+because an agent runs as your OS user and could read anything the desktop
+holds (`docs/M5-PLAN.md` §3).
+
+### Get the DMG
+
+The DMGs are built by the `desktop` workflow on GitHub's macOS runners, one per
+arch, and kept for 7 days as run artifacts. In the repository's Actions tab,
+open the latest green `desktop` run and download `Alethio-<version>-arm64.dmg`
+(Apple Silicon) or `-x64.dmg` (Intel), or from a terminal:
+
+```sh
+gh run list -w desktop -L 5
+gh run download <run id> -n Alethio-0.1.0-arm64.dmg
+```
+
+The app is not signed by Apple (ad hoc only), so macOS refuses to open it the
+first time. Drag it to Applications, then either run
+`xattr -dr com.apple.quarantine /Applications/Alethio.app`, or right-click it
+and choose Open (macOS 14 and earlier), or open it once and allow it in System
+Settings, Privacy & Security, Open Anyway (macOS 15). To build it yourself on
+a Mac: `pnpm install --frozen-lockfile`, `pnpm --filter @alethio/web build`,
+`pnpm --filter @alethio/control-plane build`, `cargo build --release --locked
+-p alethio-node`, then `node apps/desktop/build.mjs --bundle dmg`. On Linux,
+`node apps/desktop/build.mjs --bundle deb` makes a `.deb` for
+`sudo apt install ./target/release/bundle/deb/*.deb`.
+
+### First run
+
+On first launch the app starts workerd and the node, enrolls the node, and
+opens two windows: the main window (the PWA, in view mode) and the setup
+window. The setup window shows each sidecar, each harness and Claude Code.
+
+- **Set a key.** Pick DeepSeek or OpenRouter, paste the key, Save. The key goes
+  straight to the node's secrets (`alethio-node secrets set --stdin`) and is
+  never shown again. It is stored in the app's data folder, which any program
+  you run as this user, agents included, can read.
+- **Claude Code.** The app never ships Claude Code. If `claude` is installed
+  (on `PATH`, `~/.local/bin`, `~/.claude/local`, Homebrew, or your login
+  shell's `PATH`), the app downloads the pinned Claude Agent SDK from the npm
+  registry once, checks it against the sha512 in `apps/desktop/bundle.json`,
+  and Claude Code sessions use your `claude`. Without it the setup window says
+  Claude Code is unavailable and how to install it; install it and reopen the
+  app. Versions outside the supported range are shown as unsupported.
+- **Pair a phone.** Click Pair a phone. Only then does the app listen on your
+  local network. Scan the QR code with the phone, or open the URL shown, and
+  tap Pair. The phone talks plain HTTP to this computer, so pair on a network
+  you trust. If the macOS firewall is on, allow incoming connections for
+  workerd when asked. The code works once; Pair another phone from Settings on
+  the paired phone.
+- **Run a session.** On the phone, New task. The desktop shows the session,
+  its events and its tree as they run, and "Approve on your phone" for an
+  approval.
+- **Lost phone.** Reset pairing in the setup window revokes every phone and
+  the desktop view, keeps sessions, and shows a new phone code.
+
+The menu has Setup and pairing, Open data folder and Quit. Quitting, or a
+crash of the app, stops workerd, the node and every harness.
+
+Data lives in `~/Library/Application Support/dev.alethio.desktop` on macOS and
+`~/.local/share/dev.alethio.desktop` on Linux (WebKit keeps its own store under
+`~/Library/WebKit`, `~/Library/Caches` and `~/Library/HTTPStorages` on macOS).
+The display name and this identifier come from `product.json`; changing the
+identifier moves the data folder.
+
+On macOS agent trees and leases work only if the node's peer self-test passes
+at start (the node logs `serve: peer binding verified`); otherwise every
+session token is refused and the harnesses show the reason. The container
+workspace provider is Linux only.
+
+Test-only environment: `ALETHIO_DESKTOP_GATEWAY_TEST_LIMITS=max_calls=<n>,max_output_tokens=<n>`
+caps what the node may spend, and `ALETHIO_DESKTOP_SHOW_SETUP=1` opens the setup
+window on every launch for a driver that cannot click the menu.
+
 ## Run anywhere (M4)
 
 ### A second machine
@@ -341,6 +420,8 @@ ignored. Real delivery from GitHub is BLOCKED here: no GitHub credentials.
 | `scripts/e2e-m3.sh` | The M3 acceptance run: a Claude Code parent with Codex and `dsh` children coordinating through the board and a message, a send-back, caps, a deadlock, a budget kill, stuck and wall-time limits, stolen tokens and secrets, inbound and outbound A2A, and the tree on the phone. Ends with `VERDICT: PASS`. | several trees, at most $0.15 |
 | `scripts/e2e-m2.sh` | The M2 acceptance run: the same task, skill and MCP server on every harness from the phone, through the gateway and the hub, plus isolation, denial and revocation checks. Ends with `VERDICT: PASS`. | one turn per harness, at most $0.02 |
 | `scripts/e2e-m4.sh` | The M4 acceptance run: a second node in its own Docker container, placement and the offline queue, the container and dolt providers, a signed GitHub webhook, replication from local workerd to the `alethio-dev` Worker on Cloudflare (sync) and to Celld (async) with matching chain shas and table digests, the phone on the replica, a migration, a cross-node tree sharing code through the repo remote, a hand-off from the phone and a force-promote with park-and-resend, all under a deterministic writer. Ends with `VERDICT: PASS`. | a few turns per scenario, at most $0.10 |
+| `scripts/e2e-m5.sh` | The M5 acceptance run: the `.deb` built from the tree, installed with apt and driven by `tauri-driver` as the user `alethio-e2e` under Xvfb; keys typed into the setup window and scanned for; the QR code decoded and a phone Chromium paired over the LAN; the desktop's own cookie refused on every write; a Claude Code session approved from the phone; one-word turns on Codex, Pi and `dsh`; a cold harness probe; killed sidecars; reset pairing; no process left after a quit or a crash. Ends with `VERDICT: PASS`. | a few turns, at most $0.03 |
+| `scripts/ci-mac.sh` | Pushes `wip/m5` to run the `desktop` workflow (macOS DMGs and their smoke test), within 8 runs and 2,000 billed minutes; `--budget` prints what is used. | none |
 | `scripts/secret-scan.sh <paths>` | Looks for provider keys, session tokens and given literals in files; `--cached` scans staged files. | none |
 
 The acceptance scripts store the provider key the node uses as a node secret.
@@ -348,8 +429,8 @@ In a session whose egress proxy adds the real DeepSeek key, any value works
 (`e2e-m1.sh` uses `proxy-injected`, `e2e-m2.sh` a random sentinel it then
 looks for in every log and file). Each run writes its logs, data and
 screenshots to `.e2e/run-<timestamp>/`, `.e2e/m2-<timestamp>/` or
-`.e2e/m3-<timestamp>/` or `.e2e/m4-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
-(`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3, `k,n,w,g,m,x,h,f,p` for M4). `e2e-m4.sh` needs
+`.e2e/m3-<timestamp>/`, `.e2e/m4-<timestamp>/` or `.e2e/m5-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
+(`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3, `k,n,w,g,m,x,h,f,p` for M4, `i,f,k,p,v,s,h,c,r,q,w,z` for M5; `e2e-m5.sh --no-build` reuses the last `.deb`). `e2e-m4.sh` needs
 Docker and the Cloudflare token through the proxy; it deploys `alethio-dev`,
 wipes it at the end, redeploys it without the wipe window, and prints one
 `TEMPORARY` line per resource it created. With `--skip-cf` it puts a second
