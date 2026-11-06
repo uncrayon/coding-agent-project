@@ -4,6 +4,8 @@
 // answers with its pid and the prompt's start (`slow`: after 1.5 s), for multi-turn tests. A prompt containing
 // `updates=<n> ms=<m>` first streams n `plan` updates m ms apart (each one event, never
 // coalesced), since the harness env is built from empty and cannot carry test settings.
+// `grandchild` first starts a `sleep 600` in the agent's process group.
+import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -28,6 +30,7 @@ async function prompt(id, { sessionId, prompt: blocks }) {
     if (text.includes('slow')) await sleep(1500);
     return send({ id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } });
   }
+  if (text.includes('grandchild')) spawn('/bin/sleep', ['600'], { stdio: 'ignore' });
   const n = Number(text.match(/updates=(\d+)/)?.[1] ?? 0);
   const ms = Number(text.match(/ms=(\d+)/)?.[1] ?? 1);
   for (let i = 0; i < n && !cancelled; i++) {

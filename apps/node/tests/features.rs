@@ -1,0 +1,65 @@
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{FakeCp, temp_dir};
+use serde_json::Value;
+
+const TOKEN: &str = "node-token-for-tests";
+
+async fn hello_of(self_test: Option<&str>) -> Value {
+    let dir = temp_dir("features");
+    let cp = FakeCp::start(TOKEN).await;
+    let bin = env!("CARGO_BIN_EXE_alethio-node");
+    let harness = common::fake_harness_dir(&dir);
+    let (data, work) = (dir.join("data"), dir.join("work"));
+    let claude = common::fake_claude(&dir, "2.1.318");
+    let enroll = std::process::Command::new(bin)
+        .args(["enroll", "--cp", &cp.url(), "--code", "1", "--claude-bin", claude.to_str().unwrap()])
+        .arg("--data").arg(&data).arg("--work-root").arg(&work).arg("--harness-dir").arg(&harness).arg("--node-bin").arg(common::node_bin())
+        .output()
+        .unwrap();
+    assert!(enroll.status.success(), "{}", String::from_utf8_lossy(&enroll.stderr));
+    let mut serve = tokio::process::Command::new(bin);
+    serve.arg("serve").arg("--data").arg(&data).env_clear().env("PATH", std::env::var("PATH").unwrap()).kill_on_drop(true);
+    if let Some(v) = self_test {
+        serve.env("ALETHIO_TEST_PEER_SELF_TEST", v);
+    }
+    let mut serve = serve.spawn().unwrap();
+    let t = Instant::now();
+    let hello = loop {
+        if let Some(h) = cp.log.lock().unwrap().last_hello.clone() {
+            break h;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "no hello");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    serve.kill().await.unwrap();
+    hello
+}
+
+fn features(hello: &Value) -> Vec<&str> {
+    hello["capabilities"]["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect()
+}
+
+fn claude(hello: &Value) -> &Value {
+    hello["capabilities"]["harnesses"].as_array().unwrap().iter().find(|h| h["id"] == "claude-code").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_peer_self_test_fails_advertises_neither_agents_nor_leases_and_its_harnesses_are_broken() {
+    let hello = hello_of(Some("fail")).await;
+    assert_eq!(features(&hello), ["capabilities", "endpoints"]);
+    let h = claude(&hello);
+    assert_eq!(h["state"], "broken");
+    assert_eq!(h["detail"], "peer binding unavailable: forced by ALETHIO_TEST_PEER_SELF_TEST");
+    let codex = hello["capabilities"]["harnesses"].as_array().unwrap().iter().find(|h| h["id"] == "codex").unwrap();
+    assert_eq!(codex["state"], "not_installed", "a harness that is not installed stays not_installed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_peer_self_test_passes_advertises_agents_and_leases() {
+    let hello = hello_of(None).await;
+    assert_eq!(features(&hello), ["agents", "capabilities", "endpoints", "leases"]);
+    assert_eq!(claude(&hello)["state"], "ready");
+}

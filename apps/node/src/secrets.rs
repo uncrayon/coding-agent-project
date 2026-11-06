@@ -162,6 +162,13 @@ mod tests {
     }
 }
 
+/// Every stored secret's name, never a value (`secrets list`).
+pub fn names(db: &Path) -> Vec<String> {
+    let Ok(conn) = crate::outbox::open_db(db) else { return vec![] };
+    let Ok(mut stmt) = conn.prepare("SELECT name FROM secrets UNION ALL SELECT 'a2a/' || agent || '/token' FROM a2a_secrets ORDER BY 1") else { return vec![] };
+    stmt.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+}
+
 /// Every stored secret value, for the redactor. Values never leave this process otherwise.
 pub fn all_values(db: &Path) -> Vec<String> {
     let Ok(conn) = crate::outbox::open_db(db) else { return vec![] };

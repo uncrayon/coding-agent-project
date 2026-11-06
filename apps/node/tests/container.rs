@@ -2,6 +2,7 @@
 //! the harness in its own mount and pid namespace, its loopback connections bound to its session
 //! by pid namespace (a `setsid` child too), no Docker inside, and cleanup on discard and recover.
 //! Needs Docker: `cargo test -p alethio-node --features docker --test container`.
+#![cfg(target_os = "linux")]
 
 mod common;
 

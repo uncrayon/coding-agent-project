@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    CpId, CpToNode, EventId, Job, JobResult, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities, PROTOCOL_VERSION,
+    CpId, CpToNode, EventId, HarnessInfo, Job, JobResult, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities, PROTOCOL_VERSION,
     RejectReason, Seq, SessionId, parse_cp_to_node,
 };
 use futures::future::BoxFuture;
@@ -71,7 +71,14 @@ pub struct Opts {
     pub on_moved: Option<Arc<dyn Fn(MovedReason) + Send + Sync>>,
     /// The URL of the deployment the link is on now, for jobs that call it.
     pub current: Arc<Mutex<String>>,
+    /// The harnesses' current states (§1.4), replacing `Link::capabilities.harnesses` in each
+    /// `hello`. A change after `welcome` closes the link (debounced 2 s) so the next `hello`
+    /// carries it, since this control plane takes no `capabilities` frame.
+    pub harnesses: Option<tokio::sync::watch::Receiver<Vec<HarnessInfo>>>,
 }
+
+/// How long harness changes are gathered before the link reconnects to report them.
+const REPORT_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub const FAILOVER_DEFAULT: Duration = Duration::from_secs(60);
 pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
@@ -79,7 +86,7 @@ const NOT_YET_RETRY: Duration = Duration::from_millis(250);
 
 impl Opts {
     pub fn new(cps: Option<Arc<CpUrls>>) -> Self {
-        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default() }
+        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default(), harnesses: None }
     }
 }
 
@@ -131,7 +138,9 @@ pub async fn run_with(store: Arc<Store>, link: Link, jobs: JobHandler, opts: Opt
     let mut dialer = Dialer { url: link.cp_url.clone(), failing: HashMap::new(), not_yet_since: None, moved: false };
     loop {
         *lock_recover(&opts.current) = dialer.url.clone();
+        crate::status::link(alethio_protocol::LinkState::Connecting, store.node());
         let outcome = connect_once(&store, &link, &jobs, &dialer.url, &opts).await;
+        crate::status::link(alethio_protocol::LinkState::Closed, store.node());
         if let Some(c) = &link.coord {
             c.detach();
         }
@@ -212,13 +221,18 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
         Err(e) => return Err(e.into()),
     };
 
+    let mut harnesses = opts.harnesses.clone();
+    let mut capabilities = link.capabilities.clone();
+    if let Some(rx) = harnesses.as_mut() {
+        capabilities.harnesses = rx.borrow_and_update().clone();
+    }
     let hello = json!({
         "t": "hello",
         "protocol": PROTOCOL_VERSION,
         "node": store.node(),
         "name": link.name,
         "version": link.version,
-        "capabilities": link.capabilities,
+        "capabilities": capabilities,
         "pending_events": store.pending_count()?,
     });
     ws.send(Message::text(hello.to_string())).await?;
@@ -229,6 +243,23 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
     let mut parked: HashSet<SessionId> = HashSet::new();
     let mut ping = tokio::time::interval(link.ping_every);
     ping.tick().await;
+    let mut report_at: Option<tokio::time::Instant> = None;
+    let mut sent = capabilities.harnesses.clone();
+    let mut updates = false;
+    let changed = async |h: &mut Option<tokio::sync::watch::Receiver<Vec<HarnessInfo>>>| -> Option<Vec<HarnessInfo>> {
+        let Some(rx) = h else { return std::future::pending().await };
+        let closed = rx.changed().await.is_err();
+        let now = rx.borrow_and_update().clone();
+        if closed {
+            *h = None;
+        }
+        Some(now)
+    };
+    let mut latest = sent.clone();
+    let report = async |at: Option<tokio::time::Instant>| match at {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    };
 
     loop {
         tokio::select! {
@@ -259,8 +290,10 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
                     Err(e) => { eprintln!("connector: dropped frame: {e}"); continue; }
                 };
                 match frame {
-                    CpToNode::Welcome { cp, endpoints, .. } => {
+                    CpToNode::Welcome { cp, endpoints, capability_updates, .. } => {
                         eprintln!("connector: welcomed");
+                        updates = capability_updates == Some(true);
+                        crate::status::link(alethio_protocol::LinkState::Connected, store.node());
                         if let (Some(cps), Some(cp)) = (&opts.cps, &cp) {
                             cps.on_welcome(cp_url, cp, endpoints.as_deref().unwrap_or_default());
                         }
@@ -315,6 +348,30 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
             }
             _ = ping.tick() => {
                 ws.send(Message::text("ping")).await?;
+                continue;
+            }
+            now = changed(&mut harnesses) => {
+                if let Some(now) = now {
+                    if now == sent {
+                        report_at = None;
+                    } else {
+                        report_at.get_or_insert(tokio::time::Instant::now() + REPORT_DEBOUNCE);
+                    }
+                    latest = now;
+                }
+                continue;
+            }
+            _ = report(report_at), if welcomed => {
+                report_at = None;
+                if !updates {
+                    eprintln!("connector: reconnecting to report harness state: control plane does not accept capabilities");
+                    let _ = ws.close(None).await;
+                    return Ok(Outcome::Closed { welcomed });
+                }
+                capabilities.harnesses = latest.clone();
+                ws.send(Message::text(json!({ "t": "capabilities", "capabilities": capabilities }).to_string())).await?;
+                eprintln!("connector: reported harness state in a capabilities frame");
+                sent = latest.clone();
                 continue;
             }
         }

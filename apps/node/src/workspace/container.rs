@@ -94,6 +94,9 @@ impl WorkspaceProvider for ContainerProvider {
     }
 
     fn probe(&self) -> WorkspaceInfo {
+        if !cfg!(target_os = "linux") {
+            return WorkspaceInfo { provider: WorkspaceProviderId::Container, ready: false, detail: Some("Linux only".into()) };
+        }
         let (ready, detail) = match docker_out(&self.docker, &["image", "inspect", "--format", "{{.Id}}", &self.image]) {
             Ok(id) => (true, id),
             Err(e) if e.contains("No such image") => (false, format!("image {} is not present locally", self.image)),

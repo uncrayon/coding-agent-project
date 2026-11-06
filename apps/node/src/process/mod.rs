@@ -1,13 +1,19 @@
 //! Harness processes: spawned in their own process group with an empty env plus the launch
-//! profile's, `PR_SET_PDEATHSIG` SIGKILL, and the cwd set; killed as a group on a terminal
-//! state; and reaped on node start when a recorded group outlived the node.
-//!
-//! PDEATHSIG fires when the spawning *thread* exits, so spawn only from tokio worker threads
-//! (they live as long as the runtime), never from `spawn_blocking`.
+//! profile's, and the cwd set; killed as a group on a terminal state or at shutdown; and reaped on
+//! node start when a recorded group outlived the node. The group dies with the node: on Linux by
+//! `PR_SET_PDEATHSIG` on the harness, on macOS by `alethio-node guard` as the group leader (§1.7).
+//! Process facts come from the OS module (`linux.rs` or `macos.rs`).
+
+pub mod guard;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+mod sys;
 
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -23,68 +29,80 @@ pub struct LaunchSpec {
 pub struct Spawned {
     pub child: tokio::process::Child,
     pub pgid: i32,
-    /// `/proc/<pid>/stat` field 22, so a reused pid is never mistaken for this group.
+    /// The leader's start time as the OS reports it (Linux: ticks since boot; macOS: microseconds
+    /// since the epoch), so a reused pid is never mistaken for this group.
     pub start_time: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ProcInfo {
+    pgid: i32,
+    start: u64,
+    zombie: bool,
+}
+
+/// Groups this process spawned and has not killed, with their leaders' start times.
+static LIVE: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+
+fn live() -> std::sync::MutexGuard<'static, Vec<(i32, String)>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn spawn(spec: &LaunchSpec, stderr: Stdio) -> std::io::Result<Spawned> {
-    let mut cmd = std::process::Command::new(&spec.program);
-    cmd.args(&spec.args)
-        .current_dir(&spec.cwd)
+    let mut cmd = sys::harness_command(spec)?;
+    cmd.current_dir(&spec.cwd)
         .env_clear()
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(stderr);
-    let parent = std::process::id() as i32;
-    // SAFETY: only async-signal-safe calls between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).map_err(std::io::Error::from)?;
-            if nix::unistd::getppid().as_raw() != parent {
-                return Err(std::io::Error::other("parent died before exec"));
-            }
-            Ok(())
-        });
-    }
     let mut child = tokio::process::Command::from(cmd);
     child.kill_on_drop(true);
     let child = child.spawn()?;
     let pid = child.id().ok_or_else(|| std::io::Error::other("child exited at spawn"))? as i32;
-    let start_time = proc_start_time(pid).ok_or_else(|| std::io::Error::other("no /proc entry for child"))?;
+    let start_time = proc_start_time(pid).ok_or_else(|| std::io::Error::other("no process entry for child"))?;
+    track(pid);
     Ok(Spawned { child, pgid: pid, start_time })
 }
 
+/// Records a group spawned elsewhere (the hub's MCP servers) so `kill_all` covers it.
+pub fn track(pgid: i32) {
+    if let Some(start) = proc_start_time(pgid) {
+        live().push((pgid, start));
+    }
+}
+
 pub fn kill_group(pgid: i32) {
+    live().retain(|(g, _)| *g != pgid);
     let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
 }
 
-fn stat_fields(pid: i32) -> Option<Vec<String>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = &stat[stat.rfind(')')? + 2..];
-    Some(after_comm.split_whitespace().map(str::to_string).collect())
+/// Kills every group this process spawned and still owns, then waits up to `wait` for their
+/// members to be gone. Returns the groups it signalled.
+pub fn kill_all(wait: Duration) -> Vec<i32> {
+    let groups: Vec<(i32, String)> = std::mem::take(&mut *live());
+    let killed: Vec<i32> = groups.into_iter().filter(|(g, start)| reap_orphan(*g, start)).map(|(g, _)| g).collect();
+    let t = Instant::now();
+    while t.elapsed() < wait && killed.iter().any(|g| !group_members(*g).is_empty()) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    killed
 }
 
-/// Field 22 of `/proc/<pid>/stat` (start time in clock ticks since boot).
+/// The leader's start time, as `Spawned::start_time` records it.
 pub fn proc_start_time(pid: i32) -> Option<String> {
-    stat_fields(pid)?.get(19).cloned()
+    sys::info(pid).map(|i| i.start.to_string())
 }
 
 /// Alive and not a zombie.
 pub fn is_alive(pid: i32) -> bool {
-    stat_fields(pid).is_some_and(|f| f[0] != "Z")
+    sys::info(pid).is_some_and(|i| !i.zombie)
 }
 
 /// Live members of process group `pgid`, with their start times.
 pub fn group_members(pgid: i32) -> Vec<(i32, u64)> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(|pid| {
-            let f = stat_fields(pid)?;
-            (f[0] != "Z" && f[2].parse::<i32>().ok()? == pgid).then(|| Some((pid, f[19].parse().ok()?)))?
-        })
-        .collect()
+    sys::group_members(pgid)
 }
 
 /// Kills a group the node recorded, when it is still ours: the leader (alive or a zombie, which
@@ -100,9 +118,14 @@ pub fn reap_orphan(pgid: i32, start_time: &str) -> bool {
         }
     };
     if ours {
-        kill_group(pgid);
+        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
     }
     ours
+}
+
+/// Whether `parent` is no longer this process's parent: it exited and this one was reparented.
+fn parent_gone(parent: i32) -> bool {
+    nix::unistd::getppid().as_raw() != parent
 }
 
 #[cfg(test)]
@@ -183,8 +206,9 @@ mod tests {
     #[tokio::test]
     async fn group_killed_on_terminal() {
         let mut s = spawn(&sh("sleep 600 & sleep 600 & wait"), Stdio::null()).unwrap();
-        let members = members_eventually(s.pgid, 3);
-        assert_eq!(members.len(), 3, "sh and two sleeps share the group");
+        let expect = if cfg!(target_os = "macos") { 4 } else { 3 };
+        let members = members_eventually(s.pgid, expect);
+        assert_eq!(members.len(), expect, "sh and two sleeps (and on macOS the guard) share the group");
         kill_group(s.pgid);
         s.child.wait().await.unwrap();
         for (pid, _) in members {
@@ -195,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn orphan_reaped_on_start() {
         let mut s = spawn(&sh("sleep 600 & sleep 600 & wait"), Stdio::null()).unwrap();
-        let members = members_eventually(s.pgid, 3);
+        let members = members_eventually(s.pgid, if cfg!(target_os = "macos") { 4 } else { 3 });
         assert!(!reap_orphan(s.pgid, "1"), "a live leader with another start time is not ours");
         nix::sys::signal::kill(Pid::from_raw(s.pgid), Signal::SIGKILL).unwrap();
         s.child.wait().await.unwrap();

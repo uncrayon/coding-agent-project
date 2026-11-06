@@ -127,9 +127,12 @@ pub fn write_identity(conn: &Connection, id: &Identity) -> Result<()> {
         ("claude_bin", &id.claude_bin),
         ("models", &id.models),
     ];
+    // One transaction, so `identity` run while `enroll` writes sees all of it or none.
+    let tx = conn.unchecked_transaction()?;
     for (k, v) in rows {
-        conn.execute("INSERT INTO identity(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [k, v])?;
+        tx.execute("INSERT INTO identity(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [k, v])?;
     }
+    tx.commit()?;
     Ok(())
 }
 

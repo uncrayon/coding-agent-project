@@ -179,3 +179,12 @@ fn codex_gets_a_model_catalog_entry_for_gateway_models() {
     assert_eq!((m["slug"].as_str(), m["context_window"].as_u64()), (Some("deepseek-flash"), Some(1_000_000)));
     assert!(m["base_instructions"].as_str().unwrap().starts_with("You are a coding agent running in the Codex CLI"));
 }
+
+#[test]
+fn every_profile_path_puts_the_node_runtimes_directory_first() {
+    let wt = tempfile::tempdir().unwrap();
+    for h in ["claude-code", "codex", "dsh", "pi"] {
+        let l = run(h, None, wt.path(), ProxyEnv::Keep).0.unwrap();
+        assert_eq!(env(&l, "PATH").as_deref(), Some("/usr/bin:/bin"), "{h}");
+    }
+}

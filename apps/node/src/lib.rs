@@ -17,6 +17,7 @@ pub mod peer;
 pub mod process;
 pub mod redact;
 pub mod secrets;
+pub mod status;
 pub mod supervisor;
 pub mod tokens;
 pub mod workspace;

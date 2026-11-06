@@ -55,8 +55,9 @@ pub struct Prepared {
     pub share: bool,
 }
 
-/// Runs git with an env built from empty, a throwaway `HOME`, and flags that switch off
-/// hooks, fsmonitor, external diff and attribute files.
+/// Runs git with an env built from empty, a `HOME` that does not exist (global and system config
+/// are off, so git reads nothing there and the node creates nothing for it), and flags that
+/// switch off hooks, fsmonitor, external diff and attribute files.
 pub struct Git {
     home: PathBuf,
 }
@@ -69,9 +70,8 @@ impl Drop for Git {
 
 impl Git {
     pub fn new() -> Git {
-        let home = std::env::temp_dir().join(format!("alethio-git-home-{}", ulid::Ulid::generate()));
-        let _ = std::fs::create_dir_all(&home);
-        Git { home }
+        // Unique per Git and never created; the drop removes it should anything make it.
+        Git { home: std::env::temp_dir().join(format!("alethio-git-home-{}", ulid::Ulid::generate())) }
     }
 
     pub fn env(&self) -> Vec<(String, String)> {

@@ -2,6 +2,7 @@
 //! the SHA-256 gate, the host binary on the session's `PATH` with no Docker at run time, Dolt
 //! commits with trailers on `alethio/<ulid>`, and the commit visible to an independent `dolt`.
 //! Needs Docker and the pinned image: `cargo test -p alethio-node --features docker --test dolt`.
+#![cfg(target_os = "linux")]
 
 mod common;
 

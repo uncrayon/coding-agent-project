@@ -1,7 +1,7 @@
 //! The MCP hub against the real test server (scripts/e2e/mcp-ticket.mjs) and the official SDK
 //! client (scripts/e2e/hub-client.mjs).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,7 +193,7 @@ async fn revoked_token_gets_401_and_close_kills_downstream_group() {
     let (sid, _) = r.init("2025-11-25").await;
     r.call(&sid, "tickets__ticket").await;
     let pid = r.mcp_calls()[0].server_pid.unwrap() as i32;
-    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    assert!(alethio_node::process::is_alive(pid), "the downstream runs");
     r.hub.close(&r.session).await;
     r.tokens.revoke(&r.session);
     for _ in 0..100 {
@@ -209,6 +209,7 @@ async fn revoked_token_gets_401_and_close_kills_downstream_group() {
     assert_eq!((last.outcome, last.error.as_deref()), (McpCallOutcome::ServerError, Some("revoked")));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn downstream_cwd_is_the_empty_per_session_dir_and_env_is_built_from_empty() {
     let r = rig().await;
@@ -217,7 +218,7 @@ async fn downstream_cwd_is_the_empty_per_session_dir_and_env_is_built_from_empty
     r.call(&sid, "tickets__ticket").await;
     let pid = r.mcp_calls()[0].server_pid.unwrap();
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
-    assert_eq!(cwd, PathBuf::from(r.dir.path().join("home/mcp/tickets")).canonicalize().unwrap());
+    assert_eq!(cwd, r.dir.path().join("home/mcp/tickets").canonicalize().unwrap());
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
     let mut names: Vec<String> = environ.split(|b| *b == 0).filter(|v| !v.is_empty()).map(|v| String::from_utf8_lossy(v).split('=').next().unwrap().to_string()).collect();
     names.sort();

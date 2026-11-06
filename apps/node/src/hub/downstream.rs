@@ -47,6 +47,7 @@ impl Downstream {
             .spawn()
             .map_err(|e| format!("spawn {command}: {e}"))?;
         let pid = child.id().ok_or("child exited at once")?;
+        crate::process::track(pid as i32);
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();

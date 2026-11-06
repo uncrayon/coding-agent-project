@@ -1,18 +1,12 @@
 //! Peer binding against real processes and real loopback sockets.
 
-mod process {
-    pub use alethio_node::process::*;
-}
-#[path = "../src/peer.rs"]
-mod peer;
-
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command};
 use std::time::Instant;
 
 use alethio_protocol::SessionId;
-use peer::{Peer, peer_pid, resolve};
+use alethio_node::peer::{Peer, PeerSupport, peer_pid, resolve, self_test};
 
 fn session() -> SessionId {
     SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap()
@@ -85,4 +79,23 @@ fn a_dual_stack_listener_resolves_a_v4_client() {
     let mine = session();
     assert_eq!(resolve(peer, l.local_addr().unwrap(), &[(mine.clone(), child.id() as i32)]), Peer::Session(mine));
     stop(child);
+}
+
+#[test]
+fn a_socket_held_by_a_process_outside_every_candidate_group_is_unknown() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (holder, peer) = connected_group(&l, "127.0.0.1");
+    let (a, b) = (idle_group(), idle_group());
+    let groups = [(session(), a.id() as i32), (session(), b.id() as i32)];
+    assert_eq!(resolve(peer, l.local_addr().unwrap(), &groups), Peer::Unknown, "only the candidate groups' members are searched");
+    let mine = session();
+    assert_eq!(resolve(peer, l.local_addr().unwrap(), &[(mine.clone(), holder.id() as i32)]), Peer::Session(mine), "the same socket resolves once its holder's group is a candidate");
+    stop(holder);
+    stop(a);
+    stop(b);
+}
+
+#[test]
+fn the_self_test_passes_on_this_machine() {
+    assert_eq!(self_test(), PeerSupport::Verified);
 }

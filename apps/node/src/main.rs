@@ -1,6 +1,6 @@
 //! `alethio-node`: `enroll` claims a node pairing code, `serve` runs the node link, the
 //! harness supervisor and the loopback gateway and hub. `secrets`, `mcp` and `harnesses` are
-//! the node's local-user commands. `run-once` (feature `test-auto-allow` only) runs one session
+//! the node's local-user commands. `guard` runs one program and kills its group when its parent dies. `run-once` (feature `test-auto-allow` only) runs one session
 //! with no control plane and every approval allowed, for `smoke-acp.sh`.
 
 use std::io::Read as _;
@@ -14,13 +14,17 @@ use alethio_node::connector::{self, JobHandler, Link};
 use alethio_node::gateway::{Gateway, GatewayProfile, TestLimits, pricing::PriceTable};
 use alethio_node::hub::Hub;
 use alethio_node::hub::trust::{TrustTable, launch_sha256};
-use alethio_node::launch::{HarnessPaths, ProxyEnv, harness_infos};
+use alethio_node::launch::probe::{ProbeSchedule, Prober};
+use alethio_node::launch::{HarnessPaths, ProxyEnv};
+use alethio_node::peer::PeerSupport;
 use alethio_node::outbox::{Identity, Result, Store, open_db, read_identity, write_identity};
 use alethio_node::supervisor::{self, Config, Local, Policy, Supervisor};
 use alethio_node::tokens::Tokens;
 use alethio_node::{local_http, secrets};
 use alethio_protocol::*;
 use futures::FutureExt;
+
+mod features;
 
 const USAGE: &str = "usage:
   alethio-node enroll --cp <url> --data <dir> --work-root <dir> (--code-stdin | --code <code>)
@@ -29,7 +33,10 @@ const USAGE: &str = "usage:
                      [--gateway-test-limits max_calls=<n>,max_output_tokens=<n>]
                      [--max-live-sessions <n>] [--unsafe-trust-peer-pid <pid>] [--container-image <ref>]
                      [--cp-failover-ms <n>] [--features mirror] [--mirror-allow-file]
+                     [--claude-bin <path|none>] [--node-bin <path>] [--harness-dir <dir>] [--probe-timeouts <ms,…>] [--status-lines]
   alethio-node secrets set <provider/<id> | mcp/<server>/<VAR> | a2a/<agent>/token> --stdin --data <dir>
+  alethio-node secrets list --data <dir>
+  alethio-node identity --data <dir>
   alethio-node mcp list --data <dir>
   alethio-node mcp trust <server> <launch_sha256> --data <dir>
   alethio-node harnesses --data <dir>
@@ -37,7 +44,8 @@ const USAGE: &str = "usage:
   alethio-node endpoints set <cp> <url> --data <dir>
   alethio-node endpoints list --data <dir>
   alethio-node repo push <repo> --dir <git dir> [--trunk main] --data <dir>
-  alethio-node repo clone <repo> <dest> --data <dir>";
+  alethio-node repo clone <repo> <dest> --data <dir>
+  alethio-node guard --parent <pid> --grace-ms <n> -- <program> <args…>";
 
 struct Args(Vec<String>);
 
@@ -119,7 +127,9 @@ async fn enroll(args: Args) -> Result<()> {
 }
 
 /// The gateway, the hub and the loopback server they share.
-async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, git: Option<alethio_node::gitproxy::GitUpstream>) -> Result<Local> {
+/// `peer_ok` false (the peer self-test failed) makes every session token's peer `Unknown`, so the
+/// loopback server refuses them all, as it must when it cannot tell who connected.
+async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, git: Option<alethio_node::gitproxy::GitUpstream>, peer_ok: bool) -> Result<Local> {
     let db = data.join("node.sqlite");
     let (providers, mcp) = secrets::open(&db)?;
     let limits = args.opt("--gateway-test-limits").map(|s| s.parse::<TestLimits>()).transpose()?;
@@ -143,6 +153,9 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, git: Optio
     let groups_store = store.clone();
     let peers = local_http::PeerCheck {
         groups: Arc::new(move || {
+            if !peer_ok {
+                return vec![];
+            }
             groups_store
                 .sessions_in_states(&["starting", "running", "idle"])
                 .unwrap_or_default()
@@ -165,22 +178,62 @@ async fn serve(args: Args) -> Result<ExitCode> {
     supervisor::recover(&store, &work_root)?;
     let current_cp: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(id.cp_url.clone()));
     let upstream = alethio_node::gitproxy::GitUpstream { current: current_cp.clone(), node_token: id.token.clone() };
-    let local = local_services(&args, &data, &store, Some(upstream.clone())).await?;
-    let paths = HarnessPaths { node_bin: id.node_bin.into(), harness_dir: id.harness_dir.into(), claude_bin: id.claude_bin.into() };
+    if args.flag("--status-lines") {
+        alethio_node::status::enable();
+    }
+    let peer = peer_support().await;
+    alethio_node::status::emit(&NodeStatusLine::Peer {
+        verified: peer == PeerSupport::Verified,
+        detail: match &peer {
+            PeerSupport::Verified => None,
+            PeerSupport::Unavailable(r) => Some(r.clone()),
+        },
+    });
+    match &peer {
+        PeerSupport::Verified => eprintln!("serve: peer binding verified"),
+        PeerSupport::Unavailable(reason) => eprintln!("serve: peer binding unavailable: {reason}; every session token is refused, agents and leases are off"),
+    }
+    let local = local_services(&args, &data, &store, Some(upstream.clone()), peer == PeerSupport::Verified).await?;
+    let mut paths = HarnessPaths { node_bin: id.node_bin.into(), harness_dir: id.harness_dir.into(), claude_bin: id.claude_bin.into() };
+    for (flag, slot) in [("--node-bin", &mut paths.node_bin), ("--claude-bin", &mut paths.claude_bin), ("--harness-dir", &mut paths.harness_dir)] {
+        if let Some(v) = args.opt(flag) {
+            *slot = v.into();
+        }
+    }
+    let tmp = private_dir(&data.join("tmp"))?;
+    let sched = match args.opt("--probe-timeouts") {
+        Some(t) => ProbeSchedule::default().with_timeouts(&t)?,
+        None => ProbeSchedule::default(),
+    };
     let (work_root_for_providers, harness_dir_for_providers) = (work_root.clone(), paths.harness_dir.clone());
     let gateway_models = local.gateway.models();
     let model_ids: Vec<String> = gateway_models.iter().map(|m| m.id.clone()).collect();
-    let harnesses = harness_infos(&paths, &model_ids).await;
+    let missing = missing_harnesses(&paths);
+    let (harnesses, harness_updates) = if peer == PeerSupport::Verified {
+        let prober = Prober::start(paths.clone(), &model_ids, sched.clone(), &tmp, &missing);
+        prober.hold(sched.hello_hold).await;
+        (prober.infos(), Some(prober.subscribe()))
+    } else {
+        let mut hs = Prober::installed(&paths, &model_ids, &tmp, &missing);
+        features::gate_harnesses(&peer, &mut hs);
+        (hs, None)
+    };
     for h in &harnesses {
         eprintln!("serve: harness {} {:?} {}", h.id, h.state, h.detail.as_deref().unwrap_or(""));
     }
-    let max_live: usize = args.opt("--max-live-sessions").map(|n| n.parse()).transpose()?.unwrap_or(supervisor::MAX_LIVE_SESSIONS);
-    // Peer binding reads /proc, so only a Linux node runs trees (M3 §3).
-    let mirror_enabled = args.opt("--features").is_some_and(|f| f.split(',').any(|x| x == "mirror"));
-    let mut features: Option<Vec<String>> = cfg!(target_os = "linux").then(|| ["agents", "endpoints", "leases"].map(String::from).to_vec());
-    if mirror_enabled {
-        features.get_or_insert_with(Vec::new).push("mirror".into());
+    alethio_node::status::emit(&NodeStatusLine::Harnesses { harnesses: harnesses.clone() });
+    if let Some(mut rx) = harness_updates.clone() {
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let harnesses = rx.borrow_and_update().clone();
+                alethio_node::status::emit(&NodeStatusLine::Harnesses { harnesses });
+            }
+        });
     }
+    let max_live: usize = args.opt("--max-live-sessions").map(|n| n.parse()).transpose()?.unwrap_or(supervisor::MAX_LIVE_SESSIONS);
+    let flags: Vec<String> = args.opt("--features").map(|f| f.split(',').map(str::to_string).collect()).unwrap_or_default();
+    let mirror_enabled = flags.iter().any(|x| x == "mirror");
+    let features = Some(features::advertised(&peer, &flags.iter().map(String::as_str).collect::<Vec<_>>()));
     let mut capabilities = NodeCapabilities {
         os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         harnesses,
@@ -232,6 +285,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let cps = Arc::new(alethio_node::cps::CpUrls::open(&data.join("node.sqlite"), &id.cp_url)?);
     let mut opts = connector::Opts::new(Some(cps));
     opts.current = current_cp;
+    opts.harnesses = harness_updates;
     let repush_store = store.clone();
     opts.on_moved = Some(Arc::new(move |reason| {
         if reason == MovedReason::Force {
@@ -256,8 +310,23 @@ async fn serve(args: Args) -> Result<ExitCode> {
     Ok(ExitCode::from(2))
 }
 
+fn identity_cmd(args: Args) -> Result<()> {
+    let db = Path::new(&args.need("--data")?).join("node.sqlite");
+    match db.is_file().then(|| open_db(&db).and_then(|c| read_identity(&c))).transpose()?.flatten() {
+        Some(id) => println!("IDENTITY {} cp={} name={}", id.node, id.cp_url, id.name),
+        None => println!("NOT_ENROLLED"),
+    }
+    Ok(())
+}
+
 fn secrets_cmd(args: Args) -> Result<()> {
     let data = private_dir(Path::new(&args.need("--data")?))?;
+    if args.0.first().map(String::as_str) == Some("list") {
+        for name in secrets::names(&data.join("node.sqlite")) {
+            println!("SECRET {name}");
+        }
+        return Ok(());
+    }
     let (Some("set"), Some(name)) = (args.0.first().map(String::as_str), args.0.get(1)) else {
         return Err(format!("usage: alethio-node secrets set <name> --stdin --data <dir>\n{USAGE}").into());
     };
@@ -307,7 +376,9 @@ async fn harnesses_cmd(args: Args) -> Result<()> {
         None => paths_from(&args)?,
     };
     let models: Vec<String> = GatewayProfile::bundled().models.iter().map(|m| m.id.clone()).collect();
-    for h in harness_infos(&paths, &models).await {
+    let once = ProbeSchedule { timeouts: vec![Duration::from_secs(30)], backoff: vec![], max_attempts: 1, hello_hold: Duration::ZERO };
+    let tmp = private_dir(&data.join("tmp"))?;
+    for h in Prober::start(paths.clone(), &models, once, &tmp, &missing_harnesses(&paths)).settled().await {
         let efforts: Vec<&str> = h.efforts.iter().map(|e| e.as_str()).collect();
         let state = serde_json::to_value(h.state)?;
         let approval = serde_json::to_value(h.approval_model)?;
@@ -393,7 +464,7 @@ async fn run_once(args: Args) -> Result<()> {
     let paths = paths_from(&args)?;
     let model = args.opt("--model").unwrap_or_else(|| "deepseek-flash".into());
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate()))?;
-    let local = local_services(&args, &data, &store, None).await?;
+    let local = local_services(&args, &data, &store, None, true).await?;
     let registry = match args.opt("--registry") {
         Some(f) => parse_json::<RegistrySnapshot>(&std::fs::read_to_string(f)?)?,
         None => RegistrySnapshot::empty(),
@@ -413,8 +484,49 @@ async fn run_once(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// Harnesses the paths rule out whatever the harness tree holds: `--claude-bin none`.
+fn missing_harnesses(paths: &HarnessPaths) -> Vec<(&'static str, String)> {
+    if paths.claude_bin == Path::new("none") { vec![("claude-code", "Claude Code CLI not found".into())] } else { vec![] }
+}
+
+/// The peer self-test (§1.7). Builds with `test-auto-allow` let `ALETHIO_TEST_PEER_SELF_TEST=fail`
+/// force a failure, which can only take capabilities away.
+async fn peer_support() -> PeerSupport {
+    #[cfg(feature = "test-auto-allow")]
+    if std::env::var("ALETHIO_TEST_PEER_SELF_TEST").as_deref() == Ok("fail") {
+        return PeerSupport::Unavailable("forced by ALETHIO_TEST_PEER_SELF_TEST".into());
+    }
+    tokio::task::spawn_blocking(alethio_node::peer::self_test).await.unwrap_or_else(|e| PeerSupport::Unavailable(format!("self-test panicked: {e}")))
+}
+
+/// `serve` until the link stops for good, or SIGTERM: then every live harness group is killed,
+/// waited for up to 2 s, and the node exits 0.
+async fn serve_until_term(args: Args) -> Result<ExitCode> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = serve(args) => r,
+        _ = term.recv() => {
+            let killed = tokio::task::spawn_blocking(|| alethio_node::process::kill_all(Duration::from_secs(2))).await.unwrap_or_default();
+            eprintln!("serve: SIGTERM, killed {} harness group(s), exiting", killed.len());
+            std::process::exit(0)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let mut os_argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if os_argv.first().is_some_and(|c| c == "guard") {
+        use alethio_node::process::guard;
+        let code = match guard::GuardArgs::parse(os_argv.split_off(1)) {
+            Ok(a) => guard::run(a).await,
+            Err(e) => {
+                eprintln!("alethio-node: {e}\n{USAGE}");
+                guard::EXIT_GUARD_FAILED
+            }
+        };
+        std::process::exit(code.into());
+    }
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
         eprintln!("{USAGE}");
@@ -424,8 +536,9 @@ async fn main() -> ExitCode {
     let args = Args(argv);
     let result = match cmd.as_str() {
         "enroll" => enroll(args).await.map(|_| ExitCode::SUCCESS),
-        "serve" => serve(args).await,
+        "serve" => serve_until_term(args).await,
         "secrets" => secrets_cmd(args).map(|_| ExitCode::SUCCESS),
+        "identity" => identity_cmd(args).map(|_| ExitCode::SUCCESS),
         "mcp" => mcp_cmd(args).map(|_| ExitCode::SUCCESS),
         "harnesses" => harnesses_cmd(args).await.map(|_| ExitCode::SUCCESS),
         "dolt" => dolt_cmd(args).map(|_| ExitCode::SUCCESS),

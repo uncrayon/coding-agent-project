@@ -28,6 +28,8 @@ pub struct CpLog {
     pub hellos: usize,
     /// The newest `hello` frame, as sent.
     pub last_hello: Option<Value>,
+    /// Every `capabilities` frame, as sent (M5).
+    pub capabilities: Vec<Value>,
     /// Jobs to deliver, per session, in order: (seq, eid, body).
     pub jobs: HashMap<String, VecDeque<(u64, String, Value)>>,
     pub job_acks: Vec<Value>,
@@ -47,6 +49,9 @@ pub struct Script {
     pub cp: Option<String>,
     pub endpoints: Vec<Value>,
     pub on_connect: OnConnect,
+    /// Answer a hello naming feature `capabilities` with `capability_updates: true`, as an M5
+    /// control plane does.
+    pub capability_updates: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -246,8 +251,13 @@ async fn connection(stream: tokio::net::TcpStream, token: String, node: String, 
                     welcome["cp"] = json!(cp);
                     welcome["endpoints"] = json!(script.endpoints);
                 }
+                let named = frame["capabilities"]["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "capabilities"));
+                if script.capability_updates && named {
+                    welcome["capability_updates"] = json!(true);
+                }
                 replies.push(welcome);
             }
+            "capabilities" => log.lock().unwrap().capabilities.push(frame.clone()),
             "events" => replies.push(append(&log, frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap())),
             "job_ack" => {
                 let s = frame["session"].as_str().unwrap().to_string();
@@ -339,3 +349,49 @@ pub async fn local(dir: &std::path::Path, store: &Arc<alethio_node::outbox::Stor
     alethio_node::supervisor::Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env: alethio_node::launch::ProxyEnv::Keep }
 }
 
+
+/// A harness tree with all four harnesses, each running the probe agent in the given mode
+/// (`tests/fixtures/probe-agent.mjs`); a harness left out is not installed.
+pub fn probe_tree(dir: &std::path::Path, modes: &[(&str, &str)]) -> PathBuf {
+    let root = dir.join("harness");
+    let layout: [(&str, &str, &str, &[&str]); 4] = [
+        ("claude-code", "@agentclientprotocol/claude-agent-acp", "dist/index.js", &[]),
+        ("codex", "@agentclientprotocol/codex-acp", "dist/index.js", &["@openai/codex"]),
+        ("dsh", "@deepseek-ai/dsh", "lib/bin.js", &[]),
+        ("pi", "pi-acp", "dist/index.js", &["@earendil-works/pi-coding-agent"]),
+    ];
+    for (id, pkg, entry, versioned) in layout {
+        let Some((_, mode)) = modes.iter().find(|(h, _)| *h == id) else { continue };
+        let nm = root.join(id).join("node_modules");
+        let p = nm.join(pkg);
+        std::fs::create_dir_all(p.join(entry).parent().unwrap()).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/probe-agent.mjs"), p.join(entry)).unwrap();
+        std::fs::write(p.join("package.json"), r#"{"version":"0.0.0-probe","type":"module"}"#).unwrap();
+        std::fs::write(p.join(entry).parent().unwrap().join("mode"), mode).unwrap();
+        for v in versioned {
+            std::fs::create_dir_all(nm.join(v)).unwrap();
+            std::fs::write(nm.join(v).join("package.json"), r#"{"version":"0.0.0-probe"}"#).unwrap();
+        }
+    }
+    root
+}
+
+/// The entry's directory of harness `id` in a `probe_tree`, where `spawns.log` is written.
+pub fn probe_entry_dir(root: &std::path::Path, id: &str) -> PathBuf {
+    match id {
+        "claude-code" => root.join("claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist"),
+        "codex" => root.join("codex/node_modules/@agentclientprotocol/codex-acp/dist"),
+        "dsh" => root.join("dsh/node_modules/@deepseek-ai/dsh/lib"),
+        "pi" => root.join("pi/node_modules/pi-acp/dist"),
+        _ => panic!("no harness {id}"),
+    }
+}
+
+/// A stand-in `claude` that prints `version` for `--version`.
+pub fn fake_claude(dir: &std::path::Path, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = dir.join(format!("claude-{version}"));
+    std::fs::write(&p, format!("#!/bin/sh\necho '{version} (Claude Code)'\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}

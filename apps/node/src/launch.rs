@@ -3,10 +3,11 @@
 //! only credential is its session token; no provider key and no node token is in any profile.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use alethio_protocol::{ApprovalFloor, ApprovalModel, AuthMode, Effort, HarnessId, HarnessInfo, HarnessState, ProviderId};
 use serde_json::{Value, json};
+
+pub mod probe;
 
 use crate::auth::{self, BrokerRefusal};
 use crate::process::LaunchSpec;
@@ -134,6 +135,9 @@ struct Built {
     acp: AcpSetup,
 }
 
+/// `(harness version, adapter version)`, each `None` when not found.
+type Versions = (Option<String>, Option<String>);
+
 struct Profile {
     id: &'static str,
     approval: ApprovalModel,
@@ -144,7 +148,8 @@ struct Profile {
     /// The adapter entry point, relative to the harness dir; its absence means not installed.
     entry: &'static str,
     /// `(package.json of the harness, package.json of the adapter)`, relative to the harness dir.
-    versions: fn(&HarnessPaths) -> (Option<String>, Option<String>),
+    /// The second argument is a scratch dir for anything a version command writes.
+    versions: fn(&HarnessPaths, &Path) -> Versions,
     build: fn(&LaunchInput, Option<&str>) -> Built,
 }
 
@@ -324,7 +329,7 @@ const PROFILES: &[Profile] = &[
         efforts: &ALL_EFFORTS,
         refuse_repo_files: &[],
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
-        versions: |p| (crate::launch::claude_version(&p.claude_bin), pkg_version(&nm(p, "claude-code", "@agentclientprotocol/claude-agent-acp/package.json"))),
+        versions: |p, tmp| (claude_version(&p.claude_bin, tmp), pkg_version(&nm(p, "claude-code", "@agentclientprotocol/claude-agent-acp/package.json"))),
         build: claude_code,
     },
     Profile {
@@ -333,7 +338,7 @@ const PROFILES: &[Profile] = &[
         efforts: &[(Effort::Low, "low"), (Effort::Medium, "medium"), (Effort::High, "high"), (Effort::Max, "xhigh")],
         refuse_repo_files: &[".codex/config.toml"],
         entry: "codex/node_modules/@agentclientprotocol/codex-acp/dist/index.js",
-        versions: |p| (codex_version(p), pkg_version(&nm(p, "codex", "@agentclientprotocol/codex-acp/package.json"))),
+        versions: |p, _| (codex_version(p), pkg_version(&nm(p, "codex", "@agentclientprotocol/codex-acp/package.json"))),
         build: codex,
     },
     Profile {
@@ -342,7 +347,7 @@ const PROFILES: &[Profile] = &[
         efforts: &[(Effort::Low, "low"), (Effort::High, "high"), (Effort::Max, "max")],
         refuse_repo_files: &[],
         entry: "dsh/node_modules/@deepseek-ai/dsh/lib/bin.js",
-        versions: |p| {
+        versions: |p, _| {
             let v = pkg_version(&nm(p, "dsh", "@deepseek-ai/dsh/package.json"));
             (v.clone(), v)
         },
@@ -354,7 +359,7 @@ const PROFILES: &[Profile] = &[
         efforts: &[(Effort::Low, "low"), (Effort::Medium, "medium"), (Effort::High, "high")],
         refuse_repo_files: &[],
         entry: "pi/node_modules/pi-acp/dist/index.js",
-        versions: |p| (pkg_version(&nm(p, "pi", "@earendil-works/pi-coding-agent/package.json")), pkg_version(&nm(p, "pi", "pi-acp/package.json"))),
+        versions: |p, _| (pkg_version(&nm(p, "pi", "@earendil-works/pi-coding-agent/package.json")), pkg_version(&nm(p, "pi", "pi-acp/package.json"))),
         build: pi,
     },
     #[cfg(feature = "test-auto-allow")]
@@ -364,7 +369,7 @@ const PROFILES: &[Profile] = &[
         efforts: &ALL_EFFORTS,
         refuse_repo_files: &[],
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
-        versions: |_| (None, None),
+        versions: |_, _| (None, None),
         build: test_panic,
     },
 ];
@@ -412,14 +417,20 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     };
     env.push(("NO_PROXY".into(), no_proxy("NO_PROXY")));
     env.push(("no_proxy".into(), no_proxy("no_proxy")));
+    let node_dir = i.paths.node_bin.parent().map(s).filter(|d| !d.is_empty());
+    match (env.iter_mut().find(|(k, _)| k == "PATH"), node_dir) {
+        (Some((_, path)), Some(d)) => *path = format!("{d}:{path}"),
+        (None, Some(d)) => env.push(("PATH".into(), d)),
+        _ => {}
+    }
     env.push(("HOME".into(), s(i.home)));
     env.extend(b.env.into_iter().map(|(k, v)| (k.to_string(), v)));
     Ok(Launch { spec: LaunchSpec { program: b.program, args: b.args, env, cwd: i.cwd.to_path_buf() }, home_files: b.home_files, acp: b.acp })
 }
 
 /// What `hello` reports for one harness before the ACP probe ran: installed or not.
-fn info(p: &Profile, paths: &HarnessPaths, models: &[String]) -> HarnessInfo {
-    let (version, adapter) = (p.versions)(paths);
+fn info(p: &Profile, paths: &HarnessPaths, models: &[String], tmp: &Path) -> HarnessInfo {
+    let (version, adapter) = (p.versions)(paths, tmp);
     let installed = paths.harness_dir.join(p.entry).is_file() && version.is_some();
     HarnessInfo {
         id: HarnessId::parse(p.id).expect("valid"),
@@ -431,89 +442,13 @@ fn info(p: &Profile, paths: &HarnessPaths, models: &[String]) -> HarnessInfo {
         detail: (!installed).then(|| format!("{} not found under {}", p.entry, paths.harness_dir.display())),
         approval_model: p.approval,
         auth: AuthMode::GatewayApiKey,
+        probe: None,
     }
 }
 
-/// One ACP `initialize` against the adapter in a throwaway home, within 10 s.
-async fn acp_initialize(spec: LaunchSpec) -> Result<(), String> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let mut spawned = crate::process::spawn(&spec, std::process::Stdio::null()).map_err(|e| e.to_string())?;
-    let mut stdin = spawned.child.stdin.take().expect("piped");
-    let stdout = spawned.child.stdout.take().expect("piped");
-    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}});
-    let run = async {
-        stdin.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| e.to_string())?;
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
-            if let Ok(v) = serde_json::from_str::<Value>(&line)
-                && v["id"] == 1
-            {
-                return if v.get("result").is_some() { Ok(()) } else { Err(format!("initialize: {}", v["error"])) };
-            }
-        }
-        Err("adapter exited before answering initialize".to_string())
-    };
-    let r = tokio::time::timeout(Duration::from_secs(10), run).await.unwrap_or_else(|_| Err("initialize timed out after 10 s".into()));
-    crate::process::kill_group(spawned.pgid);
-    let _ = spawned.child.wait().await;
-    r
-}
-
-/// Every harness this node knows, with `ready` meaning installed and an ACP `initialize`
-/// succeeded now. Runs the probes concurrently.
-pub async fn harness_infos(paths: &HarnessPaths, models: &[String]) -> Vec<HarnessInfo> {
-    let tmp = std::env::temp_dir().join(format!("alethio-probe-{}", std::process::id()));
-    let probes = PROFILES.iter().filter(|p| p.id != "test-panic").map(|p| {
-        let mut info = info(p, paths, models);
-        let home = tmp.join(p.id);
-        async move {
-            if info.state != HarnessState::Ready {
-                return info;
-            }
-            let _ = std::fs::create_dir_all(&home);
-            let token = SessionToken::mint();
-            let node_env = |k: &str| std::env::var(k).ok();
-            let input = LaunchInput {
-                harness: &info.id,
-                model: "probe",
-                effort: None,
-                auth: AuthMode::GatewayApiKey,
-                login_provider: None,
-                paths,
-                home: &home,
-                cwd: &home,
-                local: "http://127.0.0.1:9",
-                token: &token,
-                proxy_env: ProxyEnv::Drop,
-                node_env: &node_env,
-                floor: ApprovalFloor::None,
-                context_window: None,
-            };
-            let result = match launch(&input) {
-                Ok(l) => {
-                    for f in &l.home_files {
-                        let p = home.join(&f.path);
-                        let _ = std::fs::create_dir_all(p.parent().expect("has parent"));
-                        let _ = std::fs::write(p, &f.content);
-                    }
-                    acp_initialize(l.spec).await
-                }
-                Err(e) => Err(e.to_string()),
-            };
-            if let Err(e) = result {
-                info.state = HarnessState::Broken;
-                info.detail = Some(e);
-            }
-            info
-        }
-    });
-    let out = futures::future::join_all(probes).await;
-    let _ = std::fs::remove_dir_all(&tmp);
-    out
-}
-
-pub fn claude_version(claude_bin: &Path) -> Option<String> {
-    let home = std::env::temp_dir().join(format!("alethio-version-{}", std::process::id()));
+/// `claude --version`'s first word, run in a throwaway home under `tmp`.
+pub fn claude_version(claude_bin: &Path, tmp: &Path) -> Option<String> {
+    let home = tmp.join(format!("version-{}", ulid::Ulid::generate()));
     std::fs::create_dir_all(&home).ok()?;
     let out = std::process::Command::new(claude_bin)
         .arg("--version")
