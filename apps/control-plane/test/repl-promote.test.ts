@@ -340,16 +340,18 @@ describe("repl-promote (real workerd)", () => {
   test("repl-promote: third replica follows the new primary after hand-off with no snapshot, and re-bootstraps after a force that cut its tip", async () => {
     const name = "topic:00000000000000000000000708:third";
     await topic([L, R1, R2], name);
-    R1.wd.proc.kill("SIGSTOP");
+    // Killed, not stopped: a stopped cf still holds local's ships in its socket buffers and applies them on SIGCONT.
+    await R1.wd.kill("SIGKILL");
     let ahead: string[] = [];
     try {
       ahead = await publishOn(L, name, ["t1", "t2", "t3"]);
       await until("celld to run ahead of cf", async () => ((await role(R2, TOPIC, name)).tip.seq >= (await role(L, TOPIC, name)).tip.seq ? true : null));
       L.wd.proc.kill("SIGSTOP");
     } finally {
-      R1.wd.proc.kill("SIGCONT");
+      await R1.restart();
     }
     try {
+      assert.ok((await role(R1, TOPIC, name)).tip.seq < (await role(R2, TOPIC, name)).tip.seq, "cf is behind celld when it forces");
       const before = (await call(R2, TOPIC, name, "__query", ["SELECT value FROM repl_state WHERE key = 'base'"])).result;
       assert.equal((await rpc(R1, TOPIC, name, "force")).result.ok, true);
       await converged([R1, R2], TOPIC, name);
