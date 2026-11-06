@@ -191,6 +191,21 @@ pub struct HarnessInfo {
     pub detail: Option<String>,
     pub approval_model: ApprovalModel,
     pub auth: AuthMode,
+    /// M5: the node's probe of this harness. Absent in an M4 hello. A `broken` harness with
+    /// `probe.next_at` set is retrying; with `probe.attempt` 0 it is still starting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub probe: Option<HarnessProbe>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct HarnessProbe {
+    pub attempt: u32,
+    #[serde(default, deserialize_with = "crate::ids::rfc3339_opt")]
+    pub next_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -1189,4 +1204,4 @@ impl<'de> Deserialize<'de> for NodeEvent {
 crate::object_only!(GatewayPrice, GatewayModel, GatewayInfo, TokenCounts, Cost, UsageObject, UsageRaw, ModelCall, McpPolicy, McpCall, CompiledFile, CompiledHomeFile, SkippedFile, UntrustedServer, DroppedTool, CompiledMcp, Compiled);
 crate::object_only!(PromptOrigin, PromptNotices);
 crate::object_only!(WorkspaceInfo, PushedRef, PlacementNeed, PlacementCandidate, PlacementPayload);
-crate::object_only!(Actor, HarnessInfo, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);
+crate::object_only!(Actor, HarnessInfo, HarnessProbe, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);

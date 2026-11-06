@@ -3,6 +3,7 @@ import type { ApprovalModel } from "./ApprovalModel.ts";
 import type { AuthMode } from "./AuthMode.ts";
 import type { Effort } from "./Effort.ts";
 import type { HarnessId } from "./HarnessId.ts";
+import type { HarnessProbe } from "./HarnessProbe.ts";
 import type { HarnessState } from "./HarnessState.ts";
 
 export type HarnessInfo = { id: HarnessId, 
@@ -21,4 +22,9 @@ efforts: Array<Effort>,
 /**
  * `ready`: installed and an ACP `initialize` succeeded at node start.
  */
-state: HarnessState, detail: string | null, approval_model: ApprovalModel, auth: AuthMode, };
+state: HarnessState, detail: string | null, approval_model: ApprovalModel, auth: AuthMode, 
+/**
+ * M5: the node's probe of this harness. Absent in an M4 hello. A `broken` harness with
+ * `probe.next_at` set is retrying; with `probe.attempt` 0 it is still starting.
+ */
+probe?: HarnessProbe, };

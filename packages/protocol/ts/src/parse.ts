@@ -270,6 +270,15 @@ export const EFFORTS: readonly P.Effort[] = ["low", "medium", "high", "max"];
 const effort = oneOf<P.Effort>(EFFORTS);
 const verdict = oneOf<P.Verdict>(["allow", "deny", "ask"]);
 
+function harnessProbe(v: unknown, p: string): P.HarnessProbe {
+  const o = obj(v, p);
+  return {
+    attempt: uint(o.attempt, `${p}.attempt`),
+    next_at: nullable(o.next_at, `${p}.next_at`, timestamp),
+    last_error: nullable(o.last_error, `${p}.last_error`, str),
+  };
+}
+
 function capabilities(v: unknown, path: string): P.NodeCapabilities {
   const o = obj(v, path);
   const g = obj(o.gateway, `${path}.gateway`);
@@ -280,7 +289,7 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
     os: str(o.os, `${path}.os`),
     harnesses: arr(o.harnesses, `${path}.harnesses`, (h, p): P.HarnessInfo => {
       const x = obj(h, p);
-      return {
+      return pick({
         id: harnessId(x.id, `${p}.id`),
         version: str(x.version, `${p}.version`),
         adapter_version: str(x.adapter_version, `${p}.adapter_version`),
@@ -290,7 +299,8 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
         detail: nullable(x.detail, `${p}.detail`, str),
         approval_model: oneOf<P.ApprovalModel>(["per_tool", "escalation_only", "none"])(x.approval_model, `${p}.approval_model`),
         auth: oneOf<P.AuthMode>(["gateway_api_key", "harness_login"])(x.auth, `${p}.auth`),
-      };
+        probe: nullable(x.probe, `${p}.probe`, harnessProbe),
+      }, ["probe"]);
     }),
     gateway: {
       models: arr(g.models, `${path}.gateway.models`, (m, p): P.GatewayModel => {
@@ -471,7 +481,9 @@ const toolResultStatus = oneOf<P.ToolResultStatus>(["completed", "failed"]);
 const permissionKind = oneOf<P.PermissionKind>(["allow_once", "allow_always", "reject_once", "reject_always"]);
 const statusState = oneOf<P.StatusState>(["queued", "starting", "running", "idle", "done", "failed", "cancelled"]);
 const sessionState = oneOf<P.SessionState>(["queued", "starting", "running", "awaiting_approval", "idle", "done", "failed", "cancelled"]);
-const pairKind = oneOf<P.PairKind>(["device", "node"]);
+const pairKind = oneOf<P.PairKind>(["device", "node", "viewer"]);
+const deviceScope = oneOf<P.DeviceScope>(["full", "view"]);
+const phoneState = oneOf<P.PhoneState>(["unpaired", "paired", "locked"]);
 
 function approvalDecision(v: unknown, path: string): P.ApprovalDecision {
   const o = obj(v, path);
@@ -1010,6 +1022,8 @@ function nodeToCp(v: unknown): P.NodeToCp {
         capabilities: capabilities(o.capabilities, "$.capabilities"),
         pending_events: uint(o.pending_events, "$.pending_events"),
       };
+    case "capabilities":
+      return { t, capabilities: capabilities(o.capabilities, "$.capabilities") };
     case "events": {
       const frame = { t, session: sessionId(o.session, "$.session"), events: arr(o.events, "$.events", nodeEvent) };
       for (const e of frame.events) {
@@ -1116,7 +1130,8 @@ function cpToNode(v: unknown): P.CpToNode {
         server_time: timestamp(o.server_time, "$.server_time"),
         cp: nullable(o.cp, "$.cp", cpId),
         endpoints: nullable(o.endpoints, "$.endpoints", (x, p) => arr(x, p, cpEndpoint)),
-      }, ["cp", "endpoints"]);
+        capability_updates: nullable(o.capability_updates, "$.capability_updates", bool),
+      }, ["cp", "endpoints", "capability_updates"]);
     case "ack":
       return {
         t,
@@ -1226,6 +1241,7 @@ function apiError(v: unknown): P.ApiError {
     case "used":
     case "wrong_deployment":
     case "revoked":
+    case "view_only":
       return { error };
     case "read_only":
       return { error, primary: nullable(o.primary, "$.primary", cpEndpoint) };
@@ -1509,7 +1525,11 @@ const API = {
   },
   me_response: (v: unknown): P.MeResponse => {
     const o = obj(v, "$");
-    return { device: deviceId(o.device, "$.device"), name: str(o.name, "$.name") };
+    return { device: deviceId(o.device, "$.device"), name: str(o.name, "$.name"), scope: deviceScope(o.scope, "$.scope") };
+  },
+  pair_state_response: (v: unknown): P.PairStateResponse => {
+    const o = obj(v, "$");
+    return { phone: phoneState(o.phone, "$.phone"), code_expires_at: nullable(o.code_expires_at, "$.code_expires_at", timestamp) };
   },
   node_list: (v: unknown): P.NodeSummary[] => arr(v, "$", nodeSummary),
   session_list: (v: unknown): P.SessionSummary[] => arr(v, "$", sessionSummary),
@@ -1750,7 +1770,7 @@ export function parseApi<K extends ApiBody>(name: K, text: string): Parsed<Retur
 }
 
 export const EVENT_TYPES = [...BODIES.keys(), "unknown"];
-const NODE_TO_CP = ["hello", "events", "job_ack", "coord", "budget_lease"];
+const NODE_TO_CP = ["hello", "capabilities", "events", "job_ack", "coord", "budget_lease"];
 const CP_TO_NODE = ["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant"];
 
 /** Every variant the fixture corpus must cover; equal to the Rust `list-variants` output. */

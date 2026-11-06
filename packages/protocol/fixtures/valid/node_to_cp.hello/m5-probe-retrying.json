@@ -1,0 +1,73 @@
+{
+  "t": "hello",
+  "protocol": 1,
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "name": "laptop",
+  "version": "0.1.0",
+  "capabilities": {
+    "os": "linux-x86_64",
+    "harnesses": [
+      {
+        "id": "claude-code",
+        "version": "2.1.318",
+        "adapter_version": "0.100.0",
+        "models": [
+          "deepseek-flash"
+        ],
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "state": "broken",
+        "detail": null,
+        "approval_model": "per_tool",
+        "auth": "gateway_api_key",
+        "probe": {
+          "attempt": 2,
+          "next_at": "2026-11-06T08:00:05Z",
+          "last_error": "initialize timed out after 30 s"
+        }
+      }
+    ],
+    "gateway": {
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "provider": "deepseek",
+          "available": true,
+          "price": {
+            "input_cache_miss_nanousd_per_mtok": 150000000,
+            "output_nanousd_per_mtok": 600000000,
+            "tiered": true
+          }
+        },
+        {
+          "id": "openrouter/deepseek-v4.1-flash",
+          "provider": "openrouter",
+          "available": false,
+          "price": null
+        }
+      ]
+    },
+    "workspaces": [
+      {
+        "provider": "git-worktree",
+        "ready": true,
+        "detail": null
+      },
+      {
+        "provider": "container",
+        "ready": false,
+        "detail": "image node:22.23.3-bookworm not present"
+      }
+    ],
+    "features": [
+      "agents",
+      "endpoints",
+      "leases"
+    ]
+  },
+  "pending_events": 0
+}

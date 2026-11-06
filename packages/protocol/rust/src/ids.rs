@@ -378,6 +378,13 @@ pub(crate) fn rfc3339<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Erro
     if is_rfc3339(&s) { Ok(s) } else { Err(serde::de::Error::custom(format!("invalid timestamp: {s:?}"))) }
 }
 
+pub(crate) fn rfc3339_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(s) if !is_rfc3339(&s) => Err(serde::de::Error::custom(format!("invalid timestamp: {s:?}"))),
+        v => Ok(v),
+    }
+}
+
 /// Gives each listed type (declared with `#[serde(remote = "Self")]`) trait impls whose
 /// `Deserialize` first demands a JSON object. Serde's derive would otherwise bind a JSON
 /// array to a struct by position, which `parse.ts` rejects.

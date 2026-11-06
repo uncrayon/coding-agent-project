@@ -55,6 +55,9 @@ pub enum NodeToCp {
         #[ts(type = "number")]
         pending_events: u64,
     },
+    /// M5: the whole capability set, replacing the hello's. Sent only after a welcome with
+    /// `capability_updates: true`.
+    Capabilities { capabilities: NodeCapabilities },
     /// At most 256 events and 1 MiB.
     Events { session: SessionId, events: Vec<NodeEvent> },
     JobAck {
@@ -193,6 +196,10 @@ pub enum CpToNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         endpoints: Option<Vec<crate::replication::CpEndpoint>>,
+        /// M5: sent to a node whose hello names feature `capabilities`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        capability_updates: Option<bool>,
     },
     Ack { session: SessionId, acks: Vec<AckEntry> },
     Reject {

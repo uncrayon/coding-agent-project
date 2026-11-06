@@ -10,6 +10,37 @@ use crate::ids::*;
 pub enum PairKind {
     Device,
     Node,
+    /// M5: a device whose scope is `view` (the desktop's webview).
+    Viewer,
+}
+
+/// Derived on the server from the credential's kind, never chosen by a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum DeviceScope {
+    Full,
+    View,
+}
+
+/// `locked`: the device bootstrap code is dead and no phone is live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PhoneState {
+    Unpaired,
+    Paired,
+    Locked,
+}
+
+/// `GET /api/pair/state`, answered on the loopback listener only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct PairStateResponse {
+    pub phone: PhoneState,
+    #[serde(default, deserialize_with = "rfc3339_opt")]
+    pub code_expires_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -52,6 +83,7 @@ pub struct PairCodesResponse {
 pub struct MeResponse {
     pub device: DeviceId,
     pub name: String,
+    pub scope: DeviceScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -374,7 +406,9 @@ pub enum ApiError {
     WrongSet { set: Option<crate::ids::SetId> },
     /// 409 on `replicate` (and `join`) to a deployment already bound to another replication set.
     InAnotherSet { set: crate::ids::SetId },
+    /// 403: a view-scoped credential on a route that is not a read.
+    ViewOnly,
 }
 
 crate::object_only!(TreeRef, NodeAgent, NodeView, MeLinksRequest, MeLinksResponse, LoginRequest, MirrorSettings, RepoPutRequest, RepoRefTip, RepoPutResponse);
-crate::object_only!(PairClaimRequest, PairClaimResponse, PairCodesRequest, PairCodesResponse, MeResponse, NodeSummary, SessionSummary, CreateSessionRequest, CreateSessionResponse, EventsPage, SeqResponse, StreamFrame, DecideRequest, CancelSessionRequest, ApiError);
+crate::object_only!(PairClaimRequest, PairClaimResponse, PairCodesRequest, PairCodesResponse, PairStateResponse, MeResponse, NodeSummary, SessionSummary, CreateSessionRequest, CreateSessionResponse, EventsPage, SeqResponse, StreamFrame, DecideRequest, CancelSessionRequest, ApiError);

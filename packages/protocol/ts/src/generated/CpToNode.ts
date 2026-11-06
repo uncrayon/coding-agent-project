@@ -21,7 +21,11 @@ cp?: CpId,
 /**
  * The user's other deployments, public URLs only.
  */
-endpoints?: Array<CpEndpoint>, } | { "t": "ack", session: SessionId, acks: Array<AckEntry>, } | { "t": "reject", session: SessionId, } & ({ "reason": "gap", expected_node_seq: NodeSeq, } | { "reason": "forbidden", eid: EventId | null, } | { "reason": "eid_conflict", eid: EventId | null, } | { "reason": "too_large", eid: EventId | null, } | { "reason": "malformed", eid: EventId | null, }) | { "t": "job", session: SessionId, seq: Seq, eid: EventId, body: Job, } | { "t": "coord_reply", call: HubCallId, reply: CoordReply, } | { "t": "moved", to: CpId, reason: MovedReason, 
+endpoints?: Array<CpEndpoint>, 
+/**
+ * M5: sent to a node whose hello names feature `capabilities`.
+ */
+capability_updates?: boolean, } | { "t": "ack", session: SessionId, acks: Array<AckEntry>, } | { "t": "reject", session: SessionId, } & ({ "reason": "gap", expected_node_seq: NodeSeq, } | { "reason": "forbidden", eid: EventId | null, } | { "reason": "eid_conflict", eid: EventId | null, } | { "reason": "too_large", eid: EventId | null, } | { "reason": "malformed", eid: EventId | null, }) | { "t": "job", session: SessionId, seq: Seq, eid: EventId, body: Job, } | { "t": "coord_reply", call: HubCallId, reply: CoordReply, } | { "t": "moved", to: CpId, reason: MovedReason, 
 /**
  * `to`'s public URL, for a node that has not yet been welcomed with it.
  */

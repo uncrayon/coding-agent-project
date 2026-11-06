@@ -29,6 +29,7 @@ api_bodies! {
     "pair_codes_request" => PairCodesRequest,
     "pair_codes_response" => PairCodesResponse,
     "me_response" => MeResponse,
+    "pair_state_response" => PairStateResponse,
     "node_list" => Vec<NodeSummary>,
     "session_list" => Vec<SessionSummary>,
     "create_session_request" => CreateSessionRequest,
@@ -76,7 +77,7 @@ api_bodies! {
     "sync_request" => SyncRequest,
 }
 
-const NODE_TO_CP: &[&str] = &["hello", "events", "job_ack", "coord", "budget_lease"];
+const NODE_TO_CP: &[&str] = &["hello", "capabilities", "events", "job_ack", "coord", "budget_lease"];
 const CP_TO_NODE: &[&str] = &["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant"];
 
 pub fn variants() -> Vec<String> {

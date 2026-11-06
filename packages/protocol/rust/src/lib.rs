@@ -4,6 +4,7 @@
 pub mod agents;
 pub mod api;
 pub mod corpus;
+pub mod desktop;
 pub mod event;
 pub mod frames;
 pub mod ids;
@@ -15,6 +16,7 @@ pub mod sources;
 
 pub use agents::*;
 pub use api::*;
+pub use desktop::*;
 pub use event::*;
 pub use frames::*;
 pub use ids::*;
