@@ -1350,12 +1350,6 @@ export class SwarmDO extends DurableObject<Env> {
 
   // ---------- views ----------
 
-  /**
-   * A node's budget lease for this tree (§1.13 f). Reports are absolute: `spent` is the node's
-   * lifetime spend for the tree; `want` zero returns everything granted and not spent (its last
-   * session of the tree ended). A grant is at most half of what no lease holds, so the leases
-   * together never pass the tree's cap.
-   */
   private topicsRegistered = new Set<string>();
 
   /** A topic object joins the user's object registry before its first write, so replication carries it. */
@@ -1366,6 +1360,13 @@ export class SwarmDO extends DurableObject<Env> {
     this.topicsRegistered.add(id);
   }
 
+  /**
+   * A node's budget lease for this tree (§1.13 f). Reports are absolute: `spent` is the node's
+   * lifetime spend for the tree, counted as at least the model calls already charged to its
+   * agents here, so a return never gives back what the gateway charged; `want` zero returns
+   * everything granted and not spent (its last session of the tree ended). A grant is at most half
+   * of what no lease holds, so the leases together never pass the tree's cap.
+   */
   lease(from: NodeId, want: LeaseAmount, spent: LeaseAmount): BudgetLease | null {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
@@ -1375,7 +1376,17 @@ export class SwarmDO extends DurableObject<Env> {
       if (!t || !this.sql.exec("SELECT 1 FROM agents WHERE coalesce(node, ?) = ?", t.node, from).toArray().length) return null;
       return this.ctx.storage.transactionSync(() => {
         this.sql.exec("INSERT INTO leases(node) VALUES (?) ON CONFLICT(node) DO NOTHING", from);
-        this.sql.exec("UPDATE leases SET spent_tokens = max(spent_tokens, ?), spent_nanousd = max(spent_nanousd, ?) WHERE node = ?", spent.tokens, spent.nanousd, from);
+        const charged = this.sql
+          .exec<{ tokens: number; nanousd: number }>("SELECT coalesce(sum(tokens), 0) AS tokens, coalesce(sum(nanousd), 0) AS nanousd FROM agents WHERE coalesce(node, ?) = ?", t.node, from)
+          .one();
+        this.sql.exec(
+          "UPDATE leases SET spent_tokens = max(spent_tokens, ?, ?), spent_nanousd = max(spent_nanousd, ?, ?) WHERE node = ?",
+          spent.tokens,
+          charged.tokens,
+          spent.nanousd,
+          charged.nanousd,
+          from,
+        );
         if (want.tokens === 0 && want.nanousd === 0) {
           this.sql.exec("UPDATE leases SET returned_tokens = max(returned_tokens, granted_tokens - spent_tokens), returned_nanousd = max(returned_nanousd, granted_nanousd - spent_nanousd) WHERE node = ?", from);
         }
