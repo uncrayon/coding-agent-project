@@ -215,3 +215,10 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .event-line.swarm { color: var(--status-waiting); }
 .tag.warn { color: var(--status-waiting); border-color: var(--status-waiting); }
 a.card { display: grid; color: inherit; text-decoration: none; }
+
+/* M4: machines, replication, inbox */
+.banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; background: var(--raised); border-bottom: 1px solid var(--status-waiting); color: var(--status-waiting); font-size: 14px; overflow-wrap: anywhere; }
+.chip.dim { opacity: 0.45; }
+.machine-head { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 0; background: none; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.work-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+.block-line { padding: 0 16px; font-size: 13px; color: var(--ink-muted); overflow-wrap: anywhere; }

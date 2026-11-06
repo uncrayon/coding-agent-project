@@ -42,18 +42,23 @@ function startWorkerd(capnp, data, port, env) {
   return { proc, exited, listening, stderr };
 }
 
-/** A running control plane on `port` with fresh storage and one node and one device bootstrap code. */
-export async function stack(dir, port) {
-  const { capnp } = await bundle(dir);
-  const data = join(dir, "data");
+/**
+ * A running control plane on `port` with fresh storage and one node and one device bootstrap code.
+ * `o.env` adds bindings (a deployment's identity, the shared secrets); `o.capnp` reuses a bundle
+ * another stack built, so two deployments run the same Worker.
+ */
+export async function stack(dir, port, o = {}) {
+  const { capnp } = o.capnp ? { capnp: o.capnp } : await bundle(dir);
+  const data = join(dir, `data-${port}`);
   mkdirSync(data, { recursive: true });
   const codes = bootstrapCodes();
   const origin = `http://127.0.0.1:${port}`;
-  const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: codes.env };
+  const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: codes.env, ...(o.env ?? {}) };
   let wd = startWorkerd(capnp, data, port, env);
   await wd.listening;
   const s = {
     url: origin,
+    capnp,
     data,
     codes: { node: codes.node.code, device: codes.device.code },
     async kill(signal = "SIGKILL") {

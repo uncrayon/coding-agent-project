@@ -7,6 +7,7 @@ import type { Navigate } from "../main.tsx";
 import { usd } from "../spend.ts";
 import { endedReason, initialStream, openStream, streamUrl, type Ended, type RawRow, type Stream, type StreamState } from "../store.ts";
 import { StatePill } from "./SessionList.tsx";
+import { useReplication } from "../poll.ts";
 
 type Obj = { [k: string]: JsonValue };
 const isObj = (v: JsonValue | undefined): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -63,6 +64,7 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
     }
   };
 
+  const { readOnly } = useReplication();
   const chosen = a.decision && a.request.options.find((o) => o.option_id === a.decision?.option_id);
   return (
     <div class="card approval" data-testid="approval-card" data-request-id={a.request.request_id} data-pending={String(pending)}>
@@ -81,7 +83,7 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
               data-testid="approval-option"
               data-option-kind={o.kind}
               data-option-id={o.option_id}
-              disabled={sending !== null}
+              disabled={sending !== null || readOnly}
               onClick={() => decide(o.option_id)}
             >
               {sending === o.option_id ? "Sending" : o.name}
@@ -137,7 +139,7 @@ function swarmText(n: SwarmNotice): string {
   }
 }
 
-function BlockView({ b, v, ulid, warnings, nav }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string>; nav: Navigate }) {
+function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string>; nav: Navigate; names: Map<string, string> }) {
   switch (b.kind) {
     case "prompt":
       return b.origin.kind === "human" ? (
@@ -289,6 +291,27 @@ function BlockView({ b, v, ulid, warnings, nav }: { b: Block; v: SessionView; ul
         </div>
       );
     }
+    case "placement":
+      return (
+        <div class="card note" data-testid="block-placement" data-node={b.node} data-reason={b.reason}>
+          <span class="small">
+            {b.reason === "moved_offline" ? `Moved to ${names.get(b.node) ?? b.node} while ${names.get(b.previous ?? "") ?? b.previous} was offline` : `Runs on ${names.get(b.node) ?? b.node}`} ({b.reason.replace("_", " ")})
+          </span>
+          {b.candidates
+            .filter((c) => !c.eligible)
+            .map((c) => (
+              <span key={c.node} class="muted small" data-testid="placement-candidate" data-node={c.node} data-why={c.why ?? ""}>
+                {c.name}: {(c.why ?? "").replace("_", " ")}
+              </span>
+            ))}
+        </div>
+      );
+    case "epoch":
+      return (
+        <p class="event-line" data-testid="block-epoch" data-epoch={b.epoch} data-mode={b.mode} data-primary={b.primary}>
+          {b.mode === "force" ? "Force-promoted" : "Handed off"} to {b.primary}, epoch {b.epoch}
+        </p>
+      );
     case "error": {
       const where = warnings[b.seq];
       return where ? (
@@ -328,6 +351,8 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
   const session = `session:${ulid}` as SessionId;
   const [s, setS] = useState<StreamState>(() => initialStream(session));
   const [summary, setSummary] = useState<SessionSummary | null>(null);
+  const [names, setNames] = useState<Map<string, string>>(new Map());
+  const { readOnly } = useReplication();
   const [rawOpen, setRawOpen] = useState(false);
   const [stopId, setStopId] = useState<string | null>(null);
   const stream = useRef<Stream | null>(null);
@@ -336,6 +361,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
   useEffect(() => {
     stream.current = openStream(session, setS, { url: streamUrl(ulid) });
     void api.sessions().then((r) => r.ok && setSummary(r.value.find((x) => x.session === session) ?? null));
+    void api.nodes().then((r) => r.ok && setNames(new Map(r.value.map((n) => [n.node, n.name]))));
     return () => stream.current?.close();
   }, [ulid]);
 
@@ -379,7 +405,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
         </button>
         <span class="session-title">{v.title || summary?.title || "Session"}</span>
         {live && v.last_seq > 0 ? (
-          <button class="btn danger" data-testid="stop" disabled={stopId !== null || v.cancel_requested} onClick={stop}>
+          <button class="btn danger" data-testid="stop" disabled={stopId !== null || v.cancel_requested || readOnly} onClick={stop}>
             {v.cancel_requested || stopId ? "Stopping" : "Stop"}
           </button>
         ) : (
@@ -387,6 +413,11 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
         )}
         <div class="session-sub">
           <StatePill state={v.killing && live ? "killing" : v.state} />
+          {(v.node ?? summary?.node) && (
+            <span class="tag mono" data-testid="session-node" data-node={v.node ?? summary?.node}>
+              {names.get((v.node ?? summary?.node)!) ?? "machine"}
+            </span>
+          )}
           {summary?.tree && (
             <a
               class="tag"
@@ -425,7 +456,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
       {s.error && <p class="stream-error">{s.error}</p>}
       <section class="timeline" aria-live="polite">
         {v.blocks.map((b) => (
-          <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} />
+          <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} />
         ))}
       </section>
       {(v.usage || v.spend.calls > 0) && (

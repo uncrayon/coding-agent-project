@@ -9,6 +9,15 @@
 // --session   the session view driven by a scripted node with two approval requests, a workerd kill
 //             while the second waits, an event type this reader does not know, gateway spend from
 //             model_call events, an inline gateway warning, and the stream's close codes.
+// --tree         a root on one machine and a child forked onto another: each agent row and the
+//                session header name the agent's machine, and the child shows its placement block.
+// --machines     the Machines view with one online machine and one offline, their harnesses and
+//                workspace providers, and the live agents of a machine.
+// --replication  a second workerd as a replica of the first: the sync replica is marked, a hand-off
+//                needs two taps, a login link opens the replica once, which is read-only and cannot
+//                be force-promoted while its primary answers.
+// --inbox        a signed GitHub webhook replayed into a source opens a work item; Start pre-fills
+//                New task with its body.
 // Prints OBSERVE lines, then RESULT PASS or RESULT FAIL; exits non-zero unless PASS.
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -16,12 +25,15 @@ import { EVENT_TYPES } from "@alethio/protocol";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
-import { FakeNode } from "../../control-plane/dev/fake-node.ts";
+import { AGENT_CAPABILITIES, FakeNode } from "../../control-plane/dev/fake-node.ts";
 import { stack } from "./stack.mjs";
 
 const PORT = 8794;
-const { values: flags } = parseArgs({ options: { screens: { type: "boolean" }, settings: { type: "boolean" }, session: { type: "boolean" } } });
-const runAll = !flags.screens && !flags.settings && !flags.session;
+const MODES = ["screens", "settings", "session", "tree", "machines", "replication", "inbox"];
+const { values: flags } = parseArgs({ options: Object.fromEntries(MODES.map((m) => [m, { type: "boolean" }])) });
+const runAll = MODES.every((m) => !flags[m]);
+const M4_PORT = 8838;
+const M4_REPLICA_PORT = 8839;
 const repo = join(import.meta.dirname, "../../..");
 const root = join(import.meta.dirname, "..", ".e2e");
 const shots = join(root, "screens");
@@ -441,12 +453,259 @@ async function session(browser) {
   }
 }
 
+// ---------- M4 (docs/M4-PLAN.md §4) ----------
+
+const SEAL = "view-seal-key-0123456789abcdef0123";
+const REPL = "view-repl-secret-0123456789abcdef";
+const REMOTE = { provider: "remote", repo: "app", base: "refs/heads/main" };
+const WORKSPACES = [
+  { provider: "git-worktree", ready: true, detail: null },
+  { provider: "repo", ready: true, detail: null },
+  { provider: "container", ready: false, detail: "no image node:22.23.3-bookworm" },
+];
+const deploymentEnv = (cp, index, port) => ({ ALETHIO_CP_ID: cp, ALETHIO_CP_INDEX: String(index), ALETHIO_CP_URL: `http://127.0.0.1:${port}`, ALETHIO_SEAL_KEY: SEAL, ALETHIO_REPL_SECRET: REPL, ALETHIO_REPL_TICK_MS: "200" });
+
+async function http(s, cookie, path, body, method = body === undefined ? "GET" : "POST") {
+  const r = await fetch(`${s.url}${path}`, {
+    method,
+    headers: { cookie, ...(body === undefined ? {} : { "content-type": "application/json", origin: s.url }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const text = await r.text();
+  try {
+    return { status: r.status, body: JSON.parse(text) };
+  } catch {
+    return { status: r.status, body: text };
+  }
+}
+
+/** A second node: a code minted by the paired device, claimed, and linked with `caps`. */
+async function secondNode(s, cookie, name, caps) {
+  const code = (await http(s, cookie, "/api/pair/codes", { kind: "node" })).body.code;
+  const r = await fetch(`${s.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code, kind: "node", name }) });
+  const { node, token } = await r.json();
+  const fake = await FakeNode.connect(s.url, token, node);
+  await fake.hello(name, caps);
+  return { node, token, fake };
+}
+
+const agentCaps = (harnesses) => ({ ...AGENT_CAPABILITIES, harnesses: AGENT_CAPABILITIES.harnesses.filter((h) => harnesses.includes(h.id)), workspaces: WORKSPACES, features: ["agents"] });
+
+async function tree(browser) {
+  const dir = join(root, `view-tree-${Date.now()}`);
+  const s = await stack(dir, M4_PORT);
+  try {
+    const { context, page } = await phone(browser, s);
+    await pair(page, s.codes.device);
+    const cookie = await cookieHeader(context);
+    const { node: n1, token } = await s.claimNode("laptop");
+    const one = await FakeNode.connect(s.url, token, n1);
+    await one.hello("laptop", agentCaps(["claude-code", "codex"]));
+    const two = await secondNode(s, cookie, "n2", agentCaps(["codex"]));
+    const created = await http(s, cookie, "/api/sessions", { client_request_id: `crq-${ulid()}`, prompt: "lead the tree", node: n1, nodes: "any", harness: "claude-code", model: "deepseek-flash", repo: REMOTE, approval_floor: "none" });
+    const rootId = created.body.session;
+    one.ack(await one.job(rootId));
+    await one.emit(rootId, [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running", turn: 1 } }]);
+    const spawn = await one.coord(rootId, "agents__spawn", { name: "far", harness: "codex", model: "deepseek-flash", workspace: "fork", node: "n2", brief: { goal: "help", acceptance: [{ id: "c1", text: "done" }], report: "one line" } }, undefined, 30_000, { repo: "app", base: "0123456789abcdef0123456789abcdef01234567" });
+    expect("tree_spawn", spawn.ok, spawn.text);
+    const child = spawn.data?.session;
+    two.fake.ack(await two.fake.job(child));
+    await two.fake.emit(child, [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running", turn: 1 } }]);
+    await page.goto(`/trees/${rootId.slice("session:".length)}`);
+    await page.locator("[data-testid=tree-agent][data-name=far][data-node]:not([data-node=''])").waitFor();
+    const rows = await page.locator("[data-testid=tree-agent]").evaluateAll((els) => els.map((e) => [e.dataset.name, e.dataset.node, e.querySelector("[data-testid=agent-node]")?.textContent ?? ""]));
+    await page.screenshot({ path: join(shots, "10-tree-machines.png"), fullPage: true });
+    const shown = rows.find(([name]) => name === "far");
+    const agentNodeShown = shown?.[1] === two.node && shown?.[2] === "n2" && rows.find(([name]) => name === "root")?.[2] === "laptop";
+    observe("tree_agents", rows.map(([name, , label]) => `${name}=${label}`).join(" "));
+    observe("agent_node_shown", agentNodeShown);
+    expect("agent_node_shown", agentNodeShown, JSON.stringify(rows));
+    await page.goto(`/s/${child.slice("session:".length)}`);
+    await page.locator("[data-testid=block-placement]").waitFor();
+    const block = await page.locator("[data-testid=block-placement]").evaluate((e) => [e.dataset.node, e.dataset.reason]);
+    const header = await page.getByTestId("session-node").textContent();
+    observe("placement_block", `${block[1]} on ${header}`);
+    expect("placement_block", block[0] === two.node && block[1] === "requested" && header === "n2", JSON.stringify([block, header]));
+    await page.screenshot({ path: join(shots, "11-session-placement.png") });
+    expect("tree_overflow", (await overflow(page)) <= 0);
+    one.close();
+    two.fake.close();
+    await context.close();
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function machines(browser) {
+  const dir = join(root, `view-machines-${Date.now()}`);
+  const s = await stack(dir, M4_PORT);
+  try {
+    const { context, page } = await phone(browser, s);
+    await pair(page, s.codes.device);
+    const cookie = await cookieHeader(context);
+    const { node: n1, token } = await s.claimNode("n1");
+    const one = await FakeNode.connect(s.url, token, n1);
+    await one.hello("n1", agentCaps(["claude-code", "codex", "dsh"]));
+    const two = await secondNode(s, cookie, "n2", agentCaps(["codex"]));
+    two.fake.close();
+    await two.fake.closed;
+    const created = await http(s, cookie, "/api/sessions", { client_request_id: `crq-${ulid()}`, prompt: "work", node: n1, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: n1, name: "scratch" }, approval_floor: "none" });
+    one.ack(await one.job(created.body.session));
+    await page.goto("/machines");
+    await page.locator("[data-testid=machine][data-name=n2][data-online=false]").waitFor();
+    await page.locator("[data-testid=machine][data-name=n1][data-online=true][data-live='1']").waitFor();
+    const rows = await page.locator("[data-testid=machine]").evaluateAll((els) => els.map((e) => ({ ...e.dataset })));
+    await page.locator("[data-testid=machine][data-name=n1] .machine-head").click();
+    await page.locator("[data-testid=machine-agent]").waitFor();
+    const agent = await page.getByTestId("machine-agent").getAttribute("data-session");
+    await page.locator("[data-testid=machine][data-name=n1] [data-testid=machine-workspace][data-provider=container]").click();
+    const detail = await page.locator("[data-testid=machine][data-name=n1] .detail").textContent();
+    await page.screenshot({ path: join(shots, "12-machines.png"), fullPage: true });
+    const by = Object.fromEntries(rows.map((r) => [r.name, r]));
+    observe("machines", rows.map((r) => `${r.name}=${r.online === "true" ? "online" : "offline"}`).join(" "));
+    observe("machine_capabilities", `n1 harnesses=${by.n1?.harnesses} workspaces=${by.n1?.workspaces}`);
+    observe("machine_agent", agent === created.body.session);
+    expect("machines", by.n1?.online === "true" && by.n2?.online === "false", JSON.stringify(rows));
+    expect("machine_capabilities", by.n1?.harnesses === "claude-code,codex,dsh" && by.n1?.workspaces === "git-worktree,repo", JSON.stringify(by.n1));
+    expect("machine_agent", agent === created.body.session);
+    expect("machine_workspace_detail", Boolean(detail?.includes("no image")), detail ?? "");
+    expect("machines_overflow", (await overflow(page)) <= 0);
+    one.close();
+    await context.close();
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function replication(browser) {
+  const dir = join(root, `view-replication-${Date.now()}`);
+  const L = await stack(dir, M4_PORT, { env: deploymentEnv("local", 1, M4_PORT) });
+  const R = await stack(dir, M4_REPLICA_PORT, { capnp: L.capnp, env: deploymentEnv("cf", 2, M4_REPLICA_PORT) });
+  try {
+    const { context, page } = await phone(browser, L);
+    await pair(page, L.codes.device);
+    const cookie = await cookieHeader(context);
+    const rep = await http(L, cookie, "/api/replication/deployments", { url: R.url, sync: null, client_request_id: `crq-${ulid()}` });
+    expect("replicate", rep.status === 200, JSON.stringify(rep.body));
+    const deadline = Date.now() + 40_000;
+    for (;;) {
+      const st = (await http(L, cookie, "/api/replication")).body;
+      if (st.deployments?.length > 1 && st.deployments.every((d) => d.lag_entries === 0)) break;
+      if (Date.now() > deadline) throw new Error(`replica never caught up: ${JSON.stringify(st)}`);
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    const handoffPosts = [];
+    page.on("request", (r) => r.method() === "POST" && r.url().endsWith("/api/replication/handoff") && handoffPosts.push(r.url()));
+    await page.goto("/replication");
+    await page.locator("[data-testid=repl-self][data-role=primary]").waitFor();
+    await page.locator("[data-testid=repl-deployment][data-cp=cf]").waitFor();
+    const sync = await page.locator("[data-testid=repl-deployment][data-sync=true]").getAttribute("data-cp");
+    observe("sync_replica_marked", sync);
+    expect("sync_replica_marked", sync === "cf", String(sync));
+    await page.locator("[data-testid=repl-handoff][data-to=cf]").click();
+    await page.getByTestId("repl-confirm").waitFor();
+    await page.screenshot({ path: join(shots, "13-replication-confirm.png") });
+    const afterOneTap = handoffPosts.length;
+    observe("handoff_confirm_needed_two_taps", afterOneTap === 0);
+    expect("handoff_confirm_needed_two_taps", afterOneTap === 0);
+    await page.locator("[data-testid=repl-confirm-sheet] .btn.secondary").click();
+
+    await page.goto("/settings");
+    await page.locator("[data-testid=mint-login-link][data-cp=cf]").click();
+    const link = await page.getByTestId("login-link-url").getAttribute("href");
+    const ticket = link.slice(link.indexOf("#login=") + "#login=".length);
+    const phone2 = await phone(browser, R);
+    await phone2.page.goto(link);
+    const opened = await phone2.page.getByTestId("read-only-banner").waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    observe("login_link_opens_replica", opened);
+    expect("login_link_opens_replica", opened);
+    const banner = opened ? await phone2.page.getByTestId("read-only-banner").getAttribute("data-primary") : null;
+    observe("read_only_banner_on_replica", banner === "local");
+    expect("read_only_banner_on_replica", banner === "local", String(banner));
+    const newTaskDisabled = await phone2.page.getByTestId("new-task").isDisabled();
+    observe("new_task_disabled_on_replica", newTaskDisabled);
+    expect("new_task_disabled_on_replica", newTaskDisabled);
+    await phone2.page.screenshot({ path: join(shots, "14-replica-read-only.png") });
+    const second = await fetch(`${R.url}/api/login`, { method: "POST", headers: { "content-type": "application/json", origin: R.url }, body: JSON.stringify({ ticket }) });
+    observe("login_link_second_use", second.status);
+    expect("login_link_second_use", second.status === 401, String(second.status));
+    expect("link_not_in_address_bar", !phone2.page.url().includes("#login="), phone2.page.url());
+
+    await phone2.page.goto("/replication");
+    await phone2.page.locator("[data-testid=repl-self][data-role=replica]").waitFor();
+    await phone2.page.getByTestId("repl-force").waitFor();
+    const force = await phone2.page.getByTestId("repl-force").evaluate((e) => [e.dataset.enabled, e.disabled]);
+    observe("force_disabled_while_primary_reachable", force[0] === "false" && force[1] === true);
+    expect("force_disabled_while_primary_reachable", force[0] === "false" && force[1] === true, JSON.stringify(force));
+    await phone2.page.screenshot({ path: join(shots, "15-replica-replication.png"), fullPage: true });
+    expect("replication_overflow", (await overflow(phone2.page)) <= 0);
+    await phone2.context.close();
+    await context.close();
+  } finally {
+    await R.stop();
+    await L.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function inbox(browser) {
+  const dir = join(root, `view-inbox-${Date.now()}`);
+  const s = await stack(dir, M4_PORT, { env: deploymentEnv("local", 1, M4_PORT) });
+  try {
+    const { context, page } = await phone(browser, s);
+    await pair(page, s.codes.device);
+    const cookie = await cookieHeader(context);
+    const source = { kind: "github_source", name: "gh", repo: "acme/app", events: ["issue_comment"], trigger: "/alethio", allow_authors: ["octocat"] };
+    expect("source_put", (await http(s, cookie, "/api/registry/items/github_source/gh", source, "PUT")).status === 200);
+    const { secret } = (await http(s, cookie, "/api/sources/gh/secret", {})).body;
+    const raw = Buffer.from(
+      JSON.stringify({
+        action: "created",
+        repository: { full_name: "acme/app" },
+        issue: { number: 42, title: "Tabs are dropped" },
+        comment: { body: "/alethio keep tabs in the parser\nand add a test", html_url: "https://github.com/acme/app/issues/42#issuecomment-7", user: { login: "octocat" } },
+      }),
+    );
+    const { createHmac, randomUUID } = await import("node:crypto");
+    const hook = await fetch(`${s.url}/hooks/github/gh`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": randomUUID(), "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}` },
+      body: raw,
+    });
+    const outcome = await hook.json();
+    expect("webhook_accepted", hook.status === 202 && outcome.accepted === true, JSON.stringify(outcome));
+    await page.goto("/inbox");
+    await page.locator("[data-testid=work-item]").waitFor();
+    const id = await page.getByTestId("work-item").getAttribute("data-id");
+    observe("work_item_listed", id);
+    expect("work_item_listed", id === outcome.work_item, `${id} vs ${outcome.work_item}`);
+    await page.locator("[data-testid=work-item] .machine-head").click();
+    await page.screenshot({ path: join(shots, "16-inbox.png"), fullPage: true });
+    await page.getByTestId("work-item-start").click();
+    const prompt = await page.getByTestId("prompt").inputValue();
+    observe("work_item_start_prefills", prompt.startsWith("keep tabs in the parser"));
+    expect("work_item_start_prefills", prompt.startsWith("keep tabs in the parser"), prompt);
+    expect("inbox_overflow", (await overflow(page)) <= 0);
+    await context.close();
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 mkdirSync(shots, { recursive: true });
 const browser = await chromium.launch();
 try {
   if (runAll || flags.screens) await screens(browser);
   if (runAll || flags.settings) await settings(browser);
   if (runAll || flags.session) await session(browser);
+  if (runAll || flags.tree) await tree(browser);
+  if (runAll || flags.machines) await machines(browser);
+  if (runAll || flags.replication) await replication(browser);
+  if (runAll || flags.inbox) await inbox(browser);
 } catch (e) {
   failures.push(`crashed: ${e.stack ?? e}`);
 } finally {

@@ -19,8 +19,8 @@ function deviceName(): string {
   return "Browser";
 }
 
-export function Pair({ onPaired }: { onPaired: () => void }) {
-  const [digits, setDigits] = useState("");
+export function Pair({ onPaired, link = null }: { onPaired: () => void; link?: { code: string; ticket: string } | null }) {
+  const [digits, setDigits] = useState(() => (link ? link.code.replace(/\D/g, "").slice(0, DIGITS) : ""));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -29,7 +29,7 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
     if (busy || digits.length !== DIGITS) return;
     setBusy(true);
     setError(null);
-    const r = await api.claim(digits, deviceName());
+    const r = await api.claim(digits, deviceName(), link && link.code.replace(/\D/g, "") === digits ? link.ticket : null);
     setBusy(false);
     if (r.ok) return onPaired();
     setError(MESSAGES[r.failure.error] ?? `Pairing failed (${r.status || "network"}).`);

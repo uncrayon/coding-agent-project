@@ -1,6 +1,6 @@
 // The PWA's HTTP boundary. Every response body goes through the protocol parser before the UI
 // sees it; a failure is a typed `ApiError`, a parse failure or a network failure.
-import { parseApi, type ApiBody, type ApiError, type BoardView, type TreeView } from "@alethio/protocol";
+import { parseApi, type ApiBody, type ApiError, type BoardView, type TreeView, type WorkItem } from "@alethio/protocol";
 
 export type Failure = ApiError | { error: "network" } | { error: "malformed"; status: number };
 export type Result<T> = { ok: true; value: T } | { ok: false; status: number; failure: Failure };
@@ -49,6 +49,30 @@ async function getView<T>(path: string, valid: (v: unknown) => boolean): Promise
 }
 
 const has = (k: string) => (v: unknown) => typeof v === "object" && v !== null && Array.isArray((v as Record<string, unknown>)[k]);
+const list = (v: unknown) => Array.isArray(v);
+
+/** A write whose reply the PWA only needs the status and error of. */
+async function send(method: "POST" | "PUT", path: string, body: unknown): Promise<{ ok: boolean; status: number; body: Record<string, unknown> | null }> {
+  try {
+    const r = await fetch(path, { method, credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const text = await r.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      // Not JSON.
+    }
+    return { ok: r.ok, status: r.status, body: parsed };
+  } catch {
+    return { ok: false, status: 0, body: null };
+  }
+}
+
+export interface RepoSummary {
+  repo: string;
+  trunk: string;
+  tip: string | null;
+}
 
 export const api = {
   tree: (ulid: string) => getView<TreeView>(`/api/trees/${ulid}`, has("agents")),
@@ -62,9 +86,18 @@ export const api = {
     }
   },
   me: () => call("GET", "/api/me", "me_response"),
-  claim: (code: string, name: string) => call("POST", "/api/pair/claim", "pair_claim_response", { code, kind: "device", name }),
-  nodes: () =>
-    call("GET", "/api/nodes", "node_list"),
+  claim: (code: string, name: string, ticket: string | null = null) => call("POST", "/api/pair/claim", "pair_claim_response", { code, kind: "device", name, ...(ticket ? { ticket } : {}) }),
+  pairLink: () => send("POST", "/api/pair/codes", { kind: "device" }),
+  nodes: () => call("GET", "/api/nodes", "node_view_list"),
+  replication: () => call("GET", "/api/replication", "replication_status"),
+  handoff: (to: string, client_request_id: string) => send("POST", "/api/replication/handoff", { to, client_request_id }),
+  force: (acknowledge_lag: number, client_request_id: string) => send("POST", "/api/replication/force", { acknowledge_lag, client_request_id }),
+  makeSync: (cp: string) => send("POST", "/api/replication/sync", { cp }),
+  link: (cp: string) => call("POST", "/api/me/links", "me_links_response", { cp }),
+  login: (ticket: string) => send("POST", "/api/login", { ticket }),
+  workItems: () => getView<WorkItem[]>("/api/work-items", list),
+  dismiss: (id: string) => send("POST", `/api/work-items/${id}/dismiss`, {}),
+  repos: () => getView<RepoSummary[]>("/api/repos", list),
   sessions: () => call("GET", "/api/sessions", "session_list"),
   create: (body: object) => call("POST", "/api/sessions", "create_session_response", body),
   decide: (ulid: string, request_id: string, option_id: string) => call("POST", `/api/sessions/${ulid}/approvals`, "seq_response", { request_id, option_id }),

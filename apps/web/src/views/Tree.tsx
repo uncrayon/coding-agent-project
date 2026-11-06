@@ -7,35 +7,8 @@ import { api, requestId, ulidOf } from "../api.ts";
 import { relTime } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { usd } from "../spend.ts";
-
-const POLL_MS = 2000;
-
-function usePoll<T>(load: () => Promise<{ ok: true; value: T } | { ok: false; status: number }>, deps: unknown[]): { value: T | null; missing: boolean } {
-  const [value, setValue] = useState<T | null>(null);
-  const [missing, setMissing] = useState(false);
-  useEffect(() => {
-    let live = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      if (document.visibilityState === "visible") {
-        const r = await load();
-        if (!live) return;
-        if (r.ok) setValue(r.value);
-        else if (r.status === 404) {
-          setMissing(true);
-          return;
-        }
-      }
-      if (live) timer = setTimeout(poll, POLL_MS);
-    };
-    void poll();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, deps);
-  return { value, missing };
-}
+import { usePoll, useReplication } from "../poll.ts";
+import { useDirectory } from "./SessionList.tsx";
 
 function BudgetBar({ label, spent, cap }: { label: string; spent: number; cap: number | null }) {
   if (cap === null) return null;
@@ -50,7 +23,7 @@ function BudgetBar({ label, spent, cap }: { label: string; spent: number; cap: n
   );
 }
 
-function AgentRow({ a, nav, onKill }: { a: TreeAgent; nav: Navigate; onKill: (a: TreeAgent) => void }) {
+function AgentRow({ a, nav, onKill, node, readOnly }: { a: TreeAgent; nav: Navigate; onKill: (a: TreeAgent) => void; node: { id: string; name: string } | null; readOnly: boolean }) {
   const state = a.killing ? "killing" : a.state;
   return (
     <li
@@ -66,6 +39,7 @@ function AgentRow({ a, nav, onKill }: { a: TreeAgent; nav: Navigate; onKill: (a:
       data-subtree-nanousd={a.subtree_spent.nanousd}
       data-approvals={a.pending_approvals}
       data-killing={String(a.killing)}
+      data-node={node?.id ?? ""}
     >
       <a
         class="agent-main"
@@ -87,6 +61,11 @@ function AgentRow({ a, nav, onKill }: { a: TreeAgent; nav: Navigate; onKill: (a:
             {a.harness} · {a.model}
           </span>
           <span class="mono muted">turn {a.turn}</span>
+          {node && (
+            <span class="tag" data-testid="agent-node">
+              {node.name}
+            </span>
+          )}
           {a.pending_approvals > 0 && (
             <span class="badge" aria-label={`${a.pending_approvals} pending approvals`}>
               {a.pending_approvals}
@@ -113,7 +92,7 @@ function AgentRow({ a, nav, onKill }: { a: TreeAgent; nav: Navigate; onKill: (a:
         </span>
       ))}
       {!a.killing && !["done", "failed", "cancelled"].includes(a.state) && (
-        <button class="btn danger small-btn" data-testid="kill-agent" data-agent={a.name} onClick={() => onKill(a)}>
+        <button class="btn danger small-btn" data-testid="kill-agent" data-agent={a.name} disabled={readOnly} onClick={() => onKill(a)}>
           Kill
         </button>
       )}
@@ -174,6 +153,13 @@ function Board({ ulid }: { ulid: string }) {
 
 export function TreeScreen({ ulid, nav }: { ulid: string; nav: Navigate }) {
   const { value: tree, missing } = usePoll<TreeView>(() => api.tree(ulid), [ulid]);
+  const { sessions, nodes } = useDirectory();
+  const { readOnly } = useReplication();
+  const names = new Map(nodes?.map((n) => [n.node, n.name]) ?? []);
+  const nodeOf = (session: string) => {
+    const id = sessions?.find((x) => x.session === session)?.node;
+    return id ? { id, name: names.get(id) ?? id.slice(-6) } : null;
+  };
   const [tab, setTab] = useState<"agents" | "board">("agents");
   const [confirm, setConfirm] = useState<TreeAgent | null>(null);
   const [killId] = useState(requestId);
@@ -228,7 +214,7 @@ export function TreeScreen({ ulid, nav }: { ulid: string; nav: Navigate }) {
         <>
           <ul class="rows agents">
             {tree.agents.map((a) => (
-              <AgentRow key={a.session} a={a} nav={nav} onKill={setConfirm} />
+              <AgentRow key={a.session} a={a} nav={nav} onKill={setConfirm} node={nodeOf(a.session)} readOnly={readOnly} />
             ))}
           </ul>
           {tree.waits.length > 0 && (

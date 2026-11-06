@@ -1,5 +1,8 @@
-import type { ApprovalModel, AuthMode, GatewayModel, HarnessInfo, NodeSummary } from "@alethio/protocol";
+import type { ApprovalModel, AuthMode, GatewayModel, HarnessInfo, NodeView } from "@alethio/protocol";
+import { useState } from "preact/hooks";
+import { api } from "../api.ts";
 import type { Navigate } from "../main.tsx";
+import { useReplication } from "../poll.ts";
 import { useDirectory } from "./SessionList.tsx";
 
 const APPROVAL: Record<ApprovalModel, string> = {
@@ -60,7 +63,7 @@ function ModelRow({ m }: { m: GatewayModel }) {
   );
 }
 
-function NodeSection({ n }: { n: NodeSummary }) {
+function NodeSection({ n }: { n: NodeView }) {
   return (
     <section class="settings-node" data-testid="settings-node" data-node={n.node}>
       <h2 class="settings-node-head">
@@ -88,6 +91,64 @@ function NodeSection({ n }: { n: NodeSummary }) {
   );
 }
 
+/**
+ * Links that carry this device elsewhere: a single-use login link per deployment of the set
+ * (§1.11), and a pairing link for another device (carry-over a). Minted on tap, shown once.
+ */
+function Links({ nav }: { nav: Navigate }) {
+  const { status, readOnly } = useReplication();
+  const [links, setLinks] = useState<Record<string, string>>({});
+  const [pairLink, setPairLink] = useState<string | null>(null);
+  const mint = async (cp: string) => {
+    const r = await api.link(cp);
+    if (r.ok) setLinks({ ...links, [cp]: r.value.link });
+  };
+  const pair = async () => {
+    const r = await api.pairLink();
+    if (r.ok && typeof r.body?.link === "string") setPairLink(`${location.origin}/${r.body.link}`);
+  };
+  return (
+    <section class="settings-node" data-testid="settings-links">
+      {status && (
+        <>
+          <h3 class="settings-sub">Open on another deployment</h3>
+          <ul class="rows">
+            {status.deployments.map((d) => (
+              <li key={d.cp.cp} class="setting-row" data-testid="login-link" data-cp={d.cp.cp}>
+                <div class="setting-head">
+                  <span class="mono">{d.cp.cp}</span>
+                  <button class="btn secondary small-btn" data-testid="mint-login-link" data-cp={d.cp.cp} onClick={() => void mint(d.cp.cp)}>
+                    Link
+                  </button>
+                </div>
+                {links[d.cp.cp] !== undefined && (
+                  <a class="mono small detail" data-testid="login-link-url" href={links[d.cp.cp]!}>
+                    {links[d.cp.cp]}
+                  </a>
+                )}
+              </li>
+            ))}
+          </ul>
+          <button class="btn ghost" data-testid="open-replication" onClick={() => nav("/replication")}>
+            Replication
+          </button>
+        </>
+      )}
+      <h3 class="settings-sub">Pair another device</h3>
+      <div class="setting-row">
+        <button class="btn secondary" data-testid="mint-pair-link" disabled={readOnly} onClick={() => void pair()}>
+          Pairing link
+        </button>
+        {pairLink && (
+          <a class="mono small detail" data-testid="pair-link" href={pairLink}>
+            {pairLink}
+          </a>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function Settings({ nav }: { nav: Navigate }) {
   const { nodes } = useDirectory();
   return (
@@ -105,6 +166,7 @@ export function Settings({ nav }: { nav: Navigate }) {
       ) : (
         nodes.map((n) => <NodeSection key={n.node} n={n} />)
       )}
+      <Links nav={nav} />
     </main>
   );
 }
