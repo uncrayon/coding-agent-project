@@ -1382,9 +1382,13 @@ async function scenarioF() {
 async function scenarioP() {
   const pg = cfUsed ? cfPage : page;
   const base = cfUsed ? R.url : DEP.local.url;
-  await pg.goto("/machines");
-  await pg.locator("[data-testid=machine]").nth(1).waitFor({ timeout: 15_000 });
-  const rows = await machines(pg);
+  const online = async () => {
+    await pg.goto("/machines");
+    await pg.locator("[data-testid=machine]").nth(1).waitFor({ timeout: 15_000 });
+    const rows = await machines(pg);
+    return rows.filter((r) => r.online === "true").length >= 2 ? rows : null;
+  };
+  const rows = await until("both machines online after F's force", online, 90_000, 2000).catch(() => machines(pg));
   expect("p.machines", rows.filter((r) => r.online === "true").length >= 2, JSON.stringify(rows));
   await shot(pg, "p-machines");
   await pg.goto("/replication");
