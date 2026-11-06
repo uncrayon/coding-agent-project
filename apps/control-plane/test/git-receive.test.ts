@@ -1,12 +1,15 @@
 // G1b (docs/M4-PLAN.md §5): receive-pack with stock git against real workerd. Pushers are session
 // ulids, as the node forwards them.
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { PACK_MAX_BYTES } from "../src/p0.ts";
-import { gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
-import { freePort } from "./lib.ts";
+import { GIT_ENV, gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
+import { freePort, until } from "./lib.ts";
+import { call, deployment, type Deployment } from "./repl-stack.ts";
 
 const PORT = await freePort();
 const P1 = "01JB4TWKCRQRP9P82N4BENY100";
@@ -168,5 +171,36 @@ describe("git-receive", () => {
     assert.match(r.out, new RegExp(`remote unpack failed: error pack over ${PACK_MAX_BYTES / MIB} MiB; import with alethio-node repo push`));
     assert.equal(s.sql("SELECT 1 FROM pack_chunks").length, chunks, "no chunk stored");
     assert.equal(s.sql("SELECT 1 FROM settings WHERE value = 'big'").length, 0, "the repo was not even created");
+  });
+});
+
+describe("git-receive on a replica", () => {
+  let L: Deployment;
+  let R: Deployment;
+  let token = "";
+
+  before(async () => {
+    L = await deployment(await freePort(), "local", 1);
+    R = await deployment(await freePort(), "cf", 2);
+    const claim = (code: string, kind: string) => fetch(`${L.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: L.url }, body: JSON.stringify({ code, kind, name: kind }) });
+    token = ((await (await claim(L.codes.node, "node")).json()) as { token: string }).token;
+    const cookie = (await claim(L.codes.device, "device")).headers.get("set-cookie")!.split(";")[0]!;
+    const rep = await fetch(`${L.url}/api/replication/deployments`, { method: "POST", headers: { "content-type": "application/json", origin: L.url, cookie }, body: JSON.stringify({ url: R.url, sync: null, client_request_id: "git-rep" }) });
+    assert.equal(rep.status, 200, await rep.text());
+    await until("the node token on the replica", async () => (await fetch(`${R.url}/git/fresh/a/${P1}/info/refs?service=git-receive-pack`, { headers: { authorization: `Bearer ${token}` } })).status === 200, 40_000);
+  });
+  after(async () => {
+    for (const d of [L, R]) await d?.stop();
+  });
+
+  test("a push to a repo the replica has never seen is refused read_only and lands nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "git-replica-"));
+    seedRepo(dir, [{ "a.txt": "a" }]);
+    const push = spawnSync("git", ["-c", `http.extraHeader=Authorization: Bearer ${token}`, "push", `${R.url}/git/fresh/a/${P1}`, "main"], { cwd: dir, env: { ...process.env, ...GIT_ENV, HOME: dir }, encoding: "utf8" });
+    assert.notEqual(push.status, 0, `${push.stdout}${push.stderr}`);
+    assert.match(push.stderr, /409/);
+    const refs = (await call(R, "RepoDO", "repo:default:fresh", "__query", ["SELECT name FROM sqlite_master WHERE name = 'refs'"])).result as unknown[];
+    const landed = refs.length ? ((await call(R, "RepoDO", "repo:default:fresh", "__query", ["SELECT name FROM refs"])).result as unknown[]) : [];
+    assert.deepEqual(landed, [], "no ref on the replica");
   });
 });
