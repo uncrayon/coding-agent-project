@@ -57,7 +57,18 @@ fn executable(p: &Path) -> bool {
 
 /// Runs `program args…` and returns its stdout, or None after `timeout` (the child is killed).
 fn output_within(mut cmd: Command, timeout: Duration) -> Option<String> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // ETXTBSY: a file just written (an installer finishing, or a test stub) can be briefly held open
+    // for writing by a process another thread forked; it clears once that child execs.
+    let mut child = (0..20)
+        .find_map(|_| match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc_etxtbsy()) => {
+                std::thread::sleep(Duration::from_millis(25));
+                None
+            }
+            r => Some(r),
+        })?
+        .ok()?;
     let end = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -73,6 +84,10 @@ fn output_within(mut cmd: Command, timeout: Duration) -> Option<String> {
     let mut s = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take()?, &mut s).ok()?;
     Some(s)
+}
+
+const fn libc_etxtbsy() -> i32 {
+    26
 }
 
 /// `claude --version` prints `2.1.318 (Claude Code)`.

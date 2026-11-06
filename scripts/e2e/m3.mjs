@@ -349,7 +349,7 @@ async function scenarioT() {
   void cmdline;
   for (const [name, log] of [["alpha", aLog], ["beta", bLog]]) {
     const own = procs[name];
-    const allowed = new Set(["PATH", "LANG", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NODE_OPTIONS", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "HOME", "CODEX_HOME", "ALETHIO_GATEWAY_TOKEN", "NO_BROWSER", "INITIAL_AGENT_MODE", "DSH_HOME", "DSH_AGENTS_HOME", "DSH_TELEMETRY_DISABLED", "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"]);
+    const allowed = new Set(["PATH", "LANG", "TMPDIR", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NODE_OPTIONS", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "HOME", "CODEX_HOME", "ALETHIO_GATEWAY_TOKEN", "NO_BROWSER", "INITIAL_AGENT_MODE", "DSH_HOME", "DSH_AGENTS_HOME", "DSH_TELEMETRY_DISABLED", "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"]);
     const extra = own ? Object.keys(own.env).filter((k) => !allowed.has(k)) : ["no process seen"];
     const tokensIn = own ? Object.values(own.env).filter((v) => /^alt_[A-Za-z0-9_-]{43}$/.test(v)) : [];
     expect(`t.${name}.environment`, extra.length === 0 && tokensIn.length === 1 && log.some((e) => e.type === "model_call" && e.payload.outcome === "ok"), `extra ${extra} tokens ${tokensIn.length}`);
