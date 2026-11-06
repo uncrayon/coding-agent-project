@@ -1,6 +1,6 @@
 // Per-class replication facts (docs/M4-PLAN.md §1.3), as tables. `LOCAL_TABLES` is read by
 // scripts/check-hooks.mjs; the rest is read by capture, promotion and the resend route.
-import type { EpochEntryBody, ReplClass } from "@alethio/protocol";
+import type { EpochEntryBody, ReplClass, ResendCmd } from "@alethio/protocol";
 import { createHash } from "node:crypto";
 import { step, EMPTY, type Fold } from "../summary.ts";
 import type { Sql } from "./capture.ts";
@@ -32,16 +32,27 @@ export const NON_RESENDABLE: Record<ReplClass, readonly string[]> = {
   RepoDO: ["receivePack"],
 };
 
-/** Writes that answer only once the sync replica holds them (`commitReplicated`). */
-export const ACK_REPLICATED: Record<ReplClass, readonly string[]> = {
-  UserDO: [],
-  RegistryDO: [],
-  SessionDO: [],
-  SwarmDO: ["coord:board_claim", "coord:board_release", "coord:board_contract"],
-  TaskBoardDO: ["claim", "release", "contract"],
-  TopicDO: [],
-  RepoDO: ["receivePack"],
+const BOARD_ACK_OPS = new Set(["claim", "release", "contract"]);
+const field = (o: unknown, k: string): unknown => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined);
+
+/**
+ * Commands that answer only once the sync replica holds their entry (`Repl.settle`), read from the
+ * command each write stores. The writer and park-and-resend both ask this one predicate: a command
+ * it names was answered `ok` only after replication, so a deposed primary that still holds it never
+ * acked it (`unacked`, never re-sent; the caller retries with the same key).
+ */
+export const ACK_REPLICATED: Record<ReplClass, (method: string, args: unknown) => boolean> = {
+  UserDO: () => false,
+  RegistryDO: () => false,
+  SessionDO: () => false,
+  SwarmDO: (m, a) => m === "coord" && [...BOARD_ACK_OPS].some((op) => field(a, "tool") === `board__${op}`),
+  TaskBoardDO: (m, a) => m === "write" && BOARD_ACK_OPS.has(String(field(field(a, "w"), "op"))),
+  TopicDO: () => false,
+  RepoDO: (m) => m === "receivePack",
 };
+
+/** True when `cmd` answers only after replication (`ACK_REPLICATED`). */
+export const ackReplicated = (cls: ReplClass, cmd: ResendCmd): boolean => ACK_REPLICATED[cls](cmd.method, "args" in cmd ? cmd.args : undefined);
 
 const json = (sql: Sql, q: string, ...b: SqlValue[]) => sql.exec<{ value: string }>(q, ...b).toArray()[0]?.value ?? null;
 
@@ -103,7 +114,7 @@ export const RESEND: Record<ReplClass, Record<string, readonly string[] | "*">> 
   RegistryDO: { put: ["item", "device"], remove: ["kind", "name", "device"] },
   SessionDO: { append: ["from", "events"], appendCp: ["drafts"], decide: ["device", "d"], cancel: ["device", "clientRequestId"], closeRequest: "*" },
   SwarmDO: { coord: ["sessionId", "call", "tool", "rawArgs", "fork"], kill: ["name", "reason", "by"], progress: ["sessionId", "items", "upto"], lease: ["from", "want", "spent"] },
-  TaskBoardDO: { write: ["by", "w", "label"] },
+  TaskBoardDO: { write: ["by", "w", "label", "call"] },
   TopicDO: { subscribe: ["agent", "session"], publish: ["from", "message_id"] },
   RepoDO: { createRepo: "*", setMirror: "*" },
 };

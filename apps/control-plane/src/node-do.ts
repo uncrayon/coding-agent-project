@@ -107,7 +107,11 @@ export class NodeDO extends DurableObject<Env> {
       const where = await session(this.env, f.session).tree();
       if (!where || where.node !== this.meta.get("node")) return { ok: false, code: "not_found", text: "no such session on this node", data: null };
       return swarm(this.env, where.tree.root).coord(f.session, f.call, f.tool, f.args, f.fork ?? null);
-    })().catch((e) => ({ ok: false, code: "unavailable", text: `the control plane failed: ${e}`, data: null }));
+    })().catch((e) => {
+      // A deployment mid hand-off: the hub sends the call again, after following `moved` if one comes.
+      const moving = /read only: (draining|read_only)/.exec(String(e))?.[1];
+      return { ok: false, code: moving ?? "unavailable", text: `the control plane failed: ${e}`, data: null };
+    });
     try {
       this.send(ws, { t: "coord_reply", call: f.call, reply: reply as never });
     } catch {

@@ -1074,7 +1074,7 @@ async function scenarioX() {
   const NP = `np-${randomBytes(4).toString("hex")}`;
   const NK = `nk-${randomBytes(4).toString("hex")}`;
   const taps = new Map();
-  const created = await pageFetch(cfPage, "/api/sessions", "POST", { client_request_id: rid(), prompt: "Run the shell command `sleep 90` in the foreground and wait until it exits (never in the background), then reply with the word READY.", node: ids.n1, harness: "claude-code", model: MODEL, effort: "low", repo: { provider: "remote", repo: "demo", base: "refs/heads/main" }, approval_floor: "escalation", nodes: [ids.n1, ids.n2], on_offline: null, move_after_ms: null });
+  const created = await pageFetch(cfPage, "/api/sessions", "POST", { client_request_id: rid(), prompt: "Run the shell command `python3 -c 'import time; time.sleep(90)'` exactly as written, in the foreground, and wait until it exits (never in the background), then reply with the word READY.", node: ids.n1, harness: "claude-code", model: MODEL, effort: "low", repo: { provider: "remote", repo: "demo", base: "refs/heads/main" }, approval_floor: "escalation", nodes: [ids.n1, ids.n2], on_offline: null, move_after_ms: null });
   if (created.status !== 200) throw new Fail(`X root create ${created.status} ${JSON.stringify(created.body)}`);
   const rootS = created.body.session;
   ids.xRoot = rootS;
@@ -1351,7 +1351,12 @@ async function scenarioF() {
   await writerOnBoard("f", R.url, w, s3.session);
   const tasks = await boardTasks(R.url, s3.session);
   const tfTask = tasks.filter((t) => t.id === "t-f");
-  expect("f.claim_once", tfTask.length === 1 && !/^ok/i.test(claim.text) ? true : tfTask.length === 1, `${JSON.stringify(tfTask)} claim ${claim.text.slice(0, 80)}`);
+  const claimOk = /claim t-f: ok/.test(claim.text);
+  observe("f.claim_outcome", claimOk ? "ok" : claim.text.slice(0, 120));
+  expect("f.claim_once", tfTask.length === 1 && (!claimOk || tfTask[0].claimed_by !== null), `an ok claim must be on CF: ${JSON.stringify(tfTask)} claim ${claim.text.slice(0, 80)}`);
+  const parkedClaims = withCmd.filter((q) => (q.cls === "TaskBoardDO" && q.cmd.method === "write" && q.cmd.args?.w?.op === "claim") || (q.cls === "SwarmDO" && q.cmd.method === "coord" && q.cmd.args?.tool === "board__claim"));
+  observe("f.parked_claims", parkedClaims.length);
+  expect("f.claims_never_parked_acked", parkedClaims.every((q) => q.outcome === "unacked" && !q.resent_at), JSON.stringify(parkedClaims.map((q) => `${q.cls}:${q.outcome}`)));
   const reg = (await call(R.url, "/api/registry")).body?.items ?? [];
   const repos = ((await call(R.url, "/api/repos")).body ?? []).map((r) => r.repo);
   expect("f.no_loss", (acks.registry.status !== 200 || reg.filter((i) => i.name === fName).length === 1) && (acks.repo.status !== 200 || repos.filter((r) => r === "f-repo").length === 1), `registry ${acks.registry.status} ${reg.filter((i) => i.name === fName).length}, repo ${acks.repo.status} ${repos}`);

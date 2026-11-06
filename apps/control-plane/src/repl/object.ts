@@ -24,7 +24,7 @@ import type {
   Tip,
 } from "@alethio/protocol";
 import { applyEntry, ApplyError, base, cut, entriesAfter, entryAt, installCapture, setCapture, stateGet, stateSet, tableMap, tip, tipAt, type Sql, type Table } from "./capture.ts";
-import { ACK_REPLICATED, ON_EPOCH } from "./classes.ts";
+import { ackReplicated, ON_EPOCH } from "./classes.ts";
 import { digestTables } from "./digest.ts";
 import { entrySha, GENESIS_SHA } from "./jcs.ts";
 import { epochOf, nextEpoch, step, type Role, type RoleEvent } from "./role.ts";
@@ -69,14 +69,6 @@ const IMPORT_IDLE_MS = 5_000;
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/**
- * An `ack=replicated` command a deposed primary holds was never acked (its sync replica did not have
- * it), so its caller retries with the same key: it is parked as `unacked`, never re-sent.
- */
-function unacked(cls: ReplClass, cmd: ResendCmd): boolean {
-  const tool = "args" in cmd && cmd.args && typeof cmd.args === "object" && "tool" in cmd.args ? `:${String((cmd.args as { tool: unknown }).tool).replace(".", "_")}` : "";
-  return ACK_REPLICATED[cls].includes(cmd.method) || ACK_REPLICATED[cls].includes(`${cmd.method}${tool}`);
-}
 const sameTip = (a: Tip | null, b: Tip | null) => !!a && !!b && a.seq === b.seq && a.sha === b.sha;
 
 export class ReplObject {
@@ -591,7 +583,7 @@ export class ReplObject {
     const now = iso(this.now());
     for (const e of entriesAfter(this.sql, seq, 1 << 30, Number.MAX_SAFE_INTEGER)) {
       const cmd = e.cmds[0];
-      const outcome = !cmd ? "derived" : unacked(this.cls, cmd) ? "unacked" : null;
+      const outcome = !cmd ? "derived" : ackReplicated(this.cls, cmd) ? "unacked" : null;
       this.sql.exec(
         "INSERT INTO repl_quarantine(seq, epoch, entry, parked_at, resent_at, outcome) VALUES (?, ?, ?, ?, NULL, ?) ON CONFLICT(seq, epoch) DO NOTHING",
         e.seq,

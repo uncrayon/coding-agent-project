@@ -30,11 +30,6 @@ function testable(C: Any): Any {
       if (out.length) repl.net.kick();
       return out;
     }
-    async __sqlReplicated(stmts: string[], cmd: Any) {
-      const ctx = (this as Any).ctx; const repl = (this as Any).repl;
-      ctx.storage.transactionSync(() => { for (const s of stmts) ctx.storage.sql.exec(s); });
-      return repl.commitReplicated(cmd ?? null);
-    }
     __query(q: string) { return (this as Any).ctx.storage.sql.exec(q).toArray(); }
     __install() { (this as Any).repl.obj.install(); return true; }
   };

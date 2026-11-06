@@ -106,41 +106,52 @@ describe("repl-pair (two and three real workerd)", () => {
     assert.ok(!(await call(R1, TOPIC, name, "subscribers", [])).result.some((s: { agent: string }) => s.agent === "intruder"));
   });
 
+  const BOARD = "TaskBoardDO";
+  const claim = (d: Deployment, name: string, call: string) => call_(d, name, ["root", { op: "claim", task: "t1", expect_version: null }, null, call]);
+  const call_ = (d: Deployment, name: string, args: unknown[]) => call(d, BOARD, name, "write", args);
+  async function board(name: string): Promise<void> {
+    assert.equal((await call_(L, name, ["root", { op: "add", task: "t1", title: "T", files: [] }, null])).error, null);
+    await attach([L, R1, R2], BOARD, name);
+    await converged([L, R1, R2], BOARD, name);
+  }
+
   test("repl-pair: claims ack when the sync replica has the entry while the async replica is SIGSTOPped", async () => {
-    const name = "topic:00000000000000000000000603:claim";
-    await call(L, TOPIC, name, "subscribe", ["root", "session:00000000000000000000000001"]);
-    await attach([L, R1, R2], TOPIC, name);
-    await converged([L, R1, R2], TOPIC, name);
+    const name = "board:00000000000000000000000603";
+    await board(name);
     R2.wd.proc.kill("SIGSTOP");
     try {
       const t0 = Date.now();
-      const r = await call(L, TOPIC, name, "__sqlReplicated", [["INSERT INTO subscribers VALUES ('claimer', 'session:00000000000000000000000002')"], { method: "claim", args: { task: "t1" }, key: "claim-1" }]);
-      assert.equal(r.result, "replicated");
+      const r = await claim(L, name, "hc_01J00000000000000000000603");
+      assert.equal(r.result.ok, true, JSON.stringify(r));
       assert.ok(Date.now() - t0 < 3000, `${Date.now() - t0} ms`);
-      const sync = await role(R1, TOPIC, name);
-      assert.equal(sync.tip.sha, (await role(L, TOPIC, name)).tip.sha, "the sync replica holds the claim");
+      const held = (await call(R1, BOARD, name, "__query", ["SELECT claimed_by FROM tasks WHERE id = 't1'"])).result;
+      assert.deepEqual(held, [{ claimed_by: "root" }], "the sync replica holds the claim when it is acked");
     } finally {
       R2.wd.proc.kill("SIGCONT");
     }
-    await converged([L, R1, R2], TOPIC, name);
+    await converged([L, R1, R2], BOARD, name);
   });
 
-  test("repl-pair: claims answer 503 unknown_outcome after 5 s when the sync replica is SIGSTOPped", async () => {
-    const name = "topic:00000000000000000000000604:unknown";
-    await call(L, TOPIC, name, "subscribe", ["root", "session:00000000000000000000000001"]);
-    await attach([L, R1, R2], TOPIC, name);
-    await converged([L, R1, R2], TOPIC, name);
+  test("repl-pair: claims answer 503 unknown_outcome after 5 s when the sync replica is SIGSTOPped, and the retry answers the first result", async () => {
+    const name = "board:00000000000000000000000604";
+    await board(name);
+    const call1 = "hc_01J00000000000000000000604";
     R1.wd.proc.kill("SIGSTOP");
+    let r;
     try {
       const t0 = Date.now();
-      const r = await call(L, TOPIC, name, "__sqlReplicated", [["INSERT INTO subscribers VALUES ('claimer', 'session:00000000000000000000000002')"], { method: "claim", args: { task: "t2" }, key: "claim-2" }]);
+      r = await claim(L, name, call1);
       const ms = Date.now() - t0;
-      assert.equal(r.result, "unknown", "the caller answers 503 unknown_outcome");
       assert.ok(ms >= 4900 && ms < 9000, `${ms} ms`);
     } finally {
       R1.wd.proc.kill("SIGCONT");
     }
-    await converged([L, R1, R2], TOPIC, name);
+    assert.deepEqual(r.result, { status: 503, error: { error: "unknown_outcome" }, headers: { "retry-after": "1" } });
+    await converged([L, R1, R2], BOARD, name);
+    const again = await claim(L, name, call1);
+    assert.equal(again.result.ok, true);
+    const version = (await call(L, BOARD, name, "view", [])).result.version;
+    assert.equal(again.result.version, version, "the retry answered the stored result: the board moved once");
   });
 
   test("repl-pair: bootstrap of a 3 MiB SessionDO pages and converges", async () => {

@@ -12,6 +12,9 @@ import { outbound } from "./outbound.ts";
 import { stubOf } from "./routes.ts";
 import { Replicator } from "./transport.ts";
 
+/** A write committed here whose sync replica did not confirm it in time: it may or may not survive a force-promote. */
+export const UNKNOWN_OUTCOME: Failure = fail(503, { error: "unknown_outcome" }, { "retry-after": "1" });
+
 /** Thrown by a method whose errors are exceptions when its deployment cannot take writes. */
 export class ReadOnlyError extends Error {
   readonly failure: Failure;
@@ -206,10 +209,12 @@ export class Repl {
     if (this.obj.commit(cmd).length) this.net.kick();
   }
 
-  /** `commit`, then wait for the sync replica: "unknown" after `timeoutMs` (default 5 s). */
-  async commitReplicated(cmd: ResendCmd | null, timeoutMs = 5000): Promise<"replicated" | "unknown"> {
-    const entries = this.obj.commit(cmd);
-    if (entries.length) this.net.kick();
+  /**
+   * `ack=replicated` (§3.1): after `commit`, waits until the sync replica holds this object's tip.
+   * "unknown" after `timeoutMs`, or when this deployment stopped leading meanwhile; the caller then
+   * answers `UNKNOWN_OUTCOME` and its client retries with the same key.
+   */
+  settle(timeoutMs = 5000): Promise<"replicated" | "unknown"> {
     return this.net.replicated(this.obj.tip().seq, timeoutMs);
   }
 

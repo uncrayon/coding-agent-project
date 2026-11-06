@@ -217,27 +217,63 @@ describe("repl-promote (real workerd)", () => {
     assert.equal(pushed.length, 0);
   });
 
-  test("repl-promote: board claim during the force is never acked and never parked", async () => {
+  test("repl-promote: board claim during the force is never acked, parked unacked, and the retry on cf claims once", async () => {
     const name = "board:00000000000000000000000705";
     await call(L, "TaskBoardDO", name, "write", ["root", { op: "add", task: "t1", title: "T", files: [] }, null]);
     await attach([L, R1, R2], "TaskBoardDO", name);
     await converged([L, R1, R2], "TaskBoardDO", name);
+    const write = ["root", { op: "claim", task: "t1", expect_version: null }, null, "hc_01J00000000000000000000705"];
     await gate.gate(false);
-    let outcome: string;
+    let outcome;
     try {
-      const claim = { method: "claim", args: { task: "t1" }, key: "root/claim/t1" };
-      outcome = (await call(L, "TaskBoardDO", name, "__sqlReplicated", [["UPDATE tasks SET claimed_by = 'root', status = 'claimed' WHERE id = 't1'"], claim])).result;
+      outcome = (await call(L, "TaskBoardDO", name, "write", write)).result;
       assert.equal((await rpc(R1, "TaskBoardDO", name, "force")).result.ok, true);
     } finally {
       await gate.gate(true);
     }
-    assert.equal(outcome!, "unknown", "never acked: the caller answers 503 unknown_outcome");
+    assert.equal(outcome.error?.error, "unknown_outcome", "never acked: the caller retries");
     await until("the deposed board to follow cf", async () => (await role(L, "TaskBoardDO", name)).role === "replica", 30_000);
     const q = (await call(L, "TaskBoardDO", name, "__query", ["SELECT outcome FROM repl_quarantine WHERE entry LIKE '%claim%'"])).result;
     assert.deepEqual(q, [{ outcome: "unacked" }]);
     assert.equal((await rpc(L, "TaskBoardDO", name, "quarantine")).result.parked, 0);
-    const t = (await call(R1, "TaskBoardDO", name, "__query", ["SELECT claimed_by FROM tasks WHERE id = 't1'"])).result[0];
-    assert.equal(t.claimed_by, null, "the unacked claim is not on cf");
+    const before = (await call(R1, "TaskBoardDO", name, "__query", ["SELECT claimed_by FROM tasks WHERE id = 't1'"])).result[0];
+    assert.equal(before.claimed_by, null, "the unacked claim is not on cf");
+    assert.equal((await call(R1, "TaskBoardDO", name, "write", write)).result.ok, true, "the retry with the same call id lands on cf");
+    const after = (await call(R1, "TaskBoardDO", name, "__query", ["SELECT claimed_by FROM tasks WHERE id = 't1'"])).result;
+    assert.deepEqual(after, [{ claimed_by: "root" }]);
+  });
+
+  test("repl-promote: board__claim through SwarmDO.coord during the force answers unknown_outcome, and the hub's retry on cf claims once", async () => {
+    const root = "session:00000000000000000000000709";
+    const [swarmName, boardName] = ["swarm:00000000000000000000000709", "board:00000000000000000000000709"];
+    const limits = { budget: { tokens: null, nanousd: null, wall_ms: 3_600_000 }, max_depth: 2, max_fanout: 8, max_agents: 16, max_pair_rounds: 20, max_turns: 8, send_back_rounds: 1, stuck_after_ms: 300_000, coordination_budget_pct: 10 };
+    const init = { root, node: NODE, harness: "claude-code", model: "m", effort: null, limits, floor: "none", registry: { items: [] }, origin: "human", endpoint: null, servers: [], device: "device:00000000000000000000000001", context_window: null };
+    assert.equal((await call(L, "SwarmDO", swarmName, "init", [init])).error, null);
+    assert.equal((await call(L, "TaskBoardDO", boardName, "write", ["root", { op: "add", task: "t1", title: "T", files: [] }, null])).error, null);
+    for (const [cls, n] of [["SwarmDO", swarmName], ["TaskBoardDO", boardName]] as const) {
+      await attach([L, R1, R2], cls, n);
+      await converged([L, R1, R2], cls, n);
+    }
+    const coord = (d: Deployment) => call(d, "SwarmDO", swarmName, "coord", [root, "hc_01J00000000000000000000709", "board__claim", { task: "t1" }, null]);
+    await gate.gate(false);
+    let first;
+    try {
+      first = (await coord(L)).result;
+      for (const [cls, n] of [["SwarmDO", swarmName], ["TaskBoardDO", boardName]] as const) assert.equal((await rpc(R1, cls, n, "force")).result.ok, true);
+    } finally {
+      await gate.gate(true);
+    }
+    assert.equal(first.code, "unknown_outcome", JSON.stringify(first));
+    for (const [cls, n] of [["SwarmDO", swarmName], ["TaskBoardDO", boardName]] as const) {
+      await until(`the deposed ${cls} to follow cf`, async () => (await role(L, cls, n)).role === "replica", 30_000);
+      const q = (await call(L, cls, n, "__query", ["SELECT outcome FROM repl_quarantine WHERE entry LIKE '%claim%'"])).result as { outcome: string }[];
+      assert.ok(q.every((r) => r.outcome === "unacked"), `${cls} parks the claim unacked, never re-sent: ${JSON.stringify(q)}`);
+    }
+    const retry = (await coord(R1)).result;
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    const held = (await call(R1, "TaskBoardDO", boardName, "__query", ["SELECT claimed_by FROM tasks WHERE id = 't1'"])).result;
+    assert.deepEqual(held, [{ claimed_by: "root" }]);
+    assert.equal((await coord(R1)).result.text, retry.text, "a second retry answers the stored reply");
   });
 
   test("repl-promote: double force: one primary, loser's writes re-sent", async () => {

@@ -15,7 +15,7 @@ import { knownHaves, planFetch } from "./git/plan.ts";
 import { advertisement, parseUpload, uploadResponse } from "./git/upload.ts";
 import { MIRROR_URL, OPEN, REASSIGN_MS, type MirrorJob, type MirrorState } from "./git/mirror.ts";
 import { isAncestor, putCommits, putPack } from "./git/store.ts";
-import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend, sealed } from "./repl/hooks.ts";
+import { Alarms, ReadOnlyError, Repl, UNKNOWN_OUTCOME, migrateReplicated, resend, sealed } from "./repl/hooks.ts";
 import { fail, iso, json, type Failure } from "./util.ts";
 
 const SCHEMA = [
@@ -145,6 +145,8 @@ export class RepoDO extends DurableObject<Env> {
     const outcomes = this.receivePack(repo, pusher, parsed.commands, pack);
     if ("error" in outcomes) return json(outcomes.error, outcomes.status, outcomes.headers);
     if (outcomes.some((o) => o.ok)) this.wake(this.mirrorJob("pending") || this.setting("registered") === "0" ? 0 : COMPACT_DELAY_MS);
+    // Ref updates are `ack=replicated` (§3.1): unconfirmed, the git client sees a failed push and pushes again.
+    if (outcomes.some((o) => o.ok) && (await this.repl.settle()) === "unknown") return json(UNKNOWN_OUTCOME.error, UNKNOWN_OUTCOME.status, UNKNOWN_OUTCOME.headers);
     return new Response(reportStatus("ok", outcomes, sideband), { headers: RESULT });
   }
 

@@ -46,6 +46,7 @@ import { capReached, enforces, exceeds, room, tightestCap, type Capped, type Dim
 import { briefMd, briefBody, digest, firstPrompt, notices, partyName, sendBackPrompt, wakePrompt, BYTES_PER_TOKEN, type DigestMessage, type DigestPing } from "./render.ts";
 import type { CpDraft, InitArgs } from "./session-do.ts";
 import { ArgError, isTool, nativeTools, parseArgs, type ArgsOf, type Criterion, type NativeServer, type ToolName } from "./tools.ts";
+import { ackReplicated } from "./repl/classes.ts";
 import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend } from "./repl/hooks.ts";
 import { iso, Meta, sha256Hex, ulid } from "./util.ts";
 import { communication, response, type CommInput } from "./validate.ts";
@@ -174,6 +175,7 @@ interface Waiter {
 type Reply = Omit<CoordReply, "text"> & { text: string };
 const ok = (text: string, data: unknown = {}): Reply => ({ ok: true, code: null, text, data: data as never });
 const err = (code: string, text: string, data: unknown = null): Reply => ({ ok: false, code, text, data: data as never });
+const unknownOutcome = (what: string): Reply => err("unknown_outcome", `${what}: outcome unknown, the control plane's sync replica did not confirm it within 5 s; the hub retries this call`);
 
 const agentParty = (a: Row): Party => ({ kind: "agent", name: a.name, session: a.session, harness: a.harness });
 const SWARM: Party = { kind: "swarm" };
@@ -359,31 +361,41 @@ export class SwarmDO extends DurableObject<Env> {
   async coord(sessionId: SessionId, call: string, tool: string, rawArgs: unknown, fork: ForkRef | null = null): Promise<CoordReply> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
+    const cmd = resend("coord", { sessionId, call, tool, rawArgs, fork }, call);
+    let reply: CoordReply;
     try {
-      const me = this.bySession(sessionId);
-      if (!me || !this.init_()) return err("not_found", "this session is not in this tree");
-      if (!isTool(tool)) return err("invalid", `unknown native tool ${tool}`);
-      const stored = this.sql.exec<{ reply: string }>("SELECT reply FROM calls WHERE call = ?", call).toArray()[0];
-      if (stored) return JSON.parse(stored.reply) as CoordReply;
-      if (me.killing || this.terminal(me)) return err("killed", "this agent is being stopped");
-      if (tool !== "agents__wait" && tool !== "agents__inbox") this.sql.exec("DELETE FROM waits WHERE waiter = ?", me.name);
-      let reply: Reply;
-      try {
-        const op = OPS[tool] as Op;
-        reply = await op(this, me, call, parseArgs(tool, rawArgs) as never, fork);
-      } catch (e) {
-        if (!(e instanceof ArgError)) throw e;
-        reply = err("invalid", e.message);
-      }
-      const fresh = this.bySession(sessionId)!;
-      const head = this.noticesFor(fresh);
-      const full: CoordReply = { ...reply, text: head + reply.text };
-      if (!READS.has(tool)) this.sql.exec("INSERT OR IGNORE INTO calls VALUES (?, ?, ?)", call, sessionId, JSON.stringify(full));
-      await this.flush();
-      return full;
+      reply = await this.coordOnce(sessionId, call, tool, rawArgs, fork);
     } finally {
-      this.repl.commit(resend("coord", { sessionId, call, tool, rawArgs, fork }, call));
+      this.repl.commit(cmd);
     }
+    // The hub retries `unknown_outcome` with the same call id, and the stored reply answers it then.
+    if (ackReplicated("SwarmDO", cmd) && reply.code !== "unknown_outcome" && (await this.repl.settle()) === "unknown") return unknownOutcome(tool);
+    return reply;
+  }
+
+  private async coordOnce(sessionId: SessionId, call: string, tool: string, rawArgs: unknown, fork: ForkRef | null): Promise<CoordReply> {
+    const me = this.bySession(sessionId);
+    if (!me || !this.init_()) return err("not_found", "this session is not in this tree");
+    if (!isTool(tool)) return err("invalid", `unknown native tool ${tool}`);
+    const stored = this.sql.exec<{ reply: string }>("SELECT reply FROM calls WHERE call = ?", call).toArray()[0];
+    if (stored) return JSON.parse(stored.reply) as CoordReply;
+    if (me.killing || this.terminal(me)) return err("killed", "this agent is being stopped");
+    if (tool !== "agents__wait" && tool !== "agents__inbox") this.sql.exec("DELETE FROM waits WHERE waiter = ?", me.name);
+    let reply: Reply;
+    try {
+      const op = OPS[tool] as Op;
+      reply = await op(this, me, call, parseArgs(tool, rawArgs) as never, fork);
+    } catch (e) {
+      if (!(e instanceof ArgError)) throw e;
+      reply = err("invalid", e.message);
+    }
+    if (reply.code === "unknown_outcome") return reply;
+    const fresh = this.bySession(sessionId)!;
+    const head = this.noticesFor(fresh);
+    const full: CoordReply = { ...reply, text: head + reply.text };
+    if (!READS.has(tool)) this.sql.exec("INSERT OR IGNORE INTO calls VALUES (?, ?, ?)", call, sessionId, JSON.stringify(full));
+    await this.flush();
+    return full;
   }
 
   /** Undelivered pings for `a`, rendered for the head of its next tool result, and marked delivered. */
@@ -986,7 +998,8 @@ export class SwarmDO extends DurableObject<Env> {
       this.ctx.storage.transactionSync(() => this.emit(me, tag, [validation!, { type: "board", payload: { call_id: call, op: w.op, key: "task" in w ? w.task : "key" in w ? w.key : w.name, ok: false, refusal: null, version: 0 } }]));
       return err("rejected", `the communication validator rejected this board text: ${v.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.detail}`).join("; ")}`);
     }
-    const r = await board(this.env, t.root).write(me.name, w, v?.verdict === "flag" ? "flagged" : null);
+    const r = await board(this.env, t.root).write(me.name, w, v?.verdict === "flag" ? "flagged" : null, call);
+    if ("error" in r) return unknownOutcome(w.op);
     let claimTo: Row[] = [];
     if (r.ok && w.op === "claim") {
       const subs = await topic(this.env, t.root, "board").subscribers();
