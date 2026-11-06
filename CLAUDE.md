@@ -19,6 +19,7 @@ for later spikes.
 |---|---|---|
 | `api.cloudflare.com` | Deploying Workers / Durable Objects (account-scoped token) | `CLOUDFLARE_API_TOKEN=proxy-injected npx wrangler … deploy`; get the account id from `GET /client/v4/accounts`. `/user/tokens/verify` rejects account-scoped tokens, so do not use it as the check. |
 | `api.deepseek.com` | DeepSeek models (Anthropic- and OpenAI-format APIs) | Set the key variable the tool reads (`ANTHROPIC_AUTH_TOKEN`, `DEEPSEEK_API_KEY`, …) to `proxy-injected`. |
+| `api.github.com` / `github.com` | Repo, Actions runs and artifacts, pushes | `gh api …`, `gh run list/watch/download`. The proxy injects the token, so `gh auth status` reports `GH_TOKEN` invalid even though calls work: test with `gh api repos/<owner>/<repo>` instead. |
 | `openrouter.ai` | Any model through one key (OpenAI-format API; Anthropic-format for Claude Code) | `OPENROUTER_API_KEY` env var (not a network secret). |
 
 Never print, log or commit a real key.
