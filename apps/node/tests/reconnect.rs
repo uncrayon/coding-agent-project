@@ -29,7 +29,7 @@ fn link(cp: &FakeCp, token: &str) -> Link {
         token: token.into(),
         name: "test-node".into(),
         version: "0.0.0".into(),
-        capabilities: NodeCapabilities { os: "linux-x86_64".into(), harnesses: vec![], gateway: GatewayInfo { models: vec![] }, features: None, max_live_sessions: None },
+        capabilities: NodeCapabilities { os: "linux-x86_64".into(), harnesses: vec![], gateway: GatewayInfo { models: vec![] }, workspaces: None, features: None, max_live_sessions: None },
         ping_every: Duration::from_millis(200),
     }
 }

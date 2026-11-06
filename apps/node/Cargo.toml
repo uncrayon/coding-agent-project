@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 test-auto-allow = []
+docker = []
 
 [dependencies]
 agent-client-protocol.workspace = true

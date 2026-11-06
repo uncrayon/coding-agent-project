@@ -68,13 +68,15 @@ pub fn open(db: &Path) -> Result<(ProviderSecrets, McpSecrets), SecretsError> {
     Ok((ProviderSecrets { db: db.to_path_buf() }, McpSecrets { db: db.to_path_buf() }))
 }
 
-/// A secret name is `provider/<ProviderId>` or `mcp/<McpServerName>/<EnvName>`.
+/// A secret name is `provider/<ProviderId>`, `mcp/<McpServerName>/<EnvName>`, `a2a/<A2aName>/token`
+/// or `github/token` (the mirror's push token, M4 §1.8).
 pub fn valid_name(name: &str) -> bool {
     let parts: Vec<&str> = name.split('/').collect();
     match parts.as_slice() {
         ["provider", p] => ProviderId::parse(*p).is_ok(),
         ["mcp", s, v] => McpServerName::parse(*s).is_ok() && EnvName::parse(*v).is_ok(),
         ["a2a", a, "token"] => A2aName::parse(*a).is_ok(),
+        ["github", "token"] => true,
         _ => false,
     }
 }
@@ -82,7 +84,7 @@ pub fn valid_name(name: &str) -> bool {
 /// `alethio-node secrets set`: the node's local user writes one secret.
 pub fn set(db: &Path, name: &str, value: &str) -> Result<(), SecretsError> {
     if !valid_name(name) {
-        return Err(SecretsError(format!("secret name must be provider/<id>, mcp/<server>/<VAR> or a2a/<agent>/token, got {name:?}")));
+        return Err(SecretsError(format!("secret name must be provider/<id>, mcp/<server>/<VAR> a2a/<agent>/token or github/token, got {name:?}")));
     }
     let conn = open_db(db).map_err(|e| SecretsError(e.to_string()))?;
     if let ["a2a", agent, "token"] = name.split('/').collect::<Vec<_>>().as_slice() {
@@ -165,4 +167,31 @@ pub fn all_values(db: &Path) -> Vec<String> {
     let Ok(conn) = crate::outbox::open_db(db) else { return vec![] };
     let Ok(mut stmt) = conn.prepare("SELECT value FROM secrets UNION ALL SELECT token FROM a2a_secrets") else { return vec![] };
     stmt.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+}
+
+/// Carry-over (g): a secret set after `serve` started reaches the redactor by exact value. Polls
+/// `PRAGMA data_version`, which moves when another connection (the `secrets set` process)
+/// commits, and re-reads every value when it does.
+pub fn watch(db: &Path, redactor: std::sync::Arc<crate::redact::Redactor>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
+    let db = db.to_path_buf();
+    tokio::spawn(async move {
+        let Ok(conn) = crate::outbox::open_db(&db) else { return };
+        let version = |c: &rusqlite::Connection| c.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).ok();
+        let mut seen = version(&conn);
+        loop {
+            tokio::time::sleep(every).await;
+            let now = version(&conn);
+            if now != seen {
+                seen = now;
+                for v in all_values(&db) {
+                    redactor.add(&v);
+                }
+            }
+        }
+    })
+}
+
+/// `github/token`, read only by the mirror job.
+pub fn github_token(db: &Path) -> Option<String> {
+    read(db, "github/token")
 }

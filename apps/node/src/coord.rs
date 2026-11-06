@@ -22,6 +22,8 @@ struct Pending {
 pub struct CoordClient {
     link: Mutex<Option<mpsc::UnboundedSender<String>>>,
     pending: Mutex<HashMap<HubCallId, Pending>>,
+    /// Tree budget leases ride the same link (M4 §1.13 (f)).
+    leases: Mutex<Option<Arc<crate::gateway::leases::TreeLeases>>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -42,10 +44,41 @@ impl CoordClient {
 
     pub fn detach(&self) {
         *lock_recover(&self.link) = None;
+        if let Some(l) = lock_recover(&self.leases).as_ref() {
+            l.detach();
+        }
+    }
+
+    pub fn set_leases(&self, leases: Arc<crate::gateway::leases::TreeLeases>) {
+        *lock_recover(&self.leases) = Some(leases);
+    }
+
+    /// After `welcome`: lease asks may go out when the control plane named its deployment (M4).
+    pub fn attach_leases(&self, tx: mpsc::UnboundedSender<String>, m4: bool) {
+        if let Some(l) = lock_recover(&self.leases).as_ref() {
+            l.attach(tx, m4);
+        }
+    }
+
+    pub fn on_grant(&self, root: &SessionId, lease: &alethio_protocol::BudgetLease) {
+        match lock_recover(&self.leases).as_ref() {
+            Some(l) => l.on_grant(root, lease),
+            None => eprintln!("coord: budget_grant for {root} dropped; this node has no leases"),
+        }
     }
 
     pub async fn call(&self, session: &SessionId, call: &HubCallId, tool: &str, args: Value, within: Duration) -> Result<CoordReply, CoordUnavailable> {
-        let frame = json!({ "t": "coord", "call": call, "session": session, "tool": tool, "args": args }).to_string();
+        self.call_with(session, call, tool, args, None, within).await
+    }
+
+    /// [`Self::call`] with the node-set `fork` of a repo-backed spawner (M4 §1.6), outside the
+    /// model's arguments.
+    pub async fn call_with(&self, session: &SessionId, call: &HubCallId, tool: &str, args: Value, fork: Option<alethio_protocol::ForkRef>, within: Duration) -> Result<CoordReply, CoordUnavailable> {
+        let mut frame = json!({ "t": "coord", "call": call, "session": session, "tool": tool, "args": args });
+        if let Some(f) = fork {
+            frame["fork"] = json!(f);
+        }
+        let frame = frame.to_string();
         let (reply, rx) = oneshot::channel();
         lock_recover(&self.pending).insert(call.clone(), Pending { frame: frame.clone(), reply });
         if let Some(tx) = lock_recover(&self.link).as_ref() {

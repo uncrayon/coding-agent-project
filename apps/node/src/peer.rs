@@ -2,8 +2,60 @@
 //! member of that session's process group holds the connecting socket.
 
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::MetadataExt as _;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use alethio_protocol::SessionId;
+
+/// A container harness's binding (M4 §1.12): its init's pid namespace and, when known, the
+/// container id its cgroup path names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerPeer {
+    pub name: String,
+    pub pidns: u64,
+    pub cgroup: Option<String>,
+}
+
+/// Sessions whose harness runs in a container: bound by the container's pid namespace, since its
+/// processes are in no process group the node made.
+static CONTAINERS: Mutex<Vec<(SessionId, ContainerPeer)>> = Mutex::new(Vec::new());
+
+fn containers() -> MutexGuard<'static, Vec<(SessionId, ContainerPeer)>> {
+    CONTAINERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn bind_container(session: &SessionId, peer: ContainerPeer) {
+    let mut c = containers();
+    c.retain(|(s, _)| s != session);
+    c.push((session.clone(), peer));
+}
+
+pub fn unbind_container(session: &SessionId) -> Option<ContainerPeer> {
+    let mut c = containers();
+    let i = c.iter().position(|(s, _)| s == session)?;
+    Some(c.remove(i).1)
+}
+
+/// The inode of `/proc/<pid>/ns/pid`: equal for every process of one pid namespace.
+pub fn pidns(pid: i32) -> Option<u64> {
+    std::fs::metadata(format!("/proc/{pid}/ns/pid")).ok().map(|m| m.ino())
+}
+
+/// Whether `pid` is a member of a container group: its pid namespace is the container's and,
+/// when a cgroup id is known, its cgroup path names the container. No process-group test, so a
+/// harness child that called `setsid` stays bound.
+fn in_container(pid: i32, c: &ContainerPeer) -> bool {
+    c.pidns != 0 && pidns(pid) == Some(c.pidns) && c.cgroup.as_ref().is_none_or(|id| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|g| g.contains(id.as_str())))
+}
+
+fn container_holder(inode: u64) -> Option<SessionId> {
+    let bound = containers().clone();
+    if bound.is_empty() {
+        return None;
+    }
+    let pids: Vec<i32> = std::fs::read_dir("/proc").ok()?.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok()).collect();
+    bound.into_iter().find(|(_, g)| pids.iter().any(|&pid| in_container(pid, g) && holds(pid, inode))).map(|(s, _)| s)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Peer {
@@ -18,7 +70,9 @@ pub fn resolve(peer: SocketAddr, local: SocketAddr, groups: &[(SessionId, i32)])
     groups
         .iter()
         .find(|(_, pgid)| crate::process::group_members(*pgid).into_iter().any(|(pid, _)| holds(pid, inode)))
-        .map_or(Peer::Unknown, |(session, _)| Peer::Session(session.clone()))
+        .map(|(session, _)| session.clone())
+        .or_else(|| container_holder(inode))
+        .map_or(Peer::Unknown, Peer::Session)
 }
 
 /// The pid holding the connecting socket, from every process the node can inspect. For logs and

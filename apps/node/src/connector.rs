@@ -2,22 +2,24 @@
 //! every unacked outbox row in `node_seq` order with one batch in flight per session, job
 //! dispatch deduped by `eid`, the `ping` text, and backoff from 250 ms doubling to 5 s.
 
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::Duration;
+pub mod proxy;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    CpToNode, EventId, Job, JobResult, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, NodeCapabilities, PROTOCOL_VERSION, RejectReason,
-    Seq, SessionId, parse_cp_to_node,
+    CpId, CpToNode, EventId, Job, JobResult, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities, PROTOCOL_VERSION,
+    RejectReason, Seq, SessionId, parse_cp_to_node,
 };
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 
+use crate::cps::CpUrls;
 use crate::outbox::{Result, Store};
+use crate::tokens::lock_recover;
 
 /// Runs one job and says whether the node accepted it. Called at most once per job `eid`.
 pub type JobHandler = Arc<dyn Fn(SessionId, Seq, Job) -> BoxFuture<'static, JobResult> + Send + Sync>;
@@ -47,6 +49,66 @@ const FRAME_OVERHEAD: usize = 256;
 enum Outcome {
     Closed { welcomed: bool },
     Fatal(u16),
+    /// `moved`: the deployment gave up the role; reconnect to `to` first.
+    Moved { to: CpId },
+    /// 4503 `not_yet`: the hand-off target is not primary yet.
+    NotYet,
+    /// 4409 without a `moved` frame: a replica of an M3-era control plane.
+    Replica,
+}
+
+/// How the link finds a deployment across hand-offs and failures (M4 §1.10).
+pub struct Opts {
+    /// The per-deployment URL map; without it the link only ever dials `Link::cp_url`.
+    pub cps: Option<Arc<CpUrls>>,
+    /// `--cp-failover-ms`: how long the current deployment may refuse or drop every attempt
+    /// before the node tries the others.
+    pub failover: Duration,
+    /// How long a 4503 `not_yet` target is retried before the reconnect order takes over.
+    pub handoff_timeout: Duration,
+    pub env: proxy::Env,
+    /// Told of every `moved`, before the node reconnects (the repo provider re-pushes on `force`).
+    pub on_moved: Option<Arc<dyn Fn(MovedReason) + Send + Sync>>,
+    /// The URL of the deployment the link is on now, for jobs that call it.
+    pub current: Arc<Mutex<String>>,
+}
+
+pub const FAILOVER_DEFAULT: Duration = Duration::from_secs(60);
+pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
+const NOT_YET_RETRY: Duration = Duration::from_millis(250);
+
+impl Opts {
+    pub fn new(cps: Option<Arc<CpUrls>>) -> Self {
+        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default() }
+    }
+}
+
+/// Which deployment the link dials next. One target at a time; `failing` remembers, per URL,
+/// since when every attempt failed, so a deployment that stays dead is skipped quickly.
+struct Dialer {
+    url: String,
+    failing: HashMap<String, Instant>,
+    not_yet_since: Option<Instant>,
+    /// A `moved` came since the last link that was welcomed and then closed.
+    moved: bool,
+}
+
+impl Dialer {
+    /// The next URL after the current one in the reconnect order.
+    fn advance(&mut self, cps: Option<&CpUrls>) {
+        let Some(cps) = cps else { return };
+        let order: Vec<String> = cps.order().into_iter().map(|(_, u)| u).collect();
+        let i = order.iter().position(|u| u == &self.url);
+        let next = match i {
+            Some(i) => order.iter().cycle().skip(i + 1).take(order.len()).find(|u| *u != &self.url),
+            None => order.first(),
+        };
+        if let Some(n) = next {
+            eprintln!("connector: trying {n}");
+            self.url = n.clone();
+        }
+        self.not_yet_since = None;
+    }
 }
 
 pub fn connect_url(cp_url: &str) -> Result<String> {
@@ -60,34 +122,92 @@ pub fn connect_url(cp_url: &str) -> Result<String> {
 
 /// Runs the link until a fatal close. Every other failure reconnects with backoff.
 pub async fn run(store: Arc<Store>, link: Link, jobs: JobHandler) -> Stop {
+    run_with(store, link, jobs, Opts::new(None)).await
+}
+
+/// [`run`] across the user's deployments: `moved` and the URL map pick the next one.
+pub async fn run_with(store: Arc<Store>, link: Link, jobs: JobHandler, opts: Opts) -> Stop {
     let mut backoff = BACKOFF_START;
+    let mut dialer = Dialer { url: link.cp_url.clone(), failing: HashMap::new(), not_yet_since: None, moved: false };
     loop {
-        let outcome = connect_once(&store, &link, &jobs).await;
+        *lock_recover(&opts.current) = dialer.url.clone();
+        let outcome = connect_once(&store, &link, &jobs, &dialer.url, &opts).await;
         if let Some(c) = &link.coord {
             c.detach();
         }
+        let now = Instant::now();
+        let cps = opts.cps.as_deref();
         match outcome {
             Ok(Outcome::Fatal(code)) => {
                 eprintln!("connector: control plane closed with {code}; not retrying");
                 return Stop::Fatal(code);
             }
-            Ok(Outcome::Closed { welcomed }) => {
-                if welcomed {
+            Ok(Outcome::Moved { to }) => {
+                dialer.not_yet_since = None;
+                match cps.and_then(|c| c.url(&to)) {
+                    Some(url) => {
+                        eprintln!("connector: moved to {to} at {url}");
+                        dialer.url = url;
+                    }
+                    None => {
+                        eprintln!("connector: moved to {to}, whose URL this node does not know");
+                        dialer.advance(cps);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(BACKOFF_MAX);
+                        continue;
+                    }
+                }
+                // Two deployments that each name the other (a replica answering a draining primary's
+                // `moved`) must not spin: the first move is immediate, a repeat backs off.
+                if dialer.moved {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
+                } else {
                     backoff = BACKOFF_START;
                 }
+                dialer.moved = true;
+                continue;
             }
-            Err(e) => eprintln!("connector: {e}"),
+            Ok(Outcome::NotYet) => {
+                let since = *dialer.not_yet_since.get_or_insert(now);
+                if now.duration_since(since) < opts.handoff_timeout {
+                    tokio::time::sleep(NOT_YET_RETRY).await;
+                    continue;
+                }
+                eprintln!("connector: {} was not primary within the hand-off timeout", dialer.url);
+                dialer.advance(cps);
+                backoff = BACKOFF_START;
+            }
+            Ok(Outcome::Replica) => {
+                eprintln!("connector: {} is a replica", dialer.url);
+                dialer.advance(cps);
+            }
+            Ok(Outcome::Closed { welcomed: true }) => {
+                dialer.moved = false;
+                dialer.failing.remove(&dialer.url);
+                dialer.not_yet_since = None;
+                backoff = BACKOFF_START;
+            }
+            other => {
+                if let Err(e) = other {
+                    eprintln!("connector: {e}");
+                }
+                let since = *dialer.failing.entry(dialer.url.clone()).or_insert(now);
+                if now.duration_since(since) >= opts.failover {
+                    eprintln!("connector: {} failed every attempt for {} ms", dialer.url, opts.failover.as_millis());
+                    dialer.advance(cps);
+                }
+            }
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
 }
 
-async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler) -> Result<Outcome> {
-    let mut req = connect_url(&link.cp_url)?.into_client_request()?;
-    req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {}", link.token))?);
-    let mut ws = match tokio_tungstenite::connect_async(req).await {
-        Ok((ws, _)) => ws,
+async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &str, opts: &Opts) -> Result<Outcome> {
+    let url = connect_url(cp_url)?;
+    let mut ws = match proxy::dial(&url, &link.token, &opts.env).await {
+        Ok(ws) => ws,
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) if resp.status() == 401 => return Ok(Outcome::Fatal(4001)),
         Err(e) => return Err(e.into()),
     };
@@ -122,7 +242,12 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler) -> Result<O
                     Message::Text(t) => t,
                     Message::Close(frame) => {
                         let code = frame.map(|f| u16::from(f.code)).unwrap_or(1005);
-                        return Ok(if code == 4001 || code == 4002 { Outcome::Fatal(code) } else { Outcome::Closed { welcomed } });
+                        return Ok(match code {
+                            4001 | 4002 => Outcome::Fatal(code),
+                            4503 => Outcome::NotYet,
+                            4409 => Outcome::Replica,
+                            _ => Outcome::Closed { welcomed },
+                        });
                     }
                     _ => continue,
                 };
@@ -134,12 +259,16 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler) -> Result<O
                     Err(e) => { eprintln!("connector: dropped frame: {e}"); continue; }
                 };
                 match frame {
-                    CpToNode::Welcome { .. } => {
+                    CpToNode::Welcome { cp, endpoints, .. } => {
                         eprintln!("connector: welcomed");
+                        if let (Some(cps), Some(cp)) = (&opts.cps, &cp) {
+                            cps.on_welcome(cp_url, cp, endpoints.as_deref().unwrap_or_default());
+                        }
                         welcomed = true;
                         in_flight.clear();
                         if let Some(c) = &link.coord {
                             c.attach(coord_tx.clone());
+                            c.attach_leases(coord_tx.clone(), cp.is_some());
                         }
                     }
                     CpToNode::CoordReply { call, reply } => {
@@ -162,6 +291,20 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler) -> Result<O
                         let result = dispatch(store, jobs, &session, seq, &eid, body).await?;
                         let ack = json!({ "t": "job_ack", "session": session, "seq": seq, "result": result });
                         ws.send(Message::text(ack.to_string())).await?;
+                    }
+                    CpToNode::BudgetGrant { root, lease } => {
+                        if let Some(c) = &link.coord {
+                            c.on_grant(&root, &lease);
+                        }
+                    }
+                    CpToNode::Moved { to, reason, url } => {
+                        if let (Some(c), Some(u)) = (opts.cps.as_deref(), url.as_deref()) {
+                            c.on_moved(&to, u);
+                        }
+                        if let Some(f) = &opts.on_moved {
+                            f(reason);
+                        }
+                        return Ok(Outcome::Moved { to });
                     }
                 }
             }

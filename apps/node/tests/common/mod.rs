@@ -4,6 +4,8 @@
 //! the SessionDO's disk; `kill` drops the listener and every socket at once.
 #![allow(dead_code, clippy::result_large_err)]
 
+pub mod upstream;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,12 +26,39 @@ pub struct CpLog {
     pub deduped: usize,
     pub gaps_rejected: usize,
     pub hellos: usize,
+    /// The newest `hello` frame, as sent.
+    pub last_hello: Option<Value>,
     /// Jobs to deliver, per session, in order: (seq, eid, body).
     pub jobs: HashMap<String, VecDeque<(u64, String, Value)>>,
     pub job_acks: Vec<Value>,
     pub claims: Vec<Value>,
     /// Wakes every connection to deliver newly pushed jobs, as the SessionDO's kick does.
     pub kick: Arc<tokio::sync::Notify>,
+    /// Upgrades accepted, whatever happened after.
+    pub connects: usize,
+    pub script: Script,
+}
+
+/// How a fake deployment answers a node (M4 §1.10). `script` is per `FakeCp`, so two of them
+/// sharing one log (a replicated log) still act as different deployments.
+#[derive(Clone, Debug, Default)]
+pub struct Script {
+    /// Sent in `welcome` with `endpoints`, as an M4 control plane does.
+    pub cp: Option<String>,
+    pub endpoints: Vec<Value>,
+    pub on_connect: OnConnect,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum OnConnect {
+    #[default]
+    Accept,
+    /// A deployment that lost the role: `moved` then close 4409.
+    Moved { to: String, reason: String },
+    /// `moved` naming the target's URL, for a node no welcome told about it.
+    MovedWithUrl { to: String, reason: String, url: String },
+    /// Close at once with this code (4503 not_yet, or 4409 from an M3-era replica).
+    Close(u16),
 }
 
 pub struct FakeCp {
@@ -38,17 +67,32 @@ pub struct FakeCp {
     /// What `POST /api/pair/claim` hands out.
     pub node: String,
     pub log: Arc<Mutex<CpLog>>,
+    pub script: Arc<Mutex<Script>>,
+    pub connects: Arc<std::sync::atomic::AtomicUsize>,
     task: Option<JoinHandle<()>>,
 }
 
 impl FakeCp {
     pub async fn start(token: &str) -> FakeCp {
+        let node = format!("node:{}", ulid::Ulid::generate());
+        Self::start_with_log(token, node, Arc::default()).await
+    }
+
+    /// Another deployment holding the same log, as a replica that has applied every entry.
+    pub async fn start_with_log(token: &str, node: String, log: Arc<Mutex<CpLog>>) -> FakeCp {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let node = format!("node:{}", ulid::Ulid::generate());
-        let mut cp = FakeCp { addr, token: token.into(), node, log: Arc::default(), task: None };
-        cp.task = Some(tokio::spawn(serve(listener, cp.token.clone(), cp.node.clone(), cp.log.clone())));
+        let mut cp = FakeCp { addr, token: token.into(), node, log, script: Arc::default(), connects: Arc::default(), task: None };
+        cp.task = Some(tokio::spawn(serve(listener, cp.token.clone(), cp.node.clone(), cp.log.clone(), cp.script.clone(), cp.connects.clone())));
         cp
+    }
+
+    pub fn set_script(&self, script: Script) {
+        *self.script.lock().unwrap() = script;
+    }
+
+    pub fn connect_count(&self) -> usize {
+        self.connects.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn url(&self) -> String {
@@ -63,8 +107,19 @@ impl FakeCp {
 
     pub async fn restart(&mut self) {
         self.kill();
-        let listener = TcpListener::bind(self.addr).await.unwrap();
-        self.task = Some(tokio::spawn(serve(listener, self.token.clone(), self.node.clone(), self.log.clone())));
+        let mut tries = 0;
+        let listener = loop {
+            match TcpListener::bind(self.addr).await {
+                Ok(l) => break l,
+                Err(e) if tries < 100 => {
+                    tries += 1;
+                    let _ = e;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("rebind {}: {e}", self.addr),
+            }
+        };
+        self.task = Some(tokio::spawn(serve(listener, self.token.clone(), self.node.clone(), self.log.clone(), self.script.clone(), self.connects.clone())));
     }
 
     /// Forgets the newest `n` events of `session`, as a log restored from an older snapshot would.
@@ -90,11 +145,11 @@ impl Drop for FakeCp {
     }
 }
 
-async fn serve(listener: TcpListener, token: String, node: String, log: Arc<Mutex<CpLog>>) {
+async fn serve(listener: TcpListener, token: String, node: String, log: Arc<Mutex<CpLog>>, script: Arc<Mutex<Script>>, connects: Arc<std::sync::atomic::AtomicUsize>) {
     let mut conns = JoinSet::new();
     loop {
         let Ok((stream, _)) = listener.accept().await else { return };
-        conns.spawn(connection(stream, token.clone(), node.clone(), log.clone()));
+        conns.spawn(connection(stream, token.clone(), node.clone(), log.clone(), script.clone(), connects.clone()));
     }
 }
 
@@ -120,7 +175,7 @@ async fn claim(mut stream: tokio::net::TcpStream, token: String, node: String, l
     stream.write_all(resp.as_bytes()).await.unwrap();
 }
 
-async fn connection(stream: tokio::net::TcpStream, token: String, node: String, log: Arc<Mutex<CpLog>>) {
+async fn connection(stream: tokio::net::TcpStream, token: String, node: String, log: Arc<Mutex<CpLog>>, script: Arc<Mutex<Script>>, connects: Arc<std::sync::atomic::AtomicUsize>) {
     let mut head = [0u8; 32];
     let n = stream.peek(&mut head).await.unwrap_or(0);
     if head[..n].starts_with(b"POST /api/pair/claim") {
@@ -139,6 +194,27 @@ async fn connection(stream: tokio::net::TcpStream, token: String, node: String, 
         }
     };
     let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, check).await else { return };
+    connects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    log.lock().unwrap().connects += 1;
+    let script = script.lock().unwrap().clone();
+    let close = |code: u16| tokio_tungstenite::tungstenite::protocol::CloseFrame { code: code.into(), reason: "".into() };
+    match &script.on_connect {
+        OnConnect::Accept => {}
+        OnConnect::Moved { to, reason } => {
+            let _ = ws.send(Message::text(json!({"t": "moved", "to": to, "reason": reason}).to_string())).await;
+            let _ = ws.close(Some(close(4409))).await;
+            return;
+        }
+        OnConnect::MovedWithUrl { to, reason, url } => {
+            let _ = ws.send(Message::text(json!({"t": "moved", "to": to, "reason": reason, "url": url}).to_string())).await;
+            let _ = ws.close(Some(close(4409))).await;
+            return;
+        }
+        OnConnect::Close(code) => {
+            let _ = ws.close(Some(close(*code))).await;
+            return;
+        }
+    }
     let mut in_flight_job: HashMap<String, u64> = HashMap::new();
     let kick = log.lock().unwrap().kick.clone();
     let mut welcomed = false;
@@ -161,8 +237,16 @@ async fn connection(stream: tokio::net::TcpStream, token: String, node: String, 
             "kick" => {}
             "hello" => {
                 welcomed = true;
-                log.lock().unwrap().hellos += 1;
-                replies.push(json!({"t": "welcome", "protocol": 1, "node": frame["node"], "server_time": "2026-11-05T00:00:00Z"}));
+                let mut l = log.lock().unwrap();
+                l.hellos += 1;
+                l.last_hello = Some(frame.clone());
+                drop(l);
+                let mut welcome = json!({"t": "welcome", "protocol": 1, "node": frame["node"], "server_time": "2026-11-05T00:00:00Z"});
+                if let Some(cp) = &script.cp {
+                    welcome["cp"] = json!(cp);
+                    welcome["endpoints"] = json!(script.endpoints);
+                }
+                replies.push(welcome);
             }
             "events" => replies.push(append(&log, frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap())),
             "job_ack" => {

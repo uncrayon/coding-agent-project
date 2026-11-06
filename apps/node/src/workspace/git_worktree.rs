@@ -1,124 +1,19 @@
-//! The session workspace (§1.8): one git worktree per session on branch `alethio/<ulid>`,
-//! every git call hardened against the repo's own config and hooks, and the end-of-turn
-//! checkpoint whose `Causation-Id` trailer is the `eid` of the turn's terminal `status`.
+//! The `git-worktree` provider (M1 to M3): one worktree per session of a node-local repo.
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 
 use alethio_protocol::*;
 
+use super::{Git, Prepared, TurnEnd, branch_name, finish, state_name, trailer_args, trailer_value};
 use crate::outbox::{Draft, PendingCheckpoint, Store};
 
-pub const AUTHOR_NAME: &str = "Alethio Agent";
-pub const AUTHOR_EMAIL: &str = "agent@localhost";
-
-/// Config keys that can run code or change what git reads, refused by the audit.
-const DENY_PREFIXES: [&str; 6] = ["filter.", "include.", "includeif.", "diff.", "gpg.", "alias."];
-const DENY_KEYS: [&str; 5] = ["core.fsmonitor", "core.hookspath", "core.sshcommand", "core.editor", "core.pager"];
-
-pub fn branch_name(ulid: &str) -> String {
-    format!("alethio/{ulid}")
-}
-
-/// How a turn ended, as the supervisor saw it.
-pub struct TurnEnd {
-    pub session: SessionId,
-    pub harness: HarnessId,
-    pub model: String,
-    pub repo: RepoRef,
-    pub state: StatusState,
-    pub stop_reason: Option<String>,
-    /// `Models`, when the session's calls named more than one served model.
-    pub models: Option<String>,
-    /// Compiler output still byte-equal to what was generated: never committed, never dirty.
-    pub unchanged_generated: Vec<String>,
-    /// A `share` child: the worktree belongs to its owner, so no checkpoint here (M3 §1.12).
-    pub share: bool,
-}
-
-/// What a session's workspace is, once prepared.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Prepared {
-    pub worktree: PathBuf,
-    /// The commit the worktree started from.
-    pub base: String,
-    /// A fork's snapshot commit and the paths left out of it.
-    pub fork: Option<(String, Vec<String>)>,
-    pub share: bool,
-}
-
 /// Untracked files that look like secrets never enter a fork (M3 §1.12).
+/// Where a checkpoint commit was published, run after the commit and before its event.
+pub type Publish<'a> = dyn Fn(&Path, &str) -> Result<Option<PushedRef>, String> + 'a;
+
 const FORK_EXCLUDE_GLOBS: [&str; 6] = [".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12"];
-
-/// Runs git with an env built from empty, a throwaway `HOME`, and flags that switch off
-/// hooks, fsmonitor, external diff and attribute files.
-pub struct Git {
-    home: PathBuf,
-}
-
-impl Git {
-    pub fn new() -> Git {
-        let home = std::env::temp_dir().join(format!("alethio-git-home-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&home);
-        Git { home }
-    }
-
-    pub fn env(&self) -> Vec<(String, String)> {
-        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-        [
-            ("PATH", path),
-            ("LANG", "C.UTF-8".into()),
-            ("GIT_CONFIG_NOSYSTEM", "1".into()),
-            ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
-            ("GIT_TERMINAL_PROMPT", "0".into()),
-            ("HOME", self.home.display().to_string()),
-            ("GIT_AUTHOR_NAME", AUTHOR_NAME.into()),
-            ("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL.into()),
-            ("GIT_COMMITTER_NAME", AUTHOR_NAME.into()),
-            ("GIT_COMMITTER_EMAIL", AUTHOR_EMAIL.into()),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect()
-    }
-
-    pub fn run(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
-        self.run_env(dir, args, &[])
-    }
-
-    pub fn run_env(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Result<String, String> {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .env_clear()
-            .envs(self.env())
-            .envs(extra.iter().copied())
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.attributesFile=/dev/null"])
-            .args(args)
-            .output()
-            .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
-        if !out.status.success() {
-            return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-    }
-
-    /// The first config key in `dir`'s repo or worktree config that the deny list refuses.
-    pub fn audit(&self, dir: &Path) -> Result<Option<String>, String> {
-        let list = self.run(dir, &["config", "--list", "--show-scope"])?;
-        Ok(list.lines().find_map(|line| {
-            let (scope, kv) = line.split_once('\t')?;
-            let key = kv.split_once('=').map_or(kv, |(k, _)| k).to_ascii_lowercase();
-            let denied = DENY_PREFIXES.iter().any(|p| key.starts_with(p)) || DENY_KEYS.contains(&key.as_str());
-            (scope != "command" && denied).then_some(key)
-        }))
-    }
-}
-
-impl Default for Git {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 pub struct Workspace {
     root: PathBuf,
@@ -182,6 +77,7 @@ impl Workspace {
     pub fn prepare_for(&self, repo: &RepoRef, ulid: &str, spawner_session: &SessionId) -> Result<Prepared, String> {
         let wt = self.worktree_path(ulid);
         match repo {
+            RepoRef::Remote { .. } | RepoRef::Container { .. } | RepoRef::Dolt { .. } => Err(format!("workspace provider {:?} is not available on this node", repo.provider())),
             RepoRef::NodeLocal { .. } => Ok(Prepared { base: self.prepare(repo, ulid)?, worktree: wt, fork: None, share: false }),
             RepoRef::SessionShare { node, parent } => {
                 if node != &self.node {
@@ -209,10 +105,23 @@ impl Workspace {
     /// Snapshots `owner`'s worktree, uncommitted and untracked files included, without touching
     /// its index or HEAD, then adds the child's worktree on branch `alethio/<child ulid>`.
     fn fork(&self, owner: &Path, ulid: &str, spawner: &SessionId) -> Result<(String, Vec<String>), String> {
+        let (snapshot, excluded) = self.snapshot(owner, &format!("spawn/{ulid}"), &format!("Fork for session:{ulid}"), spawner)?;
+        let wt = self.worktree_path(ulid);
+        std::fs::create_dir_all(wt.parent().expect("has parent")).map_err(|e| e.to_string())?;
+        let wt_s = wt.display().to_string();
+        let branch = branch_name(ulid);
+        self.git.run(owner, &["worktree", "add", "-q", "-b", &branch, &wt_s, &snapshot])?;
+        Ok((snapshot, excluded))
+    }
+
+    /// The M3 fork snapshot (M3 §1.12): a commit of `owner`'s worktree built in a temporary index,
+    /// leaving out the compiler's files, `.agent/`, `.alethio/` and secret-looking untracked
+    /// files. Returns the commit and the paths left out.
+    pub fn snapshot(&self, owner: &Path, causation: &str, subject: &str, spawner: &SessionId) -> Result<(String, Vec<String>), String> {
         if let Some(key) = self.git.audit(owner)? {
             return Err(format!("repo config sets {key}; refusing to fork it"));
         }
-        let index = std::env::temp_dir().join(format!("alethio-fork-{ulid}.index"));
+        let index = std::env::temp_dir().join(format!("alethio-fork-{}.index", ulid::Ulid::generate()));
         let index_s = index.display().to_string();
         let env = [("GIT_INDEX_FILE", index_s.as_str())];
         let head = self.git.run(owner, &["rev-parse", "-q", "--verify", "HEAD"]).ok();
@@ -241,36 +150,36 @@ impl Workspace {
             args.extend(manifest.iter().map(|p| format!(":(exclude,literal){p}")));
             self.git.run_env(owner, &args.iter().map(String::as_str).collect::<Vec<_>>(), &env)?;
             let tree = self.git.run_env(owner, &["write-tree"], &env)?;
-            let message = format!("Fork for session:{ulid}\n\nAgent-Session: {spawner}\nCausation-Id: {}", trailer_value(&format!("spawn/{ulid}")));
+            let message = format!("{subject}\n\nAgent-Session: {spawner}\nCausation-Id: {}", trailer_value(causation));
             let mut commit_args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
             if let Some(h) = &head {
                 commit_args.extend(["-p", h.as_str()]);
             }
-            let snapshot = self.git.run(owner, &commit_args)?;
-            let wt = self.worktree_path(ulid);
-            std::fs::create_dir_all(wt.parent().expect("has parent")).map_err(|e| e.to_string())?;
-            let wt_s = wt.display().to_string();
-            let branch = branch_name(ulid);
-            self.git.run(owner, &["worktree", "add", "-q", "-b", &branch, &wt_s, &snapshot])?;
-            Ok::<_, String>(snapshot)
+            self.git.run(owner, &commit_args)
         })();
         let _ = std::fs::remove_file(&index);
         Ok((result?, excluded))
     }
 
     /// The checkpoint order at the end of a turn (§1.8, steps 1 to 4).
-    pub fn end_turn(&self, store: &Store, end: TurnEnd) -> Result<(), String> {
+    pub fn end_turn(&self, store: &Store, end: TurnEnd) -> Result<Option<Checkpoint>, String> {
+        self.end_turn_with(store, end, &|_, _| Ok(None))
+    }
+
+    /// [`Self::end_turn`] with `publish` run between the commit and the `workspace` event, so the
+    /// event can name where the commit went (the repo provider's push).
+    pub fn end_turn_with(&self, store: &Store, end: TurnEnd, publish: &Publish<'_>) -> Result<Option<Checkpoint>, String> {
         let ulid = &end.session.as_str()["session:".len()..];
         let wt = self.worktree_path(ulid);
         let status_eid = store.mint_eid();
         let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None, turn: None });
         let state = state_name(end.state);
         if end.share {
-            return finish(store, &end.session, vec![], status_eid, status, state, None);
+            return finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None);
         }
         let dirty = wt.exists() && self.git.run(&wt, &["status", "--porcelain", "-uall"])?.lines().any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
         if !dirty {
-            return finish(store, &end.session, vec![], status_eid, status, state, None);
+            return finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None);
         }
         store
             .put_pending_checkpoint(&PendingCheckpoint {
@@ -288,12 +197,12 @@ impl Workspace {
         };
         if let Some(key) = self.git.audit(&wt)? {
             let e = node_error(format!("git config sets {key}; no checkpoint committed"));
-            return finish(store, &end.session, vec![e], status_eid, status, state, None);
+            return finish(store, &end.session, vec![e], status_eid, status, state, None).map(|_| None);
         }
         let head = self.git.run(&wt, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_else(|_| "detached".into());
         if head != format!("refs/heads/{}", branch_name(ulid)) {
             let e = node_error(format!("HEAD is {head}, not {}; no checkpoint committed", branch_name(ulid)));
-            return finish(store, &end.session, vec![e], status_eid, status, state, None);
+            return finish(store, &end.session, vec![e], status_eid, status, state, None).map(|_| None);
         }
         let parent = self.git.run(&wt, &["rev-parse", "HEAD"])?;
         self.git.run(&wt, &["add", "-A"])?;
@@ -317,7 +226,8 @@ impl Workspace {
         let mut args = vec!["commit", "-q", "--no-verify", "--no-gpg-sign", "-m", &message];
         args.extend(trailers.iter().map(String::as_str));
         self.git.run(&wt, &args)?;
-        self.complete(store, &end.session, &end.repo, status_eid, status, state, &parent)
+        let pushed = publish(&wt, &self.git.run(&wt, &["rev-parse", "HEAD"])?)?;
+        self.complete(store, &end.session, &end.repo, status_eid, status, state, &parent, pushed).map(Some)
     }
 
     /// Step 4: `workspace` (caused by the status) then `status`, and the pending row cleared,
@@ -332,7 +242,8 @@ impl Workspace {
         status: EventBody,
         state: &str,
         parent: &str,
-    ) -> Result<(), String> {
+        pushed: Option<PushedRef>,
+    ) -> Result<Checkpoint, String> {
         let ulid = &session.as_str()["session:".len()..];
         let wt = self.worktree_path(ulid);
         let commit = self.git.run(&wt, &["rev-parse", "HEAD"])?;
@@ -355,14 +266,16 @@ impl Workspace {
                 harness: HarnessId::parse(trailer("Harness")?)?,
                 model: trailer("Model")?,
             },
+            vcs: None,
+            pushed,
         };
         let ws = Draft {
             eid: store.mint_eid(),
             actor: Actor::Node { node: self.node.clone() },
             causation_id: Some(status_eid.clone()),
-            body: EventBody::Workspace(checkpoint),
+            body: EventBody::Workspace(checkpoint.clone()),
         };
-        finish(store, session, vec![ws], status_eid, status, state, Some(&commit))
+        finish(store, session, vec![ws], status_eid, status, state, Some(&commit)).map(|_| checkpoint)
     }
 
     /// On node start, for each checkpoint a crash interrupted: complete it when the branch head
@@ -381,7 +294,7 @@ impl Workspace {
                 let repo = RepoRef::NodeLocal { node: self.node.clone(), name: self.repo_name_of(&wt)? };
                 let parent = self.git.run(&wt, &["rev-parse", "HEAD^"])?;
                 let status = EventBody::Status(StatusChange { state, stop_reason: p.stop_reason.clone(), detail: None, turn: None });
-                self.complete(store, &p.session, &repo, p.status_eid, status, &p.state, &parent)?;
+                self.complete(store, &p.session, &repo, p.status_eid, status, &p.state, &parent, None)?;
             } else {
                 let status = EventBody::Status(StatusChange {
                     state: StatusState::Failed,
@@ -401,55 +314,6 @@ impl Workspace {
         let repo = common.parent().ok_or("no repo dir")?;
         Ok(repo.file_name().ok_or("no repo name")?.to_string_lossy().into())
     }
-}
-
-/// A trailer value from outside the node's own constants, kept only if it cannot start a
-/// second trailer or fold into the next line (§1.9); anything else is the literal `invalid`.
-pub fn trailer_value(v: &str) -> String {
-    let safe = (1..=128).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b));
-    if safe { v.to_string() } else { "invalid".to_string() }
-}
-
-/// `--trailer` arguments for `git commit`, every value through [`trailer_value`].
-pub fn trailer_args(pairs: &[(&str, &str)]) -> Vec<String> {
-    pairs.iter().flat_map(|(k, v)| ["--trailer".to_string(), format!("{k}: {}", trailer_value(v))]).collect()
-}
-
-fn state_name(s: StatusState) -> &'static str {
-    match s {
-        StatusState::Queued => "queued",
-        StatusState::Starting => "starting",
-        StatusState::Running => "running",
-        StatusState::Idle => "idle",
-        StatusState::Done => "done",
-        StatusState::Failed => "failed",
-        StatusState::Cancelled => "cancelled",
-    }
-}
-
-/// Appends `before` then the terminal `status` under `status_eid`, clears the pending row and
-/// records the session's new state (and checkpoint), all in one transaction.
-fn finish(
-    store: &Store,
-    session: &SessionId,
-    mut before: Vec<Draft>,
-    status_eid: EventId,
-    status: EventBody,
-    state: &str,
-    checkpoint: Option<&str>,
-) -> Result<(), String> {
-    before.push(Draft { eid: status_eid, actor: Actor::Node { node: store.node().clone() }, causation_id: None, body: status });
-    store
-        .append_with(session, before, |tx| {
-            tx.execute("DELETE FROM pending_checkpoint WHERE session = ?", [session.as_str()])?;
-            tx.execute("UPDATE sessions SET state = ? WHERE session = ?", [state, session.as_str()])?;
-            if let Some(c) = checkpoint {
-                tx.execute("UPDATE sessions SET last_checkpoint = ? WHERE session = ?", [c, session.as_str()])?;
-            }
-            Ok(())
-        })
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -936,43 +800,37 @@ mod generated_tests {
     }
 }
 
+/// `git-worktree` behind the provider interface: the M1 to M3 [`Workspace`] unchanged.
+pub struct GitWorktree(pub Workspace);
 
-/// The brief's `file_*` criteria, read in `worktree` at a turn end (M3 §1.3): no symlink on the
-/// path, at most 1 MiB read, as UTF-8.
-pub fn file_checks(worktree: &Path, checks: &[FileCheck]) -> Vec<CheckResult> {
-    use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    checks
-        .iter()
-        .map(|c| {
-            let fail = |detail: String| CheckResult { criterion: c.criterion.clone(), ok: false, detail: Some(detail) };
-            if alethio_protocol::skill_path_problem(&c.path).is_some() {
-                return fail(format!("{} is not a worktree path", c.path));
-            }
-            let mut p = worktree.to_path_buf();
-            for part in c.path.split('/') {
-                p.push(part);
-                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return fail(format!("{} has a symlink on its path", c.path));
-                }
-            }
-            let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&p);
-            let mut file = match file {
-                Ok(f) => f,
-                Err(_) => return fail(format!("{} does not exist", c.path)),
-            };
-            if c.kind == FileCheckKind::FileExists {
-                return CheckResult { criterion: c.criterion.clone(), ok: true, detail: None };
-            }
-            let mut bytes = Vec::new();
-            let _ = (&mut file).take(1 << 20).read_to_end(&mut bytes);
-            let text = String::from_utf8_lossy(&bytes);
-            let want = c.text.as_deref().unwrap_or_default();
-            if text.contains(want) {
-                CheckResult { criterion: c.criterion.clone(), ok: true, detail: None }
-            } else {
-                fail(format!("{} does not contain {want:?}", c.path))
-            }
-        })
-        .collect()
+impl super::provider::WorkspaceProvider for GitWorktree {
+    fn id(&self) -> WorkspaceProviderId {
+        WorkspaceProviderId::GitWorktree
+    }
+
+    fn probe(&self) -> WorkspaceInfo {
+        WorkspaceInfo { provider: WorkspaceProviderId::GitWorktree, ready: true, detail: None }
+    }
+
+    fn prepare(&self, req: &super::provider::PrepareReq) -> Result<Prepared, super::provider::WsError> {
+        let spawner = req.spawner.clone().unwrap_or_else(|| SessionId::parse(format!("session:{}", req.ulid)).expect("ulid"));
+        Ok(self.0.prepare_for(&req.repo, &req.ulid, &spawner)?)
+    }
+
+    fn launch(&self, _prepared: &Prepared, cmd: super::provider::LaunchCmd) -> super::provider::Launch {
+        super::provider::Launch { cmd, group: super::provider::PeerGroup::OwnPgid }
+    }
+
+    fn checkpoint(&self, store: &Store, end: TurnEnd) -> Result<Option<Checkpoint>, super::provider::WsError> {
+        Ok(self.0.end_turn(store, end)?)
+    }
+
+    fn discard(&self, prepared: &Prepared) -> Result<(), super::provider::WsError> {
+        if prepared.share || !prepared.worktree.exists() {
+            return Ok(());
+        }
+        let wt = prepared.worktree.display().to_string();
+        self.0.git().run(&prepared.worktree, &["worktree", "remove", "--force", &wt])?;
+        Ok(())
+    }
 }

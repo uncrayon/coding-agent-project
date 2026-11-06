@@ -31,6 +31,7 @@ use crate::tokens::{Grant, SessionToken, Tokens};
 use crate::mapping::{Inbound, Mapped, Mapper, fit, truncate};
 use crate::outbox::{Draft, SessionRow, Store};
 use crate::process::{self, LaunchSpec};
+use crate::workspace::provider::{Launch, PeerGroup, PrepareReq, Providers, WorkspaceProvider};
 use crate::workspace::{self, Workspace};
 
 /// How permission requests are answered. `AutoAllow` exists only in `run-once` builds.
@@ -78,6 +79,9 @@ pub const MAX_LIVE_SESSIONS: usize = 12;
 /// A turn's result carries at most this much of its final answer.
 const RESULT_TEXT_MAX: usize = 16 << 10;
 
+/// What a tree's first session on this node asks its lease to be when its own caps are open.
+pub const DEFAULT_LEASE_WANT: alethio_protocol::LeaseAmount = alethio_protocol::LeaseAmount { tokens: 1_000_000, nanousd: 1_000_000_000 };
+
 /// End-of-turn step 2's ceiling (§1.8).
 const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -120,6 +124,9 @@ pub struct Supervisor {
     cfg: Config,
     live: Mutex<HashMap<SessionId, mpsc::UnboundedSender<Command>>>,
     max_live: std::sync::atomic::AtomicUsize,
+    providers: Mutex<Arc<Providers>>,
+    /// Each running session's workspace, for a repo-backed spawner's fork snapshot.
+    prepared: Mutex<HashMap<SessionId, (RepoRef, workspace::Prepared)>>,
 }
 
 fn ulid_of(session: &SessionId) -> &str {
@@ -128,7 +135,38 @@ fn ulid_of(session: &SessionId) -> &str {
 
 impl Supervisor {
     pub fn new(store: Arc<Store>, cfg: Config) -> Arc<Self> {
-        Arc::new(Self { store, cfg, live: Mutex::new(HashMap::new()), max_live: std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS) })
+        let git = workspace::git_worktree::GitWorktree(Workspace::new(&cfg.work_root, store.node().clone()));
+        let providers = Mutex::new(Arc::new(Providers::new([Arc::new(git) as Arc<dyn WorkspaceProvider>])));
+        let hub = cfg.local.hub.clone();
+        let sup = Arc::new(Self { store, cfg, live: Mutex::new(HashMap::new()), max_live: std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS), providers, prepared: Mutex::default() });
+        let weak = Arc::downgrade(&sup);
+        hub.set_fork_hook(Arc::new(move |session: &SessionId, call: &HubCallId| match weak.upgrade() {
+            Some(sup) => sup.fork_for(session, call),
+            None => Ok(None),
+        }));
+        sup
+    }
+
+    /// A `fork` spawn from `session` (M4 §1.6): the provider's fork base when it has one (`repo`
+    /// snapshots and pushes), else `None` and the M3 node-local fork applies.
+    pub fn fork_for(&self, session: &SessionId, call: &HubCallId) -> Result<Option<ForkRef>, String> {
+        let Some((repo, prepared)) = self.prepared.lock().unwrap_or_else(PoisonError::into_inner).get(session).cloned() else { return Ok(None) };
+        let provider = self.providers().for_ref(&repo).map_err(|e| e.to_string())?.clone();
+        Ok(provider.fork_base(&prepared, call).map_err(|e| e.to_string())?.map(|f| ForkRef { repo: f.repo, base: f.base }))
+    }
+
+    /// Adds or replaces workspace providers; `git-worktree` is always there.
+    pub fn add_providers(&self, extra: Vec<Arc<dyn WorkspaceProvider>>) {
+        let mut slot = self.providers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = Providers(slot.0.clone());
+        for p in extra {
+            next.add(p);
+        }
+        *slot = Arc::new(next);
+    }
+
+    pub fn providers(&self) -> Arc<Providers> {
+        self.providers.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn set_max_live(&self, n: usize) {
@@ -162,6 +200,7 @@ impl Supervisor {
                 JobResult::Failed { .. } if !self.live().contains_key(&session) => JobResult::Ok,
                 r => r,
             },
+            Job::MirrorPush { .. } => JobResult::Failed { reason: "this node does not mirror".into() },
         }
     }
 
@@ -238,6 +277,9 @@ impl Supervisor {
         self.cfg.local.gateway.drain(session, DRAIN_WITHIN).await;
         self.cfg.local.tokens.revoke(session);
         self.cfg.local.hub.close(session).await;
+        if let Some(root) = self.cfg.local.gateway.forget_tree(session) {
+            self.cfg.local.gateway.leases().session_ended(&root);
+        }
     }
 
     /// End-of-turn step 1 (§1.8): the harness group recorded for this session is killed and
@@ -248,6 +290,7 @@ impl Supervisor {
         {
             process::reap_orphan(pgid as i32, start);
         }
+        workspace::container::stop(session);
         let _ = self.store.set_adapter(session, None, None);
     }
 
@@ -281,9 +324,11 @@ impl Supervisor {
         if agent.is_none() {
             self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
         }
-        let prepared = match ws.prepare_for(&start.repo, &ulid, &spawner) {
+        let providers = self.providers();
+        let prepared = match providers.for_ref(&start.repo).and_then(|p| p.prepare(&PrepareReq { repo: start.repo.clone(), ulid: ulid.clone(), spawner: Some(spawner.clone()) })) {
             Ok(p) => p,
             Err(e) => {
+                let e = e.to_string();
                 if agent.is_some() {
                     self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
                 }
@@ -297,6 +342,7 @@ impl Supervisor {
         }
         report.worktree = prepared.worktree.clone();
         let _ = self.store.set_last_checkpoint(&session, &prepared.base);
+        self.prepared.lock().unwrap_or_else(PoisonError::into_inner).insert(session.clone(), (start.repo.clone(), prepared.clone()));
         let home = self.cfg.work_root.join("homes").join(&ulid);
         let wire_dir = self.cfg.data_dir.join("wire");
         if let Err(e) = std::fs::create_dir_all(&home).and_then(|_| std::fs::create_dir_all(&wire_dir)) {
@@ -357,6 +403,9 @@ impl Supervisor {
         let opened = local.hub.open(&session, &start.harness, &start.registry, &home, agent.as_ref()).await;
         if let Some(a) = &agent {
             local.gateway.set_limits(&session, a.limits);
+            local.gateway.set_tree(&session, &a.root);
+            let want = alethio_protocol::LeaseAmount { tokens: a.limits.tokens.unwrap_or(DEFAULT_LEASE_WANT.tokens), nanousd: a.limits.nanousd.unwrap_or(DEFAULT_LEASE_WANT.nanousd) };
+            local.gateway.leases().session_started(&a.root, want);
         }
         for u in &opened.untrusted {
             self.error(&session, "hub", format!("mcp server {} is not trusted on this node; run alethio-node mcp trust {} {}", u.server, u.server, u.launch_sha256));
@@ -385,8 +434,15 @@ impl Supervisor {
 
         let wire_path = wire_dir.join(format!("{ulid}.jsonl"));
         let ctx = agent.as_ref().map(|a| TurnCtx { checks: a.checks.clone(), worktree: report.worktree.clone() });
-        let result = self.drive(&session, &start.harness, &start.prompt, launched.spec, &launched.acp, &token, &wire_path, &mut commands, ctx).await;
+        let mut spec = launched.spec;
+        // Only a repo-remote workspace runs git against the control plane; no other harness gets the variable.
+        if matches!(start.repo, alethio_protocol::RepoRef::Remote { .. }) {
+            spec.env.push((workspace::repo::TOKEN_VAR.into(), token.expose().into()));
+        }
+        let Launch { cmd: spec, group } = providers.for_ref(&start.repo).expect("prepared above").launch(&prepared, spec);
+        let result = self.drive(&session, &start.harness, &start.prompt, spec, &group, &launched.acp, &token, &wire_path, &mut commands, ctx).await;
         self.teardown(&session).await;
+        self.prepared.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
         commands.close();
         while let Ok(cmd) = commands.try_recv() {
             cmd.reply(JobResult::Failed { reason: "session ended".into() });
@@ -449,7 +505,8 @@ impl Supervisor {
     fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, unchanged_generated: Vec<String>, share: bool, mut report: TurnReport) -> TurnReport {
         let (model, models) = self.served_models(session, &start.model);
         let end = workspace::TurnEnd { session: session.clone(), harness: start.harness.clone(), model, repo: start.repo.clone(), state, stop_reason, models, unchanged_generated, share };
-        if let Err(e) = self.workspace().end_turn(&self.store, end) {
+        let checkpointed = self.providers().for_ref(&start.repo).and_then(|p| p.checkpoint(&self.store, end));
+        if let Err(e) = checkpointed {
             eprintln!("supervisor: end of turn for {session} failed: {e}");
             return self.finish_failed(session, report, &format!("end of turn: {e}"));
         }
@@ -493,6 +550,7 @@ impl Supervisor {
         harness: &HarnessId,
         prompt: &str,
         spec: LaunchSpec,
+        group: &PeerGroup,
         acp: &AcpSetup,
         token: &SessionToken,
         wire_path: &Path,
@@ -502,6 +560,13 @@ impl Supervisor {
         let stderr = std::fs::File::create(wire_path.with_extension("stderr")).map_err(|e| e.to_string())?;
         let mut spawned = process::spawn(&spec, Stdio::from(stderr)).map_err(|e| format!("spawn {}: {e}", spec.program.display()))?;
         let pgid = spawned.pgid;
+        if let PeerGroup::Container { name, .. } = group
+            && let Err(e) = workspace::container::bind_peer(session, group).await
+        {
+            process::kill_group(pgid);
+            let _ = workspace::container::remove(&workspace::container::docker_bin(), name);
+            return Err(e);
+        }
         let _ = self.store.set_adapter(session, Some(pgid as i64), Some(&spawned.start_time));
         let stdin = spawned.child.stdin.take().expect("piped");
         let stdout = spawned.child.stdout.take().expect("piped");

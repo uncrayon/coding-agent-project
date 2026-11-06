@@ -27,11 +27,17 @@ const USAGE: &str = "usage:
                       [--name <name>] [--models <m1,m2>] [--node-bin <path>] [--claude-bin <path>] [--harness-dir <dir>]
   alethio-node serve --data <dir> [--local-port <n>] [--harness-proxy-env keep|drop]
                      [--gateway-test-limits max_calls=<n>,max_output_tokens=<n>]
-                     [--max-live-sessions <n>] [--unsafe-trust-peer-pid <pid>]
+                     [--max-live-sessions <n>] [--unsafe-trust-peer-pid <pid>] [--container-image <ref>]
+                     [--cp-failover-ms <n>] [--features mirror] [--mirror-allow-file]
   alethio-node secrets set <provider/<id> | mcp/<server>/<VAR> | a2a/<agent>/token> --stdin --data <dir>
   alethio-node mcp list --data <dir>
   alethio-node mcp trust <server> <launch_sha256> --data <dir>
-  alethio-node harnesses --data <dir>";
+  alethio-node harnesses --data <dir>
+  alethio-node dolt install --from-image <ref> --data <dir>
+  alethio-node endpoints set <cp> <url> --data <dir>
+  alethio-node endpoints list --data <dir>
+  alethio-node repo push <repo> --dir <git dir> [--trunk main] --data <dir>
+  alethio-node repo clone <repo> <dest> --data <dir>";
 
 struct Args(Vec<String>);
 
@@ -113,7 +119,7 @@ async fn enroll(args: Args) -> Result<()> {
 }
 
 /// The gateway, the hub and the loopback server they share.
-async fn local_services(args: &Args, data: &Path, store: &Arc<Store>) -> Result<Local> {
+async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, git: Option<alethio_node::gitproxy::GitUpstream>) -> Result<Local> {
     let db = data.join("node.sqlite");
     let (providers, mcp) = secrets::open(&db)?;
     let limits = args.opt("--gateway-test-limits").map(|s| s.parse::<TestLimits>()).transpose()?;
@@ -125,6 +131,7 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>) -> Result<
     for v in secrets::all_values(&db) {
         store.redactor.add(&v);
     }
+    secrets::watch(&db, store.redactor.clone(), Duration::from_millis(500));
     let tokens = Arc::new(Tokens::new(store.redactor.clone()));
     let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, limits, tokens.clone());
     let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
@@ -145,7 +152,7 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>) -> Result<
         }),
         trusted_pid,
     };
-    let server = local_http::bind(port, tokens.clone(), gateway.clone(), hub.clone(), Some(peers)).await?;
+    let server = local_http::bind_with_git(port, tokens.clone(), gateway.clone(), hub.clone(), Some(peers), git).await?;
     eprintln!("serve: loopback gateway and hub on {}", server.addr);
     Ok(Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env })
 }
@@ -156,8 +163,11 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let store = Arc::new(Store::open(&data.join("node.sqlite"), id.node.clone())?);
     let work_root = PathBuf::from(&id.work_root);
     supervisor::recover(&store, &work_root)?;
-    let local = local_services(&args, &data, &store).await?;
+    let current_cp: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(id.cp_url.clone()));
+    let upstream = alethio_node::gitproxy::GitUpstream { current: current_cp.clone(), node_token: id.token.clone() };
+    let local = local_services(&args, &data, &store, Some(upstream.clone())).await?;
     let paths = HarnessPaths { node_bin: id.node_bin.into(), harness_dir: id.harness_dir.into(), claude_bin: id.claude_bin.into() };
+    let (work_root_for_providers, harness_dir_for_providers) = (work_root.clone(), paths.harness_dir.clone());
     let gateway_models = local.gateway.models();
     let model_ids: Vec<String> = gateway_models.iter().map(|m| m.id.clone()).collect();
     let harnesses = harness_infos(&paths, &model_ids).await;
@@ -166,26 +176,82 @@ async fn serve(args: Args) -> Result<ExitCode> {
     }
     let max_live: usize = args.opt("--max-live-sessions").map(|n| n.parse()).transpose()?.unwrap_or(supervisor::MAX_LIVE_SESSIONS);
     // Peer binding reads /proc, so only a Linux node runs trees (M3 §3).
-    let features = cfg!(target_os = "linux").then(|| vec!["agents".to_string()]);
-    let capabilities = NodeCapabilities {
+    let mirror_enabled = args.opt("--features").is_some_and(|f| f.split(',').any(|x| x == "mirror"));
+    let mut features: Option<Vec<String>> = cfg!(target_os = "linux").then(|| ["agents", "endpoints", "leases"].map(String::from).to_vec());
+    if mirror_enabled {
+        features.get_or_insert_with(Vec::new).push("mirror".into());
+    }
+    let mut capabilities = NodeCapabilities {
         os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         harnesses,
         gateway: GatewayInfo { models: gateway_models },
         features,
         max_live_sessions: Some(max_live as u64),
+        workspaces: None,
     };
     let coord = alethio_node::coord::CoordClient::new();
     local.hub.connect(coord.clone(), secrets::A2aSecrets::new(&data.join("node.sqlite")));
+    coord.set_leases(local.gateway.leases());
     store.redactor.add(&id.token);
-    let sup = Supervisor::new(store.clone(), Config { data_dir: data, work_root, paths, policy: Policy::AskUser, local });
+    let local_url = local.url.clone();
+    let sup = Supervisor::new(store.clone(), Config { data_dir: data.clone(), work_root, paths, policy: Policy::AskUser, local });
     sup.set_max_live(max_live);
+    let dolt = alethio_node::workspace::dolt::DoltProvider::new(&work_root_for_providers, store.node().clone(), &data.join("bin/dolt"));
+    let repo = Arc::new(alethio_node::workspace::repo::RepoProvider::new(&work_root_for_providers, store.node().clone(), upstream, &local_url, store.redactor.clone()));
+    sup.add_providers(vec![Arc::new(dolt), repo.clone()]);
+    if let Some(image) = args.opt("--container-image") {
+        let provider = alethio_node::workspace::container::ContainerProvider::new(&work_root_for_providers, store.node().clone(), &image, &harness_dir_for_providers);
+        match provider.recover(&store) {
+            Ok(removed) => removed.iter().for_each(|n| eprintln!("serve: removed container {n} of an ended session")),
+            Err(e) => eprintln!("serve: container recover: {e}"),
+        }
+        sup.add_providers(vec![Arc::new(provider)]);
+    }
+    capabilities.workspaces = Some(sup.providers().probe_all());
+    let mirror = mirror_enabled.then(|| alethio_node::gitproxy::Mirror {
+        current: current_cp.clone(),
+        node_token: id.token.clone(),
+        db: data.join("node.sqlite"),
+        allow_file: args.flag("--mirror-allow-file"),
+    });
+    let mirror = mirror.map(Arc::new);
     let jobs: JobHandler = Arc::new(move |session, _seq, job| {
         let sup = sup.clone();
-        async move { sup.handle_job(session, job).await }.boxed()
+        let mirror = mirror.clone();
+        async move {
+            match (job, mirror) {
+                (Job::MirrorPush { repo, url, git_ref, commit }, Some(m)) => match m.push(&repo, &url, &git_ref, &commit).await {
+                    Ok(()) => JobResult::Ok,
+                    Err(reason) => JobResult::Failed { reason },
+                },
+                (job, _) => sup.handle_job(session, job).await,
+            }
+        }
+        .boxed()
     });
+    let cps = Arc::new(alethio_node::cps::CpUrls::open(&data.join("node.sqlite"), &id.cp_url)?);
+    let mut opts = connector::Opts::new(Some(cps));
+    opts.current = current_cp;
+    let repush_store = store.clone();
+    opts.on_moved = Some(Arc::new(move |reason| {
+        if reason == MovedReason::Force {
+            let (repo, store) = (repo.clone(), repush_store.clone());
+            tokio::task::spawn_blocking(move || {
+                for (ulid, r) in repo.repush_live(&store) {
+                    match r {
+                        Ok(p) => eprintln!("serve: re-pushed {} at {}", p.git_ref, p.commit),
+                        Err(e) => eprintln!("serve: re-push of alethio/{ulid} failed: {e}"),
+                    }
+                }
+            });
+        }
+    }));
+    if let Some(ms) = args.opt("--cp-failover-ms") {
+        opts.failover = Duration::from_millis(ms.parse()?);
+    }
     let link = Link { coord: Some(coord), cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };
     eprintln!("serve: node {} connecting", store.node());
-    let connector::Stop::Fatal(code) = connector::run(store, link, jobs).await;
+    let connector::Stop::Fatal(code) = connector::run_with(store, link, jobs, opts).await;
     eprintln!("serve: stopped, control plane closed with {code}");
     Ok(ExitCode::from(2))
 }
@@ -259,6 +325,65 @@ async fn harnesses_cmd(args: Args) -> Result<()> {
     Ok(())
 }
 
+fn repo_cmd(args: Args) -> Result<()> {
+    let data = private_dir(Path::new(&args.need("--data")?))?;
+    let id = read_identity(&open_db(&data.join("node.sqlite"))?)?.ok_or("not enrolled; run alethio-node enroll first")?;
+    let up = alethio_node::gitproxy::GitUpstream { current: Arc::new(std::sync::Mutex::new(id.cp_url.clone())), node_token: id.token.clone() };
+    let git = alethio_node::workspace::Git::new();
+    let p0 = (alethio_node::p0::PACK_MAX_BYTES, alethio_node::p0::OBJECT_MAX_BYTES);
+    match (args.0.first().map(String::as_str), args.0.get(1)) {
+        (Some("push"), Some(repo)) => {
+            let repo = RepoName::parse(repo.clone())?;
+            let dir = PathBuf::from(args.need("--dir")?);
+            let trunk = args.opt("--trunk").unwrap_or_else(|| "main".into());
+            for r in alethio_node::workspace::repo::import(&git, &up, &repo, &dir, &trunk, p0.0, p0.1)? {
+                println!("PUSHED {r}");
+            }
+        }
+        (Some("clone"), Some(repo)) => {
+            let repo = RepoName::parse(repo.clone())?;
+            let dest = args.0.get(2).filter(|d| !d.starts_with("--")).ok_or("usage: alethio-node repo clone <repo> <dest> --data <dir>")?;
+            alethio_node::workspace::repo::clone(&git, &up, &repo, Path::new(dest))?;
+            println!("CLONED {repo} {dest}");
+        }
+        _ => return Err(format!("usage: alethio-node repo push|clone\n{USAGE}").into()),
+    }
+    Ok(())
+}
+
+fn endpoints_cmd(args: Args) -> Result<()> {
+    let data = private_dir(Path::new(&args.need("--data")?))?;
+    let db = data.join("node.sqlite");
+    let id = read_identity(&open_db(&db)?)?.ok_or("not enrolled; run alethio-node enroll first")?;
+    let cps = alethio_node::cps::CpUrls::open(&db, &id.cp_url)?;
+    match (args.0.first().map(String::as_str), args.0.get(1), args.0.get(2)) {
+        (Some("set"), Some(cp), Some(url)) if !cp.starts_with("--") && !url.starts_with("--") => {
+            connector::connect_url(url)?;
+            cps.set(&CpId::parse(cp.clone())?, url);
+            println!("ENDPOINT {cp} {url}");
+        }
+        (Some("list"), ..) => {
+            for (cp, url, source) in cps.rows() {
+                println!("ENDPOINT {cp} {url} source={source}");
+            }
+        }
+        _ => return Err(format!("usage: alethio-node endpoints set <cp> <url> | list --data <dir>\n{USAGE}").into()),
+    }
+    Ok(())
+}
+
+fn dolt_cmd(args: Args) -> Result<()> {
+    if args.0.first().map(String::as_str) != Some("install") {
+        return Err(format!("usage: alethio-node dolt install --from-image <ref> --data <dir>\n{USAGE}").into());
+    }
+    let data = private_dir(Path::new(&args.need("--data")?))?;
+    let image = args.need("--from-image")?;
+    let docker = alethio_node::workspace::container::docker_bin();
+    let bin = alethio_node::workspace::dolt::install(&docker, &image, &data, alethio_node::p0::DOLT_SHA256)?;
+    println!("DOLT installed {} sha256 {}", bin.display(), alethio_node::p0::DOLT_SHA256);
+    Ok(())
+}
+
 #[cfg(feature = "test-auto-allow")]
 async fn run_once(args: Args) -> Result<()> {
     let data = private_dir(Path::new(&args.need("--data")?))?;
@@ -268,7 +393,7 @@ async fn run_once(args: Args) -> Result<()> {
     let paths = paths_from(&args)?;
     let model = args.opt("--model").unwrap_or_else(|| "deepseek-flash".into());
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate()))?;
-    let local = local_services(&args, &data, &store).await?;
+    let local = local_services(&args, &data, &store, None).await?;
     let registry = match args.opt("--registry") {
         Some(f) => parse_json::<RegistrySnapshot>(&std::fs::read_to_string(f)?)?,
         None => RegistrySnapshot::empty(),
@@ -303,6 +428,9 @@ async fn main() -> ExitCode {
         "secrets" => secrets_cmd(args).map(|_| ExitCode::SUCCESS),
         "mcp" => mcp_cmd(args).map(|_| ExitCode::SUCCESS),
         "harnesses" => harnesses_cmd(args).await.map(|_| ExitCode::SUCCESS),
+        "dolt" => dolt_cmd(args).map(|_| ExitCode::SUCCESS),
+        "endpoints" => endpoints_cmd(args).map(|_| ExitCode::SUCCESS),
+        "repo" => repo_cmd(args).map(|_| ExitCode::SUCCESS),
         #[cfg(feature = "test-auto-allow")]
         "run-once" => run_once(args).await.map(|_| ExitCode::SUCCESS),
         other => Err(format!("unknown command {other:?}\n{USAGE}").into()),

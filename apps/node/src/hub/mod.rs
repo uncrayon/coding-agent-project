@@ -121,6 +121,8 @@ pub struct Hub {
     secrets: McpSecrets,
     /// Set by `serve`; absent, no native tool is listed.
     coord: Mutex<Option<Arc<crate::coord::CoordClient>>>,
+    /// A repo-backed spawner's fork snapshot, pushed before its `fork` spawn is forwarded (M4 §1.6).
+    fork_hook: Mutex<Option<ForkHook>>,
     a2a: Mutex<Option<crate::secrets::A2aSecrets>>,
     client: reqwest::Client,
     trust: TrustTable,
@@ -128,6 +130,9 @@ pub struct Hub {
     /// MCP session id to (bearer token, Alethio session).
     mcp_ids: Mutex<HashMap<String, (String, SessionId)>>,
 }
+
+/// Snapshots and pushes a spawner's worktree for a cross-node `fork`; `Err` refuses the spawn.
+pub type ForkHook = Arc<dyn Fn(&SessionId, &HubCallId) -> Result<Option<ForkRef>, String> + Send + Sync>;
 
 fn exposed_name(server: &McpServerName, tool: &str) -> Result<String, DropReason> {
     let name = format!("{server}__{tool}");
@@ -160,10 +165,14 @@ fn random_id() -> String {
 
 impl Hub {
     pub fn new(store: Arc<Store>, secrets: McpSecrets, trust: TrustTable) -> Arc<Self> {
-        Arc::new(Self { store, secrets, trust, coord: Mutex::default(), a2a: Mutex::default(), client: crate::a2a::client(), sessions: Mutex::default(), mcp_ids: Mutex::default() })
+        Arc::new(Self { store, secrets, trust, coord: Mutex::default(), fork_hook: Mutex::default(), a2a: Mutex::default(), client: crate::a2a::client(), sessions: Mutex::default(), mcp_ids: Mutex::default() })
     }
 
     /// Connects native tools to the control plane, and outbound A2A to its secrets.
+    pub fn set_fork_hook(&self, hook: ForkHook) {
+        *lock_recover(&self.fork_hook) = Some(hook);
+    }
+
     pub fn connect(&self, coord: Arc<crate::coord::CoordClient>, a2a: crate::secrets::A2aSecrets) {
         *lock_recover(&self.coord) = Some(coord);
         *lock_recover(&self.a2a) = Some(a2a);
@@ -415,7 +424,22 @@ impl Hub {
             record.error = Some("a registered secret value is in the arguments; nothing was sent".into());
             return tool_error("refused: the arguments contain a secret value; nothing was sent");
         }
-        let reply = match coord.call(session, &record.call_id, exposed, args.clone(), NATIVE_WITHIN).await {
+        let hook = lock_recover(&self.fork_hook).clone();
+        let fork = match hook.filter(|_| exposed == "agents__spawn" && args["workspace"] == "fork") {
+            Some(hook) => {
+                let (s, c) = (session.clone(), record.call_id.clone());
+                match tokio::task::spawn_blocking(move || hook(&s, &c)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        record.outcome = McpCallOutcome::ToolError;
+                        record.error = Some(if e.starts_with("fork_secret") { "fork_secret".into() } else { "fork_failed".into() });
+                        return tool_error(&e);
+                    }
+                }
+            }
+            None => None,
+        };
+        let reply = match coord.call_with(session, &record.call_id, exposed, args.clone(), fork, NATIVE_WITHIN).await {
             Ok(r) => r,
             Err(_) => {
                 record.outcome = McpCallOutcome::Timeout;

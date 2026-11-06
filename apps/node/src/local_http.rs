@@ -75,6 +75,14 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     h("authorization").and_then(|v| v.strip_prefix("Bearer ")).or_else(|| h("x-api-key")).map(str::trim)
 }
 
+/// Git's credential: `Authorization: Basic base64(alethio:<session token>)` (M4 §1.7).
+fn basic_token(headers: &HeaderMap) -> Option<String> {
+    use base64::Engine as _;
+    let v = headers.get("authorization")?.to_str().ok()?.strip_prefix("Basic ")?;
+    let decoded = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(v.trim()).ok()?).ok()?;
+    decoded.strip_prefix("alethio:").map(str::to_string)
+}
+
 fn loopback_host(headers: &HeaderMap, port: u16) -> bool {
     let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
@@ -84,6 +92,7 @@ enum Route {
     Gateway(Wire),
     Models { anthropic: bool },
     Mcp,
+    Git,
     NotFound,
 }
 
@@ -94,6 +103,7 @@ fn route(method: &Method, path: &str) -> Route {
         (&Method::GET, "/anthropic/v1/models") => Route::Models { anthropic: true },
         (&Method::GET, "/openai/v1/models") => Route::Models { anthropic: false },
         (_, "/mcp") => Route::Mcp,
+        (&Method::GET | &Method::POST, p) if p.starts_with("/git/") => Route::Git,
         _ => Route::NotFound,
     }
 }
@@ -104,6 +114,7 @@ struct Ctx {
     gateway: Arc<Gateway>,
     hub: Arc<Hub>,
     peers: Option<PeerCheck>,
+    git: Option<crate::gitproxy::GitUpstream>,
 }
 
 async fn read(body: Incoming, limit: usize) -> Result<Bytes, Response<Body>> {
@@ -118,7 +129,14 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
     if !loopback_host(&parts.headers, ctx.port) || parts.headers.contains_key("origin") {
         return full(StatusCode::FORBIDDEN, "forbidden");
     }
-    let Some(state) = bearer(&parts.headers).and_then(|t| ctx.tokens.lookup(t)) else {
+    let is_git = matches!(route(&parts.method, parts.uri.path()), Route::Git);
+    let presented = if is_git { basic_token(&parts.headers) } else { bearer(&parts.headers).map(str::to_string) };
+    if is_git && presented.is_none() {
+        let mut r = full(StatusCode::UNAUTHORIZED, "unauthorized");
+        r.headers_mut().insert("www-authenticate", "Basic realm=\"alethio\"".parse().expect("valid"));
+        return r;
+    }
+    let Some(state) = presented.as_deref().and_then(|t| ctx.tokens.lookup(t)) else {
         eprintln!("local: {} {} with an unknown token", parts.method, parts.uri.path());
         return full(StatusCode::UNAUTHORIZED, "unauthorized");
     };
@@ -153,14 +171,24 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
             Ok(bytes) => ctx.hub.handle(&state, bearer(&parts.headers).unwrap_or(""), &parts.method, &parts.headers, bytes).await,
             Err(r) => r,
         },
+        Route::Git if revoked => full(StatusCode::UNAUTHORIZED, "revoked"),
+        Route::Git => match &ctx.git {
+            Some(up) => crate::gitproxy::serve_git(Request::from_parts(parts, body), &state.grant().session, up).await,
+            None => full(StatusCode::NOT_FOUND, "this node has no repo remote"),
+        },
         Route::NotFound => full(StatusCode::NOT_FOUND, "not found"),
     }
 }
 
 pub async fn bind(port: u16, tokens: Arc<Tokens>, gateway: Arc<Gateway>, hub: Arc<Hub>, peers: Option<PeerCheck>) -> std::io::Result<LocalServer> {
+    bind_with_git(port, tokens, gateway, hub, peers, None).await
+}
+
+/// [`bind`] with the loopback `/git` endpoint forwarding to `git` (M4 §1.7).
+pub async fn bind_with_git(port: u16, tokens: Arc<Tokens>, gateway: Arc<Gateway>, hub: Arc<Hub>, peers: Option<PeerCheck>, git: Option<crate::gitproxy::GitUpstream>) -> std::io::Result<LocalServer> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
-    let ctx = Arc::new(Ctx { port: addr.port(), tokens, gateway, hub, peers });
+    let ctx = Arc::new(Ctx { port: addr.port(), tokens, gateway, hub, peers, git });
     tokio::spawn(async move {
         loop {
             let (stream, _) = match listener.accept().await {

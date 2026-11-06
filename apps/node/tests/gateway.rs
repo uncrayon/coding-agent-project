@@ -459,7 +459,8 @@ async fn another_gateway_model_with_this_token_is_403_rejected_scope_and_never_s
 #[tokio::test]
 async fn a_call_after_the_session_fence_is_rejected_budget_and_not_sent() {
     let r = rig(canned("anthropic_messages-sse.txt"), None).await;
-    r.gateway.set_limits(&r.session, SessionLimits { tokens: Some(10), nanousd: None });
+    let one_call = alethio_node::gateway::limits::reserved_tokens(serde_json::to_vec(&anthropic_req(true)).unwrap().len(), 64);
+    r.gateway.set_limits(&r.session, SessionLimits { tokens: Some(one_call), nanousd: None });
     assert_eq!(r.post("/anthropic/v1/messages", &anthropic_req(true)).await.status(), 200);
     r.calls(1).await;
     let resp = r.post("/anthropic/v1/messages", &anthropic_req(true)).await;

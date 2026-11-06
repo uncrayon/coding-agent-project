@@ -2,6 +2,7 @@
 //! provider key added here and nowhere else, a tee that reads usage from the response, and one
 //! `model_call` event per request, priced from `pricing.json`.
 
+pub mod leases;
 pub mod limits;
 pub mod pricing;
 pub mod wire;
@@ -142,6 +143,9 @@ pub struct Gateway {
     client: reqwest::Client,
     calls: Mutex<HashMap<SessionId, Arc<Calls>>>,
     fences: Mutex<HashMap<SessionId, limits::Fence>>,
+    leases: Arc<leases::TreeLeases>,
+    /// The root of each tree session, whose lease its calls also reserve in.
+    roots: Mutex<HashMap<SessionId, SessionId>>,
 }
 
 /// What a call learned, filled in as it goes and logged once at the end.
@@ -167,6 +171,7 @@ struct Record {
     usage_unparsed: bool,
     sse: bool,
     error: Option<String>,
+    reservation: Option<limits::Reservation>,
 }
 
 fn reqwest_client() -> reqwest::Client {
@@ -182,12 +187,26 @@ fn reqwest_client() -> reqwest::Client {
 
 impl Gateway {
     pub fn new(store: Arc<Store>, profile: GatewayProfile, prices: PriceTable, secrets: ProviderSecrets, limits: Option<TestLimits>, tokens: Arc<Tokens>) -> Arc<Self> {
-        Arc::new(Self { store, profile, prices, secrets, limits, tokens, client: reqwest_client(), calls: Mutex::new(HashMap::new()), fences: Mutex::default() })
+        Arc::new(Self { store, profile, prices, secrets, limits, tokens, client: reqwest_client(), calls: Mutex::new(HashMap::new()), fences: Mutex::default(), leases: Arc::default(), roots: Mutex::default() })
     }
 
     /// The session's own caps from its job (M3 §1.2); its ok calls count against them.
+    /// Marks `session` as part of `root`'s tree: its calls also reserve inside the tree's lease.
+    pub fn set_tree(&self, session: &SessionId, root: &SessionId) {
+        lock_recover(&self.roots).insert(session.clone(), root.clone());
+    }
+
+    /// Forgets `session`'s tree; returns its root the first time.
+    pub fn forget_tree(&self, session: &SessionId) -> Option<SessionId> {
+        lock_recover(&self.roots).remove(session)
+    }
+
+    pub fn leases(&self) -> Arc<leases::TreeLeases> {
+        self.leases.clone()
+    }
+
     pub fn set_limits(&self, session: &SessionId, limits: SessionLimits) {
-        lock_recover(&self.fences).insert(session.clone(), limits::Fence { limits, tokens: 0, nanousd: 0 });
+        lock_recover(&self.fences).insert(session.clone(), limits::Fence::new(limits));
     }
 
     /// The context window the gateway profile records for `model`, if any.
@@ -229,6 +248,7 @@ impl Gateway {
             usage_unparsed: false,
             sse: false,
             error: None,
+            reservation: None,
         }
     }
 
@@ -309,7 +329,7 @@ impl Gateway {
         }
     }
 
-    fn finish(&self, grant: &Grant, r: Record, outcome: ModelCallOutcome, partial: bool) {
+    fn finish(&self, grant: &Grant, mut r: Record, outcome: ModelCallOutcome, partial: bool) {
         let mapped = (!r.usage.is_empty()).then(|| (spec(r.wire).map)(&r.usage));
         let mut error = r.error.clone().or_else(|| r.usage_unparsed.then(|| "usage_unparsed".into()));
         let cost = match (&mapped, &r.price_id, outcome) {
@@ -323,11 +343,13 @@ impl Gateway {
             },
             _ => None,
         };
-        if outcome == ModelCallOutcome::Ok
-            && let Some(f) = lock_recover(&self.fences).get_mut(&grant.session)
-        {
-            f.tokens += mapped.as_ref().map_or(0, |t| t.input_total + t.output);
-            f.nanousd += cost.as_ref().map_or(0, |c| c.nanousd);
+        if let Some(reservation) = r.reservation.take() {
+            let (tokens, nanousd) = match outcome {
+                ModelCallOutcome::Ok => (mapped.as_ref().map_or(0, |t| t.input_total + t.output), cost.as_ref().map_or(0, |c| c.nanousd)),
+                ModelCallOutcome::ClientAborted => (reservation.tokens, reservation.nanousd),
+                _ => (0, 0),
+            };
+            self.settle(reservation, tokens, nanousd);
         }
         let usage_raw = (!r.usage.is_empty()).then(|| UsageRaw { source: if r.sse { UsageSource::Sse } else { UsageSource::Body }, objects: r.usage.clone() });
         let call = ModelCall {
@@ -378,27 +400,66 @@ impl Gateway {
         if route.id != grant.model {
             return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedScope, "model_out_of_scope");
         }
-        if let Some(f) = lock_recover(&self.fences).get(&grant.session)
-            && f.reached()
-        {
-            return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, "session_budget_reached");
-        }
         let mut r = r;
         let calls = self.calls(&grant.session);
         let n = calls.count.fetch_add(1, Ordering::SeqCst) + 1;
         let mut out = req.clone();
+        let field = spec(w).max_tokens_field;
         if let Some(limits) = self.limits {
             if n > limits.max_calls {
                 return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedLimit, "test_limit_max_calls");
             }
-            let field = spec(w).max_tokens_field;
             if out[field].as_u64().is_some_and(|m| m > limits.max_output_tokens) {
                 out[field] = json!(limits.max_output_tokens);
             }
         }
+        let root = lock_recover(&self.roots).get(&grant.session).cloned();
+        let capped = root.is_some() || lock_recover(&self.fences).contains_key(&grant.session);
+        if capped && out[field].as_u64().is_none() {
+            out[field] = json!(limits::DEFAULT_RESERVED_OUTPUT);
+        }
         if route.upstream_model != requested {
             out["model"] = json!(route.upstream_model);
         }
+        let input = limits::reserved_input(body.len());
+        let cost = |output: u64| {
+            let estimate = TokenCounts { input_total: input, input_cache_hit: 0, input_cache_miss: input, input_cache_write: 0, output, reasoning: None };
+            route.price_id.as_deref().and_then(|p| self.prices.cost(p, &estimate, r.started_at)).map_or(0, |c| c.nanousd)
+        };
+        // A capped call asks for no more output than its session has room for: the request's
+        // max_tokens is lowered to fit, down to MIN_OUTPUT, so a call that fits is never refused
+        // for an output it was not going to use in full.
+        if let (Some((tokens_left, nanousd_left)), Some(asked)) = (self.room(&grant.session), out[field].as_u64()) {
+            let mut fit = asked;
+            if let Some(t) = tokens_left {
+                fit = fit.min(t.saturating_sub(input));
+            }
+            if let Some(n) = nanousd_left {
+                let (base, per_k) = (cost(0), cost(1000).saturating_sub(cost(0)));
+                if per_k > 0 {
+                    fit = fit.min(n.saturating_sub(base).saturating_mul(1000) / per_k);
+                }
+            }
+            if fit < asked && fit >= limits::MIN_OUTPUT.min(asked) {
+                out[field] = json!(fit);
+            }
+        }
+        let max_tokens = out[field].as_u64().unwrap_or(0);
+        let nanousd = cost(max_tokens);
+        let mut reservation = match self.reserve(&grant.session, body.len(), max_tokens, nanousd) {
+            Ok(res) => res,
+            Err(limits::Rejected::Budget) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, "session_budget_reached"),
+        };
+        if let Some(root) = root {
+            match self.leases.reserve(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await {
+                leases::LeaseCheck::Fits => reservation.root = Some(root),
+                _ => {
+                    self.settle(reservation, 0, 0);
+                    return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, "tree_budget_reached");
+                }
+            }
+        }
+        r.reservation = Some(reservation);
         let upstream_body = if out == req { body.clone() } else { Bytes::from(serde_json::to_vec(&out).expect("json")) };
         let (Some(provider), Some(key)) = (self.profile.provider(&route.provider), self.secrets.get(&route.provider)) else {
             return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "provider_key_missing");
