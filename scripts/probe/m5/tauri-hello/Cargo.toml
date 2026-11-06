@@ -1,0 +1,20 @@
+# P0 probe app for docs/M5-PLAN.md §5 rows 1 to 5 and macOS row M6. Not a member of the repo
+# workspace: it has its own, and builds into .probe/m5/target-hello.
+[package]
+name = "tauri-hello"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "=2.7.4", features = [] }
+
+[dependencies]
+tauri = { version = "=2.12.5", features = [] }
+serde_json = "=1.0.154"
+
+[profile.release]
+debug = false
+strip = true

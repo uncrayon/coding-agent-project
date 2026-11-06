@@ -1,0 +1,13 @@
+# P0 probe for docs/M5-PLAN.md §5 row 15 (libproc and kqueue API names, checked for
+# aarch64-apple-darwin here) and macOS rows M2 and M3 (run on the runner). Not a workspace member.
+[package]
+name = "peer-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "=0.14.11"
+nix = { version = "=0.31.3", features = ["event", "process", "signal"] }

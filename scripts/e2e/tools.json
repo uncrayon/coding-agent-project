@@ -1,0 +1,31 @@
+{
+  "note": "Pinned tools for M5 (docs/M5-PLAN.md §5 U0). Actions are pinned by commit SHA, each the newest tag whose commit is at least 14 days old on 2026-11-06; scripts/check-workflow.mjs refuses any `uses:` not listed here.",
+  "actions": [
+    { "uses": "actions/checkout", "tag": "v7.0.1", "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1", "committed": "2026-07-17" },
+    { "uses": "actions/cache", "tag": "v6.1.0", "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "committed": "2026-06-23" },
+    { "uses": "actions/upload-artifact", "tag": "v7.0.2", "sha": "cf430e030ddbb5b0abf93d22962f4752f3646cd9", "committed": "2026-10-07" },
+    { "uses": "actions/setup-node", "tag": "v7.1.0", "sha": "949feb2413d6458794dcd2491c4babbbce0c15c1", "committed": "2026-10-07" }
+  ],
+  "tools": [
+    { "id": "tauri-driver", "version": "2.1.0", "install": "cargo install --locked --root .probe/m5/tools tauri-driver@2.1.0" },
+    { "id": "cargo-zigbuild", "version": "0.24.0", "install": "cargo install --locked --root .probe/m5/tools cargo-zigbuild@0.24.0" },
+    { "id": "ziglang", "version": "0.17.0", "install": "python3 -m venv .probe/m5/tools/zigvenv && .probe/m5/tools/zigvenv/bin/pip install ziglang==0.17.0", "note": "PyPI marks 0.17.0 yanked (partial upload of some wheels); the manylinux x86_64 wheel installs and `zig version` answers 0.17.0" },
+    { "id": "tauri-cli", "version": "2.12.4", "install": "npm install @tauri-apps/cli@2.12.4 (U0 moves it into the pnpm catalog)" }
+  ],
+  "rustup_targets": ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-gnu"],
+  "apt": [
+    { "package": "libwebkit2gtk-4.1-dev", "version": "2.52.6-0ubuntu0.24.04.1" },
+    { "package": "webkit2gtk-driver", "version": "2.52.6-0ubuntu0.24.04.1" },
+    { "package": "libxdo-dev", "version": "1:3.20160805.1-5build1" },
+    { "package": "librsvg2-dev", "version": "2.58.0+dfsg-1ubuntu0.1" },
+    { "package": "libssl-dev", "version": "3.0.13-0ubuntu3.16" }
+  ],
+  "ci": {
+    "runs_max": 8,
+    "billed_minutes_max": 2000,
+    "macos_multiplier": 10,
+    "timeout_minutes_max": 30,
+    "branch": "wip/m5",
+    "workflow": ".github/workflows/desktop.yml"
+  }
+}

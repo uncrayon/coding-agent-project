@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "tauri-hello",
+  "version": "0.1.0",
+  "identifier": "dev.alethio.probe.hello",
+  "build": { "frontendDist": "frontend" },
+  "app": { "windows": [], "security": { "csp": null } },
+  "bundle": { "active": true, "targets": ["deb", "dmg", "app"], "icon": ["icons/icon.png", "icons/icon.ico"] }
+}
