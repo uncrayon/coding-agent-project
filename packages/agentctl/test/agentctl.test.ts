@@ -72,6 +72,7 @@ describe("agentctl against two local deployments", () => {
     await assert.rejects(promote(state, C.url, "cf", true, 0), /primary_reachable|not_sync|read_only/);
     const moved = await promote(state, L.url, "cf", false, null);
     assert.equal(moved.to, "cf");
+    assert.deepEqual(moved.phases, ["fence", "drain", "assume"], "the source's recorded hand-off phases");
     const s = (await status(state, C.url, false)) as { self: { role: string }; primary: { cp: string } };
     assert.equal(s.primary.cp, "cf");
     assert.equal(s.self.role, "primary");

@@ -187,6 +187,9 @@ describe("repl-orchestrate (real workerd)", () => {
     const s = await lagZero(R1, cookie);
     assert.equal(s.primary.cp, "cf");
     assert.equal(s.deployments.find((d: { cp: { sync: boolean } }) => d.cp.sync).cp.cp, "local", "the old primary is now the sync replica");
+    const done = (await api(L, cookie, "/api/replication")).body.last_handoff;
+    assert.deepEqual([done.to, done.outcome, done.phases], ["cf", "assumed", ["fence", "drain", "assume"]], "the source recorded every phase in order");
+    assert.ok(Date.parse(done.started_at) <= Date.parse(done.ended_at), JSON.stringify(done));
   });
 
   test("repl-orchestrate: the target UserDO is not primary until it assumes, so a node connect there waits (4503 not_yet)", async () => {
@@ -213,6 +216,10 @@ describe("repl-orchestrate (real workerd)", () => {
       assert.equal(after[i]!.role, "primary", OBJECTS[i]![1]);
       assert.equal(after[i]!.epoch, before[i]!.epoch);
     }
+    const cancelled = (await api(R1, cookie, "/api/replication")).body.last_handoff;
+    assert.deepEqual([cancelled.to, cancelled.outcome], ["local", "cancelled"], JSON.stringify(cancelled));
+    assert.deepEqual(cancelled.phases, ["fence", "drain", "assume"].slice(0, cancelled.phases.length), "the phases it entered, in order");
+    assert.ok(cancelled.phases.length >= 1, "it entered fence");
   });
 
   test("repl-orchestrate: source killed after the first assume: the rest roll forward by force with nothing parked", async () => {
