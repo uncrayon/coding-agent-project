@@ -1156,6 +1156,7 @@ async function scenarioX() {
   expect("x.no_token_in_git_or_events", tokens.every((t) => !gitOut.includes(t) && !allEvents.includes(t)), "a session token appeared");
   const spend = done.reduce((n, s) => n + s.spend_nanousd, 0);
   observe("x.nanousd", spend);
+  xSpend = spend;
   if (spend > CEILING.x) throw new Fail(`spend ceiling x ${spend}`);
   const approvals = [...rootLog, ...kidLog].filter((e) => e.type === "approval");
   const tapped = [...taps.values()].reduce((a, b) => a + b, 0);
@@ -1547,13 +1548,26 @@ async function main() {
   if (ONLY.has("p")) await runScenario("p", scenarioP, false);
 }
 
+/** Every session's spend, by session id over each deployment that answers (the highest report wins). */
+async function runSpend() {
+  const spend = new Map();
+  for (const base of [DEP.local.url, R.url]) {
+    const list = await sessionsOn(base).catch(() => []);
+    for (const s of Array.isArray(list) ? list : []) spend.set(s.session, Math.max(spend.get(s.session) ?? 0, s.spend_nanousd));
+  }
+  return [...spend.values()].reduce((a, b) => a + b, 0);
+}
+
 let cfUsed = false;
+let total = 0;
+let xSpend = 0;
 try {
   await main();
 } catch (e) {
   if (e instanceof Quota) inconclusive.push(`quota ${e.message}`);
   else failures.push(`harness: ${e.stack ?? e}`);
 } finally {
+  total = await runSpend().catch(() => 0);
   await scenarioZ(cfUsed).catch((e) => failures.push(`z: ${e.message}`));
   await cleanup(cfUsed);
   await stopAll().catch((e) => failures.push(`stop: ${e.message}`));
@@ -1565,8 +1579,9 @@ if (SKIP_CF) {
   console.log("RUN LATER (after 00:00 UTC, when the Durable Objects free tier resets): scripts/e2e-m4.sh   # every scenario, l2 replaced by alethio-dev");
   console.log("RUN LATER (Cloudflare legs alone): scripts/e2e-m4.sh --only m,x,h,f,p");
 }
-const total = 0;
 observe("total_nanousd", total);
+expect("total_nanousd_covers_x", total >= xSpend, `${total} < x ${xSpend}`);
+if (total > RUN_CEILING) failures.push(`spend ceiling: ${total}`);
 if (inconclusive.some((x) => x.startsWith("quota"))) console.log(`VERDICT: INCONCLUSIVE ${inconclusive.find((x) => x.startsWith("quota"))}`);
 else if (failures.length) console.log(`VERDICT: FAIL ${failures.join("; ")}`);
 else if (inconclusive.length) console.log(`VERDICT: INCONCLUSIVE ${inconclusive.join("; ")}`);
