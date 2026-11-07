@@ -1318,7 +1318,7 @@ temporary resource and its deletion.
 | 11 | Dolt on the host | `docker create` of the pinned image and `docker cp` of `/usr/local/bin/dolt` gives a binary (SHA-256 recorded for `images.json`) that runs on the host: `dolt init`, `dolt sql -q`, `dolt add -A`, `dolt commit --author`, `dolt log` as the node's user, time per call recorded; or the exact error (the acceptance's dolt task becomes BLOCKED, per the definition) | never |
 | 12 | Local workerd reaching Cloudflare | a DO fetch to `ALETHIO_OUTBOUND_VIA` (the relay on 127.0.0.1) reaches `alethio-dev-p0` over HTTPS with `globalOutbound` allowing `local` | fails |
 | 13 | Pack size on Cloudflare | the probe Worker bundles M0-5's `lean` indexer (built from `spikes/m0-5-baby-pando` into `.probe/`, read-only) and indexes generated packs of 4, 8, 16, 32 and 64 MiB inside a DO on `alethio-dev-p0`, recording for each `ok`, `memory`, `cpu` or another error, and the largest inflated object that passed: `PACK_MAX_BYTES` = half the largest passing size, at most 32 MiB; `OBJECT_MAX_BYTES` = half the largest passing object, at most 16 MiB | 4 MiB fails (the remote cannot take an ordinary push on Cloudflare) |
-| 14 | Plan, quotas and cost | the account's Workers plan (from `subscriptions`, and the limits page of the docs read once), the Durable Objects daily limits that apply (rows written, rows read, requests), the per-invocation subrequest and CPU limits, and whether GraphQL analytics (`durableObjectsPeriodicGroups`) report rows written for `alethio-dev-p0` (a 1000-row write burst, then the query). Writes `CF_ROW_BUDGET` (rows written the e2e may cause per run) as U0 data: a quarter of the daily row-write limit, so two consecutive runs plus R5 fit in one day | never; on Workers Free with 100 000 rows a day, `CF_ROW_BUDGET` was 25 000; full runs measured 26 654 to 29 077 rows on 2026-11-07, so it is 33 000 (a third of the day) and §6 measures against it |
+| 14 | Plan, quotas and cost | the account's Workers plan (from `subscriptions`, and the limits page of the docs read once), the Durable Objects daily limits that apply (rows written, rows read, requests), the per-invocation subrequest and CPU limits, and whether GraphQL analytics (`durableObjectsPeriodicGroups`) report rows written for `alethio-dev-p0` (a 1000-row write burst, then the query). Writes `CF_ROW_BUDGET` (rows written the e2e may cause per run) as U0 data: a quarter of the daily row-write limit, so two consecutive runs plus R5 fit in one day | never; on Workers Free with 100 000 rows a day, `CF_ROW_BUDGET` was 25 000; full runs measured 26 654 to 29 077 rows on 2026-11-07, so it is 32 000 plus 10 000 per retry (§6, Spend and quota guard) and §6 measures against it |
 | 15 | Apply cost on Cloudflare | a probe DO applies ship batches of 64, 128 and 256 entries (1 MiB to 4 MiB of row changes) and a 1 MiB snapshot page; recorded per size: `ok` or the error. `SHIP_MAX_ENTRIES` and `SHIP_MAX_BYTES` = the largest size that passed | a single 1 MiB entry cannot apply |
 | 16 | `alethio-dev` state | `GET workers/scripts/alethio-dev/settings`: absent (observed 10007), or present with its classes and `migration_tag` recorded | present with a `migration_tag` other than `v3` or `v4`, or with classes outside the plan's eight |
 | 17 | Disk | `df` before and after each build and pull P0 does; `du -sh target`; image sizes | under 12 GB free before P0's builds |
@@ -1444,7 +1444,7 @@ scenario attempt from the events and stops with `FAIL spend ceiling
 <scenario>` above: X 30,000,000; each other scenario 10,000,000. The whole run
 may spend at most 100,000,000 nano-USD ($0.10). It also counts Cloudflare rows
 written, measured from GraphQL analytics (`durableObjectsPeriodicGroups` for
-`alethio-dev`'s namespaces, from setup to the final wipe, polled for at most 6
+`alethio-dev`'s namespaces, from setup to the final wipe, polled for at most 15
 minutes until the wipe's minute is reported and the total holds;
 `scripts/e2e/cf-rows.mjs`), prints the measured number next to the estimate
 from the log Cloudflare holds, and fails `z.cf_row_budget` when the measured
@@ -1458,8 +1458,12 @@ rows per scenario attempt (`cf_rows_by_scenario`, each minute to the attempt
 running at its middle). The estimate
 is not the cost: the five runs of 2026-11-07 wrote 29 077, 6 950 (failed at
 M), 27 338, 26 654 and 21 963 (quota hit) rows, 13 to 16 times the estimate,
-so `CF_ROW_BUDGET` is 33 000 (a third of the 100 000 free rows a day) and the
-free tier fits three full runs a day.
+and a run of 2026-11-07 on Workers Paid wrote 27 484, of which setup 2 806, M
+8 910, X 1 432, H 7 117, F 4 203 and the wipe 3 016. So `CF_ROW_BUDGET` is
+32 000 (the most a full run wrote, plus 10%) plus 10 000 for each retry the run
+took (the most one scenario wrote, plus 12%): 52 000 with both retries, which is
+also what the free-tier preflight reserves. Analytics trailed the wipe by more
+than 6 minutes on that run, hence the 15-minute bound.
 
 **Dolt and Celld per P0.** If P0 recorded Dolt BLOCKED, scenario W runs the
 container half, prints `OBSERVE w.dolt: BLOCKED <error>`, and the verdict line

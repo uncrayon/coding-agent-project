@@ -48,8 +48,13 @@ const IMAGES = JSON.parse(readFileSync(join(root, "scripts/e2e/images.json"), "u
 const PIN = Object.fromEntries(IMAGES.map((i) => [i.id, i.ref]));
 const CF_NAME = "alethio-dev";
 const CF_URL = "https://alethio-dev.uliarp15.workers.dev";
-/** A third of the free tier's day: full runs measured 26 654 to 29 077 rows (2026-11-07, GraphQL). */
-const CF_ROW_BUDGET = 33_000;
+/**
+ * Rows a run may write on Cloudflare: full runs measured 26 654 to 29 077 (2026-11-07, GraphQL), plus
+ * 10%; each retry of a scenario adds the most one scenario wrote (m, 8 910), plus 12%. At most 2 retries.
+ */
+const CF_ROW_BUDGET = 32_000;
+const CF_ROWS_PER_RETRY = 10_000;
+const CF_ROWS_WORST = CF_ROW_BUDGET + 2 * CF_ROWS_PER_RETRY;
 const RUN_CEILING = 100_000_000;
 const CEILING = { x: 30_000_000 };
 const NODE_BIN = join(root, "target/release/alethio-node");
@@ -523,8 +528,8 @@ async function setupCf() {
   const cap = dailyRowCap(plan.plan);
   const used = await rowsToday();
   observe("setup.cf_plan", `${plan.plan} (${plan.source}); ${cap ? `${cap} Durable Object rows written a day` : "no daily row cap"}`);
-  observe("setup.cf_rows_today", `${used}${cap ? ` of ${cap}` : ""} written on the account since 00:00 UTC (GraphQL, may trail by minutes); a run may write ${CF_ROW_BUDGET}`);
-  if (cap !== null && used + CF_ROW_BUDGET > cap) throw new Quota(`${used} Durable Object rows written today; a run needs up to ${CF_ROW_BUDGET} of the ${cap} free a day (run --skip-cf now, or the full run after 00:00 UTC)`);
+  observe("setup.cf_rows_today", `${used}${cap ? ` of ${cap}` : ""} written on the account since 00:00 UTC (GraphQL, may trail by minutes); a run may write ${CF_ROWS_WORST} with both retries`);
+  if (cap !== null && used + CF_ROWS_WORST > cap) throw new Quota(`${used} Durable Object rows written today; a run needs up to ${CF_ROWS_WORST} of the ${cap} free a day (run --skip-cf now, or the full run after 00:00 UTC)`);
   cfWindow.since = new Date().toISOString();
   writeFileSync(join(dirs.cf, "codes"), "", { mode: 0o600 });
   const dep = await agentctl(["deploy", "cloudflare", "--name", CF_NAME, "--cp-id", "cf", "--cp-index", "2", "--repl-secret-stdin", "--seal-key-stdin", "--allow-wipe-for", "120"], `${REPL_SECRET}\n${SEAL_KEY}\n`);
@@ -1212,6 +1217,8 @@ async function scenarioX() {
   expect("x.logs_dense", [rootLog, kidLog].every((l) => l.every((e, i) => e.seq === i + 1)) && rootLog.some((e) => e.type === "mcp_call" && JSON.stringify(e.payload).includes("agents__spawn")));
   await cfPage.goto(`/trees/${ulidOf(rootS)}`);
   await cfPage.locator("[data-testid=tree-agent]").nth(1).waitFor({ timeout: 15_000 });
+  // The tree and the session list (which names each agent's machine) load separately.
+  await cfPage.locator('[data-testid=tree-agent][data-node]:not([data-node=""])').nth(1).waitFor({ timeout: 15_000 }).catch(() => {});
   const agents = await cfPage.locator("[data-testid=tree-agent]").evaluateAll((els) => els.map((e) => `${e.dataset.name}:${e.dataset.node}`));
   await shot(cfPage, "x-tree");
   await cfPage.goto(`/s/${ulidOf(kidS)}`);
@@ -1265,6 +1272,8 @@ async function scenarioH() {
     return rows.some((r) => r.cp === "local" && r.url === DEP.local.lan) ? rows : null;
   }, 30_000).catch(() => n2Rows("SELECT cp, url, source, last_ok_at FROM cps"));
   expect("h.n2_bridge", cps2.some((r) => r.cp === "local" && r.url === DEP.local.lan), JSON.stringify(cps2));
+  // n2's return rewrites every session row it reports on: compare once those writes are on CF.
+  await lagZero(DEP.local.url);
   await digestsEqual("h", [LOCAL_FILES, CF_PAGES]);
   await w.stop();
   await cancelSession(DEP.local.url, s1.session);
@@ -1529,13 +1538,15 @@ const scenarioWindows = [];
 /** z.cf_row_budget: the rows alethio-dev wrote from setup to the wipe, measured, against the budget. */
 async function cfRowBudget() {
   const until = new Date().toISOString();
-  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped });
+  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped, settleMs: 900_000 });
+  const retried = scenarioWindows.filter((w) => w.name.includes("#")).length;
+  const budget = CF_ROW_BUDGET + retried * CF_ROWS_PER_RETRY;
   const ratio = cfRowsEstimate ? ` (${(m.rows / cfRowsEstimate).toFixed(1)}x)` : "";
-  observe("cf_rows_written", `${m.rows} measured (GraphQL durableObjectsPeriodicGroups, ${CF_NAME}, ${cfWindow.since}..${until}, ${m.settled ? `settled after ${m.waited_s} s` : `still incomplete after ${m.waited_s} s of analytics delay`}); estimated ${cfRowsEstimate ?? "n/a"} from the log CF holds${ratio}; budget ${CF_ROW_BUDGET}`);
+  observe("cf_rows_written", `${m.rows} measured (GraphQL durableObjectsPeriodicGroups, ${CF_NAME}, ${cfWindow.since}..${until}, ${m.settled ? `settled after ${m.waited_s} s` : `still incomplete after ${m.waited_s} s of analytics delay`}); estimated ${cfRowsEstimate ?? "n/a"} from the log CF holds${ratio}; budget ${budget} (${CF_ROW_BUDGET} + ${retried} retries x ${CF_ROWS_PER_RETRY})`);
   const by = byWindow(m.minutes ?? {}, scenarioWindows.filter((w) => w.until));
   observe("cf_rows_by_scenario", Object.entries(by).map(([k, v]) => `${k}=${v}`).join(" ") || "none");
-  const verdict = budgetVerdict(m, CF_ROW_BUDGET);
-  if (verdict !== "inconclusive") expect("z.cf_row_budget", verdict === "ok", `${m.rows} measured > ${CF_ROW_BUDGET}`);
+  const verdict = budgetVerdict(m, budget);
+  if (verdict !== "inconclusive") expect("z.cf_row_budget", verdict === "ok", `${m.rows} measured > ${budget}`);
   else inconclusive.push(`z.cf_row_budget: analytics reported ${m.rows} rows and had not settled after ${m.waited_s} s`);
 }
 
