@@ -222,14 +222,26 @@ describe("repl-orchestrate (real workerd)", () => {
   });
 
   test("repl-orchestrate: source killed after the first assume: the rest roll forward by force with nothing parked", async () => {
-    await lagZero(R1, cookie);
+    // The assume step takes objects 8 at a time and UserDO after all of them: with 34 objects the
+    // session assumes some 150 ms before UserDO does, which a poll with no sleep cannot miss.
+    const topics = Array.from({ length: 30 }, (_, i) => `topic:0000000000000000000000b${String(i).padStart(3, "0")}:spread`);
+    const reg = await call(R1, "UserDO", "user:default", "__sql", [topics.map((t) => `INSERT INTO objects VALUES ('${t}', 'TopicDO', '${new Date().toISOString()}')`), null, false]);
+    assert.equal(reg.error, null);
+    await lagZero(R1, cookie, 90_000);
     const h = await api(R1, cookie, "/api/replication/handoff", { to: "local", client_request_id: "h3" });
     assert.equal(h.status, 200, JSON.stringify(h.body));
-    await until("the first assume on local", async () => {
-      const roles = await Promise.all(OBJECTS.map(([cls, name]) => role(L, cls, name)));
-      return roles.slice(1).some((r) => r.role === "primary") && roles[0]!.role !== "primary";
-    }, 30_000);
+    const end = Date.now() + 30_000;
+    let user = "";
+    for (;;) {
+      const [u, x] = await Promise.all([role(L, "UserDO", "user:default"), role(L, "SessionDO", OBJECTS[2]![1])]);
+      if (x.role === "primary") {
+        user = u.role;
+        break;
+      }
+      assert.ok(Date.now() < end, "the first assume on local");
+    }
     await R1.wd.kill("SIGKILL");
+    assert.notEqual(user, "primary", "R1 was killed after the session assumed on local and before UserDO did");
     await sleep(2500);
     const s = (await api(L, cookie, "/api/replication")).body;
     assert.equal(s.force.allowed, true, JSON.stringify(s.force));

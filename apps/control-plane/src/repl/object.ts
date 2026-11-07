@@ -150,6 +150,8 @@ export class ReplObject {
     const s = step(from, ev);
     if (!s.ok) return false;
     this.setRole(s.role);
+    // The drain waits for the target to ack our tip; an ack it gave before the fence may come from a copy wiped since.
+    if (ev.on === "handoff") this.peer(ev.target).acked = null;
     // A leader that learns of a higher epoch parks what it may have acked alone, whichever path told it.
     const led = from?.role === "primary" || from?.role === "draining";
     if (led && s.role.role === "deposed") this.park(this.agreedSeq(prev));
@@ -297,9 +299,13 @@ export class ReplObject {
    * (a primary by default) on the deployment the set names primary are the user's own and stay.
    * A primary behind the user's epoch moves up to it. On the set's primary an object with no role
    * gets its initial epoch entry, so every object of the set has a log for its members to follow
-   * and to count lag against, even one nothing wrote yet.
+   * and to count lag against, even one nothing wrote yet. What each peer acked was under the conf
+   * before this one, and a member may have been wiped and replicated to again since (replicate
+   * re-measures its links, which changes the conf): every peer is asked afresh, and one that holds
+   * nothing answers `need_snapshot`.
    */
   attach(conf: Conf): void {
+    for (const p of this.peers.values()) p.acked = null;
     const r = this.role();
     const held = this.set();
     const own = held === null && (r === null || (r.role === "primary" && conf.primary === this.self?.cp));
