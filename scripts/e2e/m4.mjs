@@ -486,7 +486,7 @@ async function startCelld() {
   writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify(cfg, null, 1), { mode: 0o600 });
   const ca = process.env.SSL_CERT_FILE ?? process.env.NODE_EXTRA_CA_CERTS ?? "/root/.ccr/ca-bundle.crt";
   const proxy = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? "";
-  const r = spawnSync("docker", ["run", "-d", "--name", CELLD.name, "--network", "host", "-v", `${dir}:/app`, "-v", `${ESBUILD_BIN}:/usr/local/bin/esbuild:ro`, "-v", `${ca}:/etc/alethio/ca.crt:ro`, "-e", "CELLD_ESBUILD=/usr/local/bin/esbuild", "-e", `HTTPS_PROXY=${proxy}`, "-e", `NO_PROXY=127.0.0.1,localhost,${BRIDGE}`, "-e", "DENO_CERT=/etc/alethio/ca.crt", PIN.celld, "dev", "/app", "--host", BRIDGE, "--port", String(PORT + 7), "--clean", "--no-watch", "--logs"], { encoding: "utf8" });
+  const r = spawnSync("docker", ["run", "-d", "--name", CELLD.name, "--label", `alethio.e2e-m4=${root}`, "--network", "host", "-v", `${dir}:/app`, "-v", `${ESBUILD_BIN}:/usr/local/bin/esbuild:ro`, "-v", `${ca}:/etc/alethio/ca.crt:ro`, "-e", "CELLD_ESBUILD=/usr/local/bin/esbuild", "-e", `HTTPS_PROXY=${proxy}`, "-e", `NO_PROXY=127.0.0.1,localhost,${BRIDGE}`, "-e", "DENO_CERT=/etc/alethio/ca.crt", PIN.celld, "dev", "/app", "--host", BRIDGE, "--port", String(PORT + 7), "--clean", "--no-watch", "--logs"], { encoding: "utf8" });
   if (r.status !== 0) return `docker run: ${r.stderr.trim().split("\n").at(-1)}`;
   temporary.push(["container", CELLD.name]);
   for (let i = 0; i < 60; i++) {
@@ -615,7 +615,7 @@ async function setup() {
   const code = await pageFetch(page, "/api/pair/codes", "POST", { kind: "node" });
   if (code.status !== 200) throw new Error(`node code: ${code.status}`);
   const ca = process.env.SSL_CERT_FILE ?? process.env.NODE_EXTRA_CA_CERTS ?? "/root/.ccr/ca-bundle.crt";
-  docker("run", "-d", "--name", N2_NAME, "--hostname", "n2", "-v", `${ca}:/etc/alethio/ca.crt:ro`, "-e", `HTTPS_PROXY=http://${BRIDGE}:${PORT + 3}`, "-e", `https_proxy=http://${BRIDGE}:${PORT + 3}`, "-e", `NO_PROXY=${BRIDGE}`, "-e", `no_proxy=${BRIDGE}`, "-e", "SSL_CERT_FILE=/etc/alethio/ca.crt", "-e", "NODE_EXTRA_CA_CERTS=/etc/alethio/ca.crt", N2_IMAGE);
+  docker("run", "-d", "--name", N2_NAME, "--label", `alethio.e2e-m4=${root}`, "--hostname", "n2", "-v", `${ca}:/etc/alethio/ca.crt:ro`, "-e", `HTTPS_PROXY=http://${BRIDGE}:${PORT + 3}`, "-e", `https_proxy=http://${BRIDGE}:${PORT + 3}`, "-e", `NO_PROXY=${BRIDGE}`, "-e", `no_proxy=${BRIDGE}`, "-e", "SSL_CERT_FILE=/etc/alethio/ca.crt", "-e", "NODE_EXTRA_CA_CERTS=/etc/alethio/ca.crt", N2_IMAGE);
   temporary.push(["container", N2_NAME]);
   dockerIn(`${code.body.code}\n`, "exec", "-i", N2_NAME, "alethio-node", "enroll", "--cp", DEP.local.lan, "--data", "/home/node/data", "--work-root", "/home/node/work", "--code-stdin", "--name", "n2", "--harness-dir", "/opt/alethio/harness", "--node-bin", "/usr/local/bin/node", "--claude-bin", "/nonexistent/claude");
   dockerIn(`${SENTINEL}\n`, "exec", "-i", N2_NAME, "alethio-node", "secrets", "set", "provider/deepseek", "--stdin", "--data", "/home/node/data");
