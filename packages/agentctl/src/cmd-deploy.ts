@@ -5,11 +5,25 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { request } from "./client.ts";
+import { request, type Reply } from "./client.ts";
 
 export const APP = join(import.meta.dirname, "../../../apps/control-plane");
 export const WRANGLER = join(APP, "node_modules/.bin/wrangler");
 const API = "https://api.cloudflare.com/client/v4";
+
+/** Cloudflare's API limit is counted over 5 minutes: a throttled call is retried for up to 6. */
+const THROTTLE_TRIES = 13;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const throttled = (status: number, text: string) => status === 429 || /"code":\s*971\b|Please wait and consider throttling/.test(text);
+
+/** One Cloudflare API call, retried while Cloudflare throttles it (HTTP 429, error code 971). */
+export async function cfRequest(url: string, waitMs = 30_000): Promise<Reply> {
+  for (let i = 1; ; i++) {
+    const r = await request(url);
+    if (!throttled(r.status, JSON.stringify(r.body)) || i >= THROTTLE_TRIES) return r;
+    await sleep(waitMs);
+  }
+}
 
 export interface DeployOptions {
   name: string;
@@ -25,24 +39,28 @@ export interface DeployOptions {
 
 /** The account id and workers.dev subdomain for the proxy-injected token. */
 export async function account(): Promise<{ id: string; subdomain: string }> {
-  const accounts = await request(`${API}/accounts`);
+  const accounts = await cfRequest(`${API}/accounts`);
   const id = accounts.body?.result?.[0]?.id as string | undefined;
   if (accounts.status !== 200 || !id) throw new Error(`GET /accounts: ${accounts.status} ${JSON.stringify(accounts.body).slice(0, 300)}`);
-  const sub = await request(`${API}/accounts/${id}/workers/subdomain`);
+  const sub = await cfRequest(`${API}/accounts/${id}/workers/subdomain`);
   const subdomain = sub.body?.result?.subdomain as string | undefined;
   if (!subdomain) throw new Error(`GET workers/subdomain: ${sub.status}`);
   return { id, subdomain };
 }
 
-function wrangler(args: string[], accountId: string, input?: string): string {
-  const r = spawnSync(WRANGLER, args, {
-    cwd: APP,
-    input,
-    encoding: "utf8",
-    env: { ...process.env, CLOUDFLARE_API_TOKEN: "proxy-injected", CLOUDFLARE_ACCOUNT_ID: accountId, WRANGLER_SEND_METRICS: "false", NODE_USE_ENV_PROXY: "1" },
-  });
-  if (r.status !== 0) throw new Error(`wrangler ${args.slice(0, 2).join(" ")}: ${(r.stderr || r.stdout).slice(-1500)}`);
-  return r.stdout;
+async function wrangler(args: string[], accountId: string, input?: string): Promise<string> {
+  for (let i = 1; ; i++) {
+    const r = spawnSync(WRANGLER, args, {
+      cwd: APP,
+      input,
+      encoding: "utf8",
+      env: { ...process.env, CLOUDFLARE_API_TOKEN: "proxy-injected", CLOUDFLARE_ACCOUNT_ID: accountId, WRANGLER_SEND_METRICS: "false", NODE_USE_ENV_PROXY: "1" },
+    });
+    if (r.status === 0) return r.stdout;
+    const out = r.stderr || r.stdout;
+    if (!throttled(0, out) || i >= THROTTLE_TRIES) throw new Error(`wrangler ${args.slice(0, 2).join(" ")}: ${out.slice(-1500)}`);
+    await sleep(30_000);
+  }
 }
 
 export async function deployCloudflare(o: DeployOptions): Promise<{ url: string; sha256: string; wipe_until: string | null }> {
@@ -59,16 +77,20 @@ export async function deployCloudflare(o: DeployOptions): Promise<{ url: string;
   if (o.bootstrapCodes) vars.ALETHIO_BOOTSTRAP_CODES = o.bootstrapCodes;
   const args = ["deploy", o.bundle, "--name", o.name, "--no-bundle", "--config", join(APP, "wrangler.jsonc")];
   for (const [k, v] of Object.entries(vars)) args.push("--var", `${k}:${v}`);
-  wrangler(args, id);
-  wrangler(["secret", "put", "ALETHIO_REPL_SECRET", "--name", o.name, "--config", join(APP, "wrangler.jsonc")], id, o.replSecret);
-  wrangler(["secret", "put", "ALETHIO_SEAL_KEY", "--name", o.name, "--config", join(APP, "wrangler.jsonc")], id, o.sealKey);
+  await wrangler(args, id);
+  await wrangler(["secret", "put", "ALETHIO_REPL_SECRET", "--name", o.name, "--config", join(APP, "wrangler.jsonc")], id, o.replSecret);
+  await wrangler(["secret", "put", "ALETHIO_SEAL_KEY", "--name", o.name, "--config", join(APP, "wrangler.jsonc")], id, o.sealKey);
   return { url, sha256: createHash("sha256").update(readFileSync(o.bundle)).digest("hex"), wipe_until: wipeUntil };
 }
 
 /** The `worker.js` part Cloudflare serves back for `name` (P0 row 3), and its SHA-256. */
 export async function deployedSha(name: string, module = "worker.js"): Promise<string> {
   const { id } = await account();
-  const r = await fetch(`${API}/accounts/${id}/workers/scripts/${name}/content/v2`);
+  let r = await fetch(`${API}/accounts/${id}/workers/scripts/${name}/content/v2`);
+  for (let i = 1; r.status === 429 && i < THROTTLE_TRIES; i++) {
+    await sleep(30_000);
+    r = await fetch(`${API}/accounts/${id}/workers/scripts/${name}/content/v2`);
+  }
   const boundary = r.headers.get("content-type")?.match(/boundary=("?)([^";]+)\1/)?.[2];
   const body = Buffer.from(await r.arrayBuffer());
   if (!boundary) return createHash("sha256").update(body).digest("hex");
@@ -88,10 +110,10 @@ export async function deployedSha(name: string, module = "worker.js"): Promise<s
 
 export async function scriptSettings(name: string): Promise<{ migration_tag: string | null; classes: string[] }> {
   const { id } = await account();
-  const r = await request(`${API}/accounts/${id}/workers/scripts/${name}/settings`);
+  const r = await cfRequest(`${API}/accounts/${id}/workers/scripts/${name}/settings`);
   const bindings = (r.body?.result?.bindings ?? []) as { type: string; class_name?: string }[];
   // The settings answer omits the migration tag; the script list carries it.
-  const list = await request(`${API}/accounts/${id}/workers/scripts`);
+  const list = await cfRequest(`${API}/accounts/${id}/workers/scripts`);
   const tag = ((list.body?.result ?? []) as { id: string; migration_tag?: string }[]).find((s) => s.id === name)?.migration_tag ?? null;
   return { migration_tag: tag, classes: bindings.filter((b) => b.type === "durable_object_namespace").map((b) => b.class_name!).sort() };
 }

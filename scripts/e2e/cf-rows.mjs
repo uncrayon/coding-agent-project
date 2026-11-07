@@ -14,7 +14,7 @@ export const FREE_ROWS_PER_DAY = 100_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const minute = (t) => `${new Date(t).toISOString().slice(0, 16)}:00Z`;
 
-/** One API call; Cloudflare's "please wait" (code 971) is retried for up to two minutes. */
+/** One API call; Cloudflare's "please wait" (code 971), counted over 5 minutes, is retried for up to 6. */
 async function cf(path, body) {
   for (let i = 0; ; i++) {
     const r = spawnSync("curl", ["-sS", "--max-time", "60", "-X", body ? "POST" : "GET", `${API}${path}`, "-H", "content-type: application/json", ...(body ? ["--data-binary", "@-"] : [])], { input: body ? JSON.stringify(body) : undefined, encoding: "utf8" });
@@ -24,8 +24,8 @@ async function cf(path, body) {
     } catch {
       throw new Error(`${path}: ${(r.stdout || r.stderr).slice(0, 200)}`);
     }
-    if (!(v.errors ?? []).some((e) => e.code === 971) || i >= 6) return v;
-    await sleep(20_000);
+    if (!(v.errors ?? []).some((e) => e.code === 971) || i >= 12) return v;
+    await sleep(30_000);
   }
 }
 
