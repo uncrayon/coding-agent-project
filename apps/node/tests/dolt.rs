@@ -183,10 +183,13 @@ fn dolt_sql_in_the_session_clone_runs_the_host_binary_with_no_docker_process_sta
     assert_eq!(r.provider.dolt().value(&clone, "select count(*) from items").unwrap(), "1");
 }
 
-/// dsh 0.2.1-rc.5's workspace-write bash sandbox (`bwrapProfileArgs` in dsh-sandbox-local): `/`
-/// read-only, a tmpfs on `/tmp`, the workspace bound back. The extra tmpfs over the rig hides the
-/// node's data and work root wherever this test's temp dir is, as `/tmp` hides them when they
-/// live there.
+/// dsh's workspace-write bash sandbox: `/` read-only, a tmpfs on `/tmp`, the workspace bound back.
+/// The args are copied by hand from `bwrapProfileArgs` (not exported) in
+/// `@deepseek-ai/dsh-sandbox-local/lib/index.js` of dsh 0.2.1-rc.5, the version the
+/// `@deepseek-ai/dsh` catalog entry in pnpm-workspace.yaml pins. After a dsh bump, compare with
+/// `grep -n -A17 'function bwrapProfileArgs' node_modules/.pnpm/@deepseek-ai+dsh-sandbox-local@*/node_modules/@deepseek-ai/dsh-sandbox-local/lib/index.js`
+/// and update the list and this version. The extra tmpfs over the rig hides the node's data and
+/// work root wherever this test's temp dir is, as `/tmp` hides them when they live there.
 #[cfg_attr(not(feature = "docker"), ignore = "needs Docker; run with --features docker")]
 #[test]
 fn an_agent_shell_in_dshs_bwrap_sandbox_runs_the_pinned_dolt() {
