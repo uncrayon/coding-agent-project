@@ -51,6 +51,12 @@ describe("repl-handoff-many (real workerd)", () => {
       return h?.phase === "drain" && h.waiting.length === SESSIONS.length + 2 && h.waiting.filter(answered).length >= 39 ? h : null;
     }, 20_000);
     assert.ok(drain.waiting.every((w: Waiting) => w.last === null || answered(w)), JSON.stringify(drain.waiting.slice(0, 3)));
+    // A step asks at most 39 objects; while those cannot pass, the next steps ask the others.
+    const all = await until("the drain to have asked every object", async () => {
+      const h = (await api(R, cookie, "/api/replication")).body.handoff;
+      return h?.waiting.every(answered) ? h : null;
+    }, 10_000).catch(async () => (await api(R, cookie, "/api/replication")).body.handoff);
+    assert.deepEqual(all.waiting.filter((w: Waiting) => !answered(w)).map((w: Waiting) => w.name), [], "objects the drain never asked");
     assert.deepEqual(drain.waiting.map((w: Waiting) => w.name).sort(), ["registry:default", "user:default", ...SESSIONS].sort());
     assert.equal(drain.cancelling, false);
     const c = await api(R, cookie, "/api/replication/cancel", {});
