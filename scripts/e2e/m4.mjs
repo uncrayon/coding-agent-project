@@ -1538,11 +1538,12 @@ const scenarioWindows = [];
 /** z.cf_row_budget: the rows alethio-dev wrote from setup to the wipe, measured, against the budget. */
 async function cfRowBudget() {
   const until = new Date().toISOString();
-  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped, settleMs: 1_800_000 });
+  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped, settleMs: 3_600_000 });
   const retried = scenarioWindows.filter((w) => w.name.includes("#")).length;
   const budget = CF_ROW_BUDGET + retried * CF_ROWS_PER_RETRY;
   const ratio = cfRowsEstimate ? ` (${(m.rows / cfRowsEstimate).toFixed(1)}x)` : "";
   observe("cf_rows_written", `${m.rows} measured (GraphQL durableObjectsPeriodicGroups, ${CF_NAME}, ${cfWindow.since}..${until}, ${m.settled ? `settled after ${m.waited_s} s` : `still incomplete after ${m.waited_s} s of analytics delay`}); estimated ${cfRowsEstimate ?? "n/a"} from the log CF holds${ratio}; budget ${budget} (${CF_ROW_BUDGET} + ${retried} retries x ${CF_ROWS_PER_RETRY})`);
+  observe("cf_rows_polls", `wipe at ${cfWindow.wiped}; ${(m.changes ?? []).map(([t, rows, last]) => `${t}s ${rows} to ${last?.slice(11, 16) ?? "none"}`).join(", ")}`);
   const by = byWindow(m.minutes ?? {}, scenarioWindows.filter((w) => w.until));
   observe("cf_rows_by_scenario", Object.entries(by).map(([k, v]) => `${k}=${v}`).join(" ") || "none");
   const why = m.rows > budget ? `${m.rows} measured > ${budget}` : `analytics reported ${m.rows} rows and had not settled after ${m.waited_s} s, the wait's bound`;

@@ -1444,12 +1444,13 @@ scenario attempt from the events and stops with `FAIL spend ceiling
 <scenario>` above: X 30,000,000; each other scenario 10,000,000. The whole run
 may spend at most 100,000,000 nano-USD ($0.10). It also counts Cloudflare rows
 written, measured from GraphQL analytics (`durableObjectsPeriodicGroups` for
-`alethio-dev`'s namespaces, from setup to the final wipe, polled for at most 30
+`alethio-dev`'s namespaces, from setup to the final wipe, polled for at most 60
 minutes until the wipe's minute is reported and the total holds;
 `scripts/e2e/cf-rows.mjs`), prints the measured number next to the estimate
 from the log Cloudflare holds, and fails `z.cf_row_budget` when the measured
 number is above `CF_ROW_BUDGET`, or when analytics have not settled at the end
-of the 30 minutes (no settled number to pass on).
+of the 60 minutes (no settled number to pass on); `cf_rows_polls` prints each
+poll that saw a new total, so the wait is on the record.
 Before deploying it reads the account's Workers plan (an active `workers_paid`
 subscription, or `ALETHIO_CF_PLAN=free|paid`; a token that cannot read
 subscriptions counts as free) and, on Workers Free only, the account's rows
@@ -1465,7 +1466,9 @@ and a run of 2026-11-07 on Workers Paid wrote 27 484, of which setup 2 806, M
 took (the most one scenario wrote, plus 12%): 52 000 with both retries, which is
 also what the free-tier preflight reserves. Analytics report the wipe's minute
 last, and late: after 92 s on one run, more than 6 minutes on another and
-more than 15 on a third (it came at about 16), hence the 30-minute bound.
+more than 15 on a third (it came at about 16), and more than 30 on a fourth
+(its total, 28 713 with the wipe's 3 017, was still changing at 1 805 s), hence
+the 60-minute bound.
 
 **Dolt and Celld per P0.** If P0 recorded Dolt BLOCKED, scenario W runs the
 container half, prints `OBSERVE w.dolt: BLOCKED <error>`, and the verdict line

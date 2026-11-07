@@ -21,6 +21,7 @@ test("measure polls until the wipe's minute is reported and the total holds", as
   let calls = 0;
   const m = await measure({ since: "2026-11-07T01:48:11Z", until: "2026-11-07T02:02:23Z", lastWrite: "2026-11-07T02:01:30Z", everyMs: 1, settleMs: 5_000, query: async () => replies[Math.min(calls++, replies.length - 1)] });
   assert.deepEqual([m.rows, m.settled, calls], [300, true, 3]);
+  assert.deepEqual(m.changes.map(([, rows, last]) => [rows, last]), [[100, "2026-11-07T02:00:00Z"], [300, "2026-11-07T02:01:00Z"]], "each new total once");
 });
 
 test("measure gives up unsettled at its bound", async () => {

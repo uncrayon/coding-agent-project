@@ -92,18 +92,21 @@ export const dailyRowCap = (plan) => (plan === "paid" ? null : FREE_ROWS_PER_DAY
  * The rows `script` wrote in [since, until]. Analytics trail the writes by minutes, so it polls
  * until the minute of `lastWrite` (when the run's last write started, its wipe; null when unknown)
  * has a group and the total holds across two polls, for at most `settleMs`; `settled` false means
- * the number may still grow.
+ * the number may still grow. `changes` lists each poll that saw a new total or last minute, as
+ * `[seconds waited, rows, last minute]`.
  */
 export async function measure({ script, since, until, lastWrite = until, settleMs = 360_000, everyMs = 30_000, query = null }) {
   const namespaces = query ? null : await namespacesOf(script);
   query ??= (args) => rowsWritten(args);
   const start = Date.now();
+  const changes = [];
   let prev = null;
   for (;;) {
     const r = await query({ since, until, namespaces });
     const waited_s = Math.round((Date.now() - start) / 1000);
-    if (prev && r.rows === prev.rows && (lastWrite === null || (r.last && r.last >= minute(lastWrite)))) return { ...r, settled: true, waited_s };
-    if (Date.now() - start >= settleMs) return { ...r, settled: false, waited_s };
+    if (!prev || r.rows !== prev.rows || r.last !== prev.last) changes.push([waited_s, r.rows, r.last]);
+    if (prev && r.rows === prev.rows && (lastWrite === null || (r.last && r.last >= minute(lastWrite)))) return { ...r, settled: true, waited_s, changes };
+    if (Date.now() - start >= settleMs) return { ...r, settled: false, waited_s, changes };
     prev = r;
     await sleep(everyMs);
   }
