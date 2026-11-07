@@ -1107,7 +1107,8 @@ async function gitRelayBase() {
 }
 async function gitAs(env, cwd, ...args) {
   const relay = await gitRelayBase();
-  const helper = execFileSync("git", ["-C", cwd, "config", "--get-regexp", "^credential\\..*\\.helper$"], { encoding: "utf8" }).trim().split("\n")[0]?.replace(/^\S+\s+/, "");
+  // The worktree lists an empty helper (clearing inherited ones) before the node's: take the last.
+  const helper = execFileSync("git", ["-C", cwd, "config", "--get-regexp", "^credential\\..*\\.helper$"], { encoding: "utf8" }).trim().split("\n").map((l) => l.replace(/^\S+\s*/, "")).filter(Boolean).at(-1);
   const cfg = ["-c", `url.${relay}/.insteadOf=${loopback}/`, ...(helper ? ["-c", `credential.${relay}.helper=${helper}`] : [])];
   const proc = spawn("git", [...cfg, "-C", cwd, ...args], { env: gitEnv(env), stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
