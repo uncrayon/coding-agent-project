@@ -1283,6 +1283,7 @@ async function scenarioH() {
   });
   observe("h.write_pause_ms", w.longestGapMs(t0 - 10_000));
   const hh = (await statusOn(R.url))?.last_handoff;
+  observe("h.handoff", { handoff_ms: hh ? Date.parse(hh.ended_at) - Date.parse(hh.started_at) : null, ...hh });
   expect("h.phases", hh?.to === "local" && hh.outcome === "assumed" && hh.phases.join(",") === "fence,drain,assume", JSON.stringify(hh));
   await sleep(5000);
   await w.pause();
