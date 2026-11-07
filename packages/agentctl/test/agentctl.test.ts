@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { deployment, SECRET, type Deployment } from "../../../apps/control-plane/test/repl-stack.ts";
 import { loadState, login, saveState } from "../src/client.ts";
@@ -32,6 +32,7 @@ describe("agentctl against two local deployments", () => {
   });
   after(async () => {
     for (const d of [L, C]) await d?.stop();
+    rmSync(dirname(state), { recursive: true, force: true });
   });
 
   test("login stores a device cookie in a 0600 state file", async () => {

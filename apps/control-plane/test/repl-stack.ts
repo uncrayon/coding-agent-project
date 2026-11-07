@@ -63,7 +63,11 @@ export default {
 let built: Promise<string> | null = null;
 /** The test bundle, built once per test process. */
 export function testBundle(): Promise<string> {
-  built ??= buildBundle({ source: TEST_ENTRY }, mkdtempSync(join(tmpdir(), "repl-bundle-")));
+  if (!built) {
+    const dir = mkdtempSync(join(tmpdir(), "repl-bundle-"));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    built = buildBundle({ source: TEST_ENTRY }, dir);
+  }
   return built;
 }
 

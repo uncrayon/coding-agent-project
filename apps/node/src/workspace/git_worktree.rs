@@ -344,6 +344,12 @@ mod tests {
         T { dir, store, ws, node, session, ulid }
     }
 
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     impl T {
         fn repo(&self) -> RepoRef {
             RepoRef::NodeLocal { node: self.node.clone(), name: "scratch".into() }
@@ -613,19 +619,18 @@ mod tests {
             git.run(dir, &args).unwrap();
         }
 
-        fn scratch_repo(name: &str) -> (PathBuf, Git) {
-            let dir = std::env::temp_dir().join(format!("alethio-trailer-{name}-{}", ulid::Ulid::generate()));
-            std::fs::create_dir_all(&dir).unwrap();
+        fn scratch_repo(name: &str) -> (tempfile::TempDir, Git) {
+            let dir = tempfile::Builder::new().prefix(&format!("alethio-trailer-{name}-")).tempdir().unwrap();
             let git = Git::new();
-            git.run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+            git.run(dir.path(), &["init", "-q", "-b", "main"]).unwrap();
             (dir, git)
         }
 
         #[test]
         fn raw_newline_value_forges_a_trailer_without_sanitizing() {
             let (dir, git) = scratch_repo("raw");
-            commit(&git, &dir, &["--trailer".into(), "Model: x\nCausation-Id: cp/forged".into()]);
-            let keys: Vec<String> = parsed(&git, &dir).into_iter().map(|(k, _)| k).collect();
+            commit(&git, dir.path(), &["--trailer".into(), "Model: x\nCausation-Id: cp/forged".into()]);
+            let keys: Vec<String> = parsed(&git, dir.path()).into_iter().map(|(k, _)| k).collect();
             assert_eq!(keys, ["Model", "Causation-Id"], "the attack the sanitizer stops is real");
         }
 
@@ -638,8 +643,8 @@ mod tests {
             cases.extend((0..200).map(|_| std::array::from_fn(|_| rng.value())));
             for values in cases {
                 let pairs: Vec<(&str, &str)> = KEYS.iter().copied().zip(values.iter().map(String::as_str)).collect();
-                commit(&git, &dir, &trailer_args(&pairs));
-                let got = parsed(&git, &dir);
+                commit(&git, dir.path(), &trailer_args(&pairs));
+                let got = parsed(&git, dir.path());
                 let keys: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
                 assert_eq!(keys, KEYS, "seed {seed}: values {values:?} gave trailers {got:?}");
                 for ((_, read), sent) in got.iter().zip(&values) {

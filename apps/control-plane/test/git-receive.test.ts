@@ -2,7 +2,7 @@
 // ulids, as the node forwards them.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -193,8 +193,9 @@ describe("git-receive on a replica", () => {
     for (const d of [L, R]) await d?.stop();
   });
 
-  test("a push to a repo the replica has never seen is refused read_only and lands nothing", async () => {
+  test("a push to a repo the replica has never seen is refused read_only and lands nothing", async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "git-replica-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
     seedRepo(dir, [{ "a.txt": "a" }]);
     const push = spawnSync("git", ["-c", `http.extraHeader=Authorization: Bearer ${token}`, "push", `${R.url}/git/fresh/a/${P1}`, "main"], { cwd: dir, env: { ...process.env, ...GIT_ENV, HOME: dir }, encoding: "utf8" });
     assert.notEqual(push.status, 0, `${push.stdout}${push.stderr}`);

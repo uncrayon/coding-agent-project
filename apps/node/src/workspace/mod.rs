@@ -61,9 +61,15 @@ pub struct Git {
     home: PathBuf,
 }
 
+impl Drop for Git {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
 impl Git {
     pub fn new() -> Git {
-        let home = std::env::temp_dir().join(format!("alethio-git-home-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("alethio-git-home-{}", ulid::Ulid::generate()));
         let _ = std::fs::create_dir_all(&home);
         Git { home }
     }
