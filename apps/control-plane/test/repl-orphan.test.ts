@@ -4,7 +4,7 @@
 // at a lower epoch, must still replicate to it instead of being deposed by a primary nobody runs.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { call, conf, converged, deployment, repl, role, until, type Deployment } from "./repl-stack.ts";
+import { call, conf, converged, deployment, digests, repl, role, until, type Deployment } from "./repl-stack.ts";
 
 const TOPIC = "TopicDO";
 const GENESIS = { seq: 0, epoch: 0, sha: "0".repeat(64) };
@@ -56,7 +56,8 @@ describe("repl-orphan (real workerd)", () => {
     assert.equal(l.role, "primary", `the primary was not fenced by the orphan's epoch (${JSON.stringify(l)})`);
     const st = (await rpc(L, name, "state")).result;
     const peer = st.peers.find((p: { cp: string }) => p.cp === "cf");
-    assert.ok(peer?.acked === null && typeof peer.last_error === "string" && peer.last_error.length > 0, `the stalled peer names why: ${JSON.stringify(st.peers)}`);
+    assert.equal(peer?.acked, null, "the orphan acked nothing");
+    assert.equal(peer.last_error, "import: 200 not_replica", "the stalled peer names why");
     assert.equal((await rpc(R, name, "attach", conf(name, [L, R]))).error, null);
     const t = await converged([L, R], TOPIC, name);
     assert.ok(t.seq > 0);
@@ -136,6 +137,51 @@ describe("repl-orphan (real workerd)", () => {
     const name = "topic:00000000000000000000000906:primary-orphan";
     await orphan(L, name);
     await leadsOnceAttached(name);
+  });
+
+  test("repl-orphan: an unattached replica of a live set stalls a stale primary until attached, then deposes it", async () => {
+    const C = await deployment("celld", 3);
+    try {
+      const name = "topic:00000000000000000000000907:unattached-fence";
+      await written(L, name);
+      assert.equal((await rpc(L, name, "attach", conf(name, [L, R], { userEpoch: 33 }))).error, null);
+      await converged([L, R], TOPIC, name);
+      assert.deepEqual(await role(R, TOPIC, name).then((v) => [v.role, v.epoch, v.primary]), ["replica", 33, "local"], "R follows L at 33 before its own attach");
+      await written(C, name);
+      assert.equal((await rpc(C, name, "attach", conf(name, [C, R]))).error, null);
+      await sleep(1500);
+      assert.deepEqual(await role(C, TOPIC, name).then((v) => [v.role, v.epoch]), ["primary", 19], "C at 19 is not fenced by R's unattached seen 33");
+      const peer = (await rpc(C, name, "state")).result.peers.find((p: { cp: string }) => p.cp === "cf");
+      assert.equal(peer.acked, null, "R took none of C's log");
+      assert.equal(peer.last_error, "import: 200 not_replica");
+      assert.equal((await role(R, TOPIC, name)).primary, "local", "R still follows L");
+      assert.equal((await rpc(R, name, "attach", conf(name, [L, R, C], { userEpoch: 33 }))).error, null);
+      const c = await until("C deposed once R is attached", async () => {
+        const v = await role(C, TOPIC, name);
+        return v.role === "deposed" ? v : null;
+      });
+      assert.equal(c.primary, "local", "deposed in favour of the set's primary");
+      const st = (await rpc(C, name, "state")).result.peers.find((p: { cp: string }) => p.cp === "cf");
+      assert.equal(st.last_error, "ship: stale_epoch, cf saw epoch 33 from local");
+      assert.deepEqual([(await role(L, TOPIC, name)).role, (await role(R, TOPIC, name)).role], ["primary", "replica"]);
+    } finally {
+      await C.stop();
+    }
+  });
+
+  test("repl-orphan: a replica ahead of the set's epoch at its first attach starts over and converges", async () => {
+    const name = "topic:00000000000000000000000908:ahead";
+    await written(L, name);
+    assert.equal((await rpc(L, name, "attach", conf(name, [L, R], { userEpoch: 33 }))).error, null);
+    await converged([L, R], TOPIC, name);
+    // R's own UserDO still names epoch 17: the reset cannot tell this from an earlier set's orphan.
+    assert.equal((await rpc(R, name, "attach", conf(name, [L, R], { userEpoch: 17 }))).error, null);
+    assert.equal((await role(R, TOPIC, name)).tip.seq, 0, "the first attach dropped R's log");
+    assert.equal((await call(L, TOPIC, name, "subscribe", ["root", "session:00000000000000000000000003"])).error, null);
+    const t = await converged([L, R], TOPIC, name);
+    assert.ok(t.seq > 0);
+    assert.deepEqual([(await role(L, TOPIC, name)).role, (await role(R, TOPIC, name)).role], ["primary", "replica"], "L leads, R re-snapshotted from it");
+    assert.deepEqual((await digests(R, TOPIC, name)).tables, (await digests(L, TOPIC, name)).tables, "R holds every row L holds");
   });
 
   test("repl-orphan: an attached replica that saw a newer epoch still fences an older primary", async () => {
