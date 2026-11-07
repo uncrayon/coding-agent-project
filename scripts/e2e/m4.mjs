@@ -24,7 +24,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -314,7 +314,27 @@ async function shot(pg, name) {
   writeFileSync(join(dirs.screens, `${name}.html`), await pg.content().catch(() => ""));
 }
 async function newContext(base) {
-  return browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, baseURL: base });
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, baseURL: base });
+  if (base === R.url) ctx.on("page", logPage);
+  return ctx;
+}
+let pages = 0;
+/** Every page on R's origin logs its console, failed requests, non-2xx replies and /api/me bodies to logs/cf-page.log. */
+function logPage(pg) {
+  const id = `p${++pages}`;
+  const plog = join(dirs.logs, "cf-page.log");
+  const line = (s) => appendFileSync(plog, `${new Date().toISOString()} ${id} ${s}\n`);
+  pg.on("console", (m) => line(`console ${m.type()} ${m.text()}`));
+  pg.on("pageerror", (e) => line(`pageerror ${e?.message ?? e}`));
+  pg.on("requestfailed", (r) => line(`failed ${r.method()} ${r.url()} ${r.failure()?.errorText}`));
+  pg.on("response", (r) => {
+    const me = new URL(r.url()).pathname === "/api/me";
+    const ok = r.status() >= 200 && r.status() < 300;
+    if (ok && !me) return;
+    line(`response ${r.status()} ${r.request().method()} ${r.url()} ${JSON.stringify(r.headers()).slice(0, 400)}`);
+    if (me || r.status() >= 400) r.text().then((t) => line(`body ${r.url()} ${t.slice(0, 300).replace(/\s+/g, " ")}`), (e) => line(`body-error ${r.url()} ${e}`));
+  });
+  pg.on("framenavigated", (f) => f === pg.mainFrame() && line(`navigated ${f.url().split("#")[0]}`));
 }
 /** Taps allow on every approval card of `roots`' trees on `pg`; returns taps. */
 async function tapApprovals(pg, base, roots, taps) {

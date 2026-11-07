@@ -10,7 +10,8 @@
 # Celld). A second concurrent run exits at once on .e2e/m4.lock. What an earlier run left running is
 # stopped, and only that: processes whose command line, E2E_M4_RUN or working directory names one
 # of this checkout's .e2e/m4-* run dirs, and containers labelled with this checkout. A port still
-# held by anything else fails the run instead. Older .e2e/m4-* run dirs are deleted. Ends with
+# held by anything else fails the run instead. Older .e2e/m4-* run dirs are deleted, except the
+# newest E2E_M4_KEEP_FAILED (default 3) that did not pass. Ends with
 # `VERDICT: PASS|FAIL|INCONCLUSIVE <reason>`; exits 0 only on PASS (2 with --skip-cf when
 # everything that ran passed).
 set -euo pipefail
@@ -61,7 +62,17 @@ if [ -n "$held" ]; then
   echo "VERDICT: FAIL ports $port to $((port + 7)) are held by pid$held, which no e2e-m4 run of $root started"
   exit 1
 fi
-find .e2e -maxdepth 1 -name 'm4-*' -type d -exec rm -rf {} +
+# A passed run's dir goes; a failed, inconclusive or crashed one stays for its evidence, the newest
+# E2E_M4_KEEP_FAILED (default 3) of them.
+kept=0
+for d in $(find .e2e -maxdepth 1 -name 'm4-*' -type d | sort -r); do
+  if grep -qE '^VERDICT: PASS|LOCAL PASS' "$d/e2e.log" 2>/dev/null || [ "$kept" -ge "${E2E_M4_KEEP_FAILED:-3}" ]; then
+    rm -rf "$d"
+  else
+    kept=$((kept + 1))
+    echo "KEPT $d ($(grep -m1 '^VERDICT' "$d/e2e.log" 2>/dev/null | cut -c1-120 || echo 'no verdict'))"
+  fi
+done
 run="$root/.e2e/m4-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$run"
 

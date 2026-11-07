@@ -99,8 +99,17 @@ export async function pageDigests(cpUrl, secret, cls, name, schema, set) {
       body: JSON.stringify({ set, from: "e2e", schema, cursor, stream: "digest", read_only: true }),
       signal: AbortSignal.timeout(60_000),
     });
-    const body = await r.json().catch(() => null);
-    if (r.status !== 200 || !body || body.error) throw new Error(`snapshot ${name}: ${r.status} ${JSON.stringify(body).slice(0, 200)}`);
+    const text = await r.text().catch((e) => `<body read failed: ${e?.cause?.code ?? e?.message}>`);
+    let body = null;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+    if (r.status !== 200 || !body || body.error) {
+      const h = [...r.headers].map(([k, v]) => `${k}=${v}`).join(" ");
+      throw new Error(`snapshot ${name}: ${r.status} ${JSON.stringify(body).slice(0, 200)} [${h}] ${text.slice(0, 300).replace(/\s+/g, " ")}`);
+    }
     if (body.table) (acc[body.table] ??= []).push(...body.rows);
     if (!body.next) break;
     cursor = body.next;
