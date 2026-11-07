@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # The only way a macOS run of the desktop workflow is triggered (docs/M5-PLAN.md §5). It applies the
-# two budget limits in scripts/e2e/tools.json (8 runs of desktop.yml on the repository, any event,
-# any branch, re-run attempts included; 2,000 billed macOS minutes, counting this run's worst case),
+# two budget limits in scripts/e2e/tools.json (ci.runs_max runs of desktop.yml on the repository, any
+# event, any branch, re-run attempts included; 2,000 billed macOS minutes, counting this run's worst case),
 # runs the local gates, force-pushes one commit to refs/heads/wip/m5 and nowhere else, follows the run
 # to its end, downloads its artifacts and logs into .probe/m5/ci/<id>/, and prints
-#   CI_RUN <k>/8 id=<id> sha=<sha> billed=<m>/2000 conclusion=<c>
+#   CI_RUN <k>/<runs_max> id=<id> sha=<sha> billed=<m>/2000 conclusion=<c>
 # It never re-runs a run, never opens a pull request, and never pushes another ref.
 #
 #   scripts/ci-mac.sh                 push HEAD; the tree must be clean and HEAD carry a CI-Arches trailer
@@ -28,7 +28,7 @@ BRANCH=wip/m5
 WORKFLOW=.github/workflows/desktop.yml
 repo=$(git remote get-url origin | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')
 
-mode=head
+mode="head"
 arches=
 parts=
 case "${1:-}" in
@@ -141,7 +141,7 @@ status=
 while :; do
   read -r status conclusion < <(gh run view "$id" -R "$repo" --json status,conclusion --jq '"\(.status) \(.conclusion)"')
   [ "$status" = completed ] && break
-  sleep 30
+  sleep 60
 done
 gh run view "$id" -R "$repo" --log > "$out/run.log" 2>&1 || true
 [ "$conclusion" = success ] || gh run view "$id" -R "$repo" --log-failed > "$out/failed.log" 2>&1 || true
@@ -158,6 +158,6 @@ echo "CI_RUN $attempts/$RUNS_MAX id=$id sha=$sha billed=$total/$BILLED_MAX concl
 if [ "$mode" = probe ]; then
   line=$(grep -ao 'PROBE_M5_MAC .*' "$out/run.log" | tail -1 || true)
   echo "${line:-PROBE_M5_MAC missing} billed=$this_billed"
-  [ -f scripts/probe/m5-probe.mjs ] && node scripts/probe/m5-probe.mjs --doc --mac "$out" || true
+  if [ -f scripts/probe/m5-probe.mjs ]; then node scripts/probe/m5-probe.mjs --doc --mac "$out" || true; fi
 fi
 [ "$conclusion" = success ]

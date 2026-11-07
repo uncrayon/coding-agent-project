@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Runs the macOS jobs' own steps on Linux before a push spends a macOS run (a ci-mac.sh gate): for
+# each of desktop.yml's arm64 and x64 jobs, the `run:` lines of its paths, Pack the DMG and Check
+# steps as the workflow has them, against a stand-in app named from product.json, with hdiutil,
+# ditto, codesign, xattr, sudo, corepack and pnpm replaced by stubs that check the arguments they
+# get, and node's check-bundle and smoke-app calls recorded instead of run. It catches wrong paths,
+# names and arguments, which is what runs 3 and 4 failed on; not macOS behavior.
+# Prints `OK ci-mac dry run: …` or the first failure.
+# The node program and the ${{ }} pattern below are meant literally.
+# shellcheck disable=SC2016
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+name=$(node -p 'require(process.argv[1]).name' "$root/product.json")
+version=$(node -p 'require(process.argv[1]).version' "$root/apps/desktop/src-tauri/tauri.conf.json")
+real_node=$(command -v node)
+bin="$work/bin"
+mkdir -p "$bin"
+calls="$work/calls"
+: >"$calls"
+
+cat >"$bin/hdiutil" <<STUB
+#!/usr/bin/env bash
+set -euo pipefail
+echo "hdiutil \$*" >>"$calls"
+case "\$1" in
+  create)
+    src=\$(printf '%s\n' "\$@" | sed -n '/^-srcfolder$/{n;p}')
+    [ -d "\$src/$name.app/Contents/MacOS" ] || { echo "stub hdiutil: no $name.app in \$src" >&2; exit 1; }
+    [ -L "\$src/Applications" ] || { echo "stub hdiutil: no Applications link in \$src" >&2; exit 1; }
+    printf '%s\n' "\$@" | grep -qx ULFO || { echo "stub hdiutil: not ULFO" >&2; exit 1; }
+    tar -C "\$src" -cf "\${@: -1}" . ;;
+  verify) [ -s "\${@: -1}" ] ;;
+  attach)
+    mnt=\$(printf '%s\n' "\$@" | sed -n '/^-mountpoint$/{n;p}')
+    mkdir -p "\$mnt" && tar -C "\$mnt" -xf "\$2" ;;
+  detach) rm -rf "\${@: -1}" ;;
+  *) echo "stub hdiutil: unexpected \$1" >&2; exit 1 ;;
+esac
+STUB
+cat >"$bin/ditto" <<STUB
+#!/usr/bin/env bash
+echo "ditto \$*" >>"$calls"
+cp -R "\$1" "\$2"
+STUB
+cat >"$bin/codesign" <<STUB
+#!/usr/bin/env bash
+echo "codesign \$*" >>"$calls"
+[ -d "\${@: -1}/Contents/MacOS" ] || { echo "stub codesign: \${@: -1} is not an app" >&2; exit 1; }
+[ "\$1" = -dv ] && echo "Signature=adhoc" >&2
+exit 0
+STUB
+cat >"$bin/xattr" <<STUB
+#!/usr/bin/env bash
+echo "xattr \$*" >>"$calls"
+STUB
+cat >"$bin/node" <<STUB
+#!/usr/bin/env bash
+case "\$1" in
+  */check-bundle.mjs|*/smoke-app.mjs)
+    echo "node \$*" >>"$calls"
+    for a in "\$@"; do case "\$a" in */Contents/*) [ -e "\$a" ] || { echo "stub node: \$a does not exist" >&2; exit 1; } ;; esac; done ;;
+  *) exec "$real_node" "\$@" ;;
+esac
+STUB
+chmod +x "$bin"/*
+
+cat >"$bin/sudo" <<STUB
+#!/usr/bin/env bash
+echo "sudo \$*" >>"$calls"
+STUB
+cat >"$bin/corepack" <<STUB
+#!/usr/bin/env bash
+echo "corepack \$*" >>"$calls"
+STUB
+cat >"$bin/pnpm" <<STUB
+#!/usr/bin/env bash
+[ "\$*" = "store path --silent" ] && echo "$work/pnpm-store"
+STUB
+chmod +x "$bin"/*
+
+# A workspace that looks like the checkout: the repo's scripts and apps, its own target/.
+ws="$work/ws"
+mkdir -p "$ws"
+for f in apps scripts product.json; do ln -s "$root/$f" "$ws/$f"; done
+
+# The `run:` script of step <id> in job <job> of desktop.yml (the layout check-workflow.mjs reads).
+step() {
+  "$real_node" -e '
+    const [file, job, id] = process.argv.slice(1);
+    const lines = require("fs").readFileSync(file, "utf8").split("\n");
+    const j = lines.indexOf(`  ${job}:`);
+    const end = lines.findIndex((l, i) => i > j && /^  \S/.test(l));
+    const body = lines.slice(j, end < 0 ? undefined : end);
+    const at = body.findIndex((l) => l === `      - id: ${id}`);
+    if (j < 0 || at < 0) throw new Error(`no step ${id} in job ${job}`);
+    const next = body.findIndex((l, i) => i > at && l.startsWith("      - "));
+    const st = body.slice(at, next < 0 ? undefined : next);
+    const r = st.findIndex((l) => l.startsWith("        run:"));
+    if (r < 0) throw new Error(`step ${id} in job ${job} has no run`);
+    const inline = st[r].slice("        run:".length).trim();
+    console.log(inline !== "|" ? inline : st.slice(r + 1).filter((l) => l.startsWith("          ") || !l.trim()).map((l) => l.slice(10)).join("\n"));
+  ' "$root/.github/workflows/desktop.yml" "$1" "$2"
+}
+
+jobs=0
+for job in arm64 x64; do
+  out="$work/$job.out"
+  : >"$out"
+  export ARCH=$job RUNNER_TEMP="$work/runner-$job" GITHUB_OUTPUT="$out" COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+  mkdir -p "$RUNNER_TEMP"
+  : >"$calls"
+  (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(step "$job" paths)")
+  get() { sed -n "s/^$1=//p" "$out"; }
+  sub() {
+    local text=$1 k
+    for k in pnpm_store app dmg artifact; do text=${text//"\${{ steps.paths.outputs.$k }}"/$(get $k)}; done
+    case "$text" in *'${{'*) echo "FAIL dry run: $job: an expression the dry run does not know: $text" >&2; return 1 ;; esac
+    printf '%s' "$text"
+  }
+  app="$ws/$(get app)"
+  [ "$(basename "$app")" = "$name.app" ] || { echo "FAIL dry run: $job: paths.app is $(get app)"; exit 1; }
+  [ "$(get artifact)" = "$name-$version-$job.dmg" ] || { echo "FAIL dry run: $job: artifact is $(get artifact)"; exit 1; }
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/resources"
+  echo '#!/bin/sh' >"$app/Contents/MacOS/alethio-desktop"
+  echo '{}' >"$app/Contents/Resources/resources/bundle-manifest.json"
+  (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(sub "$(step "$job" dmg)")") >"$work/pack.log"
+  grep -q "^OK dmg: $(get dmg)" "$work/pack.log" || { cat "$work/pack.log"; echo "FAIL dry run: $job: Pack the DMG printed no OK line for $(get dmg)"; exit 1; }
+  (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(sub "$(step "$job" check)")") >"$work/check.log" 2>&1 || { cat "$work/check.log"; echo "FAIL dry run: $job: the Check step"; exit 1; }
+  for want in "check-bundle.mjs $ws/apps/desktop/src-tauri/target-stage/resources --platform darwin-$job\$" "check-bundle.mjs .*/$name.app/Contents/Resources/resources --platform darwin-$job --ignore-top icon.icns" "codesign --verify --strict --deep .*/$name.app\$" "xattr -dr com.apple.quarantine .*/$name.app\$" "smoke-app.mjs --app .*/$name.app/Contents/MacOS/alethio-desktop --logs $RUNNER_TEMP/smoke-logs\$" "hdiutil create .*-srcfolder" "hdiutil detach" "sudo mdutil -a -i off"; do
+    grep -q -- "$want" "$calls" || { cat "$calls"; echo "FAIL dry run: $job: no call matching: $want"; exit 1; }
+  done
+  grep -q '^codesign: valid on disk, Signature=adhoc$' "$work/check.log" || { cat "$work/check.log"; echo "FAIL dry run: $job: no codesign line"; exit 1; }
+  rm -rf "$ws/target"
+  jobs=$((jobs + 1))
+done
+echo "OK ci-mac dry run: $jobs jobs, paths, Pack the DMG and Check steps from desktop.yml, $(grep -c '^PACK ' "$work/pack.log") pack phases"

@@ -28,7 +28,6 @@ mkdir -p .e2e
 exec 9>.e2e/m5.lock
 flock -n 9 || { echo "VERDICT: FAIL another e2e-m5 run holds .e2e/m5.lock"; exit 1; }
 id alethio-e2e >/dev/null 2>&1 || useradd --create-home --shell /bin/bash alethio-e2e
-name=$(node -p 'require("./product.json").name')
 deb_dir=target/release/bundle/deb
 if [ "$build" = 1 ] || ! ls $deb_dir/*.deb >/dev/null 2>&1; then
   node scripts/check-disk.mjs --need-gb 5
@@ -38,7 +37,7 @@ if [ "$build" = 1 ] || ! ls $deb_dir/*.deb >/dev/null 2>&1; then
   rm -rf "$deb_dir"
   node apps/desktop/build.mjs --bundle deb
   node scripts/check-bundle.mjs apps/desktop/src-tauri/target-stage/resources --platform linux-x64
-  rm -rf "$deb_dir"/*/
+  rm -rf "${deb_dir:?}"/*/
 fi
 deb=$(ls "$root"/$deb_dir/*.deb)
 find .e2e -maxdepth 1 -name 'm5-*' -type d -exec rm -rf {} +

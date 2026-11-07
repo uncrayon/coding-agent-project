@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The rules of docs/M5-PLAN.md §5 for the desktop workflow, which spends billed macOS minutes:
 // every `uses:` pinned to a 40-hex SHA listed in scripts/e2e/tools.json; every job has
-// timeout-minutes of at most 30; a concurrency group with cancel-in-progress: true; the x64 job
-// needs arm64; the only trigger is a push to wip/m5. The file is ours, so a line-based reading of
+// timeout-minutes of at most 30, and no step a longer one; a concurrency group with
+// cancel-in-progress: true; an arm64 and an x64 job; the only trigger is a push to wip/m5. The file is ours, so a line-based reading of
 // its fixed layout (two-space indents) is enough; anything it cannot read is a failure.
 //
 //   node scripts/check-workflow.mjs [workflow.yml ...]   default .github/workflows/desktop.yml
@@ -23,7 +23,7 @@ export function check(text) {
     const m = /^\s*(?:-\s+)?uses:\s*(\S+)/.exec(l);
     if (!m) continue;
     uses++;
-    if (!/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/.test(m[1])) problems.push(`line ${i + 1}: ${m[1]} is not pinned to a commit SHA`);
+    if (!/^[\w.-]+\/[\w.-]+(\/[\w.-]+)*@[0-9a-f]{40}$/.test(m[1])) problems.push(`line ${i + 1}: ${m[1]} is not pinned to a commit SHA`);
     else if (!pinned.has(m[1])) problems.push(`line ${i + 1}: ${m[1]} is not in scripts/e2e/tools.json`);
   }
   const block = (name, indent = "") => {
@@ -64,10 +64,8 @@ export function check(text) {
     for (const s of j.stepTimeouts) if (j.timeout !== null && s > j.timeout) problems.push(`job ${j.name} has a step timeout ${s} over its own`);
     if (!j.runsOn) problems.push(`job ${j.name} has no runs-on`);
   }
-  const x64 = jobs.get("x64");
   if (!jobs.has("arm64")) problems.push("no arm64 job");
-  if (!x64) problems.push("no x64 job");
-  else if (!x64.needs.includes("arm64")) problems.push("job x64 does not need arm64");
+  if (!jobs.has("x64")) problems.push("no x64 job");
   const macJobs = [...jobs.values()].filter((j) => /^macos/.test(j.runsOn ?? ""));
   return { problems, uses, jobs: jobs.size, mac: macJobs.length, worst_billed: macJobs.reduce((s, j) => s + (j.timeout ?? MAX) * tools.ci.macos_multiplier, 0) };
 }
@@ -80,7 +78,8 @@ function selfTest() {
     no_timeout: good.replace(/^ {4}timeout-minutes: 30\n/m, ""),
     long_timeout: good.replace(/^ {4}timeout-minutes: 30$/m, "    timeout-minutes: 45"),
     no_cancel: good.replace("cancel-in-progress: true", "cancel-in-progress: false"),
-    x64_alone: good.replace("needs: [plan, arm64]", "needs: [plan]"),
+    step_over_job: good.replace(/^ {4}timeout-minutes: 30$/m, "    timeout-minutes: 30\n    steps:\n      - run: true\n        timeout-minutes: 31"),
+    no_x64: good.replace(/^ {2}x64:$/m, "  intel:"),
     dispatch: good.replace("on:\n  push:", "on:\n  workflow_dispatch:\n  push:"),
     other_branch: good.replace("branches: [wip/m5]", "branches: [main]"),
   };

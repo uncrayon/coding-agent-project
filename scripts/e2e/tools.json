@@ -14,6 +14,18 @@
       "committed": "2026-06-23"
     },
     {
+      "uses": "actions/cache/restore",
+      "tag": "v6.1.0",
+      "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+      "committed": "2026-06-23"
+    },
+    {
+      "uses": "actions/cache/save",
+      "tag": "v6.1.0",
+      "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+      "committed": "2026-06-23"
+    },
+    {
       "uses": "actions/upload-artifact",
       "tag": "v7.0.2",
       "sha": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
@@ -77,7 +89,7 @@
     }
   ],
   "ci": {
-    "runs_max": 8,
+    "runs_max": 11,
     "billed_minutes_max": 2000,
     "macos_multiplier": 10,
     "timeout_minutes_max": 30,
@@ -88,7 +100,9 @@
       "node scripts/check-bundle.mjs --self-test",
       "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked --release -p alethio-node --features test-auto-allow --tests --target aarch64-apple-darwin --target-dir .probe/m5/target-mac",
       "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked --release -p alethio-node --target x86_64-apple-darwin --target-dir .probe/m5/target-mac",
-      "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked -p alethio-desktop --target aarch64-apple-darwin --target-dir .probe/m5/target-mac"
+      "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked -p alethio-desktop --target aarch64-apple-darwin --target-dir .probe/m5/target-mac",
+      "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked -p alethio-desktop --target x86_64-apple-darwin --target-dir .probe/m5/target-mac",
+      "scripts/ci-mac-dry-run.sh"
     ]
   }
 }

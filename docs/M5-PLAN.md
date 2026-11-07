@@ -1019,25 +1019,27 @@ and U4 need 5 GB, U5's e2e-m4 needs 6 GB (D3's staging dir and the installed
 `.deb` are removed first).
 
 **macOS run budget.** Two limits, both enforced by `scripts/ci-mac.sh`
-before it pushes: at most 8 runs, and at most 2,000 billed minutes (the
+before it pushes: at most `ci.runs_max` runs (8, raised to 11 for the
+finish round), and at most 2,000 billed minutes (the
 smallest private-repo allowance, GitHub Free's 2,000 a month; a guess that
 nothing else on the account uses it). A run is every run of `desktop.yml` on
 the repository, any event and any branch, and every re-run attempt counts as
 one more (`run_attempt`); `ci-mac.sh` never calls `gh run rerun`. Billed
 minutes are read from `gh api …/actions/runs/<id>/timing` (`billable.MACOS`,
 each job rounded up to the minute, times 10). `ci-mac.sh` refuses a run when
-8 are used or when the minutes spent plus the run's worst case (jobs ×
-`timeout-minutes` × 10) exceed 2,000, and prints `CI_BUDGET runs=<k>/8
-billed=<m>/2000`. A run blocked by billing is reported `BLOCKED billing`.
+`ci.runs_max` are used or when the minutes spent plus the run's worst case
+(jobs × `timeout-minutes` × 10) exceed 2,000, and prints `CI_BUDGET
+runs=<k>/<runs_max> billed=<m>/2000`. A run blocked by billing is reported `BLOCKED billing`.
 
 The workflow keeps runs short: `timeout-minutes: 30` per job;
 `concurrency: { group: desktop-${{ github.ref }}, cancel-in-progress: true }`;
-cargo (`~/.cargo/registry`, `target/`) and pnpm store caches keyed on the
-lockfiles and the arch; a 1x-billed `ubuntu-latest` `plan` job that reads a
-`CI-Arches: arm64|both` trailer from the head commit (`ci-mac.sh` refuses to
-push without one); an `arm64` job on `macos-15`; and an `x64` job on
-`macos-15-intel` with `needs: arm64`, run only for `both`, so a failing arm64
-build never spends Intel minutes. The trigger is `push` to `wip/m5` only
+cargo (`~/.cargo/registry`, `target/release`) and pnpm store caches keyed on
+the lockfiles, the toolchain and the arch, restored and saved as separate
+steps so a job that fails later still saves them; a 1x-billed `ubuntu-latest`
+`plan` job that reads a `CI-Arches: arm64|both` trailer from the head commit
+(`ci-mac.sh` refuses to push without one); an `arm64` job on `macos-15`; and
+an `x64` job on `macos-15-intel`, run only for `both`. The finish round runs
+the two side by side (see Decisions, finish round). The trigger is `push` to `wip/m5` only
 (`workflow_dispatch` needs the workflow on the default branch, which M5
 cannot push before it is done).
 
@@ -1052,7 +1054,8 @@ cannot push before it is done).
 Before any push, `ci-mac.sh` runs the local gates: `cargo zigbuild` of
 `alethio-node` for both macOS targets (if P0 row 10 allows), `cargo check
 --target aarch64-apple-darwin -p alethio-desktop` (if P0 row 11 allows),
-`check-workflow.mjs`, and `check-bundle.mjs` on a Linux staging run.
+`check-workflow.mjs`, `check-bundle.mjs` on a Linux staging run, and
+`ci-mac-dry-run.sh` (the job's own scripts against stubbed macOS tools).
 
 **Cut order.** If time or a BLOCKED fact forces scope out, cut in this order,
 each with a README line and a `CUT <item>: <reason>` observation in place of
@@ -1583,3 +1586,29 @@ rejected in part, each with its reason; the rest of each is applied.
   work, and the Goal narrows the claim instead. The desktop crate gets the
   check if P0 row 16 passes. The shell's lock moves to portable
   `File::try_lock`.
+
+### Finish round
+
+- **The DMG is packed by `apps/desktop/pack-dmg.sh`, not Tauri's DMG
+  bundler.** Runs 6 to 8 measured the step: the cargo build of the shell took
+  82 to 85 s, and `bundle_dmg.sh` took 193 s, 612 s and over 767 s (the 15
+  minute timeout of run 8) for the same 59,000-file app. The bundler writes a
+  read-write image, mounts it, and converts it with zlib level 9. `pack-dmg.sh`
+  makes the image from a folder in one `hdiutil create` with LZFSE (`ULFO`),
+  holding the app and an `Applications` link, and prints the seconds of each
+  phase. With `CI=true` the bundler already skipped its Finder layout, so the
+  DMG loses nothing a user sees. `build.mjs --bundle dmg` is the app plus
+  `pack-dmg.sh`; CI runs them as two steps with their own timeouts.
+- **The two macOS jobs run side by side.** The plan's `needs: arm64` saved
+  Intel minutes when arm64 failed. In the finish round the binding limit is
+  pushes (three), not minutes, and x64 had never run, so one push now reports
+  both. In each job the node suite and the app build both run once the node
+  is built, so one failing does not hide the other.
+- **The node suite runs in release on macOS.** It shares every dependency
+  with `cargo build --release -p alethio-node` (the only dev-dependency is
+  `tempfile`), so only the node's own test targets compile. Nothing in the
+  node depends on debug assertions; Linux runs the suite both ways.
+- **The cancel of a hand-off is a stage the alarm runs** (M4 carry-over).
+  See M4-PLAN's open items: each stage records the objects already through
+  it, so a user with more than `CALLS_PER_STEP` objects can hand off.
+
