@@ -1414,9 +1414,9 @@ async function dumpEvents(label, base) {
 
 async function scanSecrets() {
   const literals = [SENTINEL, REPL_SECRET, SEAL_KEY, secrets.source, secrets.a2a, ...(secrets.tickets ?? []), ...(secrets.tokens ?? [])].filter(Boolean);
-  // Everything in the run dir but node 1's own secret store (node.sqlite holds the provider key by design) and its dolt binary.
+  // Everything in the run dir but node 1's own secret store (node.sqlite holds the provider key by design).
   const paths = readdirSync(RUN).filter((d) => d !== "node1").map((d) => join(RUN, d));
-  paths.push(...readdirSync(dirs.node1).filter((f) => !f.startsWith("node.sqlite") && f !== "bin").map((f) => join(dirs.node1, f)));
+  paths.push(...readdirSync(dirs.node1).filter((f) => !f.startsWith("node.sqlite")).map((f) => join(dirs.node1, f)));
   const r = spawnSync(join(root, "scripts/secret-scan.sh"), [...literals.flatMap((l) => ["--literal", l]), ...paths], { encoding: "utf8" });
   const text = `${r.stdout}${r.stderr}`.trim();
   expect("z.secret_scan", r.status === 0 && text.split("\n").at(-1).startsWith("OK") && !text.includes("No such file"), text.split("\n").slice(-5).join(" | "));

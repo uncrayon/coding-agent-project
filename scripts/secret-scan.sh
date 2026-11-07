@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Scans files for secrets: an e2e sentinel key, provider-style keys, Alethio session tokens,
 # long bearer values, and any literal passed with --literal. Prints each finding by file only,
-# never the matched value.
+# never the matched value. In an executable (ELF or Mach-O) only the literals are checked: its
+# string table runs identifiers together into token-shaped text that the patterns match.
 #
 #   scripts/secret-scan.sh [--literal <s>]... <path>...   files and directories, recursively; a path
 #                                                          that does not exist (or vanishes mid-scan) is skipped silently
@@ -24,14 +25,22 @@ done
 
 findings=0
 files=0
+executable() {
+  case $(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n') in
+    7f454c46 | cffaedfe | cefaedfe | feedfacf | feedface | cafebabe) return 0 ;;
+  esac
+  return 1
+}
 # Scans the file $2, reported as $1; prints one line per pattern or literal found.
 report() {
   local name=$1 src=$2 hits=() i=0
   [ -f "$src" ] || return 0
   files=$((files + 1))
-  for p in "${patterns[@]}"; do
-    grep -sqaE -- "$p" "$src" && hits+=("pattern ${p%%[*}")
-  done
+  if ! executable "$src"; then
+    for p in "${patterns[@]}"; do
+      grep -sqaE -- "$p" "$src" && hits+=("pattern ${p%%[*}")
+    done
+  fi
   for l in "${literals[@]+"${literals[@]}"}"; do
     i=$((i + 1))
     [ -n "$l" ] && grep -sqaF -- "$l" "$src" && hits+=("literal #$i")
@@ -53,14 +62,16 @@ case $mode in
     echo "Authorization: Bearer $(head -c 40 /dev/urandom | base64 | tr -d '+/=' | head -c 48)" >"$dir/d"
     echo "node token: tok_planted_literal" >"$dir/e"
     echo "nothing here, sk-short alt_ Bearer x" >"$dir/f"
+    printf '\177ELF\002\001Bearer --amendinvalidrenameddeleted.tar.gzdroppedremovedtabular\000' >"$dir/g"
+    printf '\177ELF\002\001const token = "tok_planted_literal"\000' >"$dir/h"
     out=$("$0" --literal tok_planted_literal "$dir" || true)
     found=$(grep -c '^FOUND' <<<"$out" || true)
-    clean=$(grep -c "^FOUND $dir/f" <<<"$out" || true)
-    if [ "$found" != 5 ] || [ "$clean" != 0 ]; then
-      echo "FAIL secret-scan: self-test found $found/5 planted, $clean in the clean file"
+    clean=$(grep -c -E "^FOUND $dir/(f|g)" <<<"$out" || true)
+    if [ "$found" != 6 ] || [ "$clean" != 0 ]; then
+      echo "FAIL secret-scan: self-test found $found/6 planted, $clean in the clean files"
       exit 1
     fi
-    echo "OK secret-scan: self-test found 5/5 planted"
+    echo "OK secret-scan: self-test found 6/6 planted (one a literal in an executable), none in a text file or an executable's string table"
     err=$("$0" "$dir/missing-file" "$dir/missing-dir/x" "$dir/f" 2>&1 >/dev/null) && out=ok || out=fail
     if [ "$out" = ok ] && [ -z "$err" ]; then
       echo "OK missing paths: skipped, no stderr"
