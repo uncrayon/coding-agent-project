@@ -1623,4 +1623,18 @@ rejected in part, each with its reason; the rest of each is applied.
 - **The cancel of a hand-off is a stage the alarm runs** (M4 carry-over).
   See M4-PLAN's open items: each stage records the objects already through
   it, so a user with more than `CALLS_PER_STEP` objects can hand off.
+- **Runs 9 and 10.** Run 10 (42386589748, 9e6cab7) passed on both arches:
+  each DMG built, ad hoc signed, uploaded, and `smoke-app.mjs` on the app
+  copied out of it saw workerd healthy, the node enrolled and connected, and
+  codex, pi and dsh answer ACP `initialize`. Measured, in seconds: arm64 job
+  1,194 of its 1,320 (node 33 on the restored cache, app 101, pack 769, check
+  99, node suite 129); x64 job 2,198 of 2,280 (node 392, app 1,012, pack 177,
+  check 263, cache save 108). `hdiutil create` alone took 100 s on arm64 in
+  run 9 (Spotlight off) and 755 s in run 10 (on), and 136 s on x64 (on), so the
+  packing time varies by up to 7 times on the same runner; both jobs finished
+  with under 2 minutes to spare. A next round should first try Spotlight off
+  again, now that the smoke no longer depends on it, and x64 starts from the
+  cargo cache run 10 saved. Run 9's arm64 smoke failure (the app wrote no data
+  folder within 90 s) did not recur once the app was again copied under
+  `RUNNER_TEMP` and Spotlight left on; which of the two mattered is not known.
 
