@@ -1444,7 +1444,7 @@ scenario attempt from the events and stops with `FAIL spend ceiling
 <scenario>` above: X 30,000,000; each other scenario 10,000,000. The whole run
 may spend at most 100,000,000 nano-USD ($0.10). It also counts Cloudflare rows
 written, measured from GraphQL analytics (`durableObjectsPeriodicGroups` for
-`alethio-dev`'s namespaces, from setup to the final wipe, polled for at most 15
+`alethio-dev`'s namespaces, from setup to the final wipe, polled for at most 30
 minutes until the wipe's minute is reported and the total holds;
 `scripts/e2e/cf-rows.mjs`), prints the measured number next to the estimate
 from the log Cloudflare holds, and fails `z.cf_row_budget` when the measured
@@ -1462,8 +1462,9 @@ and a run of 2026-11-07 on Workers Paid wrote 27 484, of which setup 2 806, M
 8 910, X 1 432, H 7 117, F 4 203 and the wipe 3 016. So `CF_ROW_BUDGET` is
 32 000 (the most a full run wrote, plus 10%) plus 10 000 for each retry the run
 took (the most one scenario wrote, plus 12%): 52 000 with both retries, which is
-also what the free-tier preflight reserves. Analytics trailed the wipe by more
-than 6 minutes on that run, hence the 15-minute bound.
+also what the free-tier preflight reserves. Analytics report the wipe's minute
+last, and late: after 92 s on one run, more than 6 minutes on another and
+more than 15 on a third (it came at about 16), hence the 30-minute bound.
 
 **Dolt and Celld per P0.** If P0 recorded Dolt BLOCKED, scenario W runs the
 container half, prints `OBSERVE w.dolt: BLOCKED <error>`, and the verdict line

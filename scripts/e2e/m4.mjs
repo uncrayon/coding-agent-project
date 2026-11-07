@@ -1538,7 +1538,7 @@ const scenarioWindows = [];
 /** z.cf_row_budget: the rows alethio-dev wrote from setup to the wipe, measured, against the budget. */
 async function cfRowBudget() {
   const until = new Date().toISOString();
-  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped, settleMs: 900_000 });
+  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped, settleMs: 1_800_000 });
   const retried = scenarioWindows.filter((w) => w.name.includes("#")).length;
   const budget = CF_ROW_BUDGET + retried * CF_ROWS_PER_RETRY;
   const ratio = cfRowsEstimate ? ` (${(m.rows / cfRowsEstimate).toFixed(1)}x)` : "";
