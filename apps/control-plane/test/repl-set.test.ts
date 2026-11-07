@@ -171,3 +171,29 @@ describe("repl-set: sets form and refuse (real workerd)", () => {
     assert.equal(p.last_error, `ship: 409 {"error":"wrong_set","set":"${OTHER_SET}"}`);
   });
 });
+
+describe("repl-set: an object made on a primary after it was forced out (real workerd)", () => {
+  test("repl-set: deposed, it re-snapshots from the new primary's never-written copy and re-sends the write that made it", async () => {
+    const L = await deployment("local", 1);
+    const R = await deployment("cf", 2);
+    try {
+      const name = "topic:00000000000000000000000a06:made-after-force";
+      const cut: [string, string][] = [["local", "cf"], ["cf", "local"]];
+      assert.equal((await rpc(L, name, "attach", conf(name, [L, R], { unreachable: cut }))).error, null);
+      await write(L, name, "00000000000000000000000001");
+      assert.equal((await rpc(R, name, "attach", conf(name, [R, L], { userEpoch: 34 }))).error, null);
+      assert.equal((await rpc(L, name, "attach", conf(name, [R, L], { userEpoch: 34 }))).error, null, "L's UserDO learns of the force");
+      const v = await until("L re-snapshotted and following R", async () => {
+        const x = await role(L, TOPIC, name);
+        return x.role === "replica" ? x : null;
+      });
+      assert.equal(v.primary, "cf");
+      await until("L's write re-sent", async () => (await rpc(L, name, "quarantine")).result.parked === 0);
+      const t = await converged([L, R], TOPIC, name);
+      assert.ok(t.seq > 1);
+      assert.deepEqual((await call(R, TOPIC, name, "subscribers", [])).result.map((s: { session: string }) => s.session), ["session:00000000000000000000000001"], "the write L acked alone is on R");
+    } finally {
+      for (const d of [L, R]) await d.stop();
+    }
+  });
+});
