@@ -105,6 +105,40 @@ describe("repl-orphan (real workerd)", () => {
     }
   });
 
+  /** The set attaches `name` on L (primary) and R: L takes a write, R follows it. */
+  async function leadsOnceAttached(name: string): Promise<void> {
+    for (const d of [L, R]) assert.equal((await rpc(d, name, "attach", conf(name, [L, R]))).error, null);
+    assert.equal((await call(L, TOPIC, name, "subscribe", ["root", "session:00000000000000000000000002"])).error, null, "L takes a write");
+    assert.ok((await converged([L, R], TOPIC, name)).seq > 0, "the write replicates");
+    assert.deepEqual([(await role(L, TOPIC, name)).role, (await role(R, TOPIC, name)).role], ["primary", "replica"], "L leads and R follows");
+  }
+
+  test("repl-orphan: an orphan replica's pull does not depose an unattached primary", async () => {
+    const name = "topic:00000000000000000000000904:pull-depose";
+    await written(L, name);
+    const schema = (await rpc(L, name, "schema")).result;
+    const r = await repl(L, TOPIC, name, "pull", { from: "cf", schema, seen: OLD_EPOCH, after: GENESIS, max_bytes: 1 << 20 });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal((await role(L, TOPIC, name)).role, "primary", "still primary after the orphan's pull");
+    await leadsOnceAttached(name);
+  });
+
+  test("repl-orphan: an earlier set's ship at a newer epoch does not depose an unattached primary", async () => {
+    const name = "topic:00000000000000000000000905:ship-depose";
+    await written(L, name);
+    const schema = (await rpc(L, name, "schema")).result;
+    const r = await repl(L, TOPIC, name, "ship", { from: "cf", schema, epoch: OLD_EPOCH, prev: GENESIS, entries: [], head: GENESIS });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal((await role(L, TOPIC, name)).role, "primary", `still primary after the ship (${JSON.stringify(r.body)})`);
+    await leadsOnceAttached(name);
+  });
+
+  test("repl-orphan: the set's primary holding an orphan of an object it never wrote leads once attached", async () => {
+    const name = "topic:00000000000000000000000906:primary-orphan";
+    await orphan(L, name);
+    await leadsOnceAttached(name);
+  });
+
   test("repl-orphan: an attached replica that saw a newer epoch still fences an older primary", async () => {
     const name = "topic:00000000000000000000000902:fence";
     await written(L, name);
