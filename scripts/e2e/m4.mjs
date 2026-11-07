@@ -904,6 +904,8 @@ async function scenarioM() {
   const w = s0.writer.start();
   await until("the writer's first ack on L", () => w.acked.size > 0 || w.errors.length > 0, 60_000, 200).catch(() => null);
   if (!w.acked.size) throw new Fail(`the writer acked nothing on L: ${JSON.stringify(w.errors.slice(0, 3))} last ${w.last ?? ""}`);
+  // S0's turn allows 32 board writes (SwarmDO WRITES_PER_TURN): the writer runs only where m measures it, the phone's view and the migrate.
+  await w.pause();
 
   const rep = await agentctlCf(["replicate", "--from", DEP.local.url, "--to", R.url, "--sync"]);
   observe("m.replicate", { cp: rep.deployment?.cp, objects: rep.objects, lag: rep.lag });
@@ -931,7 +933,6 @@ async function scenarioM() {
   observe("m.objects", objects.length);
   expect("m.chain_shas", shaOk === objects.length, shaBad.slice(0, 4).join("; "));
   await digestsEqual("m", [LOCAL_FILES, CF_PAGES, ...(celldUp ? [CELLD_PAGES] : [])]);
-  w.resume();
 
   // The phone on the replica.
   const cf = await loginOnCf(page);
@@ -940,9 +941,11 @@ async function scenarioM() {
   const primaryAttr = await banner.getAttribute("data-primary");
   await cf.pg.goto(`/s/${ulidOf(s0.session)}`);
   const count = async () => (await events(R.url, s0.session).catch(() => [])).length;
+  w.resume();
   const c1 = await count();
   await sleep(6000);
   const c2 = await count();
+  await w.pause();
   await cf.pg.goto("/");
   const newDisabled = await cf.pg.locator("[data-testid=new-task][disabled]").waitFor({ timeout: 15_000 }).then(() => true).catch(() => false);
   const post = await pageFetch(cf.pg, "/api/sessions", "POST", { client_request_id: rid(), prompt: "x", node: ids.n1, harness: "pi", model: MODEL, effort: null, repo: { provider: "node_local", node: ids.n1, name: "scratch" }, nodes: null, on_offline: null, move_after_ms: null });
@@ -962,7 +965,6 @@ async function scenarioM() {
   await L.stop();
   await L.start();
   await until("node 1 back on L", async () => (await nodesOn(DEP.local.url)).find((n) => n.node === ids.n1)?.online, 60_000);
-  await w.pause();
   await lagZero(DEP.local.url);
   await digestsEqual("m.restart", [LOCAL_FILES, CF_PAGES]);
   w.resume();
@@ -972,7 +974,11 @@ async function scenarioM() {
   const t0 = Date.now();
   const mig = await agentctl(["migrate", "--from", DEP.local.url, "--to", R.url]);
   observe("m.migrate", mig);
-  observe("m.write_pause_ms", w.longestGapMs(t0 - 10_000));
+  const t1 = Date.now();
+  await until("a writer ack after the migrate", () => w.ackedAt.some((t) => t > t1) || w.errors.length > 0, 60_000, 200).catch(() => null);
+  const around = w.ackedAt.filter((t) => t >= t0 - 5000);
+  expect("m.writer_through_migrate", around.some((t) => t < t0) && around.some((t) => t > t1), `${around.length} acks from 5 s before the migrate, last error ${JSON.stringify(w.errors.at(-1) ?? null)}`);
+  observe("m.write_pause_ms", w.longestGapMs(t0 - 5000));
   const handoff = (await statusOn(DEP.local.url))?.last_handoff;
   observe("m.handoff_phases", handoff?.phases?.join(","));
   await sleep(5000);

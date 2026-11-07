@@ -60,12 +60,12 @@ export async function promote(state: string, cp: string, to: string, force: bool
   }
 }
 
-/** replicate --sync, wait for lag 0, then hand off; the pause is the hand-off's duration. */
+/** replicate --sync, wait for lag 0, then hand off; `handoff_ms` runs from the request until status names the new primary. */
 export async function migrate(state: string, from: string, to: string): Promise<any> {
   const rep = await replicate(state, from, to, true);
   const cp = rep.deployment.cp as string;
   const moved = await promote(state, from, cp, false, null);
-  return { to: cp, objects: rep.objects, write_pause_ms: moved.ms, phases: moved.phases };
+  return { to: cp, objects: rep.objects, handoff_ms: moved.ms, phases: moved.phases };
 }
 
 /** DigestReply per registered object, read with the replication secret. */
