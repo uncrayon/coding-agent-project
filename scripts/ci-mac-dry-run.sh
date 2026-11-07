@@ -128,7 +128,7 @@ for job in arm64 x64; do
   (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(sub "$(step "$job" dmg)")") >"$work/pack.log"
   grep -q "^OK dmg: $(get dmg)" "$work/pack.log" || { cat "$work/pack.log"; echo "FAIL dry run: $job: Pack the DMG printed no OK line for $(get dmg)"; exit 1; }
   (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(sub "$(step "$job" check)")") >"$work/check.log" 2>&1 || { cat "$work/check.log"; echo "FAIL dry run: $job: the Check step"; exit 1; }
-  for want in "check-bundle.mjs $ws/apps/desktop/src-tauri/target-stage/resources --platform darwin-$job\$" "check-bundle.mjs .*/$name.app/Contents/Resources/resources --platform darwin-$job --ignore-top icon.icns" "codesign --verify --strict --deep .*/$name.app\$" "xattr -dr com.apple.quarantine .*/$name.app\$" "smoke-app.mjs --app .*/$name.app/Contents/MacOS/alethio-desktop --logs $RUNNER_TEMP/smoke-logs\$" "hdiutil create .*-srcfolder" "hdiutil detach" "sudo mdutil -a -i off"; do
+  for want in "check-bundle.mjs $ws/apps/desktop/src-tauri/target-stage/resources --platform darwin-$job\$" "check-bundle.mjs .*/$name.app/Contents/Resources/resources --platform darwin-$job --ignore-top icon.icns" "codesign --verify --strict --deep .*/$name.app\$" "xattr -dr com.apple.quarantine .*/$name.app\$" "smoke-app.mjs --app .*/$name.app/Contents/MacOS/alethio-desktop --logs $RUNNER_TEMP/smoke-logs\$" "hdiutil create .*-srcfolder" "hdiutil detach" "xattr -dr com.apple.quarantine $RUNNER_TEMP/ci-mac-check\.[^/]*/$name.app\$"; do
     grep -q -- "$want" "$calls" || { cat "$calls"; echo "FAIL dry run: $job: no call matching: $want"; exit 1; }
   done
   grep -q '^codesign: valid on disk, Signature=adhoc$' "$work/check.log" || { cat "$work/check.log"; echo "FAIL dry run: $job: no codesign line"; exit 1; }

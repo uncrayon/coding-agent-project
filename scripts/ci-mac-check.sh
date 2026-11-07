@@ -10,7 +10,8 @@ platform=${2:?usage: ci-mac-check.sh <dmg> <platform> <logs dir>}
 logs=${3:?usage: ci-mac-check.sh <dmg> <platform> <logs dir>}
 root=$(cd "$(dirname "$0")/.." && pwd)
 name=$(node -p 'require(process.argv[1]).name' "$root/product.json")
-work=$(mktemp -d)
+# Under RUNNER_TEMP on the runner, where runs 6 and 7 launched the app; not under the per-user TMPDIR.
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ci-mac-check.XXXXXX")
 mnt="$work/mnt"
 mounted=0
 detach() {

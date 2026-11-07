@@ -23,7 +23,6 @@ jq_tools() { node -e 'const t=require(process.argv[1]); console.log(eval("t."+pr
 RUNS_MAX=$(jq_tools ci.runs_max)
 BILLED_MAX=$(jq_tools ci.billed_minutes_max)
 MULT=$(jq_tools ci.macos_multiplier)
-TIMEOUT_MAX=$(jq_tools ci.timeout_minutes_max)
 BRANCH=wip/m5
 WORKFLOW=.github/workflows/desktop.yml
 repo=$(git remote get-url origin | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')
@@ -75,9 +74,8 @@ if [ "$mode" = head ]; then
   arches=$(git log -1 --format='%(trailers:key=CI-Arches,valueonly)' | tr -d '[:space:]')
   [ "$arches" = arm64 ] || [ "$arches" = both ] || { echo "REFUSED HEAD has no CI-Arches: arm64|both trailer" >&2; exit 1; }
 fi
-jobs=1
-[ "$arches" = both ] && jobs=2
-worst=$((jobs * TIMEOUT_MAX * MULT))
+# The run's worst case: its macOS jobs at their own timeouts (the Intel job's is longer).
+worst=$(node scripts/check-workflow.mjs --worst "$arches" "$WORKFLOW")
 [ "$used_runs" -lt "$RUNS_MAX" ] || { echo "REFUSED $used_runs of $RUNS_MAX macOS runs used" >&2; exit 1; }
 [ $((used_billed + worst)) -le "$BILLED_MAX" ] || { echo "REFUSED billed $used_billed + worst case $worst > $BILLED_MAX" >&2; exit 1; }
 

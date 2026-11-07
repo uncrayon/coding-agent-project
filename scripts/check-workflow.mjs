@@ -7,6 +7,8 @@
 //
 //   node scripts/check-workflow.mjs [workflow.yml ...]   default .github/workflows/desktop.yml
 //   node scripts/check-workflow.mjs --self-test           each broken variant of a good file fails
+//   node scripts/check-workflow.mjs --worst arm64|both <workflow.yml>
+//                                                         the billed minutes of a run's macOS jobs at their timeouts
 import { readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
@@ -67,7 +69,8 @@ export function check(text) {
   if (!jobs.has("arm64")) problems.push("no arm64 job");
   if (!jobs.has("x64")) problems.push("no x64 job");
   const macJobs = [...jobs.values()].filter((j) => /^macos/.test(j.runsOn ?? ""));
-  return { problems, uses, jobs: jobs.size, mac: macJobs.length, worst_billed: macJobs.reduce((s, j) => s + (j.timeout ?? MAX) * tools.ci.macos_multiplier, 0) };
+  const billed = (js) => js.reduce((s, j) => s + (j.timeout ?? MAX) * tools.ci.macos_multiplier, 0);
+  return { problems, uses, jobs: jobs.size, mac: macJobs.length, worst_billed: billed(macJobs), worst_arm64: billed(macJobs.filter((j) => j.name === "arm64")) };
 }
 
 function selfTest() {
@@ -99,6 +102,10 @@ function selfTest() {
 if (import.meta.main ?? process.argv[1] === import.meta.filename) {
   const args = process.argv.slice(2);
   if (args[0] === "--self-test") selfTest();
+  else if (args[0] === "--worst") {
+    const r = check(readFileSync(args[2] ?? join(root, ".github/workflows/desktop.yml"), "utf8"));
+    console.log(args[1] === "arm64" ? r.worst_arm64 : r.worst_billed);
+  }
   else {
     let failed = false;
     for (const f of args.length ? args : [join(root, ".github/workflows/desktop.yml")]) {

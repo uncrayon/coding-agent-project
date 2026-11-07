@@ -1604,10 +1604,22 @@ rejected in part, each with its reason; the rest of each is applied.
   pushes (three), not minutes, and x64 had never run, so one push now reports
   both. In each job the node suite and the app build both run once the node
   is built, so one failing does not hide the other.
-- **The node suite runs in release on macOS.** It shares every dependency
-  with `cargo build --release -p alethio-node` (the only dev-dependency is
-  `tempfile`), so only the node's own test targets compile. Nothing in the
-  node depends on debug assertions; Linux runs the suite both ways.
+- **The node suite runs in release, on arm64 only.** It shares every
+  dependency with `cargo build --release -p alethio-node` (the only
+  dev-dependency is `tempfile`), so only the node's own test targets compile
+  (73 s on arm64 in run 9). Nothing in the node depends on debug assertions;
+  Linux runs the suite both ways. Its build replaces
+  `target/release/alethio-node` with a `test-auto-allow` one, so it runs after
+  the app is checked, and `stage.mjs` refuses that build. On Intel the same
+  build took 533 s; the suite passed there in run 9 apart from a log-only
+  `peer_pid` assertion, now Linux-only like its twin.
+- **Timeouts follow run 9's measurements.** The Intel runner compiled the node
+  in 354 s against arm64's 76 s and had not finished the shell after 630 s, so
+  `x64` gets 38 minutes (Build the app 24) and `arm64` 22, which keeps a
+  run's worst case at 600 billed minutes; `ci-mac.sh` now reads each job's own
+  timeout for the worst case, and `ci.timeout_minutes_max` is 38. Pack the
+  DMG took 113 s on arm64 in run 9 (100 s in `hdiutil create`), against 193 to
+  over 767 s for `bundle_dmg.sh`.
 - **The cancel of a hand-off is a stage the alarm runs** (M4 carry-over).
   See M4-PLAN's open items: each stage records the objects already through
   it, so a user with more than `CALLS_PER_STEP` objects can hand off.

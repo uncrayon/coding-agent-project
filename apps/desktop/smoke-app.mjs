@@ -9,7 +9,7 @@
 // running in the app's webview causes; and neither a quit nor a crash of the app leaves a process.
 // Prints `OK smoke-app: …` or `FAIL smoke-app: <why>` and exits 1.
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -85,10 +85,11 @@ function launch() {
   return p;
 }
 
+let shell = null;
 async function main() {
   if (!existsSync(app)) fail(`no app at ${app}`);
   const facts = [];
-  let shell = launch();
+  shell = launch();
   await until("run/state.json from the app's pid", 90_000, () => state().pid === shell.pid);
   await until("workerd healthy", 60_000, () => healthy("workerd"));
   const port = state().port;
@@ -161,5 +162,11 @@ try {
     } catch {}
   }
   if (existsSync(join(data, "logs"))) cpSync(join(data, "logs"), join(logs, "app-data-logs"), { recursive: true });
+  if (shell) {
+    const out = shell.log();
+    writeFileSync(join(logs, "app-output.log"), out);
+    if (process.exitCode) console.log(`app data ${existsSync(data) ? readdirSync(data).join(",") || "empty" : "missing"}; run/state.json pid ${(() => { try { return state().pid; } catch { return "none"; } })()}`);
+    if (process.exitCode) console.log(`app pid ${shell.pid} ${shell.exitCode === null && shell.signalCode === null ? "still running" : `exited ${shell.exitCode ?? shell.signalCode}`}; its last output:\n${out.split("\n").slice(-60).join("\n")}`);
+  }
   console.log(`smoke-app logs in ${logs}; app data in ${dirname(data)}`);
 }

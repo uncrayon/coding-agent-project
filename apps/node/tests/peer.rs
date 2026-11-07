@@ -67,6 +67,9 @@ fn a_connection_from_a_process_in_no_session_group_is_unknown() {
     let (_conn, peer) = l.accept().unwrap();
     let other = idle_group();
     assert_eq!(resolve(peer, l.local_addr().unwrap(), &[(session(), other.id() as i32)]), Peer::Unknown);
+    // peer_pid is for logs only; on macOS a child another test forked while the socket was not yet
+    // close-on-exec can hold a copy of it (x64 run 42383408573).
+    #[cfg(target_os = "linux")]
     assert_eq!(peer_pid(peer, l.local_addr().unwrap()), Some(std::process::id() as i32), "found as this test process, which no session owns");
     stop(other);
 }
