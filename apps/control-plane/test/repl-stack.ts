@@ -162,12 +162,17 @@ export function readDb(file: string): DatabaseSync {
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
+/** The replication set every test object belongs to unless a test names another. */
+export const TEST_SET = `set_${"0".repeat(25)}1`;
+/** A set some earlier setup minted: its peers reuse the same deployment ids and indexes. */
+export const OTHER_SET = `set_${"0".repeat(25)}2`;
+
 /** The deployment set every test object is attached with: `primary` first, the next one sync. */
-export function conf(name: string, ds: Deployment[], o: { primary?: string; userEpoch?: number; sync?: string; unreachable?: [string, string][] } = {}) {
+export function conf(name: string, ds: Deployment[], o: { primary?: string; userEpoch?: number; sync?: string; unreachable?: [string, string][]; set?: string } = {}) {
   const members = ds.map((d) => ({ cp: d.cp, index: d.index, url: d.url, sync: d.cp === (o.sync ?? ds[1]?.cp) }));
   const links = [];
   for (const f of ds) for (const t of ds) if (f !== t && !(o.unreachable ?? []).some(([a, b]) => a === f.cp && b === t.cp)) links.push({ from: f.cp, to: t.cp, url: t.url, checked_at: new Date().toISOString() });
-  return { name, primary: o.primary ?? ds[0]!.cp, userEpoch: o.userEpoch ?? 16 + ds[0]!.index, members, links };
+  return { name, set: o.set ?? TEST_SET, primary: o.primary ?? ds[0]!.cp, userEpoch: o.userEpoch ?? 16 + ds[0]!.index, members, links };
 }
 
 /** Attaches `name` of `cls` on every deployment (UserDO's sweep does this in R4). */
