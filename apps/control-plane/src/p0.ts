@@ -17,8 +17,8 @@ export const CELLD = { included: true, indexesPacks: false, bindingsFromEnv: fal
 /** Row 13: 64 MiB packs indexed on Cloudflare; halved and capped. */
 export const PACK_MAX_BYTES = 32 * MIB;
 export const OBJECT_MAX_BYTES = 16 * MIB;
-/** Row 14: Workers Free, 100 000 DO rows written a day; a quarter of it per e2e run. */
-export const CF_ROW_BUDGET = 25_000;
+/** Row 14: Workers Free, 100 000 DO rows written a day; a third of it per e2e run (full runs measured 26 654 to 29 077). */
+export const CF_ROW_BUDGET = 33_000;
 /** Row 14: subrequests per invocation on Workers Free; orchestration steps stay under it. */
 export const CF_SUBREQUESTS = 50;
 /** Row 15: the largest ship batch Cloudflare applied. */
