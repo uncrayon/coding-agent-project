@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { budgetVerdict, measure } from "./e2e/cf-rows.mjs";
+import { budgetVerdict, byWindow, dailyRowCap, measure, workersPlan } from "./e2e/cf-rows.mjs";
 
 test("a run over the budget fails on the measured rows, whatever the log-based estimate said", () => {
   assert.equal(budgetVerdict({ rows: 26_654, settled: true }, 25_000), "fail");
@@ -28,4 +28,34 @@ test("measure gives up unsettled at its bound", async () => {
   const m = await measure({ since: "2026-11-07T01:48:11Z", until: "2026-11-07T02:02:23Z", everyMs: 1, settleMs: 30, query: async () => ({ rows: ++n, last: "2026-11-07T02:02:00Z" }) });
   assert.equal(m.settled, false);
   assert.ok(m.rows > 1);
+});
+
+const subs = (...plans) => async () => ({ success: true, result: plans.map(([id, state]) => ({ rate_plan: { id }, state })) });
+
+test("the daily row cap applies on Workers Free only", async () => {
+  const paid = await workersPlan({}, subs(["images_v2_stream_basic", "Paid"], ["workers_paid", "Paid"]));
+  assert.deepEqual([paid.plan, dailyRowCap(paid.plan)], ["paid", null]);
+  const free = await workersPlan({}, subs(["images_v2_stream_basic", "Paid"]));
+  assert.deepEqual([free.plan, dailyRowCap(free.plan)], ["free", 100_000]);
+  assert.equal((await workersPlan({}, subs(["workers_paid", "Cancelled"]))).plan, "free", "a cancelled subscription is free");
+});
+
+test("ALETHIO_CF_PLAN decides, and an unreadable plan keeps the free-tier guard", async () => {
+  assert.equal((await workersPlan({ ALETHIO_CF_PLAN: "free" }, subs(["workers_paid", "Paid"]))).plan, "free");
+  assert.equal((await workersPlan({ ALETHIO_CF_PLAN: "paid" }, async () => assert.fail("not asked"))).plan, "paid");
+  const denied = await workersPlan({}, async () => ({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }));
+  assert.equal(denied.plan, "free");
+  assert.match(denied.source, /unreadable/);
+  assert.equal((await workersPlan({}, async () => { throw new Error("curl: timeout"); })).plan, "free");
+});
+
+test("rows per scenario: each minute goes to the window holding its middle", () => {
+  const windows = [
+    { name: "m", since: "2026-11-07T02:00:10Z", until: "2026-11-07T02:02:40Z" },
+    { name: "x", since: "2026-11-07T02:02:40Z", until: "2026-11-07T02:04:05Z" },
+    { name: "x#2", since: "2026-11-07T02:05:00Z", until: "2026-11-07T02:06:00Z" },
+  ];
+  const minutes = { "2026-11-07T01:58:00Z": 7, "2026-11-07T02:00:00Z": 10, "2026-11-07T02:02:00Z": 20, "2026-11-07T02:03:00Z": 30, "2026-11-07T02:04:00Z": 1, "2026-11-07T02:05:00Z": 40, "2026-11-07T02:07:00Z": 5 };
+  assert.deepEqual(byWindow(minutes, windows), { setup: 7, m: 30, x: 30, other: 1, "x#2": 40, z: 5 });
+  assert.deepEqual(byWindow({ "2026-11-07T02:00:00Z": 3 }, []), { setup: 3 }, "a run that stopped in setup");
 });

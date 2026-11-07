@@ -1449,8 +1449,13 @@ minutes until the wipe's minute is reported and the total holds;
 `scripts/e2e/cf-rows.mjs`), prints the measured number next to the estimate
 from the log Cloudflare holds, and fails `z.cf_row_budget` when the measured
 number is above `CF_ROW_BUDGET` (INCONCLUSIVE while under it and unsettled).
-Before deploying it reads the account's rows written since 00:00 UTC and ends
-`INCONCLUSIVE quota` if a full run would not fit in the free day. The estimate
+Before deploying it reads the account's Workers plan (an active `workers_paid`
+subscription, or `ALETHIO_CF_PLAN=free|paid`; a token that cannot read
+subscriptions counts as free) and, on Workers Free only, the account's rows
+written since 00:00 UTC, and ends `INCONCLUSIVE quota` if a full run would not
+fit in the free day; Workers Paid has no daily row cap. It prints the measured
+rows per scenario attempt (`cf_rows_by_scenario`, each minute to the attempt
+running at its middle). The estimate
 is not the cost: the five runs of 2026-11-07 wrote 29 077, 6 950 (failed at
 M), 27 338, 26 654 and 21 963 (quota hit) rows, 13 to 16 times the estimate,
 so `CF_ROW_BUDGET` is 33 000 (a third of the 100 000 free rows a day) and the

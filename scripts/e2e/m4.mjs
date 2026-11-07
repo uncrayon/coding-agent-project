@@ -31,7 +31,7 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
-import { FREE_ROWS_PER_DAY, budgetVerdict, measure as measureCfRows, rowsToday } from "./cf-rows.mjs";
+import { budgetVerdict, byWindow, dailyRowCap, measure as measureCfRows, rowsToday, workersPlan } from "./cf-rows.mjs";
 import { cleanupCf } from "./cf-cleanup.mjs";
 import { chainOf, compare, localObjects, objectFile } from "./digest.mjs";
 import { git, groupMembers, nodeEnv, root, sleep, sqlite } from "./lib.mjs";
@@ -519,9 +519,12 @@ function pullPinned(ref) {
 
 /** alethio-dev from the same dist/worker.js, wiped, with a two-hour wipe window that cleanup closes. */
 async function setupCf() {
+  const plan = await workersPlan();
+  const cap = dailyRowCap(plan.plan);
   const used = await rowsToday();
-  observe("setup.cf_rows_today", `${used} of ${FREE_ROWS_PER_DAY} written on the account since 00:00 UTC (GraphQL, may trail by minutes); a run may write ${CF_ROW_BUDGET}`);
-  if (used + CF_ROW_BUDGET > FREE_ROWS_PER_DAY) throw new Quota(`${used} Durable Object rows written today; a run needs up to ${CF_ROW_BUDGET} of the ${FREE_ROWS_PER_DAY} free a day (run --skip-cf now, or the full run after 00:00 UTC)`);
+  observe("setup.cf_plan", `${plan.plan} (${plan.source}); ${cap ? `${cap} Durable Object rows written a day` : "no daily row cap"}`);
+  observe("setup.cf_rows_today", `${used}${cap ? ` of ${cap}` : ""} written on the account since 00:00 UTC (GraphQL, may trail by minutes); a run may write ${CF_ROW_BUDGET}`);
+  if (cap !== null && used + CF_ROW_BUDGET > cap) throw new Quota(`${used} Durable Object rows written today; a run needs up to ${CF_ROW_BUDGET} of the ${cap} free a day (run --skip-cf now, or the full run after 00:00 UTC)`);
   cfWindow.since = new Date().toISOString();
   writeFileSync(join(dirs.cf, "codes"), "", { mode: 0o600 });
   const dep = await agentctl(["deploy", "cloudflare", "--name", CF_NAME, "--cp-id", "cf", "--cp-index", "2", "--repl-secret-stdin", "--seal-key-stdin", "--allow-wipe-for", "120"], `${REPL_SECRET}\n${SEAL_KEY}\n`);
@@ -1521,12 +1524,16 @@ async function dumpCfLogs() {
 }
 
 let cfRowsEstimate = null;
+/** Each scenario attempt's start and end, for the rows each wrote on Cloudflare. */
+const scenarioWindows = [];
 /** z.cf_row_budget: the rows alethio-dev wrote from setup to the wipe, measured, against the budget. */
 async function cfRowBudget() {
   const until = new Date().toISOString();
   const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped });
   const ratio = cfRowsEstimate ? ` (${(m.rows / cfRowsEstimate).toFixed(1)}x)` : "";
   observe("cf_rows_written", `${m.rows} measured (GraphQL durableObjectsPeriodicGroups, ${CF_NAME}, ${cfWindow.since}..${until}, ${m.settled ? `settled after ${m.waited_s} s` : `still incomplete after ${m.waited_s} s of analytics delay`}); estimated ${cfRowsEstimate ?? "n/a"} from the log CF holds${ratio}; budget ${CF_ROW_BUDGET}`);
+  const by = byWindow(m.minutes ?? {}, scenarioWindows.filter((w) => w.until));
+  observe("cf_rows_by_scenario", Object.entries(by).map(([k, v]) => `${k}=${v}`).join(" ") || "none");
   const verdict = budgetVerdict(m, CF_ROW_BUDGET);
   if (verdict !== "inconclusive") expect("z.cf_row_budget", verdict === "ok", `${m.rows} measured > ${CF_ROW_BUDGET}`);
   else inconclusive.push(`z.cf_row_budget: analytics reported ${m.rows} rows and had not settled after ${m.waited_s} s`);
@@ -1589,8 +1596,10 @@ async function main() {
   await setup();
   const runScenario = async (name, f, modelDriven) => {
     for (let attempt = 1; ; attempt++) {
+      const w = { name: attempt === 1 ? name : `${name}#${attempt}`, since: new Date().toISOString(), until: null };
+      scenarioWindows.push(w);
       try {
-        const v = await f();
+        const v = await f().finally(() => (w.until = new Date().toISOString()));
         observe(`${name}.tries`, attempt);
         return v ?? true;
       } catch (e) {

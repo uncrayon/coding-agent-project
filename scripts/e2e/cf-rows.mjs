@@ -50,8 +50,43 @@ export async function rowsWritten({ since, until, namespaces = null }) {
   const r = await cf("/graphql", { query, variables: { a: await account(), f: filter } });
   if (r.errors?.length) throw new Error(`graphql: ${JSON.stringify(r.errors).slice(0, 300)}`);
   const groups = r.data.viewer.accounts[0]?.durableObjectsPeriodicGroups ?? [];
-  return { rows: groups.reduce((n, g) => n + g.sum.rowsWritten, 0), last: groups.map((g) => g.dimensions.datetimeMinute).sort().at(-1) ?? null };
+  const minutes = {};
+  for (const g of groups) minutes[g.dimensions.datetimeMinute] = (minutes[g.dimensions.datetimeMinute] ?? 0) + g.sum.rowsWritten;
+  return { rows: groups.reduce((n, g) => n + g.sum.rowsWritten, 0), last: Object.keys(minutes).sort().at(-1) ?? null, minutes };
 }
+
+/**
+ * Rows per scenario: each minute's rows go to the window (`{ name, since, until }`, in run order)
+ * that holds the minute's middle; minutes before the first window are `setup`, after the last `z`,
+ * and between windows `other`. Accurate to the minute at each boundary.
+ */
+export function byWindow(minutes, windows) {
+  const out = {};
+  const first = windows.length ? Date.parse(windows[0].since) : Infinity;
+  const last = windows.length ? Date.parse(windows.at(-1).until) : -Infinity;
+  for (const [m, rows] of Object.entries(minutes)) {
+    const mid = Date.parse(m) + 30_000;
+    const w = windows.find((x) => Date.parse(x.since) <= mid && mid < Date.parse(x.until));
+    const name = w ? w.name : mid < first ? "setup" : mid >= last ? "z" : "other";
+    out[name] = (out[name] ?? 0) + rows;
+  }
+  return out;
+}
+
+/**
+ * The account's Workers plan: "paid" with an active Workers Paid subscription, else "free".
+ * `ALETHIO_CF_PLAN=free|paid` decides instead; a token that cannot read subscriptions reads as free.
+ */
+export async function workersPlan(env = process.env, subscriptions = async () => cf(`/accounts/${await account()}/subscriptions`)) {
+  if (env.ALETHIO_CF_PLAN === "free" || env.ALETHIO_CF_PLAN === "paid") return { plan: env.ALETHIO_CF_PLAN, source: "ALETHIO_CF_PLAN" };
+  const r = await subscriptions().catch((e) => ({ success: false, errors: [String(e.message ?? e)] }));
+  if (!r.success) return { plan: "free", source: `subscriptions unreadable (${JSON.stringify(r.errors).slice(0, 120)}), so the free tier's cap applies` };
+  const paid = r.result.some((x) => x.rate_plan?.id === "workers_paid" && !/cancel|expire|fail/i.test(String(x.state ?? "")));
+  return { plan: paid ? "paid" : "free", source: "subscriptions" };
+}
+
+/** Rows a UTC day allows: the free tier's cap, or none on Workers Paid (billed per million rows). */
+export const dailyRowCap = (plan) => (plan === "paid" ? null : FREE_ROWS_PER_DAY);
 
 /**
  * The rows `script` wrote in [since, until]. Analytics trail the writes by minutes, so it polls
@@ -87,7 +122,11 @@ export async function rowsToday(now = Date.now()) {
 
 if (import.meta.main) {
   const { values: o } = parseArgs({ options: { since: { type: "string" }, until: { type: "string" }, script: { type: "string", default: "alethio-dev" }, "last-write": { type: "string" }, "settle-s": { type: "string", default: "0" }, budget: { type: "string" }, today: { type: "boolean" } } });
-  if (o.today) console.log(`ROWS today ${await rowsToday()} of ${FREE_ROWS_PER_DAY} (account, GraphQL)`);
+  if (o.today) {
+    const p = await workersPlan();
+    const cap = dailyRowCap(p.plan);
+    console.log(`ROWS today ${await rowsToday()}${cap ? ` of ${cap}` : ", no daily cap"} (account, GraphQL; plan ${p.plan} from ${p.source})`);
+  }
   else {
     const m = await measure({ script: o.script, since: o.since, until: o.until, lastWrite: o["last-write"] ?? o.until, settleMs: Number(o["settle-s"]) * 1000 });
     console.log(`ROWS ${o.script} ${o.since}..${o.until} ${m.rows} (last minute ${m.last}, ${m.settled ? "settled" : "not settled"} after ${m.waited_s} s)${o.budget ? ` budget ${o.budget}: ${budgetVerdict(m, Number(o.budget))}` : ""}`);
