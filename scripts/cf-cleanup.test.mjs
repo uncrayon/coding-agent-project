@@ -21,7 +21,18 @@ test("a failed redeploy leaves the binding open, and the KEPT words say until wh
   assert.equal(r.failures.length, 1);
 });
 
-test("a wipe endpoint still answering after the redeploy is not reported as closed", async () => {
-  const r = await cleanupCf({ ...base, wipe: async () => 44, redeploy: async () => {}, wipeStatus: async () => 200 });
-  assert.match(r.kept, /still open: \/admin\/wipe answered 200/);
+const noWait = async () => {};
+
+test("a wipe endpoint still answering a minute after the redeploy is not reported as closed", async () => {
+  const r = await cleanupCf({ ...base, wipe: async () => 44, redeploy: async () => {}, wipeStatus: async () => 200, sleep: noWait });
+  assert.match(r.kept, /still open: \/admin\/wipe answered 200 60 s after the redeploy/);
+  assert.equal(r.closed_after_ms, null);
+});
+
+test("the version before the redeploy answering for a few seconds is closed once it answers 404", async () => {
+  const replies = [200, 200, 404];
+  const r = await cleanupCf({ ...base, wipe: async () => 44, redeploy: async () => {}, wipeStatus: async () => replies.shift(), sleep: noWait });
+  assert.equal(r.disabled, 404);
+  assert.equal(r.closed_after_ms, 4000);
+  assert.equal(r.kept, "alethio-dev (no wipe binding)");
 });

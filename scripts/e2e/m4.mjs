@@ -1598,6 +1598,7 @@ async function cleanup(cfUsed) {
   });
   if (r.data === "deleted") observe("z.cf_objects_wiped", r.wiped);
   if (r.disabled !== null) expect("z.cf_wipe_disabled", r.disabled === 404, `${r.disabled}`);
+  if (r.closed_after_ms !== null) observe("z.cf_wipe_closed_after_ms", r.closed_after_ms);
   failures.push(...r.failures);
   temporary.find((t) => t[0] === "cloudflare-data")?.push(r.data);
   cfLeft.kept = r.kept;
