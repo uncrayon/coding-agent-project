@@ -177,14 +177,16 @@ describe("repl-promote (real workerd)", () => {
     await attach([L, R1, R2], "UserDO", name);
     await converged([L, R1, R2], "UserDO", name);
     for (const d of [R1, R2]) assert.equal((await role(d, "UserDO", name)).role, "replica");
+    // L acks the mint alone before cf forces: only L's outbound is gated, so once cf is primary it
+    // can tell L at any moment, and a write sent to L after the force may already be refused.
     await gate.gate(false);
     let token = "";
     try {
-      const forced = await rpc(R1, "UserDO", name, "force");
-      assert.equal(forced.result.ok, true, JSON.stringify(forced).slice(0, 400));
       const minted = await call(L, "UserDO", name, "mintA2aToken", ["https://a2a.example/parked"]);
       assert.equal(minted.error, null);
       token = minted.result.token;
+      const forced = await rpc(R1, "UserDO", name, "force");
+      assert.equal(forced.result.ok, true, JSON.stringify(forced).slice(0, 400));
     } finally {
       await gate.gate(true);
     }
@@ -204,9 +206,9 @@ describe("repl-promote (real workerd)", () => {
     await converged([L, R1, R2], "RepoDO", name);
     await gate.gate(false);
     try {
-      assert.equal((await rpc(R1, "RepoDO", name, "force")).result.ok, true);
       const sealed = { method: "receivePack", key: "pack-1", args_sha256: "a".repeat(64), resend: false };
       assert.equal((await call(L, "RepoDO", name, "__sql", [["INSERT INTO meta(key, value) VALUES ('pushed', 'pack-1')"], sealed, false])).error, null);
+      assert.equal((await rpc(R1, "RepoDO", name, "force")).result.ok, true);
     } finally {
       await gate.gate(true);
     }
