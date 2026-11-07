@@ -1638,9 +1638,11 @@ try {
 } finally {
   total = await runSpend().catch(() => 0);
   await scenarioZ(cfUsed).catch((e) => failures.push(`z: ${e.message}`));
+  // Every peer of the set stops before Cloudflare is wiped: a replica, Celld or a node still talking
+  // to alethio-dev re-creates the objects it touches, and no later wipe sees them.
+  await stopAll().catch((e) => failures.push(`stop: ${e.message}`));
   await cleanup(cfUsed);
   if (!SKIP_CF && cfWindow.since) await cfRowBudget().catch((e) => failures.push(`z.cf_row_budget: ${e.message}`));
-  await stopAll().catch((e) => failures.push(`stop: ${e.message}`));
   for (const t of temporary) console.log(`TEMPORARY ${t[0]} ${t[1]} ${t[2] ?? (opt.keep ? "kept: --keep" : "kept: cleanup did not reach it")}`);
   console.log(`KEPT ${keptCf()}, m0-2-portability, ${IMAGES.map((i) => i.ref.split("@")[0]).join(", ")}`);
 }
