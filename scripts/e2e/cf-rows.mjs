@@ -1,0 +1,95 @@
+// Durable Object rows written on Cloudflare, measured from the GraphQL Analytics API
+// (`durableObjectsPeriodicGroups`, one group per minute and namespace). It only reads: no Durable
+// Object is touched. The API token is the session proxy's (CLAUDE.md); the account id comes from
+// CLOUDFLARE_ACCOUNT_ID or `GET /accounts`.
+//
+//   node scripts/e2e/cf-rows.mjs --since <ISO> --until <ISO> [--last-write <ISO>] [--script alethio-dev] [--settle-s 0]
+//   node scripts/e2e/cf-rows.mjs --today
+import { spawnSync } from "node:child_process";
+import { parseArgs } from "node:util";
+
+const API = "https://api.cloudflare.com/client/v4";
+/** Workers Free: Durable Object rows written per UTC day (docs/M4-P0.md row 14). */
+export const FREE_ROWS_PER_DAY = 100_000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const minute = (t) => `${new Date(t).toISOString().slice(0, 16)}:00Z`;
+
+/** One API call; Cloudflare's "please wait" (code 971) is retried for up to two minutes. */
+async function cf(path, body) {
+  for (let i = 0; ; i++) {
+    const r = spawnSync("curl", ["-sS", "--max-time", "60", "-X", body ? "POST" : "GET", `${API}${path}`, "-H", "content-type: application/json", ...(body ? ["--data-binary", "@-"] : [])], { input: body ? JSON.stringify(body) : undefined, encoding: "utf8" });
+    let v;
+    try {
+      v = JSON.parse(r.stdout);
+    } catch {
+      throw new Error(`${path}: ${(r.stdout || r.stderr).slice(0, 200)}`);
+    }
+    if (!(v.errors ?? []).some((e) => e.code === 971) || i >= 6) return v;
+    await sleep(20_000);
+  }
+}
+
+let accountId = process.env.CLOUDFLARE_ACCOUNT_ID || null;
+async function account() {
+  accountId ??= (await cf("/accounts")).result?.[0]?.id ?? null;
+  if (!accountId) throw new Error("no Cloudflare account visible to the token");
+  return accountId;
+}
+
+/** The Durable Object namespace ids of `script`. */
+export async function namespacesOf(script) {
+  const r = await cf(`/accounts/${await account()}/workers/durable_objects/namespaces`);
+  if (!r.success) throw new Error(`namespaces: ${JSON.stringify(r.errors).slice(0, 200)}`);
+  return r.result.filter((n) => n.script === script).map((n) => n.id);
+}
+
+/** Rows written in [since, until] (whole minutes), for `namespaces` or the whole account. */
+export async function rowsWritten({ since, until, namespaces = null }) {
+  const filter = { datetimeMinute_geq: minute(since), datetimeMinute_leq: minute(until), ...(namespaces ? { namespaceId_in: namespaces } : {}) };
+  const query = `query($a: string!, $f: AccountDurableObjectsPeriodicGroupsFilter_InputObject!) { viewer { accounts(filter: { accountTag: $a }) { durableObjectsPeriodicGroups(limit: 10000, filter: $f) { dimensions { datetimeMinute } sum { rowsWritten } } } } }`;
+  const r = await cf("/graphql", { query, variables: { a: await account(), f: filter } });
+  if (r.errors?.length) throw new Error(`graphql: ${JSON.stringify(r.errors).slice(0, 300)}`);
+  const groups = r.data.viewer.accounts[0]?.durableObjectsPeriodicGroups ?? [];
+  return { rows: groups.reduce((n, g) => n + g.sum.rowsWritten, 0), last: groups.map((g) => g.dimensions.datetimeMinute).sort().at(-1) ?? null };
+}
+
+/**
+ * The rows `script` wrote in [since, until]. Analytics trail the writes by minutes, so it polls
+ * until the minute of `lastWrite` (the run's last call known to write, its wipe) has a group and
+ * the total holds across two polls, for at most `settleMs`; `settled` false means the number may
+ * still grow.
+ */
+export async function measure({ script, since, until, lastWrite = until, settleMs = 360_000, everyMs = 30_000, query = null }) {
+  const namespaces = query ? null : await namespacesOf(script);
+  query ??= (args) => rowsWritten(args);
+  const start = Date.now();
+  let prev = null;
+  for (;;) {
+    const r = await query({ since, until, namespaces });
+    const waited_s = Math.round((Date.now() - start) / 1000);
+    if (prev && r.rows === prev.rows && r.last && r.last >= minute(lastWrite)) return { ...r, settled: true, waited_s };
+    if (Date.now() - start >= settleMs) return { ...r, settled: false, waited_s };
+    prev = r;
+    await sleep(everyMs);
+  }
+}
+
+/** z.cf_row_budget: over the budget fails even while analytics catch up; under it passes only once settled. */
+export function budgetVerdict({ rows, settled }, budget) {
+  if (rows > budget) return "fail";
+  return settled ? "ok" : "inconclusive";
+}
+
+/** Account-wide rows written since 00:00 UTC, when the free-tier day starts. */
+export async function rowsToday(now = Date.now()) {
+  return (await rowsWritten({ since: `${new Date(now).toISOString().slice(0, 10)}T00:00:00Z`, until: now })).rows;
+}
+
+if (import.meta.main) {
+  const { values: o } = parseArgs({ options: { since: { type: "string" }, until: { type: "string" }, script: { type: "string", default: "alethio-dev" }, "last-write": { type: "string" }, "settle-s": { type: "string", default: "0" }, budget: { type: "string" }, today: { type: "boolean" } } });
+  if (o.today) console.log(`ROWS today ${await rowsToday()} of ${FREE_ROWS_PER_DAY} (account, GraphQL)`);
+  else {
+    const m = await measure({ script: o.script, since: o.since, until: o.until, lastWrite: o["last-write"] ?? o.until, settleMs: Number(o["settle-s"]) * 1000 });
+    console.log(`ROWS ${o.script} ${o.since}..${o.until} ${m.rows} (last minute ${m.last}, ${m.settled ? "settled" : "not settled"} after ${m.waited_s} s)${o.budget ? ` budget ${o.budget}: ${budgetVerdict(m, Number(o.budget))}` : ""}`);
+  }
+}
