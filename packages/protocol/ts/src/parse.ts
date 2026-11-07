@@ -1419,6 +1419,11 @@ function cpMember(v: unknown, p: string): P.CpMember {
   return { cp: cpId(o.cp, `${p}.cp`), index: cpIndex(o.index, `${p}.index`), url: str(o.url, `${p}.url`), sync: bool(o.sync, `${p}.sync`) };
 }
 
+function handoffWaiting(x: unknown, p: string): P.HandoffWaiting {
+  const w = obj(x, p);
+  return { name: objectName(w.name, `${p}.name`), last: nullable(w.last, `${p}.last`, str) };
+}
+
 function replicationStatus(v: unknown): P.ReplicationStatus {
   const o = obj(v, "$");
   const me = obj(o.self, "$.self");
@@ -1452,6 +1457,8 @@ function replicationStatus(v: unknown): P.ReplicationStatus {
         phase: oneOf<P.HandoffPhase>(["fence", "drain", "assume"])(h.phase, `${p}.phase`),
         started_at: timestamp(h.started_at, `${p}.started_at`),
         remaining: uint(h.remaining, `${p}.remaining`),
+        cancelling: h.cancelling === undefined ? false : bool(h.cancelling, `${p}.cancelling`),
+        waiting: h.waiting === undefined ? [] : arr(h.waiting, `${p}.waiting`, handoffWaiting),
       };
     }),
     last_handoff:
@@ -1465,6 +1472,18 @@ function replicationStatus(v: unknown): P.ReplicationStatus {
               outcome: oneOf<P.HandoffOutcome>(["assumed", "cancelled"])(h.outcome, `${p}.outcome`),
               started_at: timestamp(h.started_at, `${p}.started_at`),
               ended_at: timestamp(h.ended_at, `${p}.ended_at`),
+              cancel:
+                h.cancel === undefined
+                  ? null
+                  : nullable(h.cancel, `${p}.cancel`, (y, q): P.HandoffCancel => {
+                      const c = obj(y, q);
+                      return {
+                        cause: oneOf<P.HandoffCancelCause>(["requested", "timeout"])(c.cause, `${q}.cause`),
+                        phase: oneOf<P.HandoffPhase>(["fence", "drain", "assume"])(c.phase, `${q}.phase`),
+                        stalled_ms: uint(c.stalled_ms, `${q}.stalled_ms`),
+                        waiting: arr(c.waiting, `${q}.waiting`, handoffWaiting),
+                      };
+                    }),
             };
           }),
     force: { allowed: bool(f.allowed, "$.force.allowed"), silent_ms: uint(f.silent_ms, "$.force.silent_ms"), lag_entries: uint(f.lag_entries, "$.force.lag_entries"), not_resendable: uint(f.not_resendable, "$.force.not_resendable") },

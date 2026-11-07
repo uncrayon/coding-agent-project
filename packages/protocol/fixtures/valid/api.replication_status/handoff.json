@@ -39,7 +39,18 @@
     "to": "cf",
     "phase": "drain",
     "started_at": "2026-11-05T08:00:00.123Z",
-    "remaining": 3
+    "remaining": 3,
+    "waiting": [
+      {
+        "name": "session:01M6VHCT1BK2HH2YAWSEB18AEQ",
+        "last": "tip 26, cf acked 24"
+      },
+      {
+        "name": "board:01M6VHCT1BK2HH2YAWSEB18AEQ",
+        "last": null
+      }
+    ],
+    "cancelling": false
   },
   "force": {
     "allowed": false,

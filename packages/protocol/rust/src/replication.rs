@@ -740,6 +740,45 @@ pub struct HandoffProgress {
     pub started_at: String,
     #[ts(type = "number")]
     pub remaining: u64,
+    /// The hand-off is being cancelled: `waiting` are the objects not yet back to primary.
+    #[serde(default)]
+    pub cancelling: bool,
+    /// Every object the current stage has not passed yet.
+    #[serde(default)]
+    pub waiting: Vec<HandoffWaiting>,
+}
+
+/// An object a stage of a hand-off has not passed yet, and what it last answered.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct HandoffWaiting {
+    pub name: ObjectName,
+    /// The reply, or the error, of the stage's last call to it; null until the stage asked it.
+    pub last: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HandoffCancelCause {
+    /// Someone asked for the cancel.
+    Requested,
+    /// No object got through the phase for the hand-off's timeout.
+    Timeout,
+}
+
+/// Why a hand-off was cancelled, as it stood when the cancel began.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct HandoffCancel {
+    pub cause: HandoffCancelCause,
+    pub phase: HandoffPhase,
+    /// Since the last object got through the phase.
+    #[ts(type = "number")]
+    pub stalled_ms: u64,
+    pub waiting: Vec<HandoffWaiting>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -762,6 +801,9 @@ pub struct HandoffRecord {
     pub started_at: String,
     #[serde(deserialize_with = "rfc3339")]
     pub ended_at: String,
+    /// A cancelled hand-off: why.
+    #[serde(default)]
+    pub cancel: Option<HandoffCancel>,
 }
 
 /// On the sync replica only: the primary silent for at least `force_after_ms`.
@@ -882,4 +924,4 @@ pub struct ReplicateResponse {
 crate::object_only!(CpEndpoint, CpLink, CpMember, Tip, RoleView, RowChange, ReplEntry, ForcedFrom, EpochEntryBody, ShipBatch, TipOnly, ShipFailure);
 crate::object_only!(PullRequest, PullOk, PullFailure, SnapshotCursor, SnapshotRequest, SnapshotPage, TableDigest, DigestReply, CpProbe, HelloRequest, HelloReply);
 crate::object_only!(AssumeRequest, ReleaseRequest, EpochOnly, HandoffFailure, EntryRef, ResendRequest, ResendOk, ResendFailure, SelfStatus, DeploymentStatus, HandoffProgress, ForceStatus);
-crate::object_only!(ReplicationStatus, HandoffRecord, Reissue, PeerProgress, ObjectReplState, ReplicateRequest, HandoffRequest, ForceRequest, SyncRequest, ReplicateResponse);
+crate::object_only!(ReplicationStatus, HandoffRecord, HandoffWaiting, HandoffCancel, Reissue, PeerProgress, ObjectReplState, ReplicateRequest, HandoffRequest, ForceRequest, SyncRequest, ReplicateResponse);
