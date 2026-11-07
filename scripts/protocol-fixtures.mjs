@@ -678,7 +678,7 @@ add('api.replication_status', { canonical: STATUS, handoff: set(STATUS, { self: 
   'self-role-boss': set(STATUS, { self: { ...ENDPOINT, role: 'boss' } }),
   'force-missing': without(STATUS, 'force'),
 });
-add('api.object_repl_states', { canonical: [{ name: SESSION, class: 'SessionDO', role: 'replica', epoch: 34, tip: TIP, peers: [{ cp: 'local', acked: TIP, last_ok_at: TS }] }, { name: 'repo:default:demo', class: 'RepoDO', role: 'primary', epoch: 34, tip: TIP, peers: [] }] }, {
+add('api.object_repl_states', { canonical: [{ name: SESSION, class: 'SessionDO', role: 'replica', epoch: 34, tip: TIP, peers: [{ cp: 'local', acked: TIP, last_ok_at: TS, last_error: null }] }, { name: 'repo:default:demo', class: 'RepoDO', role: 'primary', epoch: 34, tip: TIP, peers: [{ cp: 'cf', acked: null, last_ok_at: null, last_error: 'import: 200 not_replica' }] }] }, {
   'class-node': [{ name: SESSION, class: 'NodeDO', role: 'replica', epoch: 34, tip: TIP, peers: [] }],
   'name-without-kind': [{ name: U('A'), class: 'SessionDO', role: 'replica', epoch: 34, tip: TIP, peers: [] }],
 });

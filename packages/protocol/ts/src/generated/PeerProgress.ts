@@ -2,4 +2,8 @@
 import type { CpId } from "./CpId.ts";
 import type { Tip } from "./Tip.ts";
 
-export type PeerProgress = { cp: CpId, acked: Tip | null, last_ok_at: string | null, };
+export type PeerProgress = { cp: CpId, acked: Tip | null, last_ok_at: string | null, 
+/**
+ * Why the last exchange with this peer did not move the object forward; null once one did.
+ */
+last_error: string | null, };

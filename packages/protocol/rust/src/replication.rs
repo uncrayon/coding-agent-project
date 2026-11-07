@@ -803,6 +803,8 @@ pub struct PeerProgress {
     pub cp: CpId,
     pub acked: Option<Tip>,
     pub last_ok_at: Option<String>,
+    /// Why the last exchange with this peer did not move the object forward; null once one did.
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]

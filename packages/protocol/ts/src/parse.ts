@@ -1691,7 +1691,7 @@ const API = {
         tip: tip(o.tip, `${p}.tip`),
         peers: arr(o.peers, `${p}.peers`, (y, pp) => {
           const q = obj(y, pp);
-          return { cp: cpId(q.cp, `${pp}.cp`), acked: nullable(q.acked, `${pp}.acked`, tip), last_ok_at: nullable(q.last_ok_at, `${pp}.last_ok_at`, str) };
+          return { cp: cpId(q.cp, `${pp}.cp`), acked: nullable(q.acked, `${pp}.acked`, tip), last_ok_at: nullable(q.last_ok_at, `${pp}.last_ok_at`, str), last_error: nullable(q.last_error, `${pp}.last_error`, str) };
         }),
       };
     }),

@@ -17,7 +17,8 @@
           "epoch": 34,
           "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
         },
-        "last_ok_at": "2026-11-05T08:00:00.123Z"
+        "last_ok_at": "2026-11-05T08:00:00.123Z",
+        "last_error": null
       }
     ]
   },
@@ -31,6 +32,13 @@
       "epoch": 34,
       "sha": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
     },
-    "peers": []
+    "peers": [
+      {
+        "cp": "cf",
+        "acked": null,
+        "last_ok_at": null,
+        "last_error": "import: 200 not_replica"
+      }
+    ]
   }
 ]

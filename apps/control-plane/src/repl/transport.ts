@@ -31,6 +31,7 @@ export interface Opts {
 const MAX_ROUNDS = 64;
 const isLeader = (r: { role: string } | null) => r !== null && (r.role === "primary" || r.role === "draining");
 const sameTip = (a: Tip | null, b: Tip | null) => !!a && !!b && a.seq === b.seq && a.sha === b.sha;
+const brief = (body: unknown) => (typeof body === "string" ? body : JSON.stringify(body) ?? "").slice(0, 120);
 
 export class Replicator {
   readonly obj: ReplObject;
@@ -100,7 +101,7 @@ export class Replicator {
     if (!this.opts.report || !this.obj.conf()) return;
     const state = this.state();
     const head = this.head();
-    const text = JSON.stringify([state.role, state.tip, state.peers.map((p) => [p.cp, p.acked]), head]);
+    const text = JSON.stringify([state.role, state.tip, state.peers.map((p) => [p.cp, p.acked, p.last_error]), head]);
     if (text === this.reported) return;
     const now = this.obj.now();
     if (now - this.lastReport < 1000) return this.opts.schedule(this.lastReport + 1000);
@@ -133,6 +134,8 @@ export class Replicator {
       const url = this.outUrl(conf, r.primary);
       if (url) await this.pullSnapshot(url, r.primary);
       if (this.obj.role()?.role === "deposed") await this.follow(conf);
+      const still = this.obj.role();
+      if (still?.role === "deposed" && this.detached) this.obj.peer(still.primary).lastError ??= `deposed: epoch ${still.seen} from ${still.primary}, and no deployment reachable from here leads`;
       this.opts.schedule(this.obj.now() + tick);
       return;
     }
@@ -174,7 +177,7 @@ export class Replicator {
       if (p.acked && !entries.length) return this.snapshotTo(url, cp);
       const res = await this.send(url, "ship", { from: self.cp, schema: this.obj.schema(), epoch: (r as { epoch: Epoch }).epoch, prev: p.acked ?? t, entries, head: t });
       if (res.status !== 200) {
-        p.lastError = `ship: ${res.status} ${typeof res.body === "string" ? res.body.slice(0, 120) : JSON.stringify(res.body).slice(0, 120)}`;
+        p.lastError = `ship: ${res.status} ${brief(res.body)}`;
         return;
       }
       const reply = res.body as ShipReply;
@@ -191,6 +194,7 @@ export class Replicator {
       }
       if (reply.reason === "need_snapshot") return this.snapshotTo(url, cp);
       if (reply.reason === "stale_epoch") {
+        p.lastError = `ship: stale_epoch, ${cp} saw epoch ${reply.epoch} from ${reply.primary}`;
         this.obj.store.tx(() => this.obj.fence(reply.epoch, reply.primary, null));
         return;
       }
@@ -207,7 +211,10 @@ export class Replicator {
     const stream = `${self.cp}-${++this.streams}`;
     for (let i = 0; i < 100_000; i++) {
       const page = this.obj.snapshot({ from: cp, schema: this.obj.schema(), cursor, stream });
-      if ("error" in page) return;
+      if ("error" in page) {
+        this.obj.peer(cp).lastError = `snapshot: ${page.error}`;
+        return;
+      }
       const res = await this.send(url, "import", { ...page, from: self.cp, first: cursor === null, until: page.next ? null : this.obj.tip(), stream });
       const body = res.body as { ok: boolean; reason?: string; epoch?: Epoch };
       if (res.status === 200 && !body.ok && body.reason === "restart" && ++restarts <= 3) {
@@ -252,13 +259,19 @@ export class Replicator {
       if (r.role !== "replica") return;
       const t = this.obj.tip();
       const res = await this.send(url, "pull", { from: self.cp, schema: this.obj.schema(), seen: this.obj.seen(), after: t, max_bytes: SHIP_MAX_BYTES });
-      if (res.status !== 200) return;
+      const p = this.obj.peer(primary);
+      if (res.status !== 200) {
+        p.lastError = `pull: ${res.status} ${brief(res.body)}`;
+        return;
+      }
       const reply = res.body as PullReply;
       if (!reply.ok) {
+        p.lastError = `pull: ${reply.reason}`;
         if (reply.reason === "schema_mismatch") return;
         await this.pullSnapshot(url, primary);
         continue;
       }
+      p.lastError = null;
       this.obj.lastContact = this.obj.now();
       this.obj.primaryHead = reply.tip;
       this.obj.primaryView = reply.role as { role: string; target?: CpId };
@@ -296,10 +309,17 @@ export class Replicator {
     const stream = `${self.cp}-${++this.streams}`;
     for (let i = 0; i < 100_000; i++) {
       const res = await this.send(url, "snapshot", { from: self.cp, schema: this.obj.schema(), cursor, stream });
-      if (res.status !== 200) return;
+      const p = this.obj.peer(primary);
+      if (res.status !== 200) {
+        p.lastError = `snapshot: ${res.status} ${brief(res.body)}`;
+        return;
+      }
       const page = res.body as SnapshotPage | { error: string };
       if ("error" in page) {
-        if (page.error !== "restart" || ++restarts > 3) return;
+        if (page.error !== "restart" || ++restarts > 3) {
+          p.lastError = `snapshot: ${primary} answered ${page.error}`;
+          return;
+        }
         cursor = null;
         continue;
       }
@@ -308,6 +328,7 @@ export class Replicator {
         cursor = null;
         continue;
       }
+      p.lastError = imp.ok ? null : `import here: ${imp.reason} (epoch ${imp.epoch})`;
       if (imp.ok && imp.done) {
         const role = await this.send(url, "role", {});
         const tip = (role.body as RoleView | null)?.tip;
@@ -356,7 +377,7 @@ export class Replicator {
       role: v.role,
       epoch: v.epoch,
       tip: v.tip,
-      peers: [...this.obj.peers].map(([cp, p]) => ({ cp, acked: p.acked, last_ok_at: p.lastOkAt === null ? null : new Date(p.lastOkAt).toISOString() })),
+      peers: [...this.obj.peers].map(([cp, p]) => ({ cp, acked: p.acked, last_ok_at: p.lastOkAt === null ? null : new Date(p.lastOkAt).toISOString(), last_error: p.lastError })),
     };
   }
 

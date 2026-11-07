@@ -451,7 +451,7 @@ async function lagZero(base, ms = 120_000) {
   } catch (e) {
     const st = await statusOn(base);
     const objs = (await call(base, "/api/replication/objects")).body ?? [];
-    const behind = objs.filter((o) => o.peers.some((p) => p.acked?.seq !== o.tip.seq));
+    const behind = objs.filter((o) => o.peers.some((p) => (p.acked?.seq ?? 0) !== o.tip.seq));
     writeFileSync(join(dirs.logs, `lag-${Date.now()}.json`), JSON.stringify({ status: st, behind }, null, 1));
     throw new Fail(`${e.message}: ${behind.length} objects behind (${behind.slice(0, 4).map((o) => `${o.name} tip ${o.tip.seq} ${o.peers.map((p) => `${p.cp}@${p.acked?.seq ?? "-"}${p.last_error ? ` ${p.last_error}` : ""}`).join(",")}`).join("; ")})`);
   }

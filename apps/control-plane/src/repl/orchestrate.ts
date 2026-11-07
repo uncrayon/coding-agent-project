@@ -289,6 +289,7 @@ export class Orchestrator {
       let lag = 0;
       let lagging = 0;
       let last: number | null = null;
+      let error = this.o.peer(m.cp).lastError;
       for (const p of [...rows.map((r) => r.state), this.user.state()]) {
         const peer = p.peers.find((x) => x.cp === m.cp);
         if (!peer) continue;
@@ -296,10 +297,10 @@ export class Orchestrator {
         lag += behind;
         if (behind) lagging++;
         if (peer.last_ok_at) last = Math.max(last ?? 0, Date.parse(peer.last_ok_at));
+        error ??= peer.last_error ? `${p.name}: ${peer.last_error}` : null;
       }
-      const p = this.o.peer(m.cp);
       const role = m.cp === this.primary() ? "primary" : this.user.detached && v.role !== "primary" ? "detached" : v.role === "primary" || v.role === "draining" ? "replica" : "unknown";
-      return { cp: m, role, lag_entries: lag, lagging_objects: lagging, last_contact_at: last ? new Date(last).toISOString() : null, last_error: p.lastError };
+      return { cp: m, role, lag_entries: lag, lagging_objects: lagging, last_contact_at: last ? new Date(last).toISOString() : null, last_error: error };
     });
     const primary = members.find((m) => m.cp === this.primary()) ?? null;
     const silent = this.o.now() - this.o.lastContact;
