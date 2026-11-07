@@ -442,4 +442,9 @@ Cloudflare's is towards local) where Cloudflare would be, prints each
 Cloudflare leg as `INCONCLUSIVE quota` with the command that runs it later,
 and exits 2 when everything that ran passed. `e2e-m2.sh` also takes `--harnesses`, uses port `E2E_M2_PORT`
 (default 8805), and refuses a second concurrent run. To see the control plane
-and node logs, pass `--log`.
+and node logs, pass `--log`. `e2e-m5.sh` drives the app with `tauri-driver`,
+which it copies from `.probe/m5/tools/bin`; a fresh clone has none, so build it
+there once with
+`cargo install --locked --root .probe/m5/tools tauri-driver@2.1.0`. It also
+needs Xvfb and the apt packages pinned in `scripts/e2e/tools.json`
+(`webkit2gtk-driver` provides `/usr/bin/WebKitWebDriver`).
