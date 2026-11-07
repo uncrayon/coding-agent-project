@@ -464,10 +464,15 @@ export class Replicator {
         this.opts.schedule(o.now());
         return { ok, state: this.state() };
       }
-      case "assume_now":
+      case "assume_now": {
         o.store.tx(() => stateSet(o.sql, "handoff_go", "1"));
         this.opts.schedule(o.now());
-        return { ok: o.role()?.role === "draining" };
+        const ok = o.role()?.role === "draining";
+        // With `tick`, the push to the target runs now, so the reply already says whether it took over.
+        if (b.tick !== true) return { ok };
+        if (ok) await this.tick();
+        return { ok, state: this.state() };
+      }
       case "cancel":
         return { ok: o.store.tx(() => (stateSet(o.sql, "handoff_go", null), o.transition({ on: "cancel" }))) };
       case "force": {

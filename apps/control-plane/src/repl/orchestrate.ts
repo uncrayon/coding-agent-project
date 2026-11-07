@@ -164,17 +164,17 @@ export class Orchestrator {
 
   /**
    * Calls `f` on the objects of `items` that `op`'s stage has not passed, `IN_FLIGHT` at a time, as
-   * many as `budget` allows at `cost` calls each: first those it has not asked, then those it asked
+   * many as `budget` allows, one call each: first those it has not asked, then those it asked
    * longest ago, so each is asked again within a few steps however many cannot pass. `f` answers null
    * for an object that passed, and otherwise what it answered instead.
    */
-  private async pass(items: Obj[], op: NonNullable<Op>, budget: number, cost: number, f: (x: Obj) => Promise<string | null>): Promise<Pass> {
+  private async pass(items: Obj[], op: NonNullable<Op>, budget: number, f: (x: Obj) => Promise<string | null>): Promise<Pass> {
     const skip = new Set(op.done);
     const asked = new Map(op.last.map((x, i) => [x.name, i]));
     const todo = items
       .filter((x) => !skip.has(x.name))
       .sort((a, b) => (asked.get(a.name) ?? -1) - (asked.get(b.name) ?? -1))
-      .slice(0, Math.max(0, Math.floor(budget / cost)));
+      .slice(0, Math.max(0, budget));
     const out: Pass = { passed: [], replies: [], error: null };
     await this.each(todo, todo.length, async (x) => {
       try {
@@ -551,7 +551,7 @@ export class Orchestrator {
     if (!op) return false;
     const rest = this.objects().filter((x) => x.cls !== "UserDO");
     if (op.op === "force") {
-      const r = await this.pass(rest, op, budget, 1, async (x) => {
+      const r = await this.pass(rest, op, budget, async (x) => {
         const reply = (await this.call(x.cls, x.name, "force")) as { ok: boolean; state?: ObjectReplState };
         return reply.state?.role === "primary" || reply.state?.role === "fresh" ? null : `force ok=${reply.ok}, role ${reply.state?.role ?? "unknown"}`;
       });
@@ -559,7 +559,7 @@ export class Orchestrator {
       return true;
     }
     if (op.cancelling) {
-      const r = await this.pass(rest, op, budget, 1, async (x) => (await this.call(x.cls, x.name, "cancel"), null));
+      const r = await this.pass(rest, op, budget, async (x) => (await this.call(x.cls, x.name, "cancel"), null));
       if (this.through(op, rest, r)) {
         this.o.store.tx(() => {
           if (!this.still(op)) return;
@@ -574,7 +574,7 @@ export class Orchestrator {
       if (this.o.now() - op.moved > HANDOFF_TIMEOUT_MS) return this.cancel("timeout"), true;
     }
     if (op.phase === "fence") {
-      const r = await this.pass(rest, op, budget, 1, async (x) => {
+      const r = await this.pass(rest, op, budget, async (x) => {
         const reply = (await this.call(x.cls, x.name, "handoff", { target: op.to, go: false })) as { ok: boolean; state?: ObjectReplState };
         return reply.ok ? null : `handoff refused, role ${reply.state?.role ?? "unknown"} at epoch ${reply.state?.epoch ?? "?"}`;
       });
@@ -582,7 +582,7 @@ export class Orchestrator {
       return true;
     }
     if (op.phase === "drain") {
-      const r = await this.pass(rest, op, budget - 1, 1, async (x) => {
+      const r = await this.pass(rest, op, budget - 1, async (x) => {
         const s = (await this.call(x.cls, x.name, "tick")) as ObjectReplState;
         return s.peers.some((p) => p.cp === op.to && p.acked?.sha === s.tip.sha) ? null : lag(s, op.to);
       });
@@ -592,12 +592,10 @@ export class Orchestrator {
       if (this.through(op, rest, r, { name: USER, why: own })) this.o.store.tx(() => this.still(op) && this.enter("assume"));
       return true;
     }
-    // assume_now, tick and state: three calls an object; UserDO's own tick is the step's last call.
-    const r = await this.pass(rest, op, budget - 1, 3, async (x) => {
-      const a = (await this.call(x.cls, x.name, "assume_now")) as { ok: boolean };
-      if (a.ok) await this.call(x.cls, x.name, "tick");
-      const s = (await this.call(x.cls, x.name, "state")) as ObjectReplState;
-      return s.role === "replica" ? null : `assume_now ok=${a.ok}, role ${s.role}, ${lag(s, op.to)}`;
+    // One call an object: assume_now with `tick` lets it go, ticks it and answers its state. UserDO's own tick is the step's last call.
+    const r = await this.pass(rest, op, budget - 1, async (x) => {
+      const a = (await this.call(x.cls, x.name, "assume_now", { tick: true })) as { ok: boolean; state: ObjectReplState };
+      return a.state.role === "replica" ? null : `assume_now ok=${a.ok}, role ${a.state.role}, ${lag(a.state, op.to)}`;
     });
     if (this.through(op, rest, r)) {
       this.o.store.tx(() => stateSet(this.sql, "handoff_go", "1"));
