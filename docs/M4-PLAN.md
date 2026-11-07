@@ -367,11 +367,12 @@ type InAnotherSet = { error: "in_another_set"; set: SetId }     // 409 on replic
    to join it until that member is wiped too.
 6. **Attach before replicating.** Only an attached object takes its set's
    log, so a replica's `UserDO` sweeps as soon as a ship of its own log
-   lands, and a peer that acked nothing counts as a lagging object in
-   status even when the object has no entries. The set's primary writes
-   the initial epoch entry of an object it never wrote before exporting
-   it: a page at epoch 0 is stale to a deposed primary that made the
-   object after the force and must re-snapshot it to re-send that write.
+   lands. On the set's primary, the attach of an object nothing wrote yet
+   writes its initial epoch entry. So every object of the set has a log
+   that members follow and that status counts lag against, and its pages
+   carry the set's epoch: a page at epoch 0 is stale to a deposed primary
+   that made the object after the force and must re-snapshot it to re-send
+   that write.
 
 What the set id removes: the primary-by-default exceptions in `ship`, `pull`
 and `import`, and the first-attach reset of an object whose `seen` is above

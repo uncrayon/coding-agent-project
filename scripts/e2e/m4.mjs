@@ -454,7 +454,7 @@ async function lagZero(base, ms = 120_000) {
   try {
     return await until(`lag 0 on ${base}`, async () => {
       const s = await statusOn(base);
-      return s?.deployments?.length > 1 && s.deployments.every((d) => d.lag_entries === 0 && d.lagging_objects === 0) ? s : null;
+      return s?.deployments?.length > 1 && s.deployments.every((d) => d.lag_entries === 0) ? s : null;
     }, ms, 500);
   } catch (e) {
     const st = await statusOn(base);

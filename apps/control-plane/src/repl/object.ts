@@ -295,28 +295,25 @@ export class ReplObject {
    * `attach`: UserDO names this object and the replication set. Joining another set than the one it
    * holds drops what it holds, which is that set's history; only rows written here before any set
    * (a primary by default) on the deployment the set names primary are the user's own and stay.
-   * A primary behind the user's epoch moves up to it.
+   * A primary behind the user's epoch moves up to it. On the set's primary an object with no role
+   * gets its initial epoch entry, so every object of the set has a log for its members to follow
+   * and to count lag against, even one nothing wrote yet.
    */
   attach(conf: Conf): void {
     const r = this.role();
     const held = this.set();
-    const joins = conf.set !== held;
     const own = held === null && (r === null || (r.role === "primary" && conf.primary === this.self?.cp));
     stateSet(this.sql, "conf", JSON.stringify(conf));
-    if (joins && !own) {
-      this.leaveSet();
-      return;
-    }
-    if ((r?.role === "primary" || r?.role === "draining") && this.self && conf.primary !== this.self.cp && conf.userEpoch > r.epoch) {
+    if (conf.set !== held && !own) this.leaveSet();
+    else if ((r?.role === "primary" || r?.role === "draining") && this.self && conf.primary !== this.self.cp && conf.userEpoch > r.epoch) {
       // The user's set moved to a newer epoch elsewhere (a force) while this object had nothing to
       // ship, so no reply ever fenced it: it is deposed now, as that reply would have done.
       this.fence(conf.userEpoch, conf.primary, null);
-      return;
-    }
-    if (r?.role === "primary" && conf.userEpoch > r.epoch && this.self && conf.userEpoch % 16 === this.self.index) {
+    } else if (r?.role === "primary" && conf.userEpoch > r.epoch && this.self && conf.userEpoch % 16 === this.self.index) {
       this.setRole({ role: "primary", epoch: conf.userEpoch });
       this.writeEpoch({ epoch: conf.userEpoch, primary: this.self.cp, mode: "initial", previous: r.epoch, forced_from: null });
     }
+    if (this.self) this.ensureCreated();
   }
 
   /** Mints the next epoch and writes its entry: the replica becomes primary. */
@@ -429,10 +426,6 @@ export class ReplObject {
   /** One page for `req.from`. `as_of` is fixed at its first page; a page asked for after we lost it is `restart`. */
   snapshot(req: Omit<SnapshotRequest, "set"> & { stream?: string; read_only?: boolean }): SnapshotPage | { error: "schema_mismatch" | "not_primary" | "restart" } {
     if (req.schema !== this.schema()) return { error: "schema_mismatch" };
-    // A copy bootstrapped from here follows this deployment at the set's epoch, so an object never
-    // written here gets its initial epoch entry first: a page of epoch 0 is stale to any member that
-    // has seen the set's epoch, such as a primary forced out that made this object meanwhile.
-    if (!req.read_only && this.role() === null) this.store.tx(() => this.ensureCreated());
     const r = this.role();
     // A consistent replica serves pages too (read-only digests); only a leader's pages bootstrap a replica.
     const leader = r === null || r.role === "primary" || r.role === "draining";
