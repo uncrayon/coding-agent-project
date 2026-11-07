@@ -455,8 +455,17 @@ async function outboxInLog(label, base, session, db = n1.db()) {
 
 async function digestsEqual(label, deployments) {
   const objects = localObjects(dirs["cp-local"]);
-  const res = await compare(objects, deployments);
-  const bad = res.filter((r) => !r.equal);
+  let res;
+  let bad;
+  // A write that lands after the lag wait, or a read that gets no JSON, differs once; a divergence stays.
+  for (let attempt = 1; ; attempt++) {
+    res = await compare(objects, deployments);
+    bad = res.filter((r) => !r.equal);
+    if (!bad.length || attempt === 3) break;
+    writeFileSync(join(dirs.logs, `${label}-digests-${attempt}.json`), JSON.stringify(bad, null, 1));
+    observe(`${label}.digests_again`, `attempt ${attempt}: ${bad.length} differ (${bad.slice(0, 3).map((b) => b.name).join(", ")})`);
+    await sleep(5000);
+  }
   const tables = res.reduce((n, r) => n + Object.keys(Object.values(r.by)[0] ?? {}).length, 0);
   observe(`${label}.digests`, `${res.length} objects, ${tables} tables, ${bad.length ? `${bad.length} differ` : "equal"}`);
   if (bad.length) writeFileSync(join(dirs.logs, `${label}-digests.json`), JSON.stringify(bad, null, 1));
