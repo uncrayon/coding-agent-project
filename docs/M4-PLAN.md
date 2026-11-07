@@ -361,10 +361,23 @@ type InAnotherSet = { error: "in_another_set"; set: SetId }     // 409 on replic
    so replies carry no set. Introspection without a set (`role`, `digest`,
    `state`) still answers any holder of the replication secret.
 5. **Re-forming.** A wiped member answers its old set `wrong_set` with set
-   null until that set's primary replicates to it again, which joins it to
-   the same set and re-snapshots every object. A wiped primary starts a new
-   set at its next `replicate`; a member still bound to the old set refuses
-   to join it until that member is wiped too.
+   null until that set's primary replicates to it again. That `replicate`
+   joins it to the same set and re-measures its links, so the conf changes
+   and the sweep attaches every object again. An attach drops every peer
+   ack the object holds, because a member may have lost what it acked: the
+   primary asks each member afresh, and the wiped one, holding nothing,
+   answers `need_snapshot` and is re-snapshotted, whether or not the object
+   changes again. Until then status on the primary counts the object as
+   behind that member: a member is caught up on an object only once a report
+   made under the current conf carries its ack at the tip, so an object not
+   re-attached or not reported since counts its whole tip. A hand-off drops
+   the target's ack at the fence, so the drain waits for an ack the target
+   gives after it: a hand-off to a member that is not caught up waits for
+   it, and is cancelled after 30 s if it does not catch up (a wiped member
+   nobody replicated to again answers `wrong_set` and never does).
+   `repl-rejoin.test.ts` covers the three cases. A wiped primary starts a
+   new set at its next `replicate`; a member still bound to the old set
+   refuses to join it until that member is wiped too.
 6. **Attach before replicating.** Only an attached object takes its set's
    log, so a replica's `UserDO` sweeps as soon as a ship of its own log
    lands. On the set's primary, the attach of an object nothing wrote yet
@@ -1724,6 +1737,9 @@ that spend tokens.
 - **Big first imports** go through `alethio-node repo push` in batches under `PACK_MAX_BYTES`; a streaming indexer (§13 question 2), or R2, is still needed before a large single push can go through a Worker directly.
 - **Stranded leases.** A tree lease held by a node that goes offline is unavailable to the tree's other nodes until it returns or the tree ends.
 - **Rebase reorders events** after a force. The session view shows the `epoch` block; it does not yet mark which events moved.
+- **Set identity, from the review of 8eac3d0.** A replica still bound to an old set cannot be force-promoted while the wiped old primary still answers `hello`. The set id is not a secret: the trust boundary between deployments stays the shared replication secret, and the id only tells sets apart. A request to an object that never existed on a deployment instantiates its Durable Object before the `wrong_set` refusal (the "Not covered" note in §1.2).
+- **Hand-off of more than 39 objects.** The fence and drain steps each take the first `CALLS_PER_STEP` (40, or 39) objects every step, and pass only when every object answered. So a user with more objects never gets past the fence, and the hand-off is cancelled at 30 s. Found while widening `repl-orchestrate`'s roll-forward test, with 44 objects. The steps should go on from where the last one stopped.
+- **Cancel against an assume in flight.** A cancel is allowed until the first assume step has finished. An assume the source already sent, which the target answers late (it was stopped, or the reply was slow), still promotes the target after the source went back to primary. On 8eac3d0 `repl-orchestrate`'s cancel test did this: local, SIGSTOPped, took the queued assume after SIGCONT. Since the drain waits for a fresh ack from the target, a target that is stopped before the fence is never sent an assume. One that stops between its ack and the assume still can be.
 
 Decision lines U6 writes into `ARCHITECTURE.md` (`check-decisions.mjs M4`
 checks one `**M4 decision.**` line per topic): physical replication by
