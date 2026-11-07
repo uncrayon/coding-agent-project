@@ -1281,6 +1281,9 @@ async function scenarioH() {
     await dumpRepl("h");
     throw e;
   });
+  // The pause ends at the first ack after the hand-off; until then it is still open and no gap between acks shows it.
+  const t1 = Date.now();
+  await until("a writer ack after the hand-off", () => w.ackedAt.some((t) => t > t1) || w.errors.length > 0, 60_000, 200).catch(() => null);
   observe("h.write_pause_ms", w.longestGapMs(t0 - 10_000));
   const hh = (await statusOn(R.url))?.last_handoff;
   observe("h.handoff", { handoff_ms: hh ? Date.parse(hh.ended_at) - Date.parse(hh.started_at) : null, ...hh });
