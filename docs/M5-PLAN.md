@@ -1638,3 +1638,26 @@ rejected in part, each with its reason; the rest of each is applied.
   folder within 90 s) did not recur once the app was again copied under
   `RUNNER_TEMP` and Spotlight left on; which of the two mattered is not known.
 
+- **The M5 e2e-m4 regressions, against 49c9b90** (an A/B of full runs with
+  Cloudflare). 8dd9e37's stages had two faults. A step asked the first 39
+  objects its stage had not passed, every step, so while those could not pass
+  the rest were never asked (`repl-handoff-many` now checks every object gets
+  asked). Assume cost three calls an object, so a step assumed 13 objects:
+  m.migrate's handoff_ms was 4.1 to 4.3 s at M5 against 2.3 to 3.3 s at
+  49c9b90, one more 1.5 s tick for 21 objects, and 3.1 s once assume was one
+  call again. A hand-off's status now names every object a stage waits for
+  with its last reply or error, and `last_handoff.cancel` records why a
+  hand-off was cancelled; the fence stall of the earlier run 3 (cancelled
+  after 40.6 s) did not recur, so which object it waited for is not known.
+  Cloudflare's edge answered some requests 503 with `proxy-status:
+  Cloudflare-Proxy;error=destination_unavailable` and an HTML page (app.js,
+  /api/replication, snapshot reads): the PWA now asks GET /api/me again with a
+  backoff before its offline screen, leaves that screen when the control
+  plane answers, and reloads when its bundle does not arrive; e2e-m4 compares
+  digests up to three times. h.write_pause_ms used to miss the pause still
+  open when it was read (1.0 s at 49c9b90 for hand-offs of 6 to 10 s); read
+  after the writer's next ack it was 14.4 s at 49c9b90. Failures that also
+  showed at 49c9b90 and were left: F's wait for every parked command, where
+  two swarms created on local just before F's partition stay deposed with
+  their whole log parked, because their copies on Cloudflare were never
+  written (M4's "orphans on a deposed primary").

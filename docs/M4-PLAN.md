@@ -672,12 +672,15 @@ interface ReplicationStatus {
                  last_contact_at: string | null; last_error: string | null }[]
   links: CpLink[]
   objects: number
-  handoff: { to: CpId; phase: "fence" | "drain" | "assume"; started_at: string; remaining: number } | null
+  handoff: { to: CpId; phase: "fence" | "drain" | "assume"; started_at: string; remaining: number
+             cancelling: boolean; waiting: HandoffWaiting[] } | null   // M5: every object the stage has not passed
   // The last hand-off this deployment ran as its source, kept after it ends.
-  last_handoff: { to: CpId; phases: ("fence" | "drain" | "assume")[]; outcome: "assumed" | "cancelled"; started_at: string; ended_at: string } | null
+  last_handoff: { to: CpId; phases: ("fence" | "drain" | "assume")[]; outcome: "assumed" | "cancelled"; started_at: string; ended_at: string
+                  cancel: { cause: "requested" | "timeout"; phase: HandoffPhase; stalled_ms: number; waiting: HandoffWaiting[] } | null } | null
   force: { allowed: boolean; silent_ms: number; lag_entries: number; not_resendable: number }   // on the sync replica only: primary silent >= force_after_ms
   claims_paused: CpId | null                         // the sync replica, while it is unreachable
 }
+interface HandoffWaiting { name: ObjectName; last: string | null }   // M5: the reply or error of the stage's last call to it
 interface ObjectReplState { name: ObjectName; class: ReplClass; role: Role["role"]; epoch: Epoch; tip: Tip
                             peers: { cp: CpId; acked: Tip | null; last_ok_at: string | null }[] }
 interface ReplicateRequest { url: string; sync: boolean | null; client_request_id: string }    // the new deployment's public URL; sync null = sync if no member is
@@ -1738,7 +1741,7 @@ that spend tokens.
 - **Stranded leases.** A tree lease held by a node that goes offline is unavailable to the tree's other nodes until it returns or the tree ends.
 - **Rebase reorders events** after a force. The session view shows the `epoch` block; it does not yet mark which events moved.
 - **Set identity, from the review of 8eac3d0.** A replica still bound to an old set cannot be force-promoted while the wiped old primary still answers `hello`. The set id is not a secret: the trust boundary between deployments stays the shared replication secret, and the id only tells sets apart. A request to an object that never existed on a deployment instantiates its Durable Object before the `wrong_set` refusal (the "Not covered" note in §1.2).
-- **Hand-off of more than 39 objects.** Fixed in M5: each stage (fence, drain, assume, cancel, force) records the objects already through it, every step goes on with the rest, and the 30 s timeout counts from the last object that got through. `repl-handoff-many` hands off and cancels 47 objects.
+- **Hand-off of more than 39 objects.** Fixed in M5: each stage (fence, drain, assume, cancel, force) records the objects already through it, every step goes on with the rest, asking first those it asked longest ago, and the 30 s timeout counts from the last object that got through. Assume is one call an object (`assume_now` with `tick`), so a step assumes 39. `repl-handoff-many` hands off and cancels 47 objects; `repl-handoff-steps` checks a hand-off of 26 takes three steps. The status names each object a stage waits for with its last reply, and `last_handoff.cancel` says why a hand-off was cancelled.
 - **Cancel against an assume in flight.** Fixed in M5: entering the assume phase marks the hand-off past the point of no return before any assume is sent, and a cancel is a stage that the alarm runs, so it never overlaps a step.
 
 Decision lines U6 writes into `ARCHITECTURE.md` (`check-decisions.mjs M4`
