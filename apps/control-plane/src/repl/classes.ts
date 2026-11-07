@@ -116,7 +116,7 @@ export const RESEND: Record<ReplClass, Record<string, readonly string[] | "*">> 
   SwarmDO: { coord: ["sessionId", "call", "tool", "rawArgs", "fork"], kill: ["name", "reason", "by"], progress: ["sessionId", "items", "upto"], lease: ["from", "want", "spent"] },
   TaskBoardDO: { write: ["by", "w", "label", "call"] },
   TopicDO: { subscribe: ["agent", "session"], publish: ["from", "message_id"] },
-  RepoDO: { createRepo: "*", setMirror: "*" },
+  RepoDO: { createRepo: ["name", "trunk"], setMirror: ["mirror"] },
 };
 
 /** The positional arguments a stored command calls its method with, or null when it has no adapter. */
