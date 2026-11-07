@@ -400,8 +400,14 @@ async fn run_once(args: Args) -> Result<()> {
     };
     let effort = args.opt("--effort").map(|e| serde_json::from_value::<Effort>(serde_json::Value::String(e))).transpose()?;
     let harness = HarnessId::parse(args.opt("--harness").unwrap_or_else(|| "claude-code".into()))?;
-    let sup = Supervisor::new(store, Config { data_dir: data.clone(), work_root, paths, policy: Policy::AutoAllow, local });
-    let repo = RepoRef::NodeLocal { node, name: args.opt("--repo").unwrap_or_else(|| "scratch".into()) };
+    let sup = Supervisor::new(store, Config { data_dir: data.clone(), work_root: work_root.clone(), paths, policy: Policy::AutoAllow, local });
+    let repo = match args.opt("--dolt-db") {
+        Some(db) => {
+            sup.add_providers(vec![Arc::new(alethio_node::workspace::dolt::DoltProvider::new(&work_root, node.clone(), &data.join("bin/dolt")))]);
+            RepoRef::Dolt { node, db: DoltDb::parse(db)? }
+        }
+        None => RepoRef::NodeLocal { node, name: args.opt("--repo").unwrap_or_else(|| "scratch".into()) },
+    };
     let start = supervisor::Start { prompt: args.need("--prompt")?, harness, model, effort, repo, registry, agent: None };
     let handle = sup.start(session.clone(), start)?.ok_or("session existed")?;
     let report = handle.await?;

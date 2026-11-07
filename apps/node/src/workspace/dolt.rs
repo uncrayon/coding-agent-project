@@ -1,8 +1,8 @@
 //! The `dolt` provider (M4 §1.7): versioned SQL with the `dolt` binary copied once out of the
 //! pinned image (SHA-256 checked) and run on the host. `<work root>/dolt/<db>` is the database,
 //! kept as a Dolt file remote; each session works in its own clone on branch `alethio/<ulid>`,
-//! with the binary linked into `<session home>/bin`, and each checkpoint is a Dolt commit with
-//! the trailers, pushed back to the database.
+//! with a copy of the binary inside the clone first on the harness's `PATH`, and each checkpoint
+//! is a Dolt commit with the trailers, pushed back to the database.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,6 +80,16 @@ pub struct Dolt {
 /// workspace, and Dolt tracks tables, never files, so the directory is not part of the database.
 const ROOT_IN_CLONE: &str = ".alethio-dolt";
 
+/// The agent's `dolt`, relative to [`ROOT_IN_CLONE`]: a wrapper that appends one line to
+/// [`INVOCATIONS`] and runs the clone's copy of the pinned binary. It lives in the clone because
+/// the workspace is the one path every harness sandbox shows the agent (dsh's bwrap mounts a
+/// tmpfs over `/tmp` and binds only the workspace back). It is a copy, not a link: a sandboxed
+/// agent may write its workspace, and the node runs `<data>/bin/dolt` unsandboxed.
+const AGENT_BIN: &str = "bin";
+const AGENT_COPY: &str = "libexec/dolt";
+/// `<UTC time>\t<binary path>\t<its sha256 at exec>\t<args>`, one line per agent `dolt` call.
+pub const INVOCATIONS: &str = "invocations.log";
+
 /// The global Dolt config every dolt this node runs reads: author and no metrics.
 fn write_config(home: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(home.join(".dolt"))?;
@@ -152,6 +162,37 @@ impl DoltProvider {
         self.root.join("homes").join(ulid)
     }
 
+    /// The pinned binary copied to `<dir>/libexec/dolt` (SHA-256 checked after the copy) and the
+    /// logging wrapper at `<dir>/bin/dolt`; a copy already pinned is kept.
+    fn place_agent_dolt(&self, dir: &Path) -> Result<(), String> {
+        let copy = dir.join(AGENT_COPY);
+        if sha256_file(&copy).ok().as_deref() != Some(crate::p0::DOLT_SHA256) {
+            std::fs::create_dir_all(copy.parent().expect("has parent")).map_err(|e| e.to_string())?;
+            let tmp = copy.with_file_name(format!(".dolt-{}", ulid::Ulid::generate()));
+            let placed = (|| {
+                std::fs::copy(&self.bin, &tmp).map_err(|e| format!("copy {}: {e}", self.bin.display()))?;
+                let got = sha256_file(&tmp).map_err(|e| e.to_string())?;
+                if got != crate::p0::DOLT_SHA256 {
+                    return Err(format!("{} has sha256 {got}, not the pinned {}", self.bin.display(), crate::p0::DOLT_SHA256));
+                }
+                std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &copy).map_err(|e| e.to_string())
+            })();
+            let _ = std::fs::remove_file(&tmp);
+            placed?;
+        }
+        let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+        let wrapper = format!(
+            "#!/bin/sh\nbin={}\nsha=$(sha256sum \"$bin\" 2>/dev/null | cut -d' ' -f1)\nprintf '%s\\t%s\\t%s\\t%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$bin\" \"${{sha:-unreadable}}\" \"$*\" >> {} 2>/dev/null\nexec \"$bin\" \"$@\"\n",
+            q(&copy),
+            q(&dir.join(INVOCATIONS)),
+        );
+        let bin = dir.join(AGENT_BIN);
+        std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+        std::fs::write(bin.join("dolt"), wrapper).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(bin.join("dolt"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())
+    }
+
     fn remote_url(&self, db: &DoltDb) -> String {
         format!("file://{}", self.database(db).display())
     }
@@ -205,22 +246,18 @@ impl WorkspaceProvider for DoltProvider {
             return Err(WsError::Failed(format!("{} exists but is not on {branch}", clone.display())));
         }
         let home = self.session_home(&req.ulid);
-        std::fs::create_dir_all(home.join("bin")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         write_config(&home).map_err(|e| e.to_string())?;
         write_config(&clone.join(ROOT_IN_CLONE)).map_err(|e| e.to_string())?;
-        let link = home.join("bin/dolt");
-        if std::fs::read_link(&link).ok().as_deref() != Some(self.bin.as_path()) {
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&self.bin, &link).map_err(|e| e.to_string())?;
-        }
+        self.place_agent_dolt(&clone.join(ROOT_IN_CLONE))?;
         let base = self.dolt.head(&clone)?.to_string();
         Ok(Prepared { worktree: clone, base, fork: None, share: false })
     }
 
-    /// The harness runs on the host with `<session home>/bin` (the host `dolt`) first on `PATH`.
+    /// The harness runs on the host with `<clone>/.alethio-dolt/bin` (the pinned `dolt`) first on
+    /// `PATH`.
     fn launch(&self, prepared: &Prepared, mut cmd: LaunchCmd) -> Launch {
-        let ulid = prepared.worktree.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        let bin = self.session_home(&ulid).join("bin").display().to_string();
+        let bin = prepared.worktree.join(ROOT_IN_CLONE).join(AGENT_BIN).display().to_string();
         match cmd.env.iter_mut().find(|(k, _)| k == "PATH") {
             Some((_, v)) => *v = format!("{bin}:{v}"),
             None => cmd.env.push(("PATH".into(), format!("{bin}:/usr/local/bin:/usr/bin:/bin"))),
