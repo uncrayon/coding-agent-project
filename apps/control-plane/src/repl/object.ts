@@ -287,6 +287,13 @@ export class ReplObject {
       return;
     }
     const r = this.role();
+    if (first && this.self && (r === null || r.role === "fresh" || r.role === "replica") && this.seen() > conf.userEpoch) {
+      // An epoch this set never reached, learned before the set attached this object (an earlier
+      // set's traffic after a wipe): it names no primary of this set, so it must not fence this one.
+      this.forget();
+      stateSet(this.sql, "seen", null);
+      return;
+    }
     if ((r?.role === "primary" || r?.role === "draining") && this.self && conf.primary !== this.self.cp && conf.userEpoch > r.epoch) {
       // The user's set moved to a newer epoch elsewhere (a force) while this object had nothing to
       // ship, so no reply ever fenced it: it is deposed now, as that reply would have done.
@@ -342,8 +349,8 @@ export class ReplObject {
   ship(b: ShipBatch): ShipReply {
     return this.store.tx((): ShipReply => {
       if (b.schema !== this.schema()) return { ok: false, reason: "schema_mismatch", schema: this.schema() };
-      // Primary only by default (never attached to the user's set): it must not fence the real primary.
-      if (!this.conf() && this.role()?.role === "primary" && b.epoch < this.seen()) return { ok: false, reason: "need_snapshot" };
+      // Never attached to the user's set: what it saw is no fence for the set's primary, which waits for the attach.
+      if (!this.conf() && b.epoch < this.seen()) return { ok: false, reason: "need_snapshot" };
       const f = this.fence(b.epoch, b.from, b.prev);
       if (!f.ok) return { ok: false, reason: "stale_epoch", epoch: f.epoch, primary: f.primary };
       const r = this.role()!;
@@ -442,7 +449,7 @@ export class ReplObject {
     return this.store.tx(() => {
       if (page.schema !== this.schema()) return { ok: false as const, reason: "schema_mismatch" as const, epoch: this.seen() };
       const r = this.role();
-      if (!this.conf() && r?.role === "primary" && page.as_of.epoch < this.seen()) return { ok: false as const, reason: "not_replica" as const, epoch: this.seen() };
+      if (!this.conf() && page.as_of.epoch < this.seen()) return { ok: false as const, reason: "not_replica" as const, epoch: this.seen() };
       if (r?.role === "primary" || r?.role === "draining") {
         const f = this.fence(page.as_of.epoch, from, null);
         if (!f.ok || this.role()?.role !== "deposed") return { ok: false as const, reason: "not_replica" as const, epoch: this.seen() };
