@@ -397,8 +397,12 @@ export class Replicator {
     const refused = o.admits(b.set);
     if (refused) return refused;
     switch (op) {
-      case "ship":
-        return o.ship(b as never);
+      case "ship": {
+        const reply = o.ship(b as never);
+        // UserDO's log names the objects this deployment must attach: its sweep runs on the alarm.
+        if (reply.ok && o.cls === "UserDO") this.opts.schedule(o.now());
+        return reply;
+      }
       case "pull": {
         // A pull is how a replica that this deployment cannot reach acks: report the new position
         // (rounds report state), or the user's status would show it behind until our next write.

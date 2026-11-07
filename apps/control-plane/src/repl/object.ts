@@ -429,6 +429,10 @@ export class ReplObject {
   /** One page for `req.from`. `as_of` is fixed at its first page; a page asked for after we lost it is `restart`. */
   snapshot(req: Omit<SnapshotRequest, "set"> & { stream?: string; read_only?: boolean }): SnapshotPage | { error: "schema_mismatch" | "not_primary" | "restart" } {
     if (req.schema !== this.schema()) return { error: "schema_mismatch" };
+    // A copy bootstrapped from here follows this deployment at the set's epoch, so an object never
+    // written here gets its initial epoch entry first: a page of epoch 0 is stale to any member that
+    // has seen the set's epoch, such as a primary forced out that made this object meanwhile.
+    if (!req.read_only && this.role() === null) this.store.tx(() => this.ensureCreated());
     const r = this.role();
     // A consistent replica serves pages too (read-only digests); only a leader's pages bootstrap a replica.
     const leader = r === null || r.role === "primary" || r.role === "draining";

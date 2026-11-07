@@ -308,7 +308,8 @@ export class Orchestrator {
         if (!peer) continue;
         const behind = Math.max(0, p.tip.seq - (peer.acked?.seq ?? 0));
         lag += behind;
-        if (behind) lagging++;
+        // A peer that acked nothing holds no copy, even of an object with no entries yet.
+        if (behind || !peer.acked) lagging++;
         if (peer.last_ok_at) last = Math.max(last ?? 0, Date.parse(peer.last_ok_at));
         error ??= peer.last_error ? `${p.name}: ${peer.last_error}` : null;
       }
