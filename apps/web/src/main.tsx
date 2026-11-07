@@ -1,6 +1,7 @@
 import { render } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "./api.ts";
+import { OFFLINE_POLL_MS, reachOf, settle } from "./reach.ts";
 import { Pair } from "./views/Pair.tsx";
 import { SessionList } from "./views/SessionList.tsx";
 import { SessionScreen } from "./views/Session.tsx";
@@ -100,11 +101,15 @@ function App() {
   const [route, setRoute] = useState(() => routeOf(location.pathname));
   const [fragment] = useState(takeFragment);
 
-  const check = async () => {
-    const r = await api.me();
-    if (r.ok) setScope(r.value.scope);
-    setAuth(r.ok ? "paired" : r.failure.error === "unauthorized" ? "unpaired" : "offline");
-    return r;
+  const inflight = useRef<ReturnType<typeof api.me> | null>(null);
+  const check = () => {
+    inflight.current ??= settle(api.me, (ms) => new Promise((done) => setTimeout(done, ms))).then((r) => {
+      inflight.current = null;
+      if (r.ok) setScope(r.value.scope);
+      setAuth(reachOf(r));
+      return r;
+    });
+    return inflight.current;
   };
   useEffect(() => {
     if (fragment && "login" in fragment) void api.login(fragment.login).then(check);
@@ -115,6 +120,16 @@ function App() {
       });
     else void check();
   }, []);
+  useEffect(() => {
+    if (auth !== "offline") return;
+    const again = () => void check();
+    const t = setInterval(again, OFFLINE_POLL_MS);
+    addEventListener("online", again);
+    return () => {
+      clearInterval(t);
+      removeEventListener("online", again);
+    };
+  }, [auth]);
   useEffect(() => {
     document.documentElement.dataset.scope = scope;
   }, [scope]);
@@ -133,7 +148,9 @@ function App() {
   if (auth === "offline")
     return (
       <main class="center">
-        <p class="muted">Can't reach the control plane.</p>
+        <p class="muted" data-testid="offline">
+          Can't reach the control plane.
+        </p>
         <button class="btn secondary" onClick={() => void check()}>
           Retry
         </button>

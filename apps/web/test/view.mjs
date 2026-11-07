@@ -113,8 +113,31 @@ async function screens(browser) {
       await page.screenshot({ path: join(shots, `${name}.png`) });
     };
 
+    // GET /api/me: two lost replies are asked again with no offline screen; a control plane gone for
+    // every try shows it, and the screen goes once the control plane answers again, with no tap.
+    await page.addInitScript(() => {
+      window.__offlineShown = 0;
+      new MutationObserver(() => {
+        if (document.querySelector("[data-testid=offline]")) window.__offlineShown++;
+      }).observe(document, { subtree: true, childList: true });
+    });
+    let lost = 2;
+    let meGets = 0;
+    await page.route("**/api/me", (r) => (meGets++, lost-- > 0 ? r.fulfill({ status: 503, contentType: "text/html", body: "<html>bad gateway</html>" }) : r.continue()));
     await page.goto("/");
     await page.getByTestId("pair-code").waitFor();
+    const retried = { me: meGets, offline: await page.evaluate(() => window.__offlineShown) };
+    await page.unroute("**/api/me");
+    await page.route("**/api/me", (r) => r.abort("connectionrefused"));
+    const goneAt = Date.now();
+    await page.reload();
+    await page.getByTestId("offline").waitFor({ timeout: 15_000 });
+    const offlineAfterMs = Date.now() - goneAt;
+    await page.unroute("**/api/me");
+    const back = await page.getByTestId("pair-code").waitFor({ timeout: 20_000 }).then(() => true, () => false);
+    observe("me_retry", `${JSON.stringify(retried)} offline after ${offlineAfterMs} ms, recovered ${back}`);
+    expect("me_retry", retried.me === 3 && retried.offline === 0, JSON.stringify(retried));
+    expect("me_offline_recovers", offlineAfterMs >= 7000 && back, `offline after ${offlineAfterMs} ms, recovered ${back}`);
     await shot("01-pair");
     await page.getByTestId("pair-code").fill("1234-567890123456");
     await page.getByTestId("pair-submit").click();
