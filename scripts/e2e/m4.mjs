@@ -363,7 +363,7 @@ async function hub(token, tool, args) {
  * A session on n1 that holds its turn open (a long shell command) so the writer can act as its
  * agent. Floor `none`: the shell runs without a card. Cancelled when its scenario ends.
  */
-async function holder(base, pg, label) {
+async function holder(base, pg, label, everyMs = SKIP_CF ? 250 : 1000) {
   const body = { client_request_id: rid(), prompt: "Run the shell command `sleep 900` and wait for it to finish, then reply with the word READY.", node: ids.n1, harness: "pi", model: MODEL, effort: null, repo: { provider: "node_local", node: ids.n1, name: "scratch" }, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null };
   const created = await pageFetch(pg, "/api/sessions", "POST", body);
   if (created.status !== 200) throw new Fail(`${label} create ${created.status} ${JSON.stringify(created.body)}`);
@@ -373,7 +373,7 @@ async function holder(base, pg, label) {
   const sleeping = await until(`${label} in its shell command`, () => [leader, ...descendants(leader)].some((p) => /\bsleep\b/.test(readCmd(p) ?? "")) || null, 120_000).catch(() => null);
   if (!sleeping) throw new Inconclusive(`${label}: the model did not start the shell command`);
   // On Cloudflare one call a second: Workers Free allows 100 000 DO rows written a day, and each call writes about 15 on the replica.
-  const writer = new Writer({ call: (tool, args) => hub(proc.token, tool, args), prefix: `${label.toLowerCase()}w`, everyMs: SKIP_CF ? 250 : 1000, log: (l) => logs.L.push(`[writer] ${l}`) });
+  const writer = new Writer({ call: (tool, args) => hub(proc.token, tool, args), prefix: `${label.toLowerCase()}w`, everyMs, log: (l) => logs.L.push(`[writer] ${l}`) });
   return { session, proc, writer };
 }
 function readCmd(pid) {
@@ -934,7 +934,9 @@ async function loginOnCf(fromPage) {
 }
 
 async function scenarioM() {
-  const s0 = await holder(DEP.local.url, page, "M");
+  // One call a second here even with --skip-cf: m's windows (the first ack, 6 s on the phone, 5 s
+  // before the migrate, the migrate, an ack after it) must fit S0's 32 writes a turn.
+  const s0 = await holder(DEP.local.url, page, "M", 1000);
   ids.s0 = s0.session;
   const w = s0.writer.start();
   await until("the writer's first ack on L", () => w.acked.size > 0 || w.errors.length > 0, 60_000, 200).catch(() => null);
