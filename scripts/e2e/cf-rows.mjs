@@ -55,9 +55,9 @@ export async function rowsWritten({ since, until, namespaces = null }) {
 
 /**
  * The rows `script` wrote in [since, until]. Analytics trail the writes by minutes, so it polls
- * until the minute of `lastWrite` (the run's last call known to write, its wipe) has a group and
- * the total holds across two polls, for at most `settleMs`; `settled` false means the number may
- * still grow.
+ * until the minute of `lastWrite` (when the run's last write started, its wipe; null when unknown)
+ * has a group and the total holds across two polls, for at most `settleMs`; `settled` false means
+ * the number may still grow.
  */
 export async function measure({ script, since, until, lastWrite = until, settleMs = 360_000, everyMs = 30_000, query = null }) {
   const namespaces = query ? null : await namespacesOf(script);
@@ -67,7 +67,7 @@ export async function measure({ script, since, until, lastWrite = until, settleM
   for (;;) {
     const r = await query({ since, until, namespaces });
     const waited_s = Math.round((Date.now() - start) / 1000);
-    if (prev && r.rows === prev.rows && r.last && r.last >= minute(lastWrite)) return { ...r, settled: true, waited_s };
+    if (prev && r.rows === prev.rows && (lastWrite === null || (r.last && r.last >= minute(lastWrite)))) return { ...r, settled: true, waited_s };
     if (Date.now() - start >= settleMs) return { ...r, settled: false, waited_s };
     prev = r;
     await sleep(everyMs);

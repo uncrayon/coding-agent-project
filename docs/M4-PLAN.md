@@ -1573,8 +1573,13 @@ cloudflare` again without `--allow-wipe-for`, and `POST /admin/wipe` answers
 404 (`OBSERVE z.cf_wipe_disabled: true`); stop both nodes, Celld, L, the relay
 and the forwarder; `docker rm -f` every container the run created; `docker
 rmi` the node 2 image. It prints one `TEMPORARY <resource> <deleted|kept:
-reason>` line per resource the run created, and `KEPT alethio-dev (no wipe
-binding), m0-2-portability, <three pinned images>`.
+reason>` line per resource the run created, and `KEPT alethio-dev (<state>),
+m0-2-portability, <three pinned images>`, where the state is `no wipe binding`
+only when the redeploy without it ran and `/admin/wipe` answered 404, `wipe
+binding ALETHIO_WIPE_UNTIL=<time> still open: <why>` otherwise, or `not
+deployed by this run`. The wipe and the redeploy are separate steps, so a wipe
+refused for the quota (its `TEMPORARY cloudflare-data` line then says `kept:
+the wipe failed (quota: …)`) still closes the binding.
 
 Observations printed: `OBSERVE <scenario>.tries`, `cf_url`,
 `cf_rows_written`, `k.ticket_claim_ms`, `n.node2_cf_api`, `m.objects`,

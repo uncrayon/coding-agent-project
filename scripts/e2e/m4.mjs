@@ -32,6 +32,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { FREE_ROWS_PER_DAY, budgetVerdict, measure as measureCfRows, rowsToday } from "./cf-rows.mjs";
+import { cleanupCf } from "./cf-cleanup.mjs";
 import { chainOf, compare, localObjects, objectFile } from "./digest.mjs";
 import { git, groupMembers, nodeEnv, root, sleep, sqlite } from "./lib.mjs";
 import { Writer } from "./writer.mjs";
@@ -496,8 +497,10 @@ async function startCelld() {
 
 let doltImageBlocked = null;
 let cfDeployed = false;
-/** When this run first and last wrote to alethio-dev: the measured rows are the ones in between. */
+/** When this run first wrote to alethio-dev, and when its final wipe (its last write) started. */
 const cfWindow = { since: null, wiped: null };
+/** What this run left on alethio-dev, for the KEPT line: the wipe binding's end, or null once closed. */
+const cfLeft = { deployed: false, wipeUntil: null, kept: null };
 /** `docker pull` by digest, a no-op when present; three tries, since Docker Hub rate-limits this sandbox. */
 function pullPinned(ref) {
   try {
@@ -524,6 +527,7 @@ async function setupCf() {
   const dep = await agentctl(["deploy", "cloudflare", "--name", CF_NAME, "--cp-id", "cf", "--cp-index", "2", "--repl-secret-stdin", "--seal-key-stdin", "--allow-wipe-for", "120"], `${REPL_SECRET}\n${SEAL_KEY}\n`);
   temporary.push(["cloudflare-data", "alethio-dev storage"]);
   cfDeployed = true;
+  Object.assign(cfLeft, { deployed: true, wipeUntil: dep.wipe_until ?? new Date(Date.now() + 120 * 60_000).toISOString() });
   observe("cf_url", dep.url ?? CF_URL);
   const wiped = await agentctlCf(["wipe", "--cp", CF_URL], `${REPL_SECRET}\n`);
   observe("setup.cf_wiped_before", wiped.wiped);
@@ -1517,7 +1521,7 @@ let cfRowsEstimate = null;
 /** z.cf_row_budget: the rows alethio-dev wrote from setup to the wipe, measured, against the budget. */
 async function cfRowBudget() {
   const until = new Date().toISOString();
-  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped ?? until });
+  const m = await measureCfRows({ script: CF_NAME, since: cfWindow.since, until, lastWrite: cfWindow.wiped });
   const ratio = cfRowsEstimate ? ` (${(m.rows / cfRowsEstimate).toFixed(1)}x)` : "";
   observe("cf_rows_written", `${m.rows} measured (GraphQL durableObjectsPeriodicGroups, ${CF_NAME}, ${cfWindow.since}..${until}, ${m.settled ? `settled after ${m.waited_s} s` : `still incomplete after ${m.waited_s} s of analytics delay`}); estimated ${cfRowsEstimate ?? "n/a"} from the log CF holds${ratio}; budget ${CF_ROW_BUDGET}`);
   const verdict = budgetVerdict(m, CF_ROW_BUDGET);
@@ -1531,18 +1535,30 @@ async function cleanup(cfUsed) {
     return;
   }
   if (!cfDeployed) return;
-  try {
-    const w = await agentctlCf(["wipe", "--cp", CF_URL], `${REPL_SECRET}\n`);
-    cfWindow.wiped = new Date().toISOString();
-    observe("z.cf_objects_wiped", w.wiped);
-    await agentctl(["deploy", "cloudflare", "--name", CF_NAME, "--cp-id", "cf", "--cp-index", "2", "--repl-secret-stdin", "--seal-key-stdin"], `${REPL_SECRET}\n${SEAL_KEY}\n`);
-    const r = await replSecretCall(CF_URL, "/admin/wipe");
-    expect("z.cf_wipe_disabled", r.status === 404, `${r.status}`);
-    temporary.find((t) => t[0] === "cloudflare-data")?.push("deleted");
-  } catch (e) {
-    failures.push(`z.cloudflare: ${e.message}`);
-  }
+  const r = await cleanupCf({
+    name: CF_NAME,
+    wipeUntil: cfLeft.wipeUntil,
+    isQuota: (e) => e instanceof Quota,
+    wipe: async () => {
+      cfWindow.wiped = new Date().toISOString();
+      return (await agentctlCf(["wipe", "--cp", CF_URL], `${REPL_SECRET}\n`)).wiped;
+    },
+    redeploy: () => agentctl(["deploy", "cloudflare", "--name", CF_NAME, "--cp-id", "cf", "--cp-index", "2", "--repl-secret-stdin", "--seal-key-stdin"], `${REPL_SECRET}\n${SEAL_KEY}\n`),
+    wipeStatus: async () => (await replSecretCall(CF_URL, "/admin/wipe")).status,
+  });
+  if (r.data === "deleted") observe("z.cf_objects_wiped", r.wiped);
+  if (r.disabled !== null) expect("z.cf_wipe_disabled", r.disabled === 404, `${r.disabled}`);
+  failures.push(...r.failures);
+  temporary.find((t) => t[0] === "cloudflare-data")?.push(r.data);
+  cfLeft.kept = r.kept;
   void cfUsed;
+}
+
+/** The KEPT line's words for alethio-dev: deployed or not by this run, and whether its wipe binding is still open. */
+function keptCf() {
+  if (!cfLeft.deployed) return `${CF_NAME} (not deployed by this run)`;
+  if (opt.keep) return `${CF_NAME} (--keep: data and the wipe binding ALETHIO_WIPE_UNTIL=${cfLeft.wipeUntil} kept)`;
+  return cfLeft.kept ?? `${CF_NAME} (wipe binding ALETHIO_WIPE_UNTIL=${cfLeft.wipeUntil} still open: cleanup did not reach it)`;
 }
 
 async function stopAll() {
@@ -1626,7 +1642,7 @@ try {
   if (!SKIP_CF && cfWindow.since) await cfRowBudget().catch((e) => failures.push(`z.cf_row_budget: ${e.message}`));
   await stopAll().catch((e) => failures.push(`stop: ${e.message}`));
   for (const t of temporary) console.log(`TEMPORARY ${t[0]} ${t[1]} ${t[2] ?? (opt.keep ? "kept: --keep" : "kept: cleanup did not reach it")}`);
-  console.log(`KEPT ${CF_NAME} (no wipe binding), m0-2-portability, ${IMAGES.map((i) => i.ref.split("@")[0]).join(", ")}`);
+  console.log(`KEPT ${keptCf()}, m0-2-portability, ${IMAGES.map((i) => i.ref.split("@")[0]).join(", ")}`);
 }
 if (SKIP_CF) {
   for (const leg of CF_LEGS) console.log(`INCONCLUSIVE quota ${leg}: not run (--skip-cf; the Durable Objects free-tier daily row limit)`);
