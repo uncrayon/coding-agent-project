@@ -48,10 +48,12 @@ Everything is under the OS app-data directory for `product.json`'s identifier:
 ```sh
 cargo test -p alethio-desktop --locked              # sidecar state machine, boot, IPC guard, key path, QR, SDK assembly
 node apps/desktop/smoke.mjs --dev [--ui]           # debug shell against the repo's sidecars under Xvfb
-node apps/desktop/build.mjs --bundle deb|dmg       # stage.mjs, then tauri build with product.json merged in
+node apps/desktop/build.mjs --bundle deb|app|dmg   # stage.mjs, then tauri build with product.json merged in; dmg adds pack-dmg.sh
+apps/desktop/pack-dmg.sh <Name.app> <out.dmg>      # the DMG: one hdiutil create with LZFSE, an Applications link, seconds per phase
 node scripts/check-bundle.mjs <resources> --platform <p>
 node apps/desktop/smoke-app.mjs --app <executable> # an installed app (the .deb, or the .app from the DMG)
 scripts/e2e-m5.sh                                  # the acceptance run on the installed .deb
+scripts/ci-mac-dry-run.sh                          # the macOS job's scripts on Linux against stubbed hdiutil, codesign, xattr
 scripts/ci-mac.sh [--snapshot arm64|both]          # the macOS DMGs, on GitHub's runners, within the budget
 ```
 

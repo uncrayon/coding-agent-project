@@ -6,7 +6,7 @@
 // `pnpm deploy` with the hoisted linker, so the only symlinks are node_modules/.bin entries, which
 // become sh wrappers (Tauri's resource copy follows symlinks). On macOS every Mach-O file is signed
 // ad hoc, innermost first (P0 row M6). Prints `OK stage: <n> files, <MB> MB, platform=<p>`.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -160,6 +160,11 @@ const t0 = Date.now();
 rmSync(res, { recursive: true, force: true });
 mkdirSync(join(res, "bin"), { recursive: true });
 if (!existsSync(nodeBin)) throw new Error(`no alethio-node at ${nodeBin}; cargo build --release --locked -p alethio-node`);
+// `cargo test --release --features test-auto-allow` writes the same path, and that build approves
+// every tool call. Only it knows `run-once`.
+if (!spawnSync(nodeBin, ["run-once"], { encoding: "utf8" }).stderr.includes('unknown command "run-once"')) {
+  throw new Error(`${nodeBin} was built with test-auto-allow; cargo build --release --locked -p alethio-node`);
+}
 copyFileSync(nodeBin, join(res, "bin/alethio-node"));
 chmodSync(join(res, "bin/alethio-node"), 0o755);
 workerd();
