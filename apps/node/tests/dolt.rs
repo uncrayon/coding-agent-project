@@ -42,7 +42,7 @@ fn installed() -> &'static PathBuf {
             tries += 1;
             assert!(ok || tries < 3, "pull {}: {out}", image());
         }
-        install(&docker_bin(), &image(), &temp_dir("dolt-data"), alethio_node::p0::DOLT_SHA256).unwrap()
+        install(&docker_bin(), &image(), &PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dolt-data"), alethio_node::p0::DOLT_SHA256).unwrap()
     })
 }
 
@@ -77,9 +77,13 @@ impl Rig {
 
     /// Runs `script` with `sh` as the harness would: the provider's launch env, in the clone.
     fn agent(&self, clone: &Path, script: &str) -> std::process::Child {
+        self.agent_cmd(clone, "/bin/sh", vec!["-c".into(), script.into()])
+    }
+
+    fn agent_cmd(&self, clone: &Path, program: &str, args: Vec<String>) -> std::process::Child {
         let home = self.dir.join("work/homes").join(clone.file_name().unwrap());
         let env = vec![("HOME".to_string(), home.display().to_string()), ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string())];
-        let cmd = LaunchCmd { program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], env, cwd: clone.to_path_buf() };
+        let cmd = LaunchCmd { program: program.into(), args, env, cwd: clone.to_path_buf() };
         let prepared = alethio_node::workspace::Prepared { worktree: clone.to_path_buf(), base: String::new(), fork: None, share: false };
         let l = self.provider.launch(&prepared, cmd);
         std::process::Command::new(&l.cmd.program).args(&l.cmd.args).env_clear().envs(l.cmd.env).current_dir(&l.cmd.cwd).stdout(std::process::Stdio::piped()).spawn().unwrap()
@@ -89,6 +93,17 @@ impl Rig {
         let end = TurnEnd { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec![], share: false };
         self.provider.checkpoint(&self.store, end).unwrap()
     }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn invocations(clone: &Path) -> Vec<Vec<String>> {
+    let log = std::fs::read_to_string(clone.join(".alethio-dolt/invocations.log")).unwrap_or_default();
+    log.lines().map(|l| l.split('\t').map(str::to_string).collect()).collect()
 }
 
 fn ppid(pid: &str) -> Option<String> {
@@ -148,7 +163,8 @@ fn dolt_sql_in_the_session_clone_runs_the_host_binary_with_no_docker_process_sta
             if ["docker", "dockerd", "runc", "containerd"].iter().any(|d| comm.starts_with(d)) {
                 docker_seen.push(comm.clone());
             }
-            if comm == "dolt" && let Some(x) = exe {
+            // The wrapper is a shell named dolt until it execs the binary.
+            if comm == "dolt" && let Some(x) = exe.filter(|x| !["dash", "sh", "bash"].contains(&x.file_name().unwrap_or_default().to_str().unwrap_or(""))) {
                 dolt_exes.push(x);
             }
         }
@@ -157,11 +173,43 @@ fn dolt_sql_in_the_session_clone_runs_the_host_binary_with_no_docker_process_sta
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert_eq!(path, r.dir.join("work/homes").join(&ulid).join("bin/dolt").display().to_string(), "dolt on the session PATH is the linked host binary");
+    assert_eq!(path, clone.join(".alethio-dolt/bin/dolt").display().to_string(), "dolt on the session PATH is the provider's, in the clone");
     assert!(docker_seen.is_empty(), "docker processes started by the agent during dolt sql: {docker_seen:?}");
     assert!(!dolt_exes.is_empty(), "the dolt process was sampled");
-    assert!(dolt_exes.iter().all(|x| x == installed()), "every dolt process ran {}: {dolt_exes:?}", installed().display());
+    let copy = clone.join(".alethio-dolt/libexec/dolt");
+    assert!(dolt_exes.iter().all(|x| x == &copy), "every dolt process ran {}: {dolt_exes:?}", copy.display());
+    assert_eq!(alethio_node::workspace::dolt::sha256_file(&copy).unwrap(), alethio_node::p0::DOLT_SHA256, "the clone's copy is the pinned binary");
+    assert_eq!(std::fs::read_link(r.dir.join("work/homes").join(&ulid).join("bin/dolt")).ok(), None, "no link to the node's own binary in the session home");
     assert_eq!(r.provider.dolt().value(&clone, "select count(*) from items").unwrap(), "1");
+}
+
+/// dsh 0.2.1-rc.5's workspace-write bash sandbox (`bwrapProfileArgs` in dsh-sandbox-local): `/`
+/// read-only, a tmpfs on `/tmp`, the workspace bound back. The extra tmpfs over the rig hides the
+/// node's data and work root wherever this test's temp dir is, as `/tmp` hides them when they
+/// live there.
+#[cfg_attr(not(feature = "docker"), ignore = "needs Docker; run with --features docker")]
+#[test]
+fn an_agent_shell_in_dshs_bwrap_sandbox_runs_the_pinned_dolt() {
+    let r = rig("dolt-sandbox");
+    let (_, _, clone) = r.start();
+    let (c, d) = (clone.display().to_string(), r.dir.display().to_string());
+    let args: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--die-with-parent", "--tmpfs", "/tmp", "--tmpfs", &d, "--bind", &c, &c, "--", "bash", "-c"]
+        .iter()
+        .map(|a| a.to_string())
+        .chain(["command -v dolt; dolt version; dolt sql -q 'create table s(id int primary key)'".to_string()])
+        .collect();
+    let out = r.agent_cmd(&clone, "bwrap", args).wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "exit {:?}, stdout {stdout}", out.status.code());
+    assert_eq!(stdout.lines().next(), Some(clone.join(".alethio-dolt/bin/dolt").display().to_string().as_str()), "{stdout}");
+    assert!(stdout.contains("dolt version 2.5.0"), "{stdout}");
+    let calls = invocations(&clone);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for call in &calls {
+        assert_eq!((call[1].as_str(), call[2].as_str()), (clone.join(".alethio-dolt/libexec/dolt").display().to_string().as_str(), alethio_node::p0::DOLT_SHA256), "{call:?}");
+    }
+    assert_eq!(calls[0][3], "version");
+    assert_eq!(r.provider.dolt().value(&clone, "select count(*) from information_schema.tables where table_name = 's'").unwrap(), "1", "the sandboxed write reached the clone");
 }
 
 #[cfg_attr(not(feature = "docker"), ignore = "needs Docker; run with --features docker")]
