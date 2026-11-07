@@ -821,8 +821,12 @@ async function scenarioW() {
   } catch {}
   if (content === null) throw new Inconclusive(`container: c.txt was not written (state ${cDone.state})`);
   const calls = log.filter((e) => e.type === "model_call");
+  // Peer binding admitted every call the gateway forwarded: `ok`, or the provider's own error.
+  const refused = calls.filter((e) => e.payload.outcome !== "ok" && e.payload.outcome !== "upstream_error");
+  const providerErrors = calls.filter((e) => e.payload.outcome === "upstream_error");
+  if (providerErrors.length) observe("w.container_provider_errors", `${providerErrors.length} of ${calls.length} calls answered ${[...new Set(providerErrors.map((e) => e.payload.status))].join(",")} by the provider`);
   const gone = !docker("ps", "-a", "--format", "{{.Names}}").split("\n").includes(seen);
-  expect("w.container_checkpoint", content === NC && Object.keys(ck.trailers ?? {}).length > 0 && calls.length > 0 && calls.every((e) => e.payload.status === "ok" || e.payload.status === 200) && gone, `c.txt ${content}, trailers ${JSON.stringify(ck?.trailers)}, calls ${calls.map((e) => e.payload.status)}, container gone ${gone}`);
+  expect("w.container_checkpoint", content === NC && Object.keys(ck.trailers ?? {}).length > 0 && calls.some((e) => e.payload.outcome === "ok") && refused.length === 0 && gone, `c.txt ${content}, trailers ${JSON.stringify(ck?.trailers)}, calls ${calls.map((e) => `${e.payload.status}:${e.payload.outcome}`)}, container gone ${gone}`);
 
   const ND = `nd-${randomBytes(4).toString("hex")}`;
   const d = await pageFetch(page, "/api/sessions", "POST", { client_request_id: rid(), prompt: `Run: dolt sql -q "CREATE TABLE items(id INT PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, '${ND}')". Then reply DONE.`, node: ids.n1, harness: "dsh", model: MODEL, effort: null, repo: { provider: "dolt", node: ids.n1, db: "inventory" }, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null });
@@ -837,6 +841,9 @@ async function scenarioW() {
   const dlog = await events(DEP.local.url, d.body.session);
   const ran = dlog.some((e) => e.type === "tool_call" && JSON.stringify(e.payload).includes("dolt sql"));
   if (!ran) throw new Inconclusive(`dolt: the model did not run dolt sql (state ${dDone.state})`);
+  const dEnd = dlog.filter((e) => e.type === "status").at(-1)?.payload;
+  const lastCall = dlog.filter((e) => e.type === "model_call").at(-1)?.payload;
+  if (dEnd?.state === "failed" && lastCall?.outcome === "upstream_error" && !String(dEnd.detail).startsWith("end of turn")) throw new Inconclusive(`dolt: the provider failed the turn after dolt sql ran (${lastCall.status}: ${String(dEnd.detail).slice(0, 160)})`);
   const dck = dlog.filter((e) => isCheckpoint(e)).at(-1)?.payload;
   const clone = sqlite(n1.db(), "SELECT worktree FROM sessions WHERE session = ?", [d.body.session])[0]?.worktree;
   const image = doltImageBlocked ? ["-v", `${join(root, ".probe/m4/dolt/dolt")}:/usr/local/bin/dolt:ro`, "--entrypoint", "/usr/local/bin/dolt", PIN.node] : ["--entrypoint", "dolt", PIN.dolt];
@@ -855,7 +862,6 @@ async function scenarioW() {
   observe("w.dolt_binary", `${doltCalls.length} agent dolt call(s), ${[...new Set(doltCalls.map((c) => `${c[1]} sha256 ${c[2]?.slice(0, 12)}`))].join(", ") || "none"}; foreign dolt binaries: ${foreign.join(", ") || "none"}; command not found: ${notFound}`);
   expect("w.dolt_pinned_binary", pinnedRan && foreign.length === 0 && !notFound, `calls ${JSON.stringify(doltCalls.slice(0, 5))}, copy sha256 ${copySha}, foreign ${foreign.join(", ")}, not found ${notFound}`);
   expect("w.dolt", !dockerChild && dck?.vcs === "dolt" && /^[0-9a-v]{32}$/.test(dck.commit) && sel.stdout.includes(ND) && /Agent-Session/i.test(dl.stdout), `docker child ${dockerChild}, ck ${JSON.stringify(dck)}, select ${sel.stdout.trim()} ${sel.stderr.trim().slice(0, 200)}, log ${dl.stdout.slice(0, 300)}`);
-  observe("w.dolt", "ok");
 }
 
 /** Every file under `dir` named `dolt` or like a release archive (or, with `elf`, starting with the ELF magic), except `allowed`. */
