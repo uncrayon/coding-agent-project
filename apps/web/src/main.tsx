@@ -95,6 +95,13 @@ function ReadOnlyBanner() {
   );
 }
 
+// The bundle loaded: index.html's reloads for a failed one start over.
+try {
+  sessionStorage.removeItem("app.reloads");
+} catch {
+  // Storage blocked: index.html cannot count reloads either.
+}
+
 function App() {
   const [auth, setAuth] = useState<Auth>("loading");
   const [scope, setScope] = useState<Scope>("full");

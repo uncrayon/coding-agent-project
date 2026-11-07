@@ -121,6 +121,14 @@ async function screens(browser) {
         if (document.querySelector("[data-testid=offline]")) window.__offlineShown++;
       }).observe(document, { subtree: true, childList: true });
     });
+    // The bundle answered 503 by the edge once: the page reloads and starts.
+    let bundleGets = 0;
+    await page.route("**/app.js", (r) => (++bundleGets === 1 ? r.fulfill({ status: 503, contentType: "text/html", body: "<html>destination unavailable</html>" }) : r.continue()));
+    await page.goto("/");
+    const bundleBack = await page.getByTestId("pair-code").waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    await page.unroute("**/app.js");
+    observe("bundle_reload", `${bundleGets} gets, started ${bundleBack}`);
+    expect("bundle_reload", bundleBack && bundleGets === 2, `${bundleGets} gets, started ${bundleBack}`);
     let lost = 2;
     let meGets = 0;
     await page.route("**/api/me", (r) => (meGets++, lost-- > 0 ? r.fulfill({ status: 503, contentType: "text/html", body: "<html>bad gateway</html>" }) : r.continue()));
