@@ -26,22 +26,29 @@ struct Stack {
     _child: Mutex<std::process::Child>,
 }
 
+/// A workerd serving the repos named in `repos`. It stops when its `Stack` drops or this process
+/// exits (its stdin closes).
+fn start_stack(repos: &[&str]) -> Stack {
+    let mut child = Command::new("node")
+        .args(["--no-warnings", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repo-stack.mts"), "8841"])
+        .args(repos)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("repo stack: {e}: {line:?}"));
+    Stack { url: v["url"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), _child: Mutex::new(child) }
+}
+
 /// One workerd for this file's tests, with repos `app`, `big` and `huge`, `app` seeded with a
-/// first commit on main by `repo push`. It stops when this process exits (its stdin closes).
+/// first commit on main by `repo push`.
 fn stack() -> &'static Stack {
     static STACK: OnceLock<Stack> = OnceLock::new();
     STACK.get_or_init(|| {
-        let mut child = Command::new("node")
-            .args(["--no-warnings", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repo-stack.mts"), "8841", "app", "big", "huge"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("node");
-        let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("repo stack: {e}: {line:?}"));
-        let s = Stack { url: v["url"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), _child: Mutex::new(child) };
+        let s = start_stack(&["app", "big", "huge"]);
         let seed = temp_dir("repo-seed");
         let git = Git::new();
         git.run(&seed, &["init", "-q", "-b", "main"]).unwrap();
@@ -305,6 +312,20 @@ async fn on_moved_force_the_node_re_pushes_the_live_branch_and_the_remote_has_it
     assert_eq!(pushed.len(), 1);
     assert!(pushed[0].1.is_ok(), "{:?}", pushed[0].1);
     assert_eq!(stack().tip("app", &branch), Some(cp.commit));
+}
+
+/// Two runs of this suite on one machine (two checkouts, or two agents) each get their own stack.
+#[test]
+fn two_stacks_start_side_by_side() {
+    let (a, b) = std::thread::scope(|t| {
+        let a = t.spawn(|| start_stack(&["app"]));
+        let b = t.spawn(|| start_stack(&["app"]));
+        (a.join().expect("first stack"), b.join().expect("second stack"))
+    });
+    assert_ne!(a.url, b.url);
+    for s in [&a, &b] {
+        assert_eq!(s.refs("app"), vec![], "{} serves the empty repo", s.url);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
