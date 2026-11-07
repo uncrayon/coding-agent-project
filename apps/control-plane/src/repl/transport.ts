@@ -15,14 +15,14 @@ import type {
 } from "@alethio/protocol";
 import { stateGet, stateSet } from "./capture.ts";
 import type { Net, Reply } from "./outbound.ts";
-import { ReplObject, SHIP_MAX_BYTES, type Conf } from "./object.ts";
+import { confVersion, ReplObject, SHIP_MAX_BYTES, type Conf } from "./object.ts";
 import { resendParked } from "./promote.ts";
 
 export interface Opts {
   tickMs: number;
   secret: string | null;
-  /** Hands this object's state to its deployment's UserDO, at most once a second. */
-  report?(state: ObjectReplState, head: Tip | null): Promise<void>;
+  /** Hands this object's state, and the version of the conf it holds, to its deployment's UserDO, at most once a second. */
+  report?(state: ObjectReplState, head: Tip | null, conf: string): Promise<void>;
   /** Arms the replication alarm at `at` (only ever moves it earlier). */
   schedule(at: number | null): void;
   env?: unknown;
@@ -101,16 +101,18 @@ export class Replicator {
       this.opts.schedule(this.obj.now() + this.opts.tickMs);
       return;
     }
-    if (!this.opts.report || !this.obj.conf()) return;
+    const c = this.obj.conf();
+    if (!this.opts.report || !c) return;
     const state = this.state();
     const head = this.head();
-    const text = JSON.stringify([state.role, state.tip, state.peers.map((p) => [p.cp, p.acked, p.last_error]), head]);
+    const conf = confVersion(c);
+    const text = JSON.stringify([conf, state.role, state.tip, state.peers.map((p) => [p.cp, p.acked, p.last_error]), head]);
     if (text === this.reported) return;
     const now = this.obj.now();
     if (now - this.lastReport < 1000) return this.opts.schedule(this.lastReport + 1000);
     this.lastReport = now;
     try {
-      await this.opts.report(state, head);
+      await this.opts.report(state, head, conf);
       this.reported = text;
     } catch {
       // Status only; a round soon reports again (nothing else may wake an idle object).

@@ -24,6 +24,7 @@ import type {
   SnapshotRequest,
   Tip,
 } from "@alethio/protocol";
+import { createHash } from "node:crypto";
 import { applyEntry, ApplyError, base, cut, entriesAfter, entryAt, installCapture, setCapture, stateGet, stateSet, tableMap, tip, tipAt, type Sql, type Table } from "./capture.ts";
 import { ackReplicated, ON_EPOCH } from "./classes.ts";
 import { digestTables } from "./digest.ts";
@@ -75,6 +76,12 @@ const IMPORT_IDLE_MS = 5_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 
 const sameTip = (a: Tip | null, b: Tip | null) => !!a && !!b && a.seq === b.seq && a.sha === b.sha;
+
+/** Names the conf an object is attached with, whichever object it is: UserDO's sweep re-attaches every object whose version differs. */
+export function confVersion(conf: Conf): string {
+  const { name: _n, ...rest } = conf;
+  return createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 16);
+}
 
 export class ReplObject {
   readonly store: Store;

@@ -20,11 +20,10 @@ import type {
   SetId,
   Tip,
 } from "@alethio/protocol";
-import { createHash } from "node:crypto";
 import type { Env } from "../env.ts";
 import { ulid } from "../util.ts";
 import { stateSet } from "./capture.ts";
-import type { Conf } from "./object.ts";
+import { confVersion, type Conf } from "./object.ts";
 import type { Net } from "./outbound.ts";
 import { REPL_CLASSES, stubOf } from "./routes.ts";
 import type { Replicator } from "./transport.ts";
@@ -38,7 +37,7 @@ export const USER_TABLES = [
   "CREATE TABLE IF NOT EXISTS deployments(cp TEXT PRIMARY KEY, idx INTEGER NOT NULL UNIQUE, url TEXT NOT NULL, sync INTEGER NOT NULL DEFAULT 0)",
   "CREATE UNIQUE INDEX IF NOT EXISTS deployments_one_sync ON deployments(sync) WHERE sync = 1",
   "CREATE TABLE IF NOT EXISTS cp_links(src TEXT, dst TEXT, url TEXT NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY (src, dst))",
-  "CREATE TABLE IF NOT EXISTS repl_progress(name TEXT PRIMARY KEY, class TEXT NOT NULL, state TEXT NOT NULL, head TEXT, at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS repl_progress(name TEXT PRIMARY KEY, class TEXT NOT NULL, state TEXT NOT NULL, head TEXT, at INTEGER NOT NULL, conf TEXT)",
   "CREATE TABLE IF NOT EXISTS repl_attached(name TEXT PRIMARY KEY, version TEXT NOT NULL)",
 ];
 
@@ -58,6 +57,8 @@ interface Progress {
   state: ObjectReplState;
   /** The primary's tip as this deployment last saw it (a replica's lag), or null on the primary. */
   head: Tip | null;
+  /** The version of the conf the object was attached with when it reported (`confVersion`). */
+  conf: string | null;
 }
 
 export class Orchestrator {
@@ -115,8 +116,7 @@ export class Orchestrator {
   }
 
   private version(): string {
-    const { name: _n, ...rest } = this.conf("user:default" as ObjectName);
-    return createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 16);
+    return confVersion(this.conf("user:default" as ObjectName));
   }
 
   /** Every object of the user: UserDO, the registry, and what `objects` registers (NodeDO is not replicated). */
@@ -246,19 +246,20 @@ export class Orchestrator {
 
   progress(p: Progress): { ok: true } {
     this.sql.exec(
-      "INSERT INTO repl_progress(name, class, state, head, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET state = excluded.state, head = excluded.head, at = excluded.at",
+      "INSERT INTO repl_progress(name, class, state, head, at, conf) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET state = excluded.state, head = excluded.head, at = excluded.at, conf = excluded.conf",
       p.name,
       p.class,
       JSON.stringify(p.state),
       p.head ? JSON.stringify(p.head) : null,
       this.o.now(),
+      p.conf ?? null,
     );
     return { ok: true };
   }
 
   private progressRows(): Progress[] {
-    const rows = this.sql.exec<{ name: string; class: string; state: string; head: string | null }>("SELECT name, class, state, head FROM repl_progress ORDER BY name").toArray();
-    return rows.map((r) => ({ name: r.name as ObjectName, class: r.class as ReplClass, state: JSON.parse(r.state) as ObjectReplState, head: r.head ? (JSON.parse(r.head) as Tip) : null }));
+    const rows = this.sql.exec<{ name: string; class: string; state: string; head: string | null; conf: string | null }>("SELECT name, class, state, head, conf FROM repl_progress ORDER BY name").toArray();
+    return rows.map((r) => ({ name: r.name as ObjectName, class: r.class as ReplClass, state: JSON.parse(r.state) as ObjectReplState, head: r.head ? (JSON.parse(r.head) as Tip) : null, conf: r.conf }));
   }
 
   /** Every registered object, with its last reported state (fresh until it reports). */
@@ -294,6 +295,11 @@ export class Orchestrator {
     const selfMember = members.find((m) => m.cp === this.self.cp);
     const op = this.op();
     const rows = this.progressRows();
+    const leads = v.role === "primary" || v.role === "draining";
+    const version = this.version();
+    const own = this.o.conf();
+    const reports = new Map(rows.map((r) => [r.name as string, r]));
+    const states = this.objects().map((x) => (x.cls === "UserDO" ? { state: this.user.state(), conf: own && confVersion(own) } : (reports.get(x.name) ?? null)));
     const deployments: DeploymentStatus[] = members.map((m) => {
       if (m.cp === this.self.cp) {
         const lag = this.lag();
@@ -303,14 +309,18 @@ export class Orchestrator {
       let lagging = 0;
       let last: number | null = null;
       let error = this.o.peer(m.cp).lastError;
-      for (const p of [...rows.map((r) => r.state), this.user.state()]) {
-        const peer = p.peers.find((x) => x.cp === m.cp);
-        if (!peer) continue;
-        const behind = Math.max(0, p.tip.seq - (peer.acked?.seq ?? 0));
+      for (const s of states) {
+        const peer = s?.state.peers.find((x) => x.cp === m.cp);
+        if (!peer && !leads) continue;
+        // The leader's acks are what a member holds. A report made under an earlier conf (the member
+        // may have been wiped and replicated to since), or none yet, says nothing of it; a peer that
+        // never acked holds nothing.
+        const acked = s && (s.conf === version || !leads) ? (peer?.acked ?? null) : null;
+        const behind = acked ? Math.max(0, s!.state.tip.seq - acked.seq) : Math.max(leads ? 1 : 0, s?.state.tip.seq ?? 0);
         lag += behind;
         if (behind) lagging++;
-        if (peer.last_ok_at) last = Math.max(last ?? 0, Date.parse(peer.last_ok_at));
-        error ??= peer.last_error ? `${p.name}: ${peer.last_error}` : null;
+        if (peer?.last_ok_at) last = Math.max(last ?? 0, Date.parse(peer.last_ok_at));
+        error ??= peer?.last_error ? `${s!.state.name}: ${peer.last_error}` : null;
       }
       const role = m.cp === this.primary() ? "primary" : this.user.detached && v.role !== "primary" ? "detached" : v.role === "primary" || v.role === "draining" ? "replica" : "unknown";
       return { cp: m, role, lag_entries: lag, lagging_objects: lagging, last_contact_at: last ? new Date(last).toISOString() : null, last_error: error };

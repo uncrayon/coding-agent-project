@@ -62,7 +62,10 @@ const migrations = new WeakMap<SqlStorage, { steps: string[][]; cls: ReplClass }
 export function migrateReplicated(sql: SqlStorage, steps: string[][], cls: ReplClass): void {
   migrations.set(sql, { steps, cls });
   for (const stmt of REPL_TABLES) sql.exec(stmt);
-  if (cls === "UserDO") for (const stmt of USER_TABLES) sql.exec(stmt);
+  if (cls === "UserDO") {
+    for (const stmt of USER_TABLES) sql.exec(stmt);
+    if (!sql.exec("SELECT 1 FROM pragma_table_info('repl_progress') WHERE name = 'conf'").toArray().length) sql.exec("ALTER TABLE repl_progress ADD COLUMN conf TEXT");
+  }
   sql.exec("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)");
   // A migration step that drops or renames a column fails while a trigger names it.
   if (behind(sql, steps.length)) dropCapture(sql);
@@ -180,8 +183,8 @@ export class Repl {
       tickMs: cfg.replTickMs,
       secret: cfg.replSecret,
       schedule: (at) => alarms.set("repl", at),
-      report: async (state, head) => {
-        const body = { name: state.name, class: cls, state, head };
+      report: async (state, head, conf) => {
+        const body = { name: state.name, class: cls, state, head, conf };
         if (this.orch) this.orch.progress(body as never);
         else if (self) await stubOf(env, "UserDO", "user:default").replRpc("progress", { name: "user:default", body });
       },
