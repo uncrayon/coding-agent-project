@@ -4,7 +4,7 @@
 // can tell a member from a peer still running an earlier set.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { call, conf, converged, deployment, digests, OTHER_SET, repl, role, TEST_SET, type Deployment } from "./repl-stack.ts";
+import { call, conf, converged, deployment, digests, OTHER_SET, repl, role, TEST_SET, until, type Deployment } from "./repl-stack.ts";
 
 const TOPIC = "TopicDO";
 const GENESIS = { seq: 0, epoch: 0, sha: "0".repeat(64) };
@@ -98,5 +98,76 @@ describe("repl-set: a replica whose UserDO names a lower epoch (real workerd)", 
     } finally {
       for (const d of [L, R]) await d.stop();
     }
+  });
+});
+
+async function api(d: Deployment, cookie: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+  const r = await fetch(`${d.url}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { cookie, origin: d.url, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: r.status, body: await r.json() };
+}
+
+async function login(d: Deployment): Promise<string> {
+  const claim = await fetch(`${d.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: d.url }, body: JSON.stringify({ code: d.codes.device, kind: "device", name: "phone" }) });
+  assert.equal(claim.status, 200);
+  return claim.headers.get("set-cookie")!.split(";")[0]!;
+}
+
+const userSet = async (d: Deployment) => (await call(d, "UserDO", "user:default", "replRpc", ["set", { name: "user:default", body: {} }])).result as string | null;
+
+describe("repl-set: sets form and refuse (real workerd)", () => {
+  let L: Deployment;
+  let R: Deployment;
+  before(async () => {
+    L = await deployment("local", 1);
+    R = await deployment("cf", 2);
+  });
+  after(async () => {
+    for (const d of [L, R]) await d?.stop();
+  });
+
+  test("repl-set: the first replicate mints the set and the member joins it; a deployment of another set cannot take the member", async () => {
+    const cookie = await login(L);
+    assert.equal(await userSet(L), null, "no set before the first replicate");
+    const r = await api(L, cookie, "/api/replication/deployments", { url: R.url, sync: null, client_request_id: "s1" });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const set = await userSet(L);
+    assert.match(set ?? "", /^set_[0-7][0-9A-HJKMNP-TV-Z]{25}$/, "L minted a set id");
+    assert.equal(await userSet(R), set, "R joined it");
+    await until("R's UserDO follows L", async () => (await role(R, "UserDO", "user:default")).role === "replica");
+    const X = await deployment("celld", 3);
+    try {
+      const xc = await login(X);
+      const x = await api(X, xc, "/api/replication/deployments", { url: R.url, sync: null, client_request_id: "s2" });
+      assert.deepEqual([x.status, x.body], [409, { error: "in_another_set", set }], "X cannot take a member of L's set");
+      assert.equal(await userSet(X), null, "X minted nothing");
+      assert.deepEqual((await api(X, xc, "/api/replication")).body.deployments, [], "X stored no member");
+      assert.equal(await userSet(R), set, "R is still in L's set");
+      const join = await repl(R, "UserDO", "user:default", "join", conf("user:default", [X, R], { set: OTHER_SET }));
+      assert.deepEqual([join.status, join.body], [409, { error: "in_another_set", set }], "a join naming another set changes nothing");
+      assert.equal((await role(R, "UserDO", "user:default")).primary, "local");
+    } finally {
+      await X.stop();
+    }
+  });
+
+  test("repl-set: an object attached with another set drops what it held for the earlier set", async () => {
+    const name = "topic:00000000000000000000000a05:rebind";
+    await write(L, name, "00000000000000000000000001");
+    for (const d of [L, R]) assert.equal((await rpc(d, name, "attach", conf(name, [L, R]))).error, null);
+    assert.ok((await converged([L, R], TOPIC, name)).seq > 0);
+    assert.equal((await rpc(R, name, "attach", conf(name, [L, R], { set: OTHER_SET }))).error, null);
+    const st = (await rpc(R, name, "state")).result;
+    assert.deepEqual([st.tip.seq, st.peers], [0, []], "R holds no log and no peer progress of the earlier set");
+    assert.equal((await call(R, TOPIC, name, "subscribers", [])).result.length, 0, "nor its rows");
+    await write(L, name, "00000000000000000000000002");
+    const p = await until("L names why R stopped", async () => {
+      const x = await peerOf(L, name, "cf");
+      return x?.last_error?.includes("wrong_set") ? x : null;
+    });
+    assert.equal(p.last_error, `ship: 409 {"error":"wrong_set","set":"${OTHER_SET}"}`);
   });
 });

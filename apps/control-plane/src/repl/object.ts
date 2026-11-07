@@ -17,6 +17,7 @@ import type {
   ReplEntry,
   ResendCmd,
   RoleView,
+  SetId,
   ShipBatch,
   ShipReply,
   SnapshotPage,
@@ -45,6 +46,8 @@ export interface Self {
 /** The user's deployment set as `UserDO` last told this object (`attach`). */
 export interface Conf {
   name: ObjectName;
+  /** The replication set this object belongs to; every inbound request must name it. */
+  set: SetId;
   /** The deployment UserDO names primary; a fresh object pulls from it. */
   primary: CpId;
   userEpoch: Epoch;
@@ -59,6 +62,8 @@ export interface Peer {
 }
 
 export type Refusal = { status: number; error: { error: "read_only"; primary: CpEndpoint | null } | { error: "draining"; retry_after_ms: number } };
+/** A request of another replication set, or to an object no set attached yet. */
+export type WrongSet = { status: 409; error: { error: "wrong_set"; set: SetId | null } };
 
 /** Before any deployment index exists: M1 to M3 objects are at epoch 16 (round 1, index 0). */
 export const M3_EPOCH = 16 as Epoch;
@@ -155,6 +160,17 @@ export class ReplObject {
   conf(): Conf | null {
     const c = stateGet(this.sql, "conf");
     return c ? (JSON.parse(c) as Conf) : null;
+  }
+
+  /** The replication set of this object's last attach; null before any. */
+  set(): SetId | null {
+    return this.conf()?.set ?? null;
+  }
+
+  /** Null when `set` is this object's set; otherwise the refusal, decided before anything is read or written. */
+  admits(set: unknown): WrongSet | null {
+    const mine = this.set();
+    return mine !== null && set === mine ? null : { status: 409, error: { error: "wrong_set", set: mine } };
   }
 
   name(): ObjectName | null {
@@ -275,25 +291,20 @@ export class ReplObject {
     this.writeEpoch({ epoch, primary: this.self?.cp ?? ("local" as CpId), mode: "initial", previous: null, forced_from: null });
   }
 
-  /** Written here before any set attached this object: primary by default, and in no set yet. */
-  private primaryByDefault(r: Role | null): boolean {
-    return !!this.self && !this.conf() && r?.role === "primary";
-  }
-
-  /** `attach`: UserDO names this object and the deployment set. A primary behind the user's epoch moves up to it. */
+  /**
+   * `attach`: UserDO names this object and the replication set. Joining another set than the one it
+   * holds drops what it holds, which is that set's history; only rows written here before any set
+   * (a primary by default) on the deployment the set names primary are the user's own and stay.
+   * A primary behind the user's epoch moves up to it.
+   */
   attach(conf: Conf): void {
-    const first = this.conf() === null;
     const r = this.role();
-    // What this object held before the set attached it, and the set does not own: a primary by
-    // default when the set names another primary (its rows are not the user's, its self-minted epoch
-    // must not fence the real one), or an epoch this set never reached (an earlier set's traffic
-    // after a wipe). It goes back to no role, so the set's primary may create it and the rest follow.
-    const foreign = r?.role === "primary" ? conf.primary !== this.self?.cp : r?.role !== "deposed" && r?.role !== "draining" && this.seen() > conf.userEpoch;
+    const held = this.set();
+    const joins = conf.set !== held;
+    const own = held === null && (r === null || (r.role === "primary" && conf.primary === this.self?.cp));
     stateSet(this.sql, "conf", JSON.stringify(conf));
-    if (first && this.self && foreign) {
-      this.forget();
-      stateSet(this.sql, "role", null);
-      stateSet(this.sql, "seen", null);
+    if (joins && !own) {
+      this.leaveSet();
       return;
     }
     if ((r?.role === "primary" || r?.role === "draining") && this.self && conf.primary !== this.self.cp && conf.userEpoch > r.epoch) {
@@ -348,12 +359,10 @@ export class ReplObject {
     return others.length && acked.every((s) => s !== null) ? Math.min(...(acked as number[])) : base(this.sql).seq;
   }
 
-  ship(b: ShipBatch): ShipReply {
+  /** The set was admitted by `Replicator.inbound`; the object methods take what is left. */
+  ship(b: Omit<ShipBatch, "set">): ShipReply {
     return this.store.tx((): ShipReply => {
       if (b.schema !== this.schema()) return { ok: false, reason: "schema_mismatch", schema: this.schema() };
-      // Never attached to the user's set: what it saw is no fence for the set's primary, and no
-      // epoch deposes it while it is primary by default; the sender waits for the attach.
-      if (!this.conf() && (b.epoch < this.seen() || this.primaryByDefault(this.role()))) return { ok: false, reason: "need_snapshot" };
       const f = this.fence(b.epoch, b.from, b.prev);
       if (!f.ok) return { ok: false, reason: "stale_epoch", epoch: f.epoch, primary: f.primary };
       const r = this.role()!;
@@ -396,11 +405,11 @@ export class ReplObject {
     }
   }
 
-  pull(req: PullRequest): PullReply {
+  pull(req: Omit<PullRequest, "set">): PullReply {
     return this.store.tx((): PullReply => {
       if (req.schema !== this.schema()) return { ok: false, reason: "schema_mismatch", tip: null, schema: this.schema() };
       const r = this.role();
-      if (req.seen > (r ? epochOf(r) : 0) && (r === null || r.role === "primary" || r.role === "draining") && !this.primaryByDefault(r)) {
+      if (req.seen > (r ? epochOf(r) : 0) && (r === null || r.role === "primary" || r.role === "draining")) {
         this.transition({ on: "epoch", epoch: req.seen, primary: req.from }, req.after);
         this.see(req.seen);
       }
@@ -418,7 +427,7 @@ export class ReplObject {
   }
 
   /** One page for `req.from`. `as_of` is fixed at its first page; a page asked for after we lost it is `restart`. */
-  snapshot(req: SnapshotRequest & { stream?: string; read_only?: boolean }): SnapshotPage | { error: "schema_mismatch" | "not_primary" | "restart" } {
+  snapshot(req: Omit<SnapshotRequest, "set"> & { stream?: string; read_only?: boolean }): SnapshotPage | { error: "schema_mismatch" | "not_primary" | "restart" } {
     if (req.schema !== this.schema()) return { error: "schema_mismatch" };
     const r = this.role();
     // A consistent replica serves pages too (read-only digests); only a leader's pages bootstrap a replica.
@@ -452,7 +461,6 @@ export class ReplObject {
     return this.store.tx(() => {
       if (page.schema !== this.schema()) return { ok: false as const, reason: "schema_mismatch" as const, epoch: this.seen() };
       const r = this.role();
-      if (!this.conf() && (page.as_of.epoch < this.seen() || this.primaryByDefault(r))) return { ok: false as const, reason: "not_replica" as const, epoch: this.seen() };
       if (r?.role === "primary" || r?.role === "draining") {
         const f = this.fence(page.as_of.epoch, from, null);
         if (!f.ok || this.role()?.role !== "deposed") return { ok: false as const, reason: "not_replica" as const, epoch: this.seen() };
@@ -527,6 +535,16 @@ export class ReplObject {
     } finally {
       setCapture(this.sql, true);
     }
+  }
+
+  /** What an object holds for another set goes: its rows, log, role, `seen`, parked entries and peers. */
+  private leaveSet(): void {
+    this.forget();
+    this.sql.exec("DELETE FROM repl_quarantine");
+    for (const k of ["role", "seen", "assumed", "handoff_go"]) stateSet(this.sql, k, null);
+    this.peers.clear();
+    this.primaryHead = null;
+    this.primaryView = null;
   }
 
   consistent(): boolean {

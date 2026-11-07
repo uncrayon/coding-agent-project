@@ -75,15 +75,28 @@ export function fileDigests(file, cls) {
   }
 }
 
+/** The replication set a deployment belongs to, from its hello: every snapshot page request must name it. */
+export async function setOf(cpUrl, secret) {
+  const r = await fetch(`${cpUrl}/repl/_/hello`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+    body: JSON.stringify({ probe: [] }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const body = await r.json().catch(() => null);
+  if (r.status !== 200 || !body) throw new Error(`hello ${cpUrl}: ${r.status} ${JSON.stringify(body).slice(0, 200)}`);
+  return body.set;
+}
+
 /** The same digests from read-only snapshot pages a deployment serves behind the replication secret. */
-export async function pageDigests(cpUrl, secret, cls, name, schema) {
+export async function pageDigests(cpUrl, secret, cls, name, schema, set) {
   const acc = {};
   let cursor = null;
   for (let i = 0; i < 10_000; i++) {
     const r = await fetch(`${cpUrl}/repl/${cls}/${encodeURIComponent(name)}/snapshot`, {
       method: "POST",
       headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: "e2e", schema, cursor, stream: "digest", read_only: true }),
+      body: JSON.stringify({ set, from: "e2e", schema, cursor, stream: "digest", read_only: true }),
       signal: AbortSignal.timeout(60_000),
     });
     const body = await r.json().catch(() => null);
@@ -154,6 +167,7 @@ export function chainOf(file) {
  */
 export async function compare(objects, deployments) {
   const out = [];
+  const sets = {};
   for (const o of objects) {
     const by = {};
     let schema = 0;
@@ -163,7 +177,9 @@ export async function compare(objects, deployments) {
       by[d.cp] = r.tables;
       schema = r.schema || schema;
     }
-    for (const d of deployments.filter((x) => x.url)) by[d.cp] = await pageDigests(d.url, d.secret, o.class, o.name, schema).catch((e) => ({ error: String(e.message ?? e) }));
+    for (const d of deployments.filter((x) => x.url)) {
+      by[d.cp] = await (async () => pageDigests(d.url, d.secret, o.class, o.name, schema, (sets[d.cp] ??= await setOf(d.url, d.secret))))().catch((e) => ({ error: String(e.message ?? e) }));
+    }
     const texts = Object.values(by).map((t) => canonical(t));
     out.push({ ...o, by, equal: texts.every((t) => t === texts[0]) && Object.values(by).every((t) => t && !t.error) });
   }

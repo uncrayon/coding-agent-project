@@ -369,6 +369,11 @@ pub enum ApiError {
     Used,
     WrongDeployment,
     Revoked,
+    /// 409 on a replication message whose set is not the receiver's: `set` is the receiver's, null
+    /// when nothing attached it to a set yet. Nothing changes on the receiver.
+    WrongSet { set: Option<crate::ids::SetId> },
+    /// 409 on `replicate` (and `join`) to a deployment already bound to another replication set.
+    InAnotherSet { set: crate::ids::SetId },
 }
 
 crate::object_only!(TreeRef, NodeAgent, NodeView, MeLinksRequest, MeLinksResponse, LoginRequest, MirrorSettings, RepoPutRequest, RepoRefTip, RepoPutResponse);

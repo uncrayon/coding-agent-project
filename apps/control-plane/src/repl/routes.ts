@@ -1,7 +1,7 @@
 // The replication routes (§1.4, §1.5): `/repl/_/hello`, `/repl/:class/:name/<op>` and
 // `/admin/wipe`, all behind the shared replication secret. Every object op is handed to the
 // object's `replRpc`; `resend` calls the object's own public method, as a client would.
-import type { CpId, HelloReply, HelloRequest, ReplClass, ResendCmd, ResendReply } from "@alethio/protocol";
+import type { CpId, HelloReply, HelloRequest, ReplClass, ResendCmd, ResendReply, SetId } from "@alethio/protocol";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { config, type Env } from "../env.ts";
 import { json } from "../util.ts";
@@ -42,7 +42,9 @@ export function replAuthorized(req: Request, env: Env): boolean {
 async function hello(env: Env, req: HelloRequest): Promise<HelloReply> {
   const c = config(env);
   const self = c.cp!;
-  const schema = (await stubOf(env, "UserDO", "user:default").replRpc("schema", { name: "user:default", body: {} })) as number;
+  const user = stubOf(env, "UserDO", "user:default");
+  const schema = (await user.replRpc("schema", { name: "user:default", body: {} })) as number;
+  const set = (await user.replRpc("set", { name: "user:default", body: {} })) as SetId | null;
   const net = httpNet(c.replSecret, c.outboundVia);
   const reached = [];
   for (const p of req.probe) {
@@ -57,6 +59,7 @@ async function hello(env: Env, req: HelloRequest): Promise<HelloReply> {
     schema: { UserDO: schema },
     bundle_sha256: createHash("sha256").update(JSON.stringify({ UserDO: schema })).digest("hex"),
     reached,
+    set,
   };
 }
 
@@ -72,13 +75,15 @@ const SAME_EFFECT: Record<string, (error: unknown, args: unknown[]) => boolean> 
   },
 };
 
-async function resend(env: Env, cls: ReplClass, name: string, cmd: ResendCmd): Promise<ResendReply> {
+async function resend(env: Env, cls: ReplClass, name: string, set: unknown, cmd: ResendCmd): Promise<ResendReply | Failed> {
+  const stub = stubOf(env, cls, name);
+  // The `role` ask names the sender's set, so a parked command of another set never lands here.
+  const role = (await stub.replRpc("role", { name, body: { set: set ?? null } })) as { role: string } | Failed;
+  if ("error" in role) return role;
   if ("resend" in cmd) {
     await userRpc(env, "reissue_add", { method: cmd.method, key: cmd.key });
     return { ok: false, reason: "not_resendable", detail: cmd.method };
   }
-  const stub = stubOf(env, cls, name);
-  const role = (await stub.replRpc("role", { name, body: {} })) as { role: string };
   if (role.role !== "primary") return { ok: false, reason: "not_primary", detail: role.role };
   const { present } = (await stub.replRpc("has_cmd", { name, body: { cmd } })) as { present: boolean };
   if (present) return { ok: true, outcome: "already_present" };
@@ -163,12 +168,12 @@ export async function replRoute(req: Request, env: Env): Promise<Response | null
   const op = m![4]!;
   if (!REPL_CLASSES.includes(cls)) return json({ error: "not_found" }, 404);
   if (op === "objects" && cls === "UserDO") return json(await stubOf(env, cls, name).replRpc("objects", { name, body }));
-  if (op === "join" && cls === "UserDO") return json(await stubOf(env, cls, name).replRpc("join", { name, body }));
+  if (op === "join" && cls === "UserDO") return reply(await stubOf(env, cls, name).replRpc("join", { name, body }));
   if (op === "resend") {
     const cmd = (body as { cmd?: unknown } | null)?.cmd;
     if (typeof cmd !== "object" || cmd === null || typeof (cmd as ResendCmd).method !== "string" || typeof (cmd as ResendCmd).key !== "string") return json({ error: "bad_request" }, 400);
-    return json(await resend(env, cls, name, cmd as ResendCmd));
+    return reply(await resend(env, cls, name, (body as { set?: unknown }).set, cmd as ResendCmd));
   }
   if (!OBJECT_OPS.has(op)) return json({ error: "not_found" }, 404);
-  return json(await stubOf(env, cls, name).replRpc(op, { name, body }));
+  return reply(await stubOf(env, cls, name).replRpc(op, { name, body }));
 }

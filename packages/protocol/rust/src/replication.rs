@@ -346,6 +346,8 @@ fn ship_entries<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ReplEntry>, D::Er
 #[serde(remote = "Self")]
 #[ts(export)]
 pub struct ShipBatch {
+    /// The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+    pub set: SetId,
     pub from: CpId,
     #[ts(type = "number")]
     pub schema: u64,
@@ -427,6 +429,8 @@ fn pull_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 #[serde(remote = "Self")]
 #[ts(export)]
 pub struct PullRequest {
+    /// The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+    pub set: SetId,
     pub from: CpId,
     #[ts(type = "number")]
     pub schema: u64,
@@ -482,6 +486,8 @@ pub struct SnapshotCursor {
 #[serde(remote = "Self")]
 #[ts(export)]
 pub struct SnapshotRequest {
+    /// The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+    pub set: SetId,
     pub from: CpId,
     #[ts(type = "number")]
     pub schema: u64,
@@ -552,6 +558,8 @@ pub struct HelloReply {
     pub bundle_sha256: String,
     /// The probes that answered the callee's own hello.
     pub reached: Vec<CpProbe>,
+    /// The replication set the callee belongs to; null before any `join` or `replicate` bound it.
+    pub set: Option<SetId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -566,6 +574,8 @@ pub enum AssumeMode {
 #[serde(remote = "Self")]
 #[ts(export)]
 pub struct AssumeRequest {
+    /// The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+    pub set: SetId,
     pub from: CpId,
     pub tip: Tip,
     pub mode: AssumeMode,
@@ -576,6 +586,8 @@ pub struct AssumeRequest {
 #[serde(remote = "Self")]
 #[ts(export)]
 pub struct ReleaseRequest {
+    /// The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+    pub set: SetId,
     pub from: CpId,
     pub tip: Tip,
 }
@@ -619,6 +631,8 @@ pub struct EntryRef {
 #[serde(remote = "Self")]
 #[ts(export)]
 pub struct ResendRequest {
+    /// The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+    pub set: SetId,
     pub from: CpId,
     pub entry: EntryRef,
     pub cmd: ResendCmd,

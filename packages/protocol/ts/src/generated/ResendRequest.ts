@@ -2,5 +2,10 @@
 import type { CpId } from "./CpId.ts";
 import type { EntryRef } from "./EntryRef.ts";
 import type { ResendCmd } from "./ResendCmd.ts";
+import type { SetId } from "./SetId.ts";
 
-export type ResendRequest = { from: CpId, entry: EntryRef, cmd: ResendCmd, };
+export type ResendRequest = { 
+/**
+ * The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+ */
+set: SetId, from: CpId, entry: EntryRef, cmd: ResendCmd, };

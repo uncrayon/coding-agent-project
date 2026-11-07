@@ -29,6 +29,8 @@ export interface Opts {
 }
 
 const MAX_ROUNDS = 64;
+/** The requests of another deployment that `inbound` admits by replication set. */
+const INBOUND = new Set(["ship", "pull", "snapshot", "import", "role", "assume", "release"]);
 const isLeader = (r: { role: string } | null) => r !== null && (r.role === "primary" || r.role === "draining");
 const sameTip = (a: Tip | null, b: Tip | null) => !!a && !!b && a.seq === b.seq && a.sha === b.sha;
 const brief = (body: unknown) => (typeof body === "string" ? body : JSON.stringify(body) ?? "").slice(0, 120);
@@ -66,8 +68,9 @@ export class Replicator {
     return `/repl/${this.obj.cls}/${encodeURIComponent(this.obj.name() ?? "")}/${op}`;
   }
 
-  private send(url: string, op: string, body: unknown): Promise<Reply> {
-    return this.net.send(url, this.path(op), body);
+  /** Every request names this object's replication set; the receiver refuses any other. */
+  send(url: string, op: string, body: object): Promise<Reply> {
+    return this.net.send(url, this.path(op), { ...body, set: this.obj.set() });
   }
 
   /** After a commit: ship soon, if anyone is pushed to. */
@@ -381,12 +384,18 @@ export class Replicator {
     };
   }
 
-  /** `POST /repl/:class/:name/<op>` and the local control ops UserDO sends its own objects. */
-  async rpc(op: string, msg: unknown): Promise<unknown> {
-    const { name, body } = (msg ?? {}) as { name?: string; body?: unknown };
+  /**
+   * The requests another deployment sends (`POST /repl/:class/:name/<op>`), synchronous over SQL.
+   * Each must name this object's replication set, checked before anything else; `role` is also
+   * introspection, so it answers without a set too. Undefined for any other op.
+   */
+  inbound(op: string, body: unknown): unknown {
     const o = this.obj;
-    if (name && !o.name()) o.store.tx(() => stateSet(o.sql, "name", name));
     const b = (body ?? {}) as Record<string, unknown>;
+    if (op === "role" && b.set === undefined) return o.view();
+    if (!INBOUND.has(op)) return undefined;
+    const refused = o.admits(b.set);
+    if (refused) return refused;
     switch (op) {
       case "ship":
         return o.ship(b as never);
@@ -403,21 +412,34 @@ export class Replicator {
         return o.snapshot(b as never);
       case "import":
         return o.importPage(b as never, b.from as CpId, b.first === true, (b.until as Tip | null) ?? null, String(b.stream ?? ""));
-      case "digest":
-        return o.digest();
       case "role":
         return o.view();
-      case "schema":
-        return o.schema();
-      case "state":
-        return this.state();
       case "assume": {
         const reply = o.assume(b.from as CpId, b.tip as Tip);
         if (reply.ok) this.kick();
         return reply;
       }
-      case "release":
+      default:
         return o.release(b.from as CpId, b.tip as Tip);
+    }
+  }
+
+  /** `POST /repl/:class/:name/<op>` and the local control ops UserDO sends its own objects. */
+  async rpc(op: string, msg: unknown): Promise<unknown> {
+    const { body } = (msg ?? {}) as { body?: unknown };
+    const o = this.obj;
+    const b = (body ?? {}) as Record<string, unknown>;
+    const reply = this.inbound(op, body);
+    if (reply !== undefined) return reply;
+    switch (op) {
+      case "digest":
+        return o.digest();
+      case "schema":
+        return o.schema();
+      case "set":
+        return o.set();
+      case "state":
+        return this.state();
       case "has_cmd":
         return { present: o.hasCmd(b.cmd as never) };
       case "attach":

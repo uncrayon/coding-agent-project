@@ -3,9 +3,14 @@ import type { ReplClass } from "./ReplClass.ts";
 import type { CpId } from "./CpId.ts";
 import type { CpIndex } from "./CpIndex.ts";
 import type { CpProbe } from "./CpProbe.ts";
+import type { SetId } from "./SetId.ts";
 
 export type HelloReply = { cp: CpId, index: CpIndex, url: string, schema: Partial<Record<ReplClass, number>>, bundle_sha256: string, 
 /**
  * The probes that answered the callee's own hello.
  */
-reached: Array<CpProbe>, };
+reached: Array<CpProbe>, 
+/**
+ * The replication set the callee belongs to; null before any `join` or `replicate` bound it.
+ */
+set: SetId | null, };

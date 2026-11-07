@@ -17,10 +17,12 @@ import type {
   ObjectReplState,
   ReplClass,
   ReplicationStatus,
+  SetId,
   Tip,
 } from "@alethio/protocol";
 import { createHash } from "node:crypto";
 import type { Env } from "../env.ts";
+import { ulid } from "../util.ts";
 import { stateSet } from "./capture.ts";
 import type { Conf } from "./object.ts";
 import type { Net } from "./outbound.ts";
@@ -102,9 +104,14 @@ export class Orchestrator {
     return r?.role === "replica" || r?.role === "deposed" ? r.primary : this.self.cp;
   }
 
+  /** This deployment's replication set: UserDO's own, from the `replicate` that minted it or the `join` that named it. */
+  set(): SetId | null {
+    return this.o.set();
+  }
+
   /** The conf every object of this user is attached with on this deployment. */
-  conf(name: ObjectName): Conf {
-    return { name, primary: this.primary(), userEpoch: this.o.view().epoch, members: this.members(), links: this.links() };
+  conf(name: ObjectName, set: SetId | null = this.set()): Conf {
+    return { name, set: set!, primary: this.primary(), userEpoch: this.o.view().epoch, members: this.members(), links: this.links() };
   }
 
   private version(): string {
@@ -176,6 +183,7 @@ export class Orchestrator {
     const same = members.find((m) => m.cp === hello.cp);
     if (same && same.index !== hello.index) return fail(409, "identity_mismatch");
     if (hello.cp === this.self.cp) return fail(409, "identity_mismatch");
+    if (hello.set !== null && hello.set !== this.set()) return fail(409, "in_another_set", { set: hello.set });
     const now = new Date(this.o.now()).toISOString();
     const links: CpLink[] = [{ from: this.self.cp, to: hello.cp, url: req.url, checked_at: now }];
     for (const r of hello.reached) links.push({ from: hello.cp, to: r.cp, url: r.url, checked_at: now });
@@ -205,16 +213,21 @@ export class Orchestrator {
           l.checked_at,
         );
       this.o.commit(null);
+      // The first replicate from a deployment in no set creates the set.
+      if (this.set() === null) this.o.attach(this.conf("user:default" as ObjectName, `set_${ulid()}` as SetId));
     });
     const joined = await this.net.send(req.url, "/repl/UserDO/user%3Adefault/join", this.conf("user:default" as ObjectName));
+    if (joined.status === 409) return fail(409, "in_another_set", { set: (joined.body as { set: SetId }).set });
     if (joined.status !== 200) return fail(503, "no_route", { detail: `join: ${joined.status}` });
     await this.sweep();
     this.user.kick();
     return { deployment: member, links: this.links(), objects: this.objects().length };
   }
 
-  /** `join` on the new member: UserDO takes the set's conf (yielding any state it had by default). */
-  join(conf: Conf): { ok: boolean } {
+  /** `join` on the new member: UserDO takes the set's conf (yielding any state it had by default), unless it is in another set. */
+  join(conf: Conf): Fail | { ok: boolean } {
+    const mine = this.set();
+    if (mine !== null && mine !== conf.set) return fail(409, "in_another_set", { set: mine });
     this.o.store.tx(() => this.o.attach(conf));
     return { ok: true };
   }

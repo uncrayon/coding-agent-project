@@ -190,6 +190,7 @@ export type * from "./SessionId.ts";
 export type * from "./SessionLimits.ts";
 export type * from "./SessionState.ts";
 export type * from "./SessionSummary.ts";
+export type * from "./SetId.ts";
 export type * from "./Sha1.ts";
 export type * from "./ShipBatch.ts";
 export type * from "./ShipFailure.ts";

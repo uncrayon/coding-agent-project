@@ -1,6 +1,6 @@
 // The seeded simulation of R2 runs the real capture and apply code over `node:sqlite`; this adapter
 // gives a `DatabaseSync` the `SqlStorage` slice replication uses.
-import type { CpId, CpLink, CpMember, Epoch, ReplClass, ResendCmd, ResendReply } from "@alethio/protocol";
+import type { CpId, CpLink, CpMember, Epoch, ReplClass, ResendCmd, ResendReply, SetId } from "@alethio/protocol";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { Sql } from "./capture.ts";
 import { migrateReplicated } from "./hooks.ts";
@@ -171,7 +171,7 @@ export class Sim {
       for (const name of this.names) {
         const { obj } = dep.objects.get(name)!;
         obj.store.tx(() => stateSetName(obj, name));
-        obj.store.tx(() => obj.attach({ name: name as never, primary: "a" as CpId, userEpoch: (o.untagged ? 16 : 17) as Epoch, members: this.members, links: this.links }));
+        obj.store.tx(() => obj.attach({ name: name as never, set: SIM_SET, primary: "a" as CpId, userEpoch: (o.untagged ? 16 : 17) as Epoch, members: this.members, links: this.links }));
       }
     for (const name of this.names) this.write(this.dep("a"), name);
   }
@@ -196,8 +196,13 @@ export class Sim {
     const name = decodeURIComponent(rawName!);
     const target = this.dep(m.to).objects.get(name);
     if (!target) return { status: 404, body: "no object" };
-    if (op === "resend") return { status: 200, body: this.resend(m.to, name, (m.body as { cmd: ResendCmd }).cmd) };
-    return { status: 200, body: syncRpc(target.repl, op!, m.body) };
+    if (op === "resend") {
+      const refused = target.obj.admits((m.body as { set?: unknown }).set ?? null);
+      return refused ? { status: refused.status, body: refused.error } : { status: 200, body: this.resend(m.to, name, (m.body as { cmd: ResendCmd }).cmd) };
+    }
+    const body = target.repl.inbound(op!, m.body) ?? { error: "unknown_op", op };
+    const failed = body as { status?: unknown; error?: unknown };
+    return typeof failed.status === "number" && "error" in failed ? { status: failed.status, body: failed.error } : { status: 200, body };
   }
 
   private resend(cp: CpId, name: string, cmd: ResendCmd): ResendReply {
@@ -535,33 +540,9 @@ export class Sim {
   }
 }
 
+const SIM_SET = `set_${"0".repeat(25)}1` as SetId;
+
 function stateSetName(obj: ReplObject, name: string): void {
   obj.sql.exec("INSERT INTO repl_state(key, value) VALUES ('name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", name);
 }
 
-/** The synchronous inbound ops, as the route hands them to an object. */
-function syncRpc(r: Replicator, op: string, body: unknown): unknown {
-  const o = r.obj;
-  const b = body as Record<string, unknown>;
-  switch (op) {
-    case "ship":
-      return o.ship(b as never);
-    case "pull":
-      return o.pull(b as never);
-    case "snapshot":
-      return o.snapshot(b as never);
-    case "import":
-      return o.importPage(b as never, b.from as CpId, b.first === true, (b.until as never) ?? null, String(b.stream ?? ""));
-    case "role":
-      return o.view();
-    case "assume": {
-      const reply = o.assume(b.from as CpId, b.tip as never);
-      if (reply.ok) r.kick();
-      return reply;
-    }
-    case "release":
-      return o.release(b.from as CpId, b.tip as never);
-    default:
-      return { error: "unknown_op", op };
-  }
-}

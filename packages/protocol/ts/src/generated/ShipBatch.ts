@@ -2,6 +2,11 @@
 import type { CpId } from "./CpId.ts";
 import type { Epoch } from "./Epoch.ts";
 import type { ReplEntry } from "./ReplEntry.ts";
+import type { SetId } from "./SetId.ts";
 import type { Tip } from "./Tip.ts";
 
-export type ShipBatch = { from: CpId, schema: number, epoch: Epoch, prev: Tip, entries: Array<ReplEntry>, };
+export type ShipBatch = { 
+/**
+ * The sender's replication set; a receiver attached to another set refuses with `409 wrong_set`.
+ */
+set: SetId, from: CpId, schema: number, epoch: Epoch, prev: Tip, entries: Array<ReplEntry>, };

@@ -9,7 +9,7 @@ export async function resendParked(r: Replicator, url: string): Promise<void> {
   const self = o.self;
   if (!self) return;
   for (const p of o.parked()) {
-    const res = await r.net.send(url, `/repl/${o.cls}/${encodeURIComponent(o.name() ?? "")}/resend`, { from: self.cp, entry: { seq: p.seq, epoch: p.epoch }, cmd: p.cmd });
+    const res = await r.send(url, "resend", { from: self.cp, entry: { seq: p.seq, epoch: p.epoch }, cmd: p.cmd });
     const reply = res.body as ResendReply;
     if (res.status !== 200 || typeof reply !== "object" || reply === null) return;
     if (!reply.ok && reply.reason === "not_primary") return;

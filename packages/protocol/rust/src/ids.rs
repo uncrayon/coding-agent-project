@@ -244,6 +244,10 @@ fn is_work_item_id(s: &str) -> bool {
     prefixed_ulid(s, "wi_")
 }
 
+fn is_set_id(s: &str) -> bool {
+    prefixed_ulid(s, "set_")
+}
+
 string_id!(
     /// `^[a-z][a-z0-9-]{0,15}$`: one deployment of the user's control plane ("local", "cf", "celld").
     CpId, is_cp_id
@@ -279,6 +283,11 @@ string_id!(
 string_id!(
     /// `wi_<ulid>`.
     WorkItemId, is_work_item_id
+);
+string_id!(
+    /// `set_<ulid>`: one replication set of the user's deployments, minted by the `UserDO` that
+    /// creates it. Every replication message names it; an object refuses any other.
+    SetId, is_set_id
 );
 
 /// 1..15, unique in the user's deployment set: the low 4 bits of every epoch the deployment mints.

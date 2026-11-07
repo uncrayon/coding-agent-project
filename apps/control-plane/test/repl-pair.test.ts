@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { attach, call, converged, deployment, digests, post, readDb, repl, role, SECRET, sqliteFiles, until, type Deployment } from "./repl-stack.ts";
+import { attach, call, converged, deployment, digests, post, readDb, repl, role, SECRET, sqliteFiles, TEST_SET, until, type Deployment } from "./repl-stack.ts";
 
 const TOPIC = "TopicDO";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -94,13 +94,13 @@ describe("repl-pair (two and three real workerd)", () => {
     await call(L, TOPIC, name, "subscribe", ["root", "session:00000000000000000000000001"]);
     await attach([L, R1, R2], TOPIC, name);
     const tip = await converged([L, R1, R2], TOPIC, name);
-    const shipped = await repl(R1, TOPIC, name, "ship", { from: "local", schema: 1, epoch: 16, prev: tip, entries: [] });
+    const shipped = await repl(R1, TOPIC, name, "ship", { set: TEST_SET, from: "local", schema: 1, epoch: 16, prev: tip, entries: [] });
     assert.equal(shipped.body.reason, "stale_epoch");
     assert.equal(shipped.body.epoch, 17);
     const entry = { seq: tip.seq + 1, epoch: 16, ts: new Date().toISOString(), kind: "changes", cmds: [], changes: [{ op: "put", t: "subscribers", row: { agent: "intruder", session: "x" } }], sha: "0".repeat(64) };
-    const appended = await repl(R1, TOPIC, name, "ship", { from: "local", schema: 1, epoch: 16, prev: tip, entries: [entry] });
+    const appended = await repl(R1, TOPIC, name, "ship", { set: TEST_SET, from: "local", schema: 1, epoch: 16, prev: tip, entries: [entry] });
     assert.equal(appended.body.reason, "stale_epoch");
-    const pulled = await repl(L, TOPIC, name, "ship", { from: "cf", schema: 1, epoch: 16, prev: tip, entries: [entry] });
+    const pulled = await repl(L, TOPIC, name, "ship", { set: TEST_SET, from: "cf", schema: 1, epoch: 16, prev: tip, entries: [entry] });
     assert.equal(pulled.body.reason, "stale_epoch", "the primary refuses an older epoch too");
     assert.ok(!(await call(R1, TOPIC, name, "subscribers", [])).result.some((s: { agent: string }) => s.agent === "intruder"));
   });

@@ -148,6 +148,7 @@ const sha1 = branded<P.Sha1>("Sha1", ascii(/^[0-9a-f]{40}$/));
 const doltDb = branded<P.DoltDb>("DoltDb", ascii(/^[a-z][a-z0-9_]{0,31}$/));
 const doltHash = branded<P.DoltHash>("DoltHash", ascii(/^[0-9a-v]{32}$/));
 const workItemId = branded<P.WorkItemId>("WorkItemId", prefixedUlid("wi_"));
+const setId = branded<P.SetId>("SetId", prefixedUlid("set_"));
 const hex64 = branded<string>("sha256", ascii(/^[0-9a-f]{64}$/));
 const OBJECT_KINDS = ["user", "registry", "session", "swarm", "board", "topic", "repo"];
 const objectName = branded<P.ObjectName>("ObjectName", (s) => {
@@ -201,6 +202,7 @@ export const ids = {
   sha1: asId(sha1),
   source: asId(sourceName),
   workItem: asId(workItemId),
+  set: asId(setId),
 };
 
 function actor(v: unknown, path: string): P.Actor {
@@ -1229,6 +1231,10 @@ function apiError(v: unknown): P.ApiError {
       return { error, primary: nullable(o.primary, "$.primary", cpEndpoint) };
     case "draining":
       return { error, retry_after_ms: uint(o.retry_after_ms, "$.retry_after_ms") };
+    case "wrong_set":
+      return { error, set: nullable(o.set, "$.set", setId) };
+    case "in_another_set":
+      return { error, set: setId(o.set, "$.set") };
     case "bad_item":
     case "bad_limits":
     case "not_allowed":
@@ -1604,14 +1610,14 @@ const API = {
   },
   ship_batch: (v: unknown): P.ShipBatch => {
     const o = obj(v, "$");
-    const out = { from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), epoch: epoch(o.epoch, "$.epoch"), prev: tip(o.prev, "$.prev"), entries: arr(o.entries, "$.entries", replEntry) };
+    const out = { set: setId(o.set, "$.set"), from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), epoch: epoch(o.epoch, "$.epoch"), prev: tip(o.prev, "$.prev"), entries: arr(o.entries, "$.entries", replEntry) };
     if (out.entries.length > SHIP_MAX_ENTRIES) fail("$.entries", `${out.entries.length} entries in one ship; at most ${SHIP_MAX_ENTRIES}`);
     return out;
   },
   ship_reply: (v: unknown): P.ShipReply => okOrFail(v, (o) => ({ tip: tip(o.tip, "$.tip") }), shipFailure),
   pull_request: (v: unknown): P.PullRequest => {
     const o = obj(v, "$");
-    const out = { from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), seen: epoch(o.seen, "$.seen"), after: tip(o.after, "$.after"), max_bytes: uint(o.max_bytes, "$.max_bytes") };
+    const out = { set: setId(o.set, "$.set"), from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), seen: epoch(o.seen, "$.seen"), after: tip(o.after, "$.after"), max_bytes: uint(o.max_bytes, "$.max_bytes") };
     if (out.max_bytes < 1 || out.max_bytes > PULL_MAX_BYTES) fail("$.max_bytes", `max_bytes ${out.max_bytes} is not 1 to ${PULL_MAX_BYTES}`);
     return out;
   },
@@ -1623,7 +1629,7 @@ const API = {
     ),
   snapshot_request: (v: unknown): P.SnapshotRequest => {
     const o = obj(v, "$");
-    return { from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), cursor: nullable(o.cursor, "$.cursor", snapshotCursor) };
+    return { set: setId(o.set, "$.set"), from: cpId(o.from, "$.from"), schema: uint(o.schema, "$.schema"), cursor: nullable(o.cursor, "$.cursor", snapshotCursor) };
   },
   snapshot_page: (v: unknown): P.SnapshotPage => {
     const o = obj(v, "$");
@@ -1651,15 +1657,16 @@ const API = {
       schema,
       bundle_sha256: hex64(o.bundle_sha256, "$.bundle_sha256"),
       reached: arr(o.reached, "$.reached", cpProbe),
+      set: nullable(o.set, "$.set", setId),
     };
   },
   assume_request: (v: unknown): P.AssumeRequest => {
     const o = obj(v, "$");
-    return { from: cpId(o.from, "$.from"), tip: tip(o.tip, "$.tip"), mode: oneOf<P.AssumeMode>(["handoff"])(o.mode, "$.mode") };
+    return { set: setId(o.set, "$.set"), from: cpId(o.from, "$.from"), tip: tip(o.tip, "$.tip"), mode: oneOf<P.AssumeMode>(["handoff"])(o.mode, "$.mode") };
   },
   release_request: (v: unknown): P.ReleaseRequest => {
     const o = obj(v, "$");
-    return { from: cpId(o.from, "$.from"), tip: tip(o.tip, "$.tip") };
+    return { set: setId(o.set, "$.set"), from: cpId(o.from, "$.from"), tip: tip(o.tip, "$.tip") };
   },
   handoff_reply: (v: unknown): P.HandoffReply =>
     okOrFail(
@@ -1670,7 +1677,7 @@ const API = {
   resend_request: (v: unknown): P.ResendRequest => {
     const o = obj(v, "$");
     const e = obj(o.entry, "$.entry");
-    return { from: cpId(o.from, "$.from"), entry: { seq: uint(e.seq, "$.entry.seq"), epoch: epoch(e.epoch, "$.entry.epoch") }, cmd: resendCmd(o.cmd, "$.cmd") };
+    return { set: setId(o.set, "$.set"), from: cpId(o.from, "$.from"), entry: { seq: uint(e.seq, "$.entry.seq"), epoch: epoch(e.epoch, "$.entry.epoch") }, cmd: resendCmd(o.cmd, "$.cmd") };
   },
   resend_reply: (v: unknown): P.ResendReply =>
     okOrFail(

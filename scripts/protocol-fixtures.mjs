@@ -12,6 +12,7 @@ const NODE = `node:${U('B')}`;
 const OTHER_NODE = `node:${U('E')}`;
 const DEVICE = `device:${U('C')}`;
 const REQ = `apr_${U('D')}`;
+const SET = `set_${U('F')}`;
 const NODE_EID = (n) => `${NODE}/ev_${U(String(n))}`;
 const CP_EID = (rest) => `cp/${U('A')}/${rest}`;
 const TS = '2026-11-05T08:00:00.123Z';
@@ -582,8 +583,12 @@ Object.assign(fixtures['api.api_error'].valid, {
   'unknown-outcome': { error: 'unknown_outcome' },
   'index-taken': { error: 'index_taken' },
   'not-allowed': { error: 'not_allowed', message: 'this workspace is not on a shared remote' },
+  'wrong-set': { error: 'wrong_set', set: SET },
+  'wrong-set-unattached': { error: 'wrong_set', set: null },
+  'in-another-set': { error: 'in_another_set', set: SET },
 });
 fixtures['api.api_error'].invalid['draining-without-retry'] = { error: 'draining' };
+fixtures['api.api_error'].invalid['in-another-set-null'] = { error: 'in_another_set', set: null };
 fixtures['api.registry_item'].valid['github-source'] = GH_SOURCE;
 Object.assign(fixtures['api.registry_item'].invalid, {
   'github-trigger-empty': set(GH_SOURCE, { trigger: '' }),
@@ -637,8 +642,13 @@ add('api.epoch_entry_body', {
   force: { epoch: 50, primary: 'cf', mode: 'force', previous: 34, forced_from: { cp: 'local', seq: 120, sha: HEX('c') } },
   initial: { epoch: 17, primary: 'local', mode: 'initial', previous: null, forced_from: null },
 }, { 'mode-missing': without(EPOCH_BODY, 'mode') });
-const shipBatch = (n) => ({ from: 'local', schema: 4, epoch: 17, prev: TIP, entries: Array.from({ length: n }, (_, i) => set(ENTRY, { seq: 13 + i, changes: [] })) });
-add('api.ship_batch', { one: shipBatch(1), 'at-cap-256': shipBatch(256) }, { 'over-cap-257': shipBatch(257), 'prev-sha-short': set(shipBatch(1), { prev: set(TIP, { sha: 'd' }) }) });
+const shipBatch = (n) => ({ set: SET, from: 'local', schema: 4, epoch: 17, prev: TIP, entries: Array.from({ length: n }, (_, i) => set(ENTRY, { seq: 13 + i, changes: [] })) });
+add('api.ship_batch', { one: shipBatch(1), 'at-cap-256': shipBatch(256) }, {
+  'over-cap-257': shipBatch(257),
+  'prev-sha-short': set(shipBatch(1), { prev: set(TIP, { sha: 'd' }) }),
+  'set-missing': without(shipBatch(1), 'set'),
+  'set-not-ulid': set(shipBatch(1), { set: 'set_local' }),
+});
 add('api.ship_reply', {
   ok: { ok: true, tip: TIP },
   'stale-epoch': { ok: false, reason: 'stale_epoch', epoch: 50, primary: 'cf' },
@@ -646,32 +656,39 @@ add('api.ship_reply', {
   'need-snapshot': { ok: false, reason: 'need_snapshot' },
   'schema-mismatch': { ok: false, reason: 'schema_mismatch', schema: 5 },
 }, { 'ok-string': { ok: 'true', tip: TIP }, 'reason-unknown': { ok: false, reason: 'tired' } });
-add('api.pull_request', { canonical: { from: 'local', schema: 4, seen: 34, after: TIP, max_bytes: 4194304 } }, { 'max-bytes-over': { from: 'local', schema: 4, seen: 34, after: TIP, max_bytes: 4194305 } });
+add('api.pull_request', { canonical: { set: SET, from: 'local', schema: 4, seen: 34, after: TIP, max_bytes: 4194304 } }, {
+  'max-bytes-over': { set: SET, from: 'local', schema: 4, seen: 34, after: TIP, max_bytes: 4194305 },
+  'set-missing': { from: 'local', schema: 4, seen: 34, after: TIP, max_bytes: 4194304 },
+});
 add('api.pull_reply', {
   ok: { ok: true, role: { role: 'primary', epoch: 34, primary: 'cf', tip: TIP }, entries: [ENTRY], tip: TIP, handoff_to: null },
   handoff: { ok: true, role: { role: 'draining', epoch: 34, primary: 'cf', tip: TIP }, entries: [], tip: TIP, handoff_to: 'local' },
   'need-snapshot': { ok: false, reason: 'need_snapshot', tip: null, schema: null },
 }, { 'role-boss': { ok: true, role: { role: 'boss', epoch: 34, primary: 'cf', tip: TIP }, entries: [], tip: TIP, handoff_to: null } });
 const CURSOR = { table: 'agents', after: [SESSION, 3] };
-add('api.snapshot_request', { first: { from: 'cf', schema: 4, cursor: null }, next: { from: 'cf', schema: 4, cursor: CURSOR } }, {
-  'cursor-after-rowid': { from: 'cf', schema: 4, cursor: { table: 'agents', after_rowid: 5 } },
+add('api.snapshot_request', { first: { set: SET, from: 'cf', schema: 4, cursor: null }, next: { set: SET, from: 'cf', schema: 4, cursor: CURSOR } }, {
+  'cursor-after-rowid': { set: SET, from: 'cf', schema: 4, cursor: { table: 'agents', after_rowid: 5 } },
+  'set-missing': { from: 'cf', schema: 4, cursor: null },
 });
 add('api.snapshot_page', { canonical: { as_of: TIP, schema: 4, table: 'events', rows: [ROW], next: CURSOR }, last: { as_of: TIP, schema: 4, table: 'events', rows: [], next: null } }, {
   'row-float': { as_of: TIP, schema: 4, table: 'events', rows: [{ r: 1.5 }], next: null },
 });
 add('api.digest_reply', { canonical: { tip: TIP, tables: [{ table: 'events', rows: 10, sha: HEX('9') }] } }, { 'sha-short': { tip: TIP, tables: [{ table: 'events', rows: 10, sha: 'abc' }] } });
 add('api.hello_request', { canonical: { probe: [{ cp: 'local', url: 'http://127.0.0.1:8820' }] }, empty: { probe: [] } }, { 'probe-cp-uppercase': { probe: [{ cp: 'Cf', url: ENDPOINT.url }] } });
-const HELLO = { cp: 'cf', index: 2, url: ENDPOINT.url, schema: { UserDO: 9, SessionDO: 7, RepoDO: 1 }, bundle_sha256: HEX('b'), reached: [] };
-add('api.hello_reply', { canonical: HELLO }, {
+const HELLO = { cp: 'cf', index: 2, url: ENDPOINT.url, schema: { UserDO: 9, SessionDO: 7, RepoDO: 1 }, bundle_sha256: HEX('b'), reached: [], set: null };
+add('api.hello_reply', { canonical: HELLO, 'in-a-set': set(HELLO, { set: SET }) }, {
   'cp-uppercase': set(HELLO, { cp: 'Cf' }),
   'index-0': set(HELLO, { index: 0 }),
   'index-16': set(HELLO, { index: 16 }),
   'schema-class-unknown': set(HELLO, { schema: { NodeDO: 1 } }),
 });
-add('api.assume_request', { canonical: { from: 'local', tip: TIP, mode: 'handoff' } }, { 'mode-force': { from: 'local', tip: TIP, mode: 'force' } });
-add('api.release_request', { canonical: { from: 'cf', tip: TIP } }, { 'missing-tip': { from: 'cf' } });
+add('api.assume_request', { canonical: { set: SET, from: 'local', tip: TIP, mode: 'handoff' } }, { 'mode-force': { set: SET, from: 'local', tip: TIP, mode: 'force' }, 'set-missing': { from: 'local', tip: TIP, mode: 'handoff' } });
+add('api.release_request', { canonical: { set: SET, from: 'cf', tip: TIP } }, { 'missing-tip': { set: SET, from: 'cf' }, 'set-missing': { from: 'cf', tip: TIP } });
 add('api.handoff_reply', { ok: { ok: true, epoch: 34 }, 'tip-moved': { ok: false, reason: 'tip_moved', tip: TIP } }, { 'fail-without-tip': { ok: false, reason: 'not_draining' } });
-add('api.resend_request', { canonical: { from: 'local', entry: { seq: 14, epoch: 33 }, cmd: CMD } }, { 'cmd-without-key': { from: 'local', entry: { seq: 14, epoch: 33 }, cmd: without(CMD, 'key') } });
+add('api.resend_request', { canonical: { set: SET, from: 'local', entry: { seq: 14, epoch: 33 }, cmd: CMD } }, {
+  'cmd-without-key': { set: SET, from: 'local', entry: { seq: 14, epoch: 33 }, cmd: without(CMD, 'key') },
+  'set-missing': { from: 'local', entry: { seq: 14, epoch: 33 }, cmd: CMD },
+});
 add('api.resend_reply', { applied: { ok: true, outcome: 'applied' }, 'not-resendable': { ok: false, reason: 'not_resendable', detail: 'mintA2aToken' } }, { 'outcome-maybe': { ok: true, outcome: 'maybe' } });
 add('api.cp_link', { canonical: LINK }, { 'without-url': without(LINK, 'url'), 'checked-at-number': set(LINK, { checked_at: 5 }) });
 add('api.replication_status', { canonical: STATUS, handoff: set(STATUS, { self: { cp: 'local', index: 1, url: 'http://127.0.0.1:8820', role: 'mixed' }, handoff: { to: 'cf', phase: 'drain', started_at: TS, remaining: 3 } }) }, {

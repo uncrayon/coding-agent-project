@@ -1513,13 +1513,14 @@ async function scenarioZ(cfUsed) {
  */
 async function dumpCfLogs() {
   const list = await replSecretCall(R.url, "/repl/UserDO/user%3Adefault/objects");
+  const { set } = (await replSecretCall(R.url, "/repl/_/hello", { probe: [] })).body ?? {};
   const out = [];
   let rows = 0;
   for (const o of list.body ?? []) {
     const entries = [];
     let schema = 0;
     for (let after = { seq: 0, epoch: 0, sha: "0".repeat(64) }, i = 0; i < 200; i++) {
-      const r = await replSecretCall(R.url, `/repl/${o.class}/${encodeURIComponent(o.name)}/pull`, { from: "e2e", schema, seen: 0, after, max_bytes: 4 << 20 });
+      const r = await replSecretCall(R.url, `/repl/${o.class}/${encodeURIComponent(o.name)}/pull`, { set, from: "e2e", schema, seen: 0, after, max_bytes: 4 << 20 });
       if (r.body?.reason === "schema_mismatch" && r.body.schema !== schema) {
         schema = r.body.schema;
         i--;
