@@ -1464,11 +1464,14 @@ and a run of 2026-11-07 on Workers Paid wrote 27 484, of which setup 2 806, M
 8 910, X 1 432, H 7 117, F 4 203 and the wipe 3 016. So `CF_ROW_BUDGET` is
 32 000 (the most a full run wrote, plus 10%) plus 10 000 for each retry the run
 took (the most one scenario wrote, plus 12%): 52 000 with both retries, which is
-also what the free-tier preflight reserves. Analytics report the wipe's minute
-last, and late: after 92 s on one run, more than 6 minutes on another and
-more than 15 on a third (it came at about 16), and more than 30 on a fourth
-(its total, 28 713 with the wipe's 3 017, was still changing at 1 805 s), hence
-the 60-minute bound.
+also what the free-tier preflight reserves. The wipe's minute looked late: after 92 s
+on one run, more than 6, 15 and 30 minutes on others. The polls of one run
+show why: `0s 22755 to 07:46, 245s 25845 to 07:47, 275s 22755 to 07:46, 1803s
+25845 to 07:47`. Analytics had the wipe's minute after 245 s, but answered
+the next repeats of the same query with the earlier result for about 25
+minutes, while a query over nearly the same window got the new one. So every
+poll asks a query of its own (`rowsWritten`: alias and limit), and the
+60-minute bound is only the bound.
 
 **Dolt and Celld per P0.** If P0 recorded Dolt BLOCKED, scenario W runs the
 container half, prints `OBSERVE w.dolt: BLOCKED <error>`, and the verdict line

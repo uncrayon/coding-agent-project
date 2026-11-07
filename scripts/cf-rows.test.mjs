@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { budgetVerdict, byWindow, dailyRowCap, measure, workersPlan } from "./e2e/cf-rows.mjs";
+import { budgetVerdict, byWindow, dailyRowCap, measure, rowsWritten, workersPlan } from "./e2e/cf-rows.mjs";
 
 test("a run over the budget fails on the measured rows, whatever the log-based estimate said", () => {
   assert.equal(budgetVerdict({ rows: 26_654, settled: true }, 25_000), "fail");
@@ -59,4 +59,19 @@ test("rows per scenario: each minute goes to the window holding its middle", () 
   const minutes = { "2026-11-07T01:58:00Z": 7, "2026-11-07T02:00:00Z": 10, "2026-11-07T02:02:00Z": 20, "2026-11-07T02:03:00Z": 30, "2026-11-07T02:04:00Z": 1, "2026-11-07T02:05:00Z": 40, "2026-11-07T02:07:00Z": 5 };
   assert.deepEqual(byWindow(minutes, windows), { setup: 7, m: 30, x: 30, other: 1, "x#2": 40, z: 5 });
   assert.deepEqual(byWindow({ "2026-11-07T02:00:00Z": 3 }, []), { setup: 3 }, "a run that stopped in setup");
+});
+
+test("each rows query differs from the last, so analytics cannot answer it with an earlier result", async () => {
+  const sent = [];
+  const post = async (body) => {
+    sent.push(body.query);
+    const alias = body.query.match(/(rows\d+): durableObjectsPeriodicGroups/)[1];
+    return { data: { viewer: { accounts: [{ [alias]: [{ dimensions: { datetimeMinute: "2026-11-07T07:47:00Z" }, sum: { rowsWritten: 3 } }, { dimensions: { datetimeMinute: "2026-11-07T07:46:00Z" }, sum: { rowsWritten: 4 } }] }] } } };
+  };
+  const args = { since: "2026-11-07T07:22:32Z", until: "2026-11-07T07:47:34Z", namespaces: ["ns"], post, accountTag: "acct" };
+  const a = await rowsWritten(args);
+  const b = await rowsWritten(args);
+  assert.notEqual(sent[0], sent[1]);
+  assert.notEqual(sent[0].match(/limit: (\d+)/)[1], sent[1].match(/limit: (\d+)/)[1], "the limit differs too, in case the cache keys on the SQL");
+  assert.deepEqual([a.rows, a.last, b.rows], [7, "2026-11-07T07:47:00Z", 7]);
 });

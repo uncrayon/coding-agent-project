@@ -43,13 +43,22 @@ export async function namespacesOf(script) {
   return r.result.filter((n) => n.script === script).map((n) => n.id);
 }
 
-/** Rows written in [since, until] (whole minutes), for `namespaces` or the whole account. */
-export async function rowsWritten({ since, until, namespaces = null }) {
+let polls = 0;
+/**
+ * Rows written in [since, until] (whole minutes), for `namespaces` or the whole account. Each call
+ * asks a query of its own (alias and limit): GraphQL analytics answered a repeat of the same query
+ * with the result it gave minutes before, without the minutes reported since, for about 25 minutes.
+ */
+export async function rowsWritten({ since, until, namespaces = null, post = (body) => cf("/graphql", body), accountTag = null }) {
+  const n = ++polls;
+  const alias = `rows${n}`;
+  const limit = 10_000 - (n % 1000);
   const filter = { datetimeMinute_geq: minute(since), datetimeMinute_leq: minute(until), ...(namespaces ? { namespaceId_in: namespaces } : {}) };
-  const query = `query($a: string!, $f: AccountDurableObjectsPeriodicGroupsFilter_InputObject!) { viewer { accounts(filter: { accountTag: $a }) { durableObjectsPeriodicGroups(limit: 10000, filter: $f) { dimensions { datetimeMinute } sum { rowsWritten } } } } }`;
-  const r = await cf("/graphql", { query, variables: { a: await account(), f: filter } });
+  const query = `query($a: string!, $f: AccountDurableObjectsPeriodicGroupsFilter_InputObject!) { viewer { accounts(filter: { accountTag: $a }) { ${alias}: durableObjectsPeriodicGroups(limit: ${limit}, filter: $f) { dimensions { datetimeMinute } sum { rowsWritten } } } } }`;
+  const r = await post({ query, variables: { a: accountTag ?? (await account()), f: filter } });
   if (r.errors?.length) throw new Error(`graphql: ${JSON.stringify(r.errors).slice(0, 300)}`);
-  const groups = r.data.viewer.accounts[0]?.durableObjectsPeriodicGroups ?? [];
+  const groups = r.data.viewer.accounts[0]?.[alias] ?? [];
+  if (groups.length >= limit) throw new Error(`graphql: ${groups.length} groups, the limit: the count would be short`);
   const minutes = {};
   for (const g of groups) minutes[g.dimensions.datetimeMinute] = (minutes[g.dimensions.datetimeMinute] ?? 0) + g.sum.rowsWritten;
   return { rows: groups.reduce((n, g) => n + g.sum.rowsWritten, 0), last: Object.keys(minutes).sort().at(-1) ?? null, minutes };
