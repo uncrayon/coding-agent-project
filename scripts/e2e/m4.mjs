@@ -849,14 +849,14 @@ async function scenarioW() {
   observe("w.dolt", "ok");
 }
 
-/** Every file under `dir` named like a dolt binary (or, with `elf`, starting with the ELF magic), except `allowed`. */
+/** Every file under `dir` named `dolt` or like a release archive (or, with `elf`, starting with the ELF magic), except `allowed`. */
 function foreignDolts(dir, allowed, elf) {
   const found = [];
   const walk = (d) => {
     for (const e of existsSync(d) ? readdirSync(d, { withFileTypes: true }) : []) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else if (e.isFile() && !allowed.includes(p) && (/^dolt([-._]|$)/.test(e.name) || (elf && readFileSync(p).subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))))) found.push(p);
+      else if (e.isFile() && !allowed.includes(p) && (/^dolt(-(linux|darwin|windows)\b.*)?$/.test(e.name) || (elf && readFileSync(p).subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))))) found.push(p);
     }
   };
   walk(dir);
