@@ -1448,7 +1448,8 @@ written, measured from GraphQL analytics (`durableObjectsPeriodicGroups` for
 minutes until the wipe's minute is reported and the total holds;
 `scripts/e2e/cf-rows.mjs`), prints the measured number next to the estimate
 from the log Cloudflare holds, and fails `z.cf_row_budget` when the measured
-number is above `CF_ROW_BUDGET` (INCONCLUSIVE while under it and unsettled).
+number is above `CF_ROW_BUDGET`, or when analytics have not settled at the end
+of the 30 minutes (no settled number to pass on).
 Before deploying it reads the account's Workers plan (an active `workers_paid`
 subscription, or `ALETHIO_CF_PLAN=free|paid`; a token that cannot read
 subscriptions counts as free) and, on Workers Free only, the account's rows

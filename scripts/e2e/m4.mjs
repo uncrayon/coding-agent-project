@@ -1545,9 +1545,8 @@ async function cfRowBudget() {
   observe("cf_rows_written", `${m.rows} measured (GraphQL durableObjectsPeriodicGroups, ${CF_NAME}, ${cfWindow.since}..${until}, ${m.settled ? `settled after ${m.waited_s} s` : `still incomplete after ${m.waited_s} s of analytics delay`}); estimated ${cfRowsEstimate ?? "n/a"} from the log CF holds${ratio}; budget ${budget} (${CF_ROW_BUDGET} + ${retried} retries x ${CF_ROWS_PER_RETRY})`);
   const by = byWindow(m.minutes ?? {}, scenarioWindows.filter((w) => w.until));
   observe("cf_rows_by_scenario", Object.entries(by).map(([k, v]) => `${k}=${v}`).join(" ") || "none");
-  const verdict = budgetVerdict(m, budget);
-  if (verdict !== "inconclusive") expect("z.cf_row_budget", verdict === "ok", `${m.rows} measured > ${budget}`);
-  else inconclusive.push(`z.cf_row_budget: analytics reported ${m.rows} rows and had not settled after ${m.waited_s} s`);
+  const why = m.rows > budget ? `${m.rows} measured > ${budget}` : `analytics reported ${m.rows} rows and had not settled after ${m.waited_s} s, the wait's bound`;
+  expect("z.cf_row_budget", budgetVerdict(m, budget) === "ok", why);
 }
 
 async function cleanup(cfUsed) {

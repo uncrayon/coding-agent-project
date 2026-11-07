@@ -109,10 +109,12 @@ export async function measure({ script, since, until, lastWrite = until, settleM
   }
 }
 
-/** z.cf_row_budget: over the budget fails even while analytics catch up; under it passes only once settled. */
+/**
+ * z.cf_row_budget: over the budget fails even while analytics catch up; under it passes only once
+ * settled. A count still unsettled at the end of `measure`'s bounded wait fails: no number to pass on.
+ */
 export function budgetVerdict({ rows, settled }, budget) {
-  if (rows > budget) return "fail";
-  return settled ? "ok" : "inconclusive";
+  return rows <= budget && settled ? "ok" : "fail";
 }
 
 /** Account-wide rows written since 00:00 UTC, when the free-tier day starts. */

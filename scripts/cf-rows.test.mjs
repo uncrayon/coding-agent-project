@@ -8,8 +8,8 @@ test("a run over the budget fails on the measured rows, whatever the log-based e
   assert.equal(budgetVerdict({ rows: 26_654, settled: true }, 33_000), "ok");
 });
 
-test("an unsettled count under the budget is not a pass", () => {
-  assert.equal(budgetVerdict({ rows: 900, settled: false }, 33_000), "inconclusive");
+test("a count still unsettled when the wait ends fails, even under the budget", () => {
+  assert.equal(budgetVerdict({ rows: 900, settled: false }, 33_000), "fail");
 });
 
 test("measure polls until the wipe's minute is reported and the total holds", async () => {
