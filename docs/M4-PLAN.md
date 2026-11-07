@@ -317,6 +317,68 @@ External callers (the PWA, `agentctl`, the node's hub for `coord`) get the
 `board_claim` that each land mid-fence and mid-assume, and asserts each is
 applied exactly once after the target `UserDO` assumes.
 
+**Replication set identity (addendum after the review of c4976ef).**
+Deployment ids and indexes are reused from one set of deployments to the
+next: a wipe, a re-setup, or a migration from the laptop to a server leaves
+`local` as `local` and `cf` as `cf`. So neither a message's `from` nor its
+epoch can tell a member from a peer still running an earlier set, and three
+review rounds patched such strays case by case. The set gets an identity of
+its own. Epochs fence primaries inside one set; the set id tells sets apart.
+
+```ts
+type SetId = string & { __brand: "SetId" }   // "set_<ulid>", minted by the UserDO that creates the set
+// Control-plane local: what UserDO's `attach` (and `join`) binds an object to, kept in its repl_state.
+interface Conf { name: ObjectName; set: SetId; primary: CpId; userEpoch: Epoch; members: CpMember[]; links: CpLink[] }
+// Every request between deployments carries the sender's set: ShipBatch, PullRequest, SnapshotRequest,
+// the import body, AssumeRequest, ReleaseRequest, ResendRequest, and the follow rule's `role` asks.
+type WrongSet     = { error: "wrong_set"; set: SetId | null }   // 409: the receiver's set; null while nothing attached it
+type InAnotherSet = { error: "in_another_set"; set: SetId }     // 409 on replicate: the new member is bound to another set
+```
+
+1. **Minting.** `replicate` on a deployment whose `UserDO` is in no set mints
+   one: the first setup, and the first setup after a wipe of that
+   deployment. Nothing else mints one. A hand-off, a migration (replicate,
+   then hand-off) and a force keep the set and move the primary by epoch.
+2. **Learning it.** A new member learns the id from `join`, which binds its
+   `UserDO`; that `UserDO`'s sweep then attaches each object with it. A
+   `join` that names another set than the one the member's `UserDO` is bound
+   to is refused, and `replicate` answers `409 in_another_set` with nothing
+   changed on either side: one call never discards another set's data. Wipe
+   that deployment first, or replicate from its own set's primary.
+3. **Binding.** An object belongs to the set of its last attach. An attach
+   that names another set than the one the object holds drops everything it
+   holds (log, captured rows, role, `seen`, parked entries, peer progress),
+   because that history is the other set's. One case keeps its rows: an
+   object written here before any attach (a primary by default) on the
+   deployment the set names primary holds the user's own data from before
+   replication; it moves up to the set's epoch as before.
+4. **Refusal.** A request whose `set` is not the object's, and every request
+   to an object nothing attached yet, answers `409 wrong_set` before anything
+   else is read or written: no epoch, `seen`, role, peer or log change. The
+   sender records it as that peer's `last_error`, changes nothing either, and
+   retries on its next tick, so a stray peer neither deposes a member nor is
+   deposed by one. A reply comes from an object that admitted the request,
+   so replies carry no set. Introspection without a set (`role`, `digest`,
+   `state`) still answers any holder of the replication secret.
+5. **Re-forming.** A wiped member answers its old set `wrong_set` with set
+   null until that set's primary replicates to it again, which joins it to
+   the same set and re-snapshots every object. A wiped primary starts a new
+   set at its next `replicate`; a member still bound to the old set refuses
+   to join it until that member is wiped too.
+
+What the set id removes: the primary-by-default exceptions in `ship`, `pull`
+and `import`, and the first-attach reset of an object whose `seen` is above
+the set's epoch. The reset could not tell an earlier set's orphan from a
+replica that is ahead of its own lagging `UserDO`, so it dropped that
+replica's log (the primary's next ship re-snapshotted it, and a force in
+between lost acked entries). Now an unattached object takes nothing, and an
+attached one keeps whatever its own set gave it.
+
+Not covered: a request to an object that never existed on this deployment
+still instantiates its Durable Object, which creates its empty tables before
+the refusal, because a DO migrates on construction. It holds no replication
+state, so it fences nothing, and the set's own attach binds it as usual.
+
 ### 1.3 The replication log
 
 M0-4 replicated an append-only event log. Here every replicated class has
@@ -524,33 +586,36 @@ which may be large and stream as JSON lines.
 
 ```ts
 interface Tip { seq: number; epoch: Epoch; sha: string }
-interface ShipBatch { from: CpId; schema: number; epoch: Epoch; prev: Tip; entries: ReplEntry[] }   // <= SHIP_MAX_ENTRIES, <= SHIP_MAX_BYTES (P0 row 15; 256 and 4 MiB unless P0 lowers them)
+interface ShipBatch { set: SetId; from: CpId; schema: number; epoch: Epoch; prev: Tip; entries: ReplEntry[] }   // <= SHIP_MAX_ENTRIES, <= SHIP_MAX_BYTES (P0 row 15; 256 and 4 MiB unless P0 lowers them)
 type ShipReply =
   | { ok: true; tip: Tip }
   | { ok: false; reason: "stale_epoch"; epoch: Epoch; primary: CpId }
   | { ok: false; reason: "mismatch"; tip: Tip }                 // receiver's tip; the sender backs up or snapshots
   | { ok: false; reason: "need_snapshot" }                      // receiver is fresh, or prev is before the sender's oldest entry
   | { ok: false; reason: "schema_mismatch"; schema: number }
-interface PullRequest { from: CpId; schema: number; seen: Epoch; after: Tip; max_bytes: number }   // <= 4 MiB
+interface PullRequest { set: SetId; from: CpId; schema: number; seen: Epoch; after: Tip; max_bytes: number }   // <= 4 MiB
 type PullReply =
   | { ok: true; role: RoleView; entries: ReplEntry[]; tip: Tip; handoff_to: CpId | null }
   | { ok: false; reason: "mismatch" | "need_snapshot" | "schema_mismatch"; tip: Tip | null; schema: number | null }
 interface RoleView { role: Role["role"]; epoch: Epoch; primary: CpId | null; tip: Tip }
 interface SnapshotCursor { table: string; after: SqlJson[] }               // the last row's primary-key values, in key order
-interface SnapshotRequest { from: CpId; schema: number; cursor: SnapshotCursor | null }
+interface SnapshotRequest { set: SetId; from: CpId; schema: number; cursor: SnapshotCursor | null }
 interface SnapshotPage { as_of: Tip; schema: number; table: string; rows: Record<string, SqlJson>[]
                          next: SnapshotCursor | null }                     // <= 1 MiB per page; as_of fixed at the first page
 interface DigestReply { tip: Tip; tables: { table: string; rows: number; sha: string }[] }   // read-only; sha = SHA-256 over the JCS rows in key order, joined by "\n"
 interface HelloRequest { probe: { cp: CpId; url: string }[] }                 // members the callee should try to reach
 interface HelloReply { cp: CpId; index: CpIndex; url: string; schema: Record<ReplClass, number>; bundle_sha256: string
                       reached: { cp: CpId; url: string }[] }                 // which probes answered its own hello
-interface AssumeRequest { from: CpId; tip: Tip; mode: "handoff" }          // push hand-off: the target becomes primary
-interface ReleaseRequest { from: CpId; tip: Tip }                          // pull hand-off: the draining primary becomes replica
+interface AssumeRequest { set: SetId; from: CpId; tip: Tip; mode: "handoff" }          // push hand-off: the target becomes primary
+interface ReleaseRequest { set: SetId; from: CpId; tip: Tip }                          // pull hand-off: the draining primary becomes replica
 type HandoffReply = { ok: true; epoch: Epoch } | { ok: false; reason: "tip_moved" | "not_draining" | "stale_epoch"; tip: Tip }
-interface ResendRequest { from: CpId; entry: { seq: number; epoch: Epoch }; cmd: ResendCmd }
+interface ResendRequest { set: SetId; from: CpId; entry: { seq: number; epoch: Epoch }; cmd: ResendCmd }
 type ResendReply = { ok: true; outcome: "applied" | "already_present" } | { ok: false; reason: "not_primary" | "not_resendable" | "rejected"; detail: string }
 ```
 
+Every request names the sender's replication set (§1.2, "Replication set
+identity"); a receiver attached to another set, or to none, answers
+`409 wrong_set` and changes nothing.
 `POST /repl/_/hello` answers `HelloReply` and is how links are measured: the
 primary's `UserDO` calls it on the new member (a success is the link
 primary→member) with every existing member in `probe`, and each `reached`
