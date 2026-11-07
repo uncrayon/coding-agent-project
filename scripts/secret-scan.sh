@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Scans files for secrets: an e2e sentinel key, provider-style keys, Alethio session tokens,
 # long bearer values, and any literal passed with --literal. Prints each finding by file only,
-# never the matched value. In an executable (ELF or Mach-O) only the literals are checked: its
-# string table runs identifiers together into token-shaped text that the patterns match.
+# never the matched value. In an executable or library (ELF or Mach-O) only the literals are
+# checked: its string table runs identifiers together into token-shaped text that the patterns
+# match. A core dump is process memory, where a token is a token, so it gets the patterns too.
 #
 #   scripts/secret-scan.sh [--literal <s>]... <path>...   files and directories, recursively; a path
 #                                                          that does not exist (or vanishes mid-scan) is skipped silently
@@ -25,11 +26,22 @@ done
 
 findings=0
 files=0
+# ELF: e_type (bytes 16-17, in the byte order EI_DATA names) 4 is a core. Mach-O: filetype
+# (bytes 12-15) MH_CORE is 4.
 executable() {
-  case $(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n') in
-    7f454c46 | cffaedfe | cefaedfe | feedfacf | feedface | cafebabe) return 0 ;;
+  local h
+  h=$(od -An -tx1 -N20 "$1" 2>/dev/null | tr -d ' \n')
+  case ${h:0:8} in
+    7f454c46)
+      local core=0400
+      [ "${h:10:2}" = 02 ] && core=0004
+      [ "${h:32:4}" != "$core" ]
+      ;;
+    cffaedfe | cefaedfe) [ "${h:24:8}" != 04000000 ] ;;
+    feedfacf | feedface) [ "${h:24:8}" != 00000004 ] ;;
+    cafebabe) return 0 ;;
+    *) return 1 ;;
   esac
-  return 1
 }
 # Scans the file $2, reported as $1; prints one line per pattern or literal found.
 report() {
@@ -64,14 +76,17 @@ case $mode in
     echo "nothing here, sk-short alt_ Bearer x" >"$dir/f"
     printf '\177ELF\002\001Bearer --amendinvalidrenameddeleted.tar.gzdroppedremovedtabular\000' >"$dir/g"
     printf '\177ELF\002\001const token = "tok_planted_literal"\000' >"$dir/h"
+    { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\004\000\076\000'; echo "Authorization: Bearer $(head -c 40 /dev/urandom | base64 | tr -d '+/=' | head -c 48)"; } >"$dir/core"
+    { printf '\317\372\355\376\007\000\000\001\003\000\000\000\004\000\000\000'; echo "key=sentinel-$(printf '%016x' 81985529216486895)"; } >"$dir/core.macho"
     out=$("$0" --literal tok_planted_literal "$dir" || true)
     found=$(grep -c '^FOUND' <<<"$out" || true)
     clean=$(grep -c -E "^FOUND $dir/(f|g)" <<<"$out" || true)
-    if [ "$found" != 6 ] || [ "$clean" != 0 ]; then
-      echo "FAIL secret-scan: self-test found $found/6 planted, $clean in the clean files"
+    cores=$(grep -c -E "^FOUND $dir/core(\.macho)?: pattern" <<<"$out" || true)
+    if [ "$found" != 8 ] || [ "$clean" != 0 ] || [ "$cores" != 2 ]; then
+      echo "FAIL secret-scan: self-test found $found/8 planted ($cores/2 in core dumps), $clean in the clean files"
       exit 1
     fi
-    echo "OK secret-scan: self-test found 6/6 planted (one a literal in an executable), none in a text file or an executable's string table"
+    echo "OK secret-scan: self-test found 8/8 planted (one a literal in an executable, a pattern in an ELF and a Mach-O core dump), none in a text file or an executable's string table"
     err=$("$0" "$dir/missing-file" "$dir/missing-dir/x" "$dir/f" 2>&1 >/dev/null) && out=ok || out=fail
     if [ "$out" = ok ] && [ -z "$err" ]; then
       echo "OK missing paths: skipped, no stderr"
