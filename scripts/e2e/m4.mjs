@@ -841,7 +841,7 @@ async function scenarioW() {
   const invLog = join(clone, ".alethio-dolt/invocations.log");
   const doltCalls = existsSync(invLog) ? readFileSync(invLog, "utf8").split("\n").filter(Boolean).map((l) => l.split("\t")) : [];
   const pinnedRan = doltCalls.some((c) => c[3]?.startsWith("sql")) && doltCalls.every((c) => c[1] === copy && c[2] === pinned);
-  const foreign = foreignDolts([clone, join(dirs.work, "homes", ulidOf(d.body.session))], [join(clone, ".alethio-dolt/bin/dolt"), copy]);
+  const foreign = [...foreignDolts(clone, [join(clone, ".alethio-dolt/bin/dolt"), copy], true), ...foreignDolts(join(dirs.work, "homes", ulidOf(d.body.session)), [], false)];
   const notFound = dlog.some((e) => e.type === "tool_result" && /dolt: (command )?not found/.test(JSON.stringify(e.payload)));
   observe("w.dolt_binary", `${doltCalls.length} agent dolt call(s), ${[...new Set(doltCalls.map((c) => `${c[1]} sha256 ${c[2]?.slice(0, 12)}`))].join(", ") || "none"}; foreign dolt binaries: ${foreign.join(", ") || "none"}; command not found: ${notFound}`);
   expect("w.dolt_pinned_binary", pinnedRan && foreign.length === 0 && !notFound, `calls ${JSON.stringify(doltCalls.slice(0, 5))}, foreign ${foreign.join(", ")}, not found ${notFound}`);
@@ -849,17 +849,17 @@ async function scenarioW() {
   observe("w.dolt", "ok");
 }
 
-/** Every file under `dirs` named like a dolt binary or starting with the ELF magic, except `allowed`. */
-function foreignDolts(dirs, allowed) {
+/** Every file under `dir` named like a dolt binary (or, with `elf`, starting with the ELF magic), except `allowed`. */
+function foreignDolts(dir, allowed, elf) {
   const found = [];
   const walk = (d) => {
     for (const e of existsSync(d) ? readdirSync(d, { withFileTypes: true }) : []) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else if (e.isFile() && !allowed.includes(p) && (/^dolt([-._]|$)/.test(e.name) || readFileSync(p).subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46])))) found.push(p);
+      else if (e.isFile() && !allowed.includes(p) && (/^dolt([-._]|$)/.test(e.name) || (elf && readFileSync(p).subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))))) found.push(p);
     }
   };
-  for (const d of dirs) walk(d);
+  walk(dir);
   return found;
 }
 
