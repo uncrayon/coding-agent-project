@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use alethio_protocol::{AckEntry, Actor, EventBody, EventId, NodeEvent, NodeId, NodeSeq, Seq, SessionId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use tokio::sync::Notify;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -165,7 +165,9 @@ impl Store {
         extra: impl FnOnce(&Transaction) -> rusqlite::Result<()>,
     ) -> Result<Vec<NodeEvent>> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        // Immediate: other connections (the URL map, secrets) write this file, and a deferred
+        // transaction that read first gets SQLITE_BUSY at its first write without the busy wait.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let last: i64 =
             tx.query_row("SELECT coalesce(max(node_seq), 0) FROM outbox WHERE session = ?", [session.as_str()], |r| r.get(0))?;
         let ts = now_rfc3339();
@@ -236,7 +238,7 @@ impl Store {
 
     pub fn ack(&self, acks: &[AckEntry]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for a in acks {
             tx.execute("UPDATE outbox SET acked_seq = ? WHERE eid = ?", params![a.seq.0 as i64, a.eid.as_str()])?;
         }

@@ -214,3 +214,25 @@ async fn gap_after_a_promotion_resends_from_expected_node_seq() {
     assert!(a.log.lock().unwrap().gaps_rejected >= 1, "the promoted log rejected a gap first");
     assert_eq!(*n.moved.lock().unwrap(), vec![MovedReason::Force]);
 }
+
+/// The URL map writes node.sqlite through its own connection; an outbox append that meets that
+/// connection's write must wait for it, not fail with `database is locked`.
+#[test]
+fn an_append_waits_for_another_connections_write() {
+    let dir = temp_dir("cps-busy");
+    let db = dir.join("node.sqlite");
+    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    let store = Store::open(&db, node.clone()).unwrap();
+    let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+    let other = alethio_node::outbox::open_db(&db).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS held(x); INSERT INTO held VALUES (1);").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let draft = Draft { eid: store.mint_eid(), actor: Actor::Node { node }, causation_id: None, body: EventBody::Error(ErrorPayload { location: "test".into(), message: "e".into(), raw: None }) };
+    let appended = store.append(&session, vec![draft]);
+    release.join().unwrap();
+    assert!(appended.is_ok(), "append while another connection wrote: {:?}", appended.err().map(|e| e.to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
