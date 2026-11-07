@@ -1,39 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { call, converged, deployment, digests, post, role, SECRET, until, type Deployment } from "./repl-stack.ts";
+import { api, call, converged, deployment, device, digests, lagZero, post, role, SECRET, session, until, type Deployment } from "./repl-stack.ts";
 
-const NODE = "node:00000000000000000000000001";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const FAST = { ALETHIO_FORCE_AFTER_MS: "2000" };
-
-async function device(d: Deployment): Promise<string> {
-  const r = await fetch(`${d.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: d.url }, body: JSON.stringify({ code: d.codes.device, kind: "device", name: "phone" }) });
-  assert.equal(r.status, 200, await r.clone().text());
-  return r.headers.get("set-cookie")!.split(";")[0]!;
-}
-
-async function api(d: Deployment, cookie: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
-  const r = await fetch(`${d.url}${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    headers: { cookie, origin: d.url, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await r.text();
-  try {
-    return { status: r.status, body: JSON.parse(text) };
-  } catch {
-    return { status: r.status, body: text };
-  }
-}
-
-/** A session object registered in UserDO the way createSession registers one. */
-async function session(d: Deployment, id: string): Promise<void> {
-  const name = `session:${id}`;
-  const init = { session: name, device: "device:00000000000000000000000001", prompt: "hi", node: NODE, harness: "claude-code", model: "deepseek-flash", effort: null, created_at: new Date().toISOString(), repo: { provider: "node_local", node: NODE, name: "scratch" } };
-  assert.equal((await call(d, "SessionDO", name, "init", [init])).error, null);
-  const reg = await call(d, "UserDO", "user:default", "__sql", [[`INSERT INTO objects VALUES ('${name}', 'SessionDO', '${new Date().toISOString()}') ON CONFLICT(name) DO NOTHING`], null, false]);
-  assert.equal(reg.error, null);
-}
 
 const OBJECTS: [string, string][] = [
   ["UserDO", "user:default"],
@@ -41,13 +11,6 @@ const OBJECTS: [string, string][] = [
   ["SessionDO", "session:00000000000000000000000801"],
   ["SessionDO", "session:00000000000000000000000802"],
 ];
-
-async function lagZero(d: Deployment, cookie: string, ms = 40_000) {
-  return until("status lag 0", async () => {
-    const s = (await api(d, cookie, "/api/replication")).body;
-    return s.deployments?.length > 1 && s.deployments.every((x: { lag_entries: number }) => x.lag_entries === 0) ? s : null;
-  }, ms);
-}
 
 describe("repl-orchestrate (real workerd)", () => {
   let L: Deployment;
@@ -210,13 +173,16 @@ describe("repl-orchestrate (real workerd)", () => {
     } finally {
       L.wd.proc.kill("SIGCONT");
     }
-    const after = await Promise.all(OBJECTS.map(([cls, name]) => role(R1, cls, name)));
+    const after = await until("the cancel to reach every object", async () => {
+      const rs = await Promise.all(OBJECTS.map(([cls, name]) => role(R1, cls, name)));
+      return rs.every((r) => r.role === "primary") && rs;
+    }, 40_000);
     for (let i = 0; i < OBJECTS.length; i++) {
       assert.equal(after[i]!.role, "primary", OBJECTS[i]![1]);
       assert.equal(after[i]!.epoch, before[i]!.epoch);
     }
-    const cancelled = (await api(R1, cookie, "/api/replication")).body.last_handoff;
-    assert.deepEqual([cancelled.to, cancelled.outcome], ["local", "cancelled"], JSON.stringify(cancelled));
+    const cancelled = await until("the hand-off to end", async () => (await api(R1, cookie, "/api/replication")).body.last_handoff?.outcome === "cancelled" && (await api(R1, cookie, "/api/replication")).body.last_handoff);
+    assert.equal(cancelled.to, "local", JSON.stringify(cancelled));
     assert.deepEqual(cancelled.phases, ["fence", "drain", "assume"].slice(0, cancelled.phases.length), "the phases it entered, in order");
     assert.ok(cancelled.phases.length >= 1, "it entered fence");
   });

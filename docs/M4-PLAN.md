@@ -297,8 +297,8 @@ which some objects are writable on the source and others on the target:
    back to its reconnect order (§1.10).
 3. **Assume.** The target's objects assume in any order, eight at a time,
    and the target `UserDO` assumes last. The first assume is the point of no
-   return. Before it, a cancel or the 30 s timeout returns every object on
-   the source to `primary` at the same epoch. After it, the orchestrator only
+   return. Before it, a cancel or 30 s without progress returns every object
+   on the source to `primary` at the same epoch. After it, the orchestrator only
    rolls forward: it retries the remaining assumes, and if the source
    becomes unreachable mid-way, the remaining objects are force-promoted on
    the target (they are fully drained, so nothing is parked).
@@ -1738,8 +1738,8 @@ that spend tokens.
 - **Stranded leases.** A tree lease held by a node that goes offline is unavailable to the tree's other nodes until it returns or the tree ends.
 - **Rebase reorders events** after a force. The session view shows the `epoch` block; it does not yet mark which events moved.
 - **Set identity, from the review of 8eac3d0.** A replica still bound to an old set cannot be force-promoted while the wiped old primary still answers `hello`. The set id is not a secret: the trust boundary between deployments stays the shared replication secret, and the id only tells sets apart. A request to an object that never existed on a deployment instantiates its Durable Object before the `wrong_set` refusal (the "Not covered" note in §1.2).
-- **Hand-off of more than 39 objects.** The fence and drain steps each take the first `CALLS_PER_STEP` (40, or 39) objects every step, and pass only when every object answered. So a user with more objects never gets past the fence, and the hand-off is cancelled at 30 s. Found while widening `repl-orchestrate`'s roll-forward test, with 44 objects. The steps should go on from where the last one stopped.
-- **Cancel against an assume in flight.** A cancel is allowed until the first assume step has finished. An assume the source already sent, which the target answers late (it was stopped, or the reply was slow), still promotes the target after the source went back to primary. On 8eac3d0 `repl-orchestrate`'s cancel test did this: local, SIGSTOPped, took the queued assume after SIGCONT. Since the drain waits for a fresh ack from the target, a target that is stopped before the fence is never sent an assume. One that stops between its ack and the assume still can be.
+- **Hand-off of more than 39 objects.** Fixed in M5: each stage (fence, drain, assume, cancel, force) records the objects already through it, every step goes on with the rest, and the 30 s timeout counts from the last object that got through. `repl-handoff-many` hands off and cancels 47 objects.
+- **Cancel against an assume in flight.** Fixed in M5: entering the assume phase marks the hand-off past the point of no return before any assume is sent, and a cancel is a stage that the alarm runs, so it never overlaps a step.
 
 Decision lines U6 writes into `ARCHITECTURE.md` (`check-decisions.mjs M4`
 checks one `**M4 decision.**` line per topic): physical replication by

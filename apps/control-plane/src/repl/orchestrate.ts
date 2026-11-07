@@ -44,12 +44,16 @@ export const USER_TABLES = [
 type Fail = { status: number; error: Record<string, unknown> };
 const fail = (status: number, error: string, extra: Record<string, unknown> = {}): Fail => ({ status, error: { error, ...extra } });
 
-/** One user-wide operation in progress on this deployment; a hand-off keeps every phase it entered. */
-type Handoff = { op: "handoff"; to: CpId; phase: HandoffPhase; phases: HandoffPhase[]; started: number; assumed: boolean };
-type Op =
-  | Handoff
-  | { op: "force"; started: number }
-  | null;
+/**
+ * One user-wide operation in progress on this deployment. Each step works on at most a step's worth
+ * of objects, so `done` names the objects through the current stage (a hand-off's phase, its cancel
+ * once `cancelling`, or the force), and a stage ends when it holds every object. A hand-off keeps
+ * every phase it entered; `moved` is when it last made progress, which its timeout counts from.
+ */
+type Handoff = { op: "handoff"; to: CpId; phase: HandoffPhase; phases: HandoffPhase[]; started: number; moved: number; assumed: boolean; cancelling: boolean; done: ObjectName[] };
+type Force = { op: "force"; started: number; done: ObjectName[] };
+type Op = Handoff | Force | null;
+type Obj = { name: ObjectName; cls: ReplClass };
 
 interface Progress {
   name: ObjectName;
@@ -129,6 +133,31 @@ export class Orchestrator {
 
   private call(cls: ReplClass, name: ObjectName, op: string, body: unknown = {}): Promise<unknown> {
     return stubOf(this.env, cls, name).replRpc(op, { name, body });
+  }
+
+  /**
+   * Calls `f` on the objects of `items` not in `done`, `IN_FLIGHT` at a time, as many as `budget`
+   * allows at `cost` calls each; returns the names `f` passed.
+   */
+  private async pass(items: Obj[], done: readonly ObjectName[], budget: number, cost: number, f: (x: Obj) => Promise<boolean>): Promise<ObjectName[]> {
+    const skip = new Set(done);
+    const todo = items.filter((x) => !skip.has(x.name)).slice(0, Math.max(0, Math.floor(budget / cost)));
+    const passed: ObjectName[] = [];
+    await this.each(todo, todo.length, async (x) => void ((await f(x)) && passed.push(x.name)));
+    return passed;
+  }
+
+  /** Records `passed` on the operation `op`, if it is still the one in progress; true once every one of `rest` is through. */
+  private through(op: NonNullable<Op>, rest: Obj[], passed: ObjectName[]): boolean {
+    return this.o.store.tx(() => {
+      const cur = this.op();
+      if (!cur || !this.still(op)) return false;
+      const done = new Set([...cur.done, ...passed]);
+      const all = [...done];
+      if (cur.op === "force") this.setOp({ ...cur, done: all });
+      else this.setOp({ ...cur, done: all, moved: done.size > cur.done.length ? this.o.now() : cur.moved });
+      return rest.every((x) => done.has(x.name));
+    });
   }
 
   /** Runs `f` over `items`, `IN_FLIGHT` at a time, at most `budget` calls; returns how many it made. */
@@ -340,7 +369,7 @@ export class Orchestrator {
       deployments,
       links: this.links(),
       objects: this.objects().length,
-      handoff: op?.op === "handoff" ? { to: op.to, phase: op.phase, started_at: new Date(op.started).toISOString(), remaining: this.objects().length } : null,
+      handoff: op?.op === "handoff" ? { to: op.to, phase: op.phase, started_at: new Date(op.started).toISOString(), remaining: Math.max(0, this.objects().length - 1 - op.done.length) } : null,
       last_handoff: this.lastHandoff(),
       force: {
         allowed: v.role === "replica" && sync?.cp === this.self.cp && silent >= this.forceAfterMs,
@@ -364,18 +393,23 @@ export class Orchestrator {
 
   op(): Op {
     const raw = this.sql.exec<{ value: string }>("SELECT value FROM local_meta WHERE key = 'repl.op'").toArray()[0]?.value;
-    return raw ? (JSON.parse(raw) as Op) : null;
+    if (!raw) return null;
+    const op = JSON.parse(raw) as (Omit<Handoff, "moved" | "cancelling" | "done"> & Partial<Handoff>) | (Omit<Force, "done"> & Partial<Force>);
+    // An operation stored before stages tracked their objects starts its stage over.
+    return op.op === "handoff" ? { ...op, moved: op.moved ?? op.started, cancelling: op.cancelling ?? false, done: op.done ?? [] } : { ...op, done: op.done ?? [] };
   }
 
-  /** The operation `op` read at the start of a step is still the one in progress (a cancel may have ended it meanwhile). */
+  /** The operation `op` read at the start of a step is still the one in progress, at the same stage (a cancel may have begun or ended it meanwhile). */
   private still(op: NonNullable<Op>): boolean {
     const now = this.op();
-    return now !== null && now.op === op.op && now.started === op.started;
+    if (now === null || now.op !== op.op || now.started !== op.started) return false;
+    return now.op !== "handoff" || op.op !== "handoff" || (now.phase === op.phase && now.cancelling === op.cancelling);
   }
 
-  /** The hand-off moves to `phase`, recorded in its history in the same write. */
-  private enter(op: Handoff, phase: HandoffPhase): void {
-    this.setOp({ ...op, phase, phases: [...op.phases, phase] });
+  /** The hand-off in progress moves to `phase`, recorded in its history in the same write; from assume on it can only roll forward. */
+  private enter(phase: HandoffPhase): void {
+    const op = this.op();
+    if (op?.op === "handoff") this.setOp({ ...op, phase, phases: [...op.phases, phase], done: [], moved: this.o.now(), assumed: op.assumed || phase === "assume" });
   }
 
   /** The hand-off in progress ends: its history, as stored now, becomes `last_handoff` in the write that clears it. */
@@ -406,22 +440,21 @@ export class Orchestrator {
       this.o.ensureCreated();
       this.o.transition({ on: "handoff", target: to, since: new Date(this.o.now()).toISOString() });
       stateSet(this.sql, "handoff_go", null);
-      this.setOp({ op: "handoff", to, phase: "fence", phases: ["fence"], started: this.o.now(), assumed: false });
+      this.setOp({ op: "handoff", to, phase: "fence", phases: ["fence"], started: this.o.now(), moved: this.o.now(), assumed: false, cancelling: false, done: [] });
     });
     return { ok: true };
   }
 
-  /** Before the first assume, every object goes back to primary at the same epoch. */
-  async cancel(): Promise<Fail | { ok: true }> {
+  /**
+   * Before the first assume, every object goes back to primary at the same epoch, UserDO last. The
+   * cancel is a stage of the hand-off that the steps run, so `ok` means it has begun; the hand-off's
+   * `last_handoff` says `cancelled` once every object is back.
+   */
+  cancel(): Fail | { ok: true } {
     const op = this.op();
     if (op?.op !== "handoff") return fail(404, "not_found");
     if (op.assumed) return fail(409, "busy", { detail: "past the first assume: rolling forward" });
-    await this.each(this.objects().filter((x) => x.cls !== "UserDO"), CALLS_PER_STEP, async (x) => void (await this.call(x.cls, x.name, "cancel")));
-    this.o.store.tx(() => {
-      this.o.transition({ on: "cancel" });
-      stateSet(this.sql, "handoff_go", null);
-      this.endHandoff("cancelled");
-    });
+    if (!op.cancelling) this.o.store.tx(() => this.still(op) && this.setOp({ ...op, cancelling: true, done: [], moved: this.o.now() }));
     return { ok: true };
   }
 
@@ -436,7 +469,7 @@ export class Orchestrator {
     const r = this.o.role();
     const epoch = this.o.store.tx(() => {
       const e = this.o.promote("force", r?.role === "replica" ? r.primary : null);
-      if (e !== null) this.setOp({ op: "force", started: this.o.now() });
+      if (e !== null) this.setOp({ op: "force", started: this.o.now(), done: [] });
       return e;
     });
     if (epoch === null) return fail(409, "read_only", { primary: null });
@@ -452,45 +485,50 @@ export class Orchestrator {
     if (!op) return false;
     const rest = this.objects().filter((x) => x.cls !== "UserDO");
     if (op.op === "force") {
-      const states = new Map<string, string>();
-      await this.each(rest, budget, async (x) => {
+      const passed = await this.pass(rest, op.done, budget, 1, async (x) => {
         const reply = (await this.call(x.cls, x.name, "force")) as { ok: boolean; state?: ObjectReplState };
-        states.set(x.name, reply.state?.role ?? "unknown");
+        return reply.state?.role === "primary" || reply.state?.role === "fresh";
       });
-      if (rest.every((x) => states.get(x.name) === "primary" || states.get(x.name) === "fresh")) this.o.store.tx(() => this.setOp(null));
+      if (this.through(op, rest, passed)) this.o.store.tx(() => this.still(op) && this.setOp(null));
       return true;
     }
+    if (op.cancelling) {
+      const passed = await this.pass(rest, op.done, budget, 1, async (x) => (await this.call(x.cls, x.name, "cancel"), true));
+      if (this.through(op, rest, passed)) {
+        this.o.store.tx(() => {
+          if (!this.still(op)) return;
+          this.o.transition({ on: "cancel" });
+          stateSet(this.sql, "handoff_go", null);
+          this.endHandoff("cancelled");
+        });
+      }
+      return true;
+    }
+    if (op.phase === "fence" || op.phase === "drain") {
+      if (this.o.now() - op.moved > HANDOFF_TIMEOUT_MS) return this.cancel(), true;
+    }
     if (op.phase === "fence") {
-      if (!op.assumed && this.o.now() - op.started > HANDOFF_TIMEOUT_MS) return void (await this.cancel()), true;
-      const replies = new Map<string, boolean>();
-      await this.each(rest, budget, async (x) => {
-        const r = (await this.call(x.cls, x.name, "handoff", { target: op.to, go: false })) as { ok: boolean };
-        replies.set(x.name, r.ok);
-      });
-      if (rest.every((x) => replies.get(x.name))) this.o.store.tx(() => this.still(op) && this.enter(op, "drain"));
+      const passed = await this.pass(rest, op.done, budget, 1, async (x) => ((await this.call(x.cls, x.name, "handoff", { target: op.to, go: false })) as { ok: boolean }).ok);
+      if (this.through(op, rest, passed)) this.o.store.tx(() => this.still(op) && this.enter("drain"));
       return true;
     }
     if (op.phase === "drain") {
-      if (this.o.now() - op.started > HANDOFF_TIMEOUT_MS) return void (await this.cancel()), true;
-      const drained = new Map<string, boolean>();
-      await this.each(rest, budget - 1, async (x) => {
+      const passed = await this.pass(rest, op.done, budget - 1, 1, async (x) => {
         const s = (await this.call(x.cls, x.name, "tick")) as ObjectReplState;
-        drained.set(x.name, s.peers.some((p) => p.cp === op.to && p.acked?.sha === s.tip.sha));
+        return s.peers.some((p) => p.cp === op.to && p.acked?.sha === s.tip.sha);
       });
       await this.user.tick();
       const own = this.o.peer(op.to).acked?.sha === this.o.tip().sha;
-      if (own && rest.every((x) => drained.get(x.name))) this.o.store.tx(() => this.still(op) && this.enter(op, "assume"));
+      if (this.through(op, rest, passed) && own) this.o.store.tx(() => this.still(op) && this.enter("assume"));
       return true;
     }
-    const roles = new Map<string, string>();
-    await this.each(rest, budget, async (x) => {
-      const r = (await this.call(x.cls, x.name, "assume_now")) as { ok: boolean };
-      if (r.ok) await this.call(x.cls, x.name, "tick");
-      const s = (await this.call(x.cls, x.name, "state")) as ObjectReplState;
-      roles.set(x.name, s.role);
+    // assume_now, tick and state: three calls an object; UserDO's own tick is the step's last call.
+    const passed = await this.pass(rest, op.done, budget - 1, 3, async (x) => {
+      const a = (await this.call(x.cls, x.name, "assume_now")) as { ok: boolean };
+      if (a.ok) await this.call(x.cls, x.name, "tick");
+      return ((await this.call(x.cls, x.name, "state")) as ObjectReplState).role === "replica";
     });
-    if (!op.assumed) this.o.store.tx(() => this.still(op) && this.setOp({ ...op, assumed: true }));
-    if (rest.every((x) => roles.get(x.name) === "replica")) {
+    if (this.through(op, rest, passed)) {
       this.o.store.tx(() => stateSet(this.sql, "handoff_go", "1"));
       await this.user.tick();
       if (this.o.role()?.role === "replica") this.o.store.tx(() => this.endHandoff("assumed"));

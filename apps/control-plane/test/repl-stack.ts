@@ -1,5 +1,6 @@
 // Real workerd deployments for the replication suites. Each runs the bundle
 // built from src/index.ts plus test-only methods for calling a DO directly.
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -213,4 +214,42 @@ export async function converged(ds: Deployment[], cls: string, name: string, ms 
 
 export async function digests(d: Deployment, cls: string, name: string): Promise<{ tip: { seq: number; sha: string }; tables: { table: string; rows: number; sha: string }[] }> {
   return (await repl(d, cls, name, "digest")).body;
+}
+
+export const NODE = "node:00000000000000000000000001";
+
+export async function device(d: Deployment): Promise<string> {
+  const r = await fetch(`${d.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: d.url }, body: JSON.stringify({ code: d.codes.device, kind: "device", name: "phone" }) });
+  assert.equal(r.status, 200, await r.clone().text());
+  return r.headers.get("set-cookie")!.split(";")[0]!;
+}
+
+export async function api(d: Deployment, cookie: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+  const r = await fetch(`${d.url}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { cookie, origin: d.url, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const text = await r.text();
+  try {
+    return { status: r.status, body: JSON.parse(text) };
+  } catch {
+    return { status: r.status, body: text };
+  }
+}
+
+/** A session object registered in UserDO the way createSession registers one. */
+export async function session(d: Deployment, id: string): Promise<void> {
+  const name = `session:${id}`;
+  const init = { session: name, device: "device:00000000000000000000000001", prompt: "hi", node: NODE, harness: "claude-code", model: "deepseek-flash", effort: null, created_at: new Date().toISOString(), repo: { provider: "node_local", node: NODE, name: "scratch" } };
+  assert.equal((await call(d, "SessionDO", name, "init", [init])).error, null);
+  const reg = await call(d, "UserDO", "user:default", "__sql", [[`INSERT INTO objects VALUES ('${name}', 'SessionDO', '${new Date().toISOString()}') ON CONFLICT(name) DO NOTHING`], null, false]);
+  assert.equal(reg.error, null);
+}
+
+export async function lagZero(d: Deployment, cookie: string, ms = 40_000) {
+  return until("status lag 0", async () => {
+    const s = (await api(d, cookie, "/api/replication")).body;
+    return s.deployments?.length > 1 && s.deployments.every((x: { lag_entries: number }) => x.lag_entries === 0) ? s : null;
+  }, ms);
 }
