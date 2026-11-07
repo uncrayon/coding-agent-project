@@ -8,9 +8,8 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { COVER_MIN } from "../src/git/compact.ts";
 import { gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
-import { freePort, until } from "./lib.ts";
+import { until } from "./lib.ts";
 
-const PORT = await freePort();
 const P1 = "01JB4TWKCRQRP9P82N4BENY100";
 const P2 = "01JB4TWKCRQRP9P82N4BENY200";
 
@@ -35,7 +34,7 @@ describe("repo-compact", () => {
   };
 
   before(async () => {
-    s = await gitStack(PORT);
+    s = await gitStack();
   });
   after(() => s.stop());
 

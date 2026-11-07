@@ -3,9 +3,8 @@
 // stops workerd when stdin closes.
 import { gitStack } from "../../../control-plane/test/git-stack.ts";
 
-const port = Number(process.argv[2]);
-const repos = process.argv.slice(3);
-const s = await gitStack(port);
+const repos = process.argv.slice(2);
+const s = await gitStack();
 for (const name of repos) {
   const r = await s.api(`/api/repos/${name}`, { method: "PUT", body: { trunk: "main" } });
   if (r.status !== 200) throw new Error(`PUT /api/repos/${name}: ${r.status} ${JSON.stringify(r.body)}`);

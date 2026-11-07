@@ -9,7 +9,6 @@ import { LOCAL_TABLES as LOCAL, NON_RESENDABLE } from "../src/repl/classes.ts";
 import { entrySha, GENESIS_SHA } from "../src/repl/jcs.ts";
 import { memoryDb, nodeStore } from "../src/repl/sim.ts";
 import { call, deployment, readDb, sqliteFiles, type Deployment } from "./repl-stack.ts";
-import { freePort } from "./lib.ts";
 
 const root = join(import.meta.dirname, "../../..");
 const REPL_TABLES = [
@@ -275,7 +274,7 @@ function publicMethods(file: string): string[] {
 describe("repl-capture (real workerd)", () => {
   let d: Deployment;
   before(async () => {
-    d = await deployment(await freePort(), "local", 1);
+    d = await deployment("local", 1);
   });
   after(async () => {
     await d?.stop();

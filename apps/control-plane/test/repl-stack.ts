@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { bootstrapCodes } from "../dev/codes.ts";
-import { buildBundle, startWorkerd, type Workerd } from "../dev/workerd.ts";
+import { buildBundle, onFreePort, startWorkerd, type Workerd } from "../dev/workerd.ts";
 
 export const SECRET = "repl-test-secret-0123456789abcdef";
 
@@ -84,21 +84,25 @@ export interface Deployment {
   stop(): Promise<void>;
 }
 
-export async function deployment(port: number, cp: string, index: number, extra: Record<string, string> = {}): Promise<Deployment> {
+/** Deployment `cp` with index `index` on a free port. */
+export async function deployment(cp: string, index: number, extra: Record<string, string> = {}): Promise<Deployment> {
   const config = await testBundle();
   const data = mkdtempSync(join(tmpdir(), `repl-${cp}-`));
-  const url = `http://127.0.0.1:${port}`;
   const { node, device, env: codes } = bootstrapCodes();
-  const env = {
-    ALETHIO_ORIGINS: url,
-    ALETHIO_BOOTSTRAP_CODES: codes,
-    ALETHIO_CP_ID: cp,
-    ALETHIO_CP_INDEX: String(index),
-    ALETHIO_CP_URL: url,
-    ALETHIO_REPL_SECRET: SECRET,
-    ALETHIO_REPL_TICK_MS: "200",
-    ...extra,
-  };
+  const { port, url, env, wd } = await onFreePort(async (port) => {
+    const url = `http://127.0.0.1:${port}`;
+    const env = {
+      ALETHIO_ORIGINS: url,
+      ALETHIO_BOOTSTRAP_CODES: codes,
+      ALETHIO_CP_ID: cp,
+      ALETHIO_CP_INDEX: String(index),
+      ALETHIO_CP_URL: url,
+      ALETHIO_REPL_SECRET: SECRET,
+      ALETHIO_REPL_TICK_MS: "200",
+      ...extra,
+    };
+    return { port, url, env, wd: await startWorkerd({ data, port, env, quiet: true, config }) };
+  });
   const d: Deployment = {
     cp,
     index,
@@ -107,7 +111,7 @@ export async function deployment(port: number, cp: string, index: number, extra:
     data,
     env,
     codes: { node: node.code, device: device.code },
-    wd: await startWorkerd({ data, port, env, quiet: true, config }),
+    wd,
     async restart(signal = "SIGTERM") {
       await d.wd.kill(signal);
       d.wd = await startWorkerd({ data, port, env: d.env, quiet: true, config });

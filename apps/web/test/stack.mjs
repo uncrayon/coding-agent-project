@@ -6,6 +6,7 @@ import { copyFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { bootstrapCodes } from "../../control-plane/dev/codes.ts";
+import { onFreePort } from "../../control-plane/dev/workerd.ts";
 
 const web = join(import.meta.dirname, "..");
 const cp = join(web, "../control-plane");
@@ -37,25 +38,30 @@ function startWorkerd(capnp, data, port, env) {
         resolve();
       }
     });
-    void exited.then((code) => reject(new Error(`workerd exited ${code}: ${stderr.join("\n")}`)));
+    proc.once("close", (code) => reject(new Error(`workerd exited ${code}: ${stderr.join("\n")}`)));
   });
   return { proc, exited, listening, stderr };
 }
 
 /**
- * A running control plane on `port` with fresh storage and one node and one device bootstrap code.
- * `o.env` adds bindings (a deployment's identity, the shared secrets); `o.capnp` reuses a bundle
- * another stack built, so two deployments run the same Worker.
+ * A running control plane on a free port with fresh storage and one node and one device bootstrap
+ * code. `o.env` adds bindings (a deployment's identity, the shared secrets; `ALETHIO_CP_URL` is the
+ * stack's own URL); `o.capnp` reuses a bundle another stack built, so two deployments run the same Worker.
  */
-export async function stack(dir, port, o = {}) {
+export async function stack(dir, o = {}) {
   const { capnp } = o.capnp ? { capnp: o.capnp } : await bundle(dir);
-  const data = join(dir, `data-${port}`);
-  mkdirSync(data, { recursive: true });
   const codes = bootstrapCodes();
-  const origin = `http://127.0.0.1:${port}`;
-  const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: codes.env, ...(o.env ?? {}) };
-  let wd = startWorkerd(capnp, data, port, env);
-  await wd.listening;
+  const started = await onFreePort(async (port) => {
+    const data = join(dir, `data-${port}`);
+    mkdirSync(data, { recursive: true });
+    const origin = `http://127.0.0.1:${port}`;
+    const env = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: codes.env, ...(o.env?.ALETHIO_CP_ID ? { ALETHIO_CP_URL: origin } : {}), ...(o.env ?? {}) };
+    const wd = startWorkerd(capnp, data, port, env);
+    await wd.listening;
+    return { port, data, origin, env, wd };
+  });
+  const { port, data, origin, env } = started;
+  let wd = started.wd;
   const s = {
     url: origin,
     capnp,

@@ -5,7 +5,6 @@ import { createHash } from "node:crypto";
 import type { ReplObject } from "../src/repl/object.ts";
 import { simObject } from "../src/repl/sim.ts";
 import { call, deployment, readDb, repl, sqliteFiles, type Deployment } from "./repl-stack.ts";
-import { freePort } from "./lib.ts";
 
 const local = { cp: "local" as CpId, index: 1, url: "http://local" };
 const cf = { cp: "cf" as CpId, index: 2, url: "http://cf" };
@@ -181,7 +180,7 @@ function independentDigests(file: string, local: string[]): TableDigest[] {
 describe("repl-apply (real workerd)", () => {
   let d: Deployment;
   before(async () => {
-    d = await deployment(await freePort(), "local", 1);
+    d = await deployment("local", 1);
   });
   after(async () => {
     await d?.stop();

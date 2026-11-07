@@ -5,7 +5,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { call, conf, converged, deployment, repl, role, until, type Deployment } from "./repl-stack.ts";
-import { freePort } from "./lib.ts";
 
 const TOPIC = "TopicDO";
 const GENESIS = { seq: 0, epoch: 0, sha: "0".repeat(64) };
@@ -40,8 +39,8 @@ describe("repl-orphan (real workerd)", () => {
   let L: Deployment;
   let R: Deployment;
   before(async () => {
-    L = await deployment(await freePort(), "local", 1);
-    R = await deployment(await freePort(), "cf", 2);
+    L = await deployment("local", 1);
+    R = await deployment("cf", 2);
   });
   after(async () => {
     for (const d of [L, R]) await d?.stop();
@@ -79,8 +78,8 @@ describe("repl-orphan (real workerd)", () => {
   });
 
   test("repl-orphan: replicate to a deployment holding an orphan of a registered object: lag 0, nothing deposed", async () => {
-    const L2 = await deployment(await freePort(), "local", 1);
-    const R2 = await deployment(await freePort(), "cf", 2);
+    const L2 = await deployment("local", 1);
+    const R2 = await deployment("cf", 2);
     try {
       const name = "topic:00000000000000000000000903:replicate";
       await orphan(R2, name);

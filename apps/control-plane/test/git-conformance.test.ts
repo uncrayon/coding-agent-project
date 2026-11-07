@@ -7,9 +7,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { decodeEntries } from "../src/git/indexer.ts";
 import { gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
-import { freePort } from "./lib.ts";
 
-const PORT = await freePort();
 const P1 = "01JB4TWKCRQRP9P82N4BENY100";
 const P2 = "01JB4TWKCRQRP9P82N4BENY200";
 
@@ -49,7 +47,7 @@ describe("git-conformance", () => {
   const refs = () => Object.fromEntries(s.sql<{ name: string; tip: string }>("SELECT name, tip FROM refs").map((r) => [r.name, r.tip]));
 
   before(async () => {
-    s = await gitStack(PORT);
+    s = await gitStack();
     seed = dir("seed");
     seedRepo(seed, history());
     await s.git(seed, ["checkout", "-q", "-b", "side", "HEAD~5"]);

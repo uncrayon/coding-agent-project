@@ -1,12 +1,11 @@
 // A real workerd serving dist/worker.js on workerd.capnp, the bundle every target runs. Stock git drives it.
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { bootstrapCodes } from "../dev/codes.ts";
-import { appDir, capnp, workerdBin } from "../dev/workerd.ts";
+import { appDir, onFreePort, startWorkerd } from "../dev/workerd.ts";
 import { readSqlite, writeSqlite } from "./lib.ts";
 
 const run = promisify(execFile);
@@ -14,31 +13,11 @@ const MIB = 1 << 20;
 
 let built = false;
 
-/** workerd.capnp on dist/worker.js, the bundle every target runs; built once per test process if absent. */
-function bundle(): string {
-  if (!built && !existsSync(join(appDir, "dist", "worker.js"))) execFileSync(process.execPath, [join(appDir, "build.mjs")], { stdio: "inherit" });
+/** Builds dist/worker.js, the bundle every target runs, once per test process if absent. */
+function bundle(): void {
+  // The build's report goes to stderr: stdout carries the repo-stack fixture's one JSON line.
+  if (!built && !existsSync(join(appDir, "dist", "worker.js"))) execFileSync(process.execPath, [join(appDir, "build.mjs")], { stdio: ["ignore", 2, 2] });
   built = true;
-  return capnp;
-}
-
-async function serve(capnp: string, data: string, port: number, env: Record<string, string>): Promise<{ proc: ChildProcess; exited: Promise<unknown> }> {
-  mkdirSync(data, { recursive: true });
-  const args = ["serve", capnp, "--control-fd=3", "-s", `http=127.0.0.1:${port}`, "-s", "lan=127.0.0.1:0", "-d", `do-disk=${data}`];
-  const proc = spawn(workerdBin, args, { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env }, stdio: ["ignore", "inherit", "pipe", "pipe"] });
-  const stderr: string[] = [];
-  createInterface({ input: proc.stderr! }).on("line", (l) => stderr.push(l));
-  const exited = new Promise((r) => proc.on("exit", r));
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`workerd did not listen: ${stderr.join("\n")}`)), 10_000);
-    createInterface({ input: proc.stdio[3] as NodeJS.ReadableStream }).on("line", (line) => {
-      if ((JSON.parse(line) as { socket: string }).socket === "http") {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-    void exited.then(() => reject(new Error(`workerd exited: ${stderr.join("\n")}`)));
-  });
-  return { proc, exited };
 }
 
 export interface GitStack {
@@ -65,16 +44,21 @@ export interface GitStack {
 
 export const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
 
-export async function gitStack(port: number): Promise<GitStack> {
+/** workerd on dist/worker.js on a free port, with a paired node and device. */
+export async function gitStack(): Promise<GitStack> {
   bundle();
   const tmp = mkdtempSync(join(tmpdir(), "git-stack-"));
   const data = join(tmp, "data");
   const home = join(tmp, "home");
   mkdirSync(home);
-  const url = `http://127.0.0.1:${port}`;
   const codes = bootstrapCodes();
-  const env = { ALETHIO_ORIGINS: url, ALETHIO_BOOTSTRAP_CODES: codes.env };
-  let wd = await serve(capnp, data, port, env);
+  const started = await onFreePort(async (port) => {
+    const url = `http://127.0.0.1:${port}`;
+    const env = { ALETHIO_ORIGINS: url, ALETHIO_BOOTSTRAP_CODES: codes.env };
+    return { port, url, env, wd: await startWorkerd({ data, port, env, quiet: true }) };
+  });
+  const { port, url, env } = started;
+  let wd = started.wd;
   const claim = async (code: string, kind: string) => {
     const r = await fetch(`${url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", ...(kind === "device" ? { origin: url } : {}) }, body: JSON.stringify({ code, kind, name: kind }) });
     if (r.status !== 200) throw new Error(`claim ${kind}: ${r.status} ${await r.text()}`);
@@ -83,12 +67,6 @@ export async function gitStack(port: number): Promise<GitStack> {
   const paired = (await claim(codes.node.code, "node")).body;
   const token = paired.token!;
   const cookie = (await claim(codes.device.code, "device")).cookie;
-  const stopWd = async () => {
-    wd.proc.kill("SIGTERM");
-    await Promise.race([wd.exited, new Promise((r) => setTimeout(r, 2000))]);
-    if (wd.proc.exitCode === null && wd.proc.signalCode === null) wd.proc.kill("SIGKILL");
-    await wd.exited;
-  };
   const s: GitStack = {
     url,
     data,
@@ -133,16 +111,16 @@ export async function gitStack(port: number): Promise<GitStack> {
     },
     sql: (query, cls = "RepoDO") => readSqlite(data, cls, query) as never,
     async edit(statements, where) {
-      await stopWd();
+      await wd.kill();
       writeSqlite(data, "RepoDO", statements, where);
-      wd = await serve(capnp, data, port, env);
+      wd = await startWorkerd({ data, port, env, quiet: true });
     },
     async restart() {
-      await stopWd();
-      wd = await serve(capnp, data, port, env);
+      await wd.kill();
+      wd = await startWorkerd({ data, port, env, quiet: true });
     },
     async stop() {
-      await stopWd();
+      await wd.kill();
       rmSync(tmp, { recursive: true, force: true });
     },
   };

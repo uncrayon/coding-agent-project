@@ -7,9 +7,8 @@ import { after, before, describe, test } from "node:test";
 import { FakeNode } from "../dev/fake-node.ts";
 import { startWorkerd } from "../dev/workerd.ts";
 import { ulid } from "../src/util.ts";
-import { createSession, events, freePort, paired, readSqlite, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
+import { createSession, events, paired, readSqlite, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
-const PORT = await freePort();
 const agent: Actor = { kind: "agent", harness: ids.harness("claude-code") };
 const options = [
   { option_id: "allow", kind: "allow_once", name: "Allow" },
@@ -48,7 +47,7 @@ describe("node-link", () => {
   let p: Paired;
 
   before(async () => {
-    s = await stack(PORT, { ALETHIO_LIVENESS_MS: "1500" });
+    s = await stack({ ALETHIO_LIVENESS_MS: "1500" });
     p = await paired(s);
   });
   after(async () => s.stop());
@@ -203,7 +202,7 @@ describe("node-link: kick", () => {
   let p: Paired;
 
   before(async () => {
-    s = await stack(PORT);
+    s = await stack();
     p = await paired(s);
   });
   after(async () => s.stop());

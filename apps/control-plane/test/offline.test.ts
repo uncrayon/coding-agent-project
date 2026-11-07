@@ -6,9 +6,8 @@ import type { NodeCapabilities, NodeId, SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
-import { claimNode, events, freePort, paired, sleep, stack, until, type Paired, type Stack } from "./lib.ts";
+import { claimNode, events, paired, sleep, stack, until, type Paired, type Stack } from "./lib.ts";
 
-const PORT = await freePort();
 const MOVE_MS = 10_000;
 const CAPS: NodeCapabilities = {
   ...AGENT_CAPABILITIES,
@@ -48,7 +47,7 @@ describe("offline queue and move", () => {
   const placements = async (session: SessionId) => (await events(s, p, session)).filter((e) => e.type === "placement");
 
   before(async () => {
-    s = await stack(PORT);
+    s = await stack();
     p = await paired(s);
     n2 = await enroll("n2");
     const third = await enroll("n3");

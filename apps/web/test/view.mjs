@@ -28,12 +28,9 @@ import { ulid } from "ulid";
 import { AGENT_CAPABILITIES, FakeNode } from "../../control-plane/dev/fake-node.ts";
 import { stack } from "./stack.mjs";
 
-const PORT = 8794;
 const MODES = ["screens", "settings", "session", "tree", "machines", "replication", "inbox"];
 const { values: flags } = parseArgs({ options: Object.fromEntries(MODES.map((m) => [m, { type: "boolean" }])) });
 const runAll = MODES.every((m) => !flags[m]);
-const M4_PORT = 8838;
-const M4_REPLICA_PORT = 8839;
 const repo = join(import.meta.dirname, "../../..");
 const root = join(import.meta.dirname, "..", ".e2e");
 const shots = join(root, "screens");
@@ -101,7 +98,7 @@ async function cookieHeader(context) {
 
 async function screens(browser) {
   const dir = join(root, `view-screens-${Date.now()}`);
-  const s = await stack(dir, PORT);
+  const s = await stack(dir);
   try {
     const { fake } = await nodeOnline(s);
     const { context, page, seen } = await phone(browser, s);
@@ -205,7 +202,7 @@ async function screens(browser) {
 
 async function settings(browser) {
   const dir = join(root, `view-settings-${Date.now()}`);
-  const s = await stack(dir, PORT);
+  const s = await stack(dir);
   try {
     const { fake } = await nodeOnline(s);
     const { context, page } = await phone(browser, s);
@@ -270,7 +267,7 @@ const modelCalls = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/m
 
 async function session(browser) {
   const dir = join(root, `view-session-${Date.now()}`);
-  const s = await stack(dir, PORT);
+  const s = await stack(dir);
   try {
     const link = await nodeOnline(s);
     let fake = link.fake;
@@ -463,7 +460,7 @@ const WORKSPACES = [
   { provider: "repo", ready: true, detail: null },
   { provider: "container", ready: false, detail: "no image node:22.23.3-bookworm" },
 ];
-const deploymentEnv = (cp, index, port) => ({ ALETHIO_CP_ID: cp, ALETHIO_CP_INDEX: String(index), ALETHIO_CP_URL: `http://127.0.0.1:${port}`, ALETHIO_SEAL_KEY: SEAL, ALETHIO_REPL_SECRET: REPL, ALETHIO_REPL_TICK_MS: "200" });
+const deploymentEnv = (cp, index) => ({ ALETHIO_CP_ID: cp, ALETHIO_CP_INDEX: String(index), ALETHIO_SEAL_KEY: SEAL, ALETHIO_REPL_SECRET: REPL, ALETHIO_REPL_TICK_MS: "200" });
 
 async function http(s, cookie, path, body, method = body === undefined ? "GET" : "POST") {
   const r = await fetch(`${s.url}${path}`, {
@@ -493,7 +490,7 @@ const agentCaps = (harnesses) => ({ ...AGENT_CAPABILITIES, harnesses: AGENT_CAPA
 
 async function tree(browser) {
   const dir = join(root, `view-tree-${Date.now()}`);
-  const s = await stack(dir, M4_PORT);
+  const s = await stack(dir);
   try {
     const { context, page } = await phone(browser, s);
     await pair(page, s.codes.device);
@@ -539,7 +536,7 @@ async function tree(browser) {
 
 async function machines(browser) {
   const dir = join(root, `view-machines-${Date.now()}`);
-  const s = await stack(dir, M4_PORT);
+  const s = await stack(dir);
   try {
     const { context, page } = await phone(browser, s);
     await pair(page, s.codes.device);
@@ -581,8 +578,8 @@ async function machines(browser) {
 
 async function replication(browser) {
   const dir = join(root, `view-replication-${Date.now()}`);
-  const L = await stack(dir, M4_PORT, { env: deploymentEnv("local", 1, M4_PORT) });
-  const R = await stack(dir, M4_REPLICA_PORT, { capnp: L.capnp, env: deploymentEnv("cf", 2, M4_REPLICA_PORT) });
+  const L = await stack(dir, { env: deploymentEnv("local", 1) });
+  const R = await stack(dir, { capnp: L.capnp, env: deploymentEnv("cf", 2) });
   try {
     const { context, page } = await phone(browser, L);
     await pair(page, L.codes.device);
@@ -653,7 +650,7 @@ async function replication(browser) {
 
 async function inbox(browser) {
   const dir = join(root, `view-inbox-${Date.now()}`);
-  const s = await stack(dir, M4_PORT, { env: deploymentEnv("local", 1, M4_PORT) });
+  const s = await stack(dir, { env: deploymentEnv("local", 1) });
   try {
     const { context, page } = await phone(browser, s);
     await pair(page, s.codes.device);

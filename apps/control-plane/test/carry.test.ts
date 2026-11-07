@@ -8,7 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
 import { Gate, GateRefused, TICKET_LANE, type Hash } from "../src/pairing.ts";
 import { ulid } from "../src/util.ts";
-import { claimNode, freePort, paired, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
+import { claimNode, paired, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
 const CAPS: NodeCapabilities = {
   ...AGENT_CAPABILITIES,
@@ -153,7 +153,7 @@ describe("carry-overs on workerd", () => {
   }
 
   before(async () => {
-    s = await stack(await freePort());
+    s = await stack();
     p = await paired(s);
     const second = await enroll("n2");
     n1 = await FakeNode.connect(s.url, p.token, p.node as NodeId);

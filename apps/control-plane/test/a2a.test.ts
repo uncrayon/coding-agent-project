@@ -5,9 +5,8 @@ import type { NodeId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
-import { events, freePort, paired, stack, type Paired, type Stack } from "./lib.ts";
+import { events, paired, stack, type Paired, type Stack } from "./lib.ts";
 
-const PORT = await freePort();
 let s: Stack;
 let p: Paired;
 let fake: FakeNode;
@@ -21,7 +20,7 @@ const send = (text: string) => rpc("SendMessage", { message: { messageId: `m-${M
 
 describe("a2a inbound", () => {
   before(async () => {
-    s = await stack(PORT);
+    s = await stack();
     p = await paired(s);
     fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
     await fake.hello("fake", AGENT_CAPABILITIES);

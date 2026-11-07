@@ -3,6 +3,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 
 export const appDir = join(import.meta.dirname, "..");
@@ -34,6 +35,31 @@ export interface Workerd {
   kill(signal?: NodeJS.Signals): Promise<void>;
 }
 
+/** A port the kernel just handed out and released. Another socket may take it before it is bound again: see `onFreePort`. */
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer().once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address() as { port: number };
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * Runs `start` on a free port, and again on another when the bind failed because something took
+ * the port first. For a server whose own URL is in its env, so the port must be known before it binds.
+ */
+export async function onFreePort<T>(start: (port: number) => Promise<T>, tries = 5): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await start(await freePort());
+    } catch (e) {
+      if (i >= tries || !String((e as Error).message).includes("Address already in use")) throw e;
+    }
+  }
+}
+
 export async function startWorkerd(o: WorkerdOptions): Promise<Workerd> {
   mkdirSync(o.data, { recursive: true });
   const args = ["serve", o.config ?? capnp, "--control-fd=3", "-s", `http=127.0.0.1:${o.port}`, "-s", `lan=${o.listen ?? "127.0.0.1:0"}`, "-d", `do-disk=${o.data}`];
@@ -59,7 +85,8 @@ export async function startWorkerd(o: WorkerdOptions): Promise<Workerd> {
         resolve();
       }
     });
-    void exited.then((code) => {
+    // "close", not "exit": by then every stderr line is read, so the reason is in the message.
+    proc.once("close", (code) => {
       clearTimeout(timer);
       reject(new Error(`workerd exited ${code} before listening: ${stderr.join("\n")}`));
     });

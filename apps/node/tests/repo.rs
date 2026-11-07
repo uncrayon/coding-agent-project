@@ -30,7 +30,7 @@ struct Stack {
 /// exits (its stdin closes).
 fn start_stack(repos: &[&str]) -> Stack {
     let mut child = Command::new("node")
-        .args(["--no-warnings", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repo-stack.mts"), "8841"])
+        .args(["--no-warnings", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repo-stack.mts")])
         .args(repos)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

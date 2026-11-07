@@ -1,5 +1,5 @@
 // `pnpm test -- --test-name-pattern=x` hands node a literal `--`, which would end its options.
-// Files run in parallel (node's default, one fewer than the CPUs): every suite takes its ports from freePort().
+// Files run in parallel (node's default, one fewer than the CPUs): every stack takes a free port (onFreePort).
 import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 

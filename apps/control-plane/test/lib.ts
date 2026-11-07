@@ -1,10 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bootstrapCodes } from "../dev/codes.ts";
-import { startWorkerd, type Workerd } from "../dev/workerd.ts";
+import { onFreePort, startWorkerd, type Workerd } from "../dev/workerd.ts";
 
 export interface Stack {
   data: string;
@@ -34,30 +33,25 @@ export interface Res {
   headers: Headers;
 }
 
-/** A port the kernel just handed out, so suites in parallel processes never share one. */
-export function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer().once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address() as { port: number };
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-/** A real workerd on a fresh data dir, with bootstrap codes for one node and one device. */
-export async function stack(port: number, env: Record<string, string> = {}): Promise<Stack> {
+/**
+ * A real workerd on a free port and a fresh data dir, with bootstrap codes for one node and one
+ * device. With `ALETHIO_CP_ID` in `env`, its `ALETHIO_CP_URL` is its own URL unless `env` names one.
+ */
+export async function stack(env: Record<string, string> = {}): Promise<Stack> {
   const data = mkdtempSync(join(tmpdir(), "cp-test-"));
   const { node, device, env: bootstrap } = bootstrapCodes();
-  const origin = `http://127.0.0.1:${port}`;
-  const fullEnv = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: bootstrap, ...env };
+  const { port, origin, fullEnv, wd } = await onFreePort(async (port) => {
+    const origin = `http://127.0.0.1:${port}`;
+    const fullEnv = { ALETHIO_ORIGINS: origin, ALETHIO_BOOTSTRAP_CODES: bootstrap, ...(env.ALETHIO_CP_ID ? { ALETHIO_CP_URL: origin } : {}), ...env };
+    return { port, origin, fullEnv, wd: await startWorkerd({ data, port, env: fullEnv, quiet: true }) };
+  });
   const s: Stack = {
     data,
     port,
     origin,
     env: fullEnv,
     codes: { node: node.code, device: device.code },
-    wd: await startWorkerd({ data, port, env: fullEnv, quiet: true }),
+    wd,
     url: origin,
     async restart(signal = "SIGTERM") {
       await s.wd.kill(signal);

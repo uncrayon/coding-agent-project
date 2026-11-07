@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { attach, call, converged, deployment, digests, post, readDb, repl, role, SECRET, sqliteFiles, until, type Deployment } from "./repl-stack.ts";
-import { freePort } from "./lib.ts";
 
 const TOPIC = "TopicDO";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -27,16 +26,16 @@ describe("repl-pair (two and three real workerd)", () => {
   let R1: Deployment;
   let R2: Deployment;
   before(async () => {
-    L = await deployment(await freePort(), "local", 1);
-    R1 = await deployment(await freePort(), "cf", 2);
-    R2 = await deployment(await freePort(), "celld", 3);
+    L = await deployment("local", 1);
+    R1 = await deployment("cf", 2);
+    R2 = await deployment("celld", 3);
   });
   after(async () => {
     for (const d of [L, R1, R2]) await d?.stop();
   });
 
   test("repl-pair: links are measured: a localhost-only member is reachable from one side only", async () => {
-    const hidden = await deployment(await freePort(), "laptop", 4, { ALETHIO_CP_URL: "http://127.0.0.1:1" });
+    const hidden = await deployment("laptop", 4, { ALETHIO_CP_URL: "http://127.0.0.1:1" });
     try {
       const fromL = await post(`${L.url}/repl/_/hello`, { probe: [{ cp: "laptop", url: "http://127.0.0.1:1" }, { cp: "cf", url: R1.url }] }, { authorization: `Bearer ${SECRET}` });
       assert.equal(fromL.status, 200);

@@ -6,9 +6,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
 import { place, type Need, type NodeRow } from "../src/placement.ts";
-import { claimNode, events, freePort, paired, stack, until, type Paired, type Stack } from "./lib.ts";
+import { claimNode, events, paired, stack, until, type Paired, type Stack } from "./lib.ts";
 
-const PORT = await freePort();
 const LIMITS = {
   budget: { tokens: null, nanousd: 50_000_000, wall_ms: 3_600_000 },
   max_depth: 2,
@@ -149,7 +148,7 @@ describe("placement and nodes on workerd", () => {
   });
 
   before(async () => {
-    s = await stack(PORT, { ALETHIO_CP_ID: "local", ALETHIO_CP_INDEX: "1", ALETHIO_CP_URL: `http://127.0.0.1:${PORT}` });
+    s = await stack({ ALETHIO_CP_ID: "local", ALETHIO_CP_INDEX: "1" });
     p = await paired(s);
     nodes.n1 = p.node as NodeId;
     const n2 = await enroll("n2");

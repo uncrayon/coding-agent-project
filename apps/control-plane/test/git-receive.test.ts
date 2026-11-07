@@ -8,10 +8,9 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { PACK_MAX_BYTES } from "../src/p0.ts";
 import { GIT_ENV, gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
-import { freePort, until } from "./lib.ts";
+import { until } from "./lib.ts";
 import { call, deployment, type Deployment } from "./repl-stack.ts";
 
-const PORT = await freePort();
 const P1 = "01JB4TWKCRQRP9P82N4BENY100";
 const P2 = "01JB4TWKCRQRP9P82N4BENY200";
 const P3 = "01JB4TWKCRQRP9P82N4BENY300";
@@ -30,7 +29,7 @@ describe("git-receive", () => {
   };
 
   before(async () => {
-    s = await gitStack(PORT);
+    s = await gitStack();
   });
   after(() => s.stop());
 
@@ -180,8 +179,8 @@ describe("git-receive on a replica", () => {
   let token = "";
 
   before(async () => {
-    L = await deployment(await freePort(), "local", 1);
-    R = await deployment(await freePort(), "cf", 2);
+    L = await deployment("local", 1);
+    R = await deployment("cf", 2);
     const claim = (code: string, kind: string) => fetch(`${L.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: L.url }, body: JSON.stringify({ code, kind, name: kind }) });
     token = ((await (await claim(L.codes.node, "node")).json()) as { token: string }).token;
     const cookie = (await claim(L.codes.device, "device")).headers.get("set-cookie")!.split(";")[0]!;

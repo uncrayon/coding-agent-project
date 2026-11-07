@@ -4,7 +4,6 @@ import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { attach, call, conf, converged, deployment, post, role, SECRET, until, type Deployment } from "./repl-stack.ts";
-import { freePort } from "./lib.ts";
 
 const TOPIC = "TopicDO";
 const NODE = "node:00000000000000000000000001";
@@ -47,9 +46,9 @@ describe("repl-promote (real workerd)", () => {
   let gate: Awaited<ReturnType<typeof relay>>;
   before(async () => {
     gate = await relay();
-    L = await deployment(await freePort(), "local", 1, { ALETHIO_OUTBOUND_VIA: gate.url });
-    R1 = await deployment(await freePort(), "cf", 2);
-    R2 = await deployment(await freePort(), "celld", 3);
+    L = await deployment("local", 1, { ALETHIO_OUTBOUND_VIA: gate.url });
+    R1 = await deployment("cf", 2);
+    R2 = await deployment("celld", 3);
   });
   after(async () => {
     for (const d of [L, R1, R2]) await d?.stop();

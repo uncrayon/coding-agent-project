@@ -27,8 +27,8 @@ describe("agentctl against two local deployments", () => {
   let C: Deployment;
   const state = join(mkdtempSync(join(tmpdir(), "agentctl-")), "state.json");
   before(async () => {
-    L = await deployment(8842, "local", 1);
-    C = await deployment(8843, "cf", 2);
+    L = await deployment("local", 1);
+    C = await deployment("cf", 2);
   });
   after(async () => {
     for (const d of [L, C]) await d?.stop();

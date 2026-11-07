@@ -7,13 +7,13 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, describe, test } from "node:test";
 import { mintCode } from "../dev/codes.ts";
+import { onFreePort } from "../dev/workerd.ts";
 import { Gate, GateRefused, newSalt, parseCode, pbkdf2, sourceOf, verify, type CodeRow, type Hash } from "../src/pairing.ts";
-import { claimDevice, claimNode, freePort, stack, until, sleep, writeSqlite, type Stack } from "./lib.ts";
+import { claimDevice, claimNode, stack, until, sleep, writeSqlite, type Stack } from "./lib.ts";
 
-const PORT = await freePort();
 const open: Stack[] = [];
 async function fresh(env: Record<string, string> = {}): Promise<Stack> {
-  const s = await stack(PORT, env);
+  const s = await stack(env);
   open.push(s);
   return s;
 }
@@ -225,18 +225,23 @@ describe("pairing", () => {
 
   test("bootstrap codes from dev-local verify once", async () => {
     const data = join(mkdtempSync(join(tmpdir(), "cp-devlocal-")), "data");
-    const proc = spawn(process.execPath, [join(import.meta.dirname, "../dev/dev-local.ts"), "--data", data, "--port", String(PORT)], { stdio: ["ignore", "pipe", "inherit"] });
-    const lines = createInterface({ input: proc.stdout! });
-    const codes: Record<string, string> = {};
-    let url = "";
-    await new Promise<void>((resolve) =>
-      lines.on("line", (l) => {
-        const m = l.match(/^PAIRING_CODE (\S+) kind=(\w+)/);
-        if (m) codes[m[2]!] = m[1]!;
-        if (l.startsWith("LISTENING ")) url ||= l.slice("LISTENING ".length);
-        if (codes.node && codes.device && url) resolve();
-      }),
-    );
+    const { proc, codes, url } = await onFreePort((port) => {
+      rmSync(data, { recursive: true, force: true });
+      const proc = spawn(process.execPath, [join(import.meta.dirname, "../dev/dev-local.ts"), "--data", data, "--port", String(port)], { stdio: ["ignore", "pipe", "pipe"] });
+      const err: string[] = [];
+      createInterface({ input: proc.stderr! }).on("line", (l) => err.push(l));
+      const codes: Record<string, string> = {};
+      let url = "";
+      return new Promise<{ proc: typeof proc; codes: Record<string, string>; url: string }>((resolve, reject) => {
+        proc.on("exit", (code) => reject(new Error(`dev-local exited ${code}: ${err.join("\n")}`)));
+        createInterface({ input: proc.stdout! }).on("line", (l) => {
+          const m = l.match(/^PAIRING_CODE (\S+) kind=(\w+)/);
+          if (m) codes[m[2]!] = m[1]!;
+          if (l.startsWith("LISTENING ")) url ||= l.slice("LISTENING ".length);
+          if (codes.node && codes.device && url) resolve({ proc, codes, url });
+        });
+      });
+    });
     try {
       assert.match(codes.device!, /^\d{4}-\d{12}$/);
       const claim = (code: string, kind: string) =>
