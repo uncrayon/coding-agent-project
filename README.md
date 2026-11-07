@@ -205,17 +205,20 @@ holds (`docs/M5-PLAN.md` §3).
 ### Get the DMG
 
 The DMGs are built by the `desktop` workflow on GitHub's macOS runners, one per
-arch, and kept for 7 days as run artifacts. In the repository's Actions tab,
-open the latest green `desktop` run and download `Alethio-<version>-arm64.dmg`
-(Apple Silicon) or `-x64.dmg` (Intel), or from a terminal:
+arch, on each push to `wip/m5`, and kept for 7 days as run artifacts. In the
+repository's Actions tab, open the latest green `desktop` run and download
+`Alethio-<version>-arm64.dmg` (Apple Silicon) or `Alethio-<version>-x64.dmg`
+(Intel) under Artifacts; the browser saves it as a `.zip` holding the DMG. From
+a terminal, `gh` unpacks it for you:
 
 ```sh
-gh run list -w desktop -L 5
-gh run download <run id> -n Alethio-0.1.0-arm64.dmg
+gh run list -R uncrayon/coding-agent-project -w desktop -b wip/m5 -s success -L 5
+gh run download <run id> -R uncrayon/coding-agent-project -n Alethio-0.1.0-arm64.dmg
 ```
 
-The app is not signed by Apple (ad hoc only), so macOS refuses to open it the
-first time. Drag it to Applications, then either run
+Open the DMG and drag Alethio onto the Applications link next to it. The app is
+not signed by Apple (ad hoc only), so macOS refuses to open it the first time.
+Either run
 `xattr -dr com.apple.quarantine /Applications/Alethio.app`, or right-click it
 and choose Open (macOS 14 and earlier), or open it once and allow it in System
 Settings, Privacy & Security, Open Anyway (macOS 15). To build it yourself on
