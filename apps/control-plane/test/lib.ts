@@ -89,11 +89,15 @@ export async function stack(env: Record<string, string> = {}): Promise<Stack> {
 const objectFiles = (dir: string) => readdirSync(dir).filter((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite");
 const missingSchema = (e: unknown) => /no such (table|column)/.test(String(e));
 
-/** Rows from a Durable Object's SQLite file, read with node:sqlite (upstream SQLite: Apple's can't open a WAL file read-only once its -shm is gone). */
+/**
+ * Rows from a Durable Object's SQLite file, read with node:sqlite (upstream SQLite: Apple's can't
+ * open a WAL file read-only once its -shm is gone). A reader waits out workerd's locks, such as its
+ * WAL recovery right after a restart, instead of failing with "database is locked".
+ */
 export function readSqlite(data: string, cls: string, query: string, file?: string): Record<string, unknown>[] {
   const dir = join(data, `control-plane-${cls}`);
   return (file ? [file] : objectFiles(dir)).flatMap((f) => {
-    const db = new DatabaseSync(join(dir, f), { readOnly: true });
+    const db = new DatabaseSync(join(dir, f), { readOnly: true, timeout: 5_000 });
     try {
       return db.prepare(query).all().map((r) => ({ ...r }));
     } catch (e) {
