@@ -763,3 +763,5 @@ docs/
 6. Phone reachability in local-only mode: Tailscale vs Cloudflare Tunnel vs
    cloud replica as the default.
 7. Multi-user: single-user only, or design `UserDO` for teams now.
+8. Ideas kept for later, not yet scheduled, live in [`IDEAS.md`](IDEAS.md)
+   (first: a small drift model that triggers steering, §8).
