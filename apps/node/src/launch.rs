@@ -57,6 +57,9 @@ pub struct AcpSetup {
     pub meta: Option<Value>,
     /// `session/set_config_option` calls before the first prompt, in order.
     pub config: Vec<(String, Value)>,
+    /// Name the session with the adapter's `/rename` command before the first prompt. The Codex
+    /// adapter otherwise names it after the first turn by asking a model it hard-codes.
+    pub rename: bool,
 }
 
 #[derive(Debug)]
@@ -196,7 +199,7 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
         } else {
             vec![]
         },
-        acp: AcpSetup { mcp: McpEntry::Acp, meta: Some(json!({ "claudeCode": { "options": options } })), config: vec![("mode".into(), json!("default"))] },
+        acp: AcpSetup { mcp: McpEntry::Acp, meta: Some(json!({ "claudeCode": { "options": options } })), config: vec![("mode".into(), json!("default"))], rename: false },
     }
 }
 
@@ -253,7 +256,7 @@ fn codex(i: &LaunchInput, effort: Option<&str>) -> Built {
             .into_iter()
             .chain(i.context_window.map(|w| HomeFile { path: ".codex/model-catalog.json".into(), content: codex_catalog(i.model, w) }))
             .collect(),
-        acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config: vec![] },
+        acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config: vec![], rename: true },
     }
 }
 
@@ -273,7 +276,7 @@ fn dsh(i: &LaunchInput, effort: Option<&str>) -> Built {
             ("DEEPSEEK_API_KEY", i.token.expose().into()),
         ],
         home_files: vec![],
-        acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config },
+        acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config, rename: false },
     }
 }
 
@@ -299,7 +302,7 @@ fn pi(i: &LaunchInput, effort: Option<&str>) -> Built {
             HomeFile { path: ".pi/agent/settings.json".into(), content: pretty(settings) },
             HomeFile { path: ".pi/agent/mcp.json".into(), content: pretty(mcp) },
         ],
-        acp: AcpSetup { mcp: McpEntry::HomeConfig, meta: None, config: vec![] },
+        acp: AcpSetup { mcp: McpEntry::HomeConfig, meta: None, config: vec![], rename: false },
     }
 }
 
