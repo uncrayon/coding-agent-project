@@ -86,6 +86,7 @@ export const M51 = {
       'full-secret-service': { t: 'full', device: DESKTOP, store: 'secret_service', approvals: 'phone_only' },
       'full-keychain': { t: 'full', device: DESKTOP, store: 'keychain', approvals: 'here' },
       'view-no-store': { t: 'view', device: DESKTOP, reason: { t: 'no_secret_store', detail: 'no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is not set)' } },
+      'view-store-refused': { t: 'view', device: DESKTOP, reason: { t: 'store_refused', store: 'keychain', detail: 'the secret store is unavailable: Write permissions error.' } },
       'view-chosen': { t: 'view', device: DESKTOP, reason: { t: 'chosen' } },
       'needs-code': { t: 'needs_code', reason: 'the desktop bootstrap code is used: enter a code from your phone' },
       failed: { t: 'failed', reason: 'port 8790 is in use' },
@@ -93,6 +94,7 @@ export const M51 = {
     invalid: {
       'full-without-store': { t: 'full', device: DESKTOP, approvals: 'here' },
       'view-without-reason': { t: 'view', device: DESKTOP },
+      'store-refused-without-store': { t: 'view', device: DESKTOP, reason: { t: 'store_refused', detail: 'the keyring is locked' } },
       'store-file': { t: 'full', device: DESKTOP, store: 'file', approvals: 'here' },
       'unknown-t': { t: 'admin' },
     },

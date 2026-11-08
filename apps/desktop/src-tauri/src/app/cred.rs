@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alethio_protocol::{ApprovalsAt, ClaimCodeReply, ClaimCodeRequest, CredentialView, MeResponse, PairKind, Permission, PhoneState, ViewReason};
+use alethio_protocol::{ApprovalsAt, ClaimCodeReply, ClaimCodeRequest, CredentialView, MeResponse, PairKind, Permission, PhoneState, SecretStoreKind, ViewReason};
 
 use super::{App, Windows};
 use crate::cp::{self, Claim, Me};
@@ -22,8 +22,42 @@ const WAIT: Duration = Duration::from_millis(500);
 const MAX_WAITS: usize = 40;
 pub const KEYRING_LOCKED: &str = "Keyring locked or unavailable";
 
+/// Why this run has no usable secret store, so holds a viewer (docs/M5.1-PLAN.md §1.4).
+#[derive(Clone, Debug)]
+enum NoStore {
+    /// `open()` failed.
+    Missing(String),
+    /// The store would not keep a desktop credential this run claimed. Kept for the run so `next`
+    /// does not claim into it again; `retry_credential` opens it again.
+    Refused(SecretStoreKind, String),
+}
+
+impl NoStore {
+    fn detail(&self) -> &str {
+        match self {
+            NoStore::Missing(d) | NoStore::Refused(_, d) => d,
+        }
+    }
+
+    fn reason(&self) -> ViewReason {
+        match self.clone() {
+            NoStore::Missing(detail) => ViewReason::NoSecretStore { detail },
+            NoStore::Refused(store, detail) => ViewReason::StoreRefused { store, detail },
+        }
+    }
+
+    /// What `claim_code` answers when it cannot hold a desktop credential.
+    fn rejection(&self) -> String {
+        match self {
+            NoStore::Missing(d) => format!("No secret store on this computer ({d}), so it can hold only a view-only credential."),
+            NoStore::Refused(SecretStoreKind::Keychain, d) => format!("The Keychain did not keep this computer's key ({d}). Press Try again."),
+            NoStore::Refused(SecretStoreKind::SecretService, d) => format!("The Secret Service did not keep this computer's key ({d}). Press Try again."),
+        }
+    }
+}
+
 pub(super) struct CredState {
-    store: Option<Result<Arc<dyn SecretStore>, String>>,
+    store: Option<Result<Arc<dyn SecretStore>, NoStore>>,
     stored: Stored,
     held: Held,
     check: Check,
@@ -32,11 +66,14 @@ pub(super) struct CredState {
     view: CredentialView,
     /// The last run ended in `Use`, `AskForCode` or a failure the person must act on.
     settled: bool,
+    /// Claims the store refused whose revoke failed. Never held; the pair-state watcher revokes
+    /// them again, because only the credential itself can revoke its row and it rests nowhere.
+    unrevoked: Vec<Credential>,
 }
 
 impl Default for CredState {
     fn default() -> Self {
-        CredState { store: None, stored: Stored::Unread, held: Held::None, check: Check::NotChecked, me: None, bootstrap: Bootstrap::Unknown, view: CredentialView::Checking, settled: false }
+        CredState { store: None, stored: Stored::Unread, held: Held::None, check: Check::NotChecked, me: None, bootstrap: Bootstrap::Unknown, view: CredentialView::Checking, settled: false, unrevoked: vec![] }
     }
 }
 
@@ -53,11 +90,11 @@ impl App {
 
     /// Opened once per run (again by `retry_credential`), outside the lock: a D-Bus connect can
     /// take up to 3 s, and the scheme handler reads `held` meanwhile.
-    fn store(&self) -> Result<Arc<dyn SecretStore>, String> {
+    fn store(&self) -> Result<Arc<dyn SecretStore>, NoStore> {
         if let Some(s) = &self.cred.lock().unwrap().store {
             return s.clone();
         }
-        let opened: Result<Arc<dyn SecretStore>, String> = (self.opts.store)().map(Arc::from);
+        let opened = (self.opts.store)().map(Arc::from).map_err(NoStore::Missing);
         self.cred.lock().unwrap().store.get_or_insert(opened).clone()
     }
 
@@ -71,7 +108,7 @@ impl App {
     }
 
     fn input(&self) -> CredInput {
-        let store = self.store().map(|s| (s.kind(), s.residence()));
+        let store = self.store().map(|s| (s.kind(), s.residence())).map_err(|n| n.detail().to_string());
         let view_only = self.st.lock().unwrap().config.as_ref().is_some_and(|c| c.view_only);
         let phone_paired = self.status.snapshot().phone == PhoneState::Paired;
         let c = self.cred.lock().unwrap();
@@ -152,7 +189,7 @@ impl App {
             (Held::Desktop(_), Some(Ok(s))) => {
                 CredentialView::Full { device: me.device.clone(), store: s.kind(), approvals: if me.permissions.contains(&Permission::Approve) { ApprovalsAt::Here } else { ApprovalsAt::PhoneOnly } }
             }
-            (Held::Viewer(_), Some(Err(detail))) => CredentialView::View { device: me.device.clone(), reason: ViewReason::NoSecretStore { detail: detail.clone() } },
+            (Held::Viewer(_), Some(Err(no))) => CredentialView::View { device: me.device.clone(), reason: no.reason() },
             (Held::Viewer(_), _) => CredentialView::View { device: me.device.clone(), reason: ViewReason::Chosen },
             _ => CredentialView::Failed { reason: "the held credential does not match the store".into() },
         }
@@ -265,7 +302,8 @@ impl App {
         match cp::claim(&self.http, &self.target(), &code.code, kind, &self.opts.node_name) {
             Claim::Claimed { device, cookie } => {
                 self.log(&format!("credential: claimed {kind:?} {device}"));
-                self.hold(kind, cookie);
+                // A refused store is now the store input, so `next` turns to a viewer.
+                let _ = self.hold(kind, cookie);
                 Ok(())
             }
             Claim::Refused if kind == PairKind::Desktop => {
@@ -280,7 +318,9 @@ impl App {
     }
 
     /// Holds a freshly claimed credential and drops the one it replaces, here and on the server.
-    fn hold(&self, kind: PairKind, cookie: Credential) {
+    /// A desktop credential the store does not take is revoked at once and the store is recorded
+    /// as refused, so `next` turns to a viewer: it never lives in memory alone.
+    fn hold(&self, kind: PairKind, cookie: Credential) -> Result<(), NoStore> {
         let old = self.held();
         let new = if kind == PairKind::Desktop { Held::Desktop(cookie.clone()) } else { Held::Viewer(cookie.clone()) };
         match &new {
@@ -290,11 +330,16 @@ impl App {
                 }
             }
             Held::Desktop(_) => {
-                if let Ok(store) = self.store()
-                    && store.residence() == Residence::Resident
-                    && let Err(e) = store.put(&self.store_key(), &cookie)
-                {
-                    self.log(&format!("credential: storing the desktop credential: {e}"));
+                if let Err(no) = self.rest(&cookie) {
+                    self.log(&format!("credential: the store did not keep the desktop credential ({}); revoking it", no.detail()));
+                    if let Err(e) = cp::revoke(&self.http, &self.target(), &cookie) {
+                        self.log(&format!("credential: revoke: {e}; the pair-state watcher tries again"));
+                        self.cred.lock().unwrap().unrevoked.push(cookie);
+                    }
+                    let mut c = self.cred.lock().unwrap();
+                    c.store = Some(Err(no.clone()));
+                    c.bootstrap = Bootstrap::Dead;
+                    return Err(no);
                 }
             }
             Held::None => {}
@@ -310,14 +355,31 @@ impl App {
         c.held = new;
         c.check = Check::NotChecked;
         c.me = None;
+        Ok(())
+    }
+
+    /// A `Resident` store takes a fresh desktop credential now. A `CheckedOut` one takes it only at
+    /// quit, so it shows now, with a throwaway item, that it takes and drops one at all.
+    fn rest(&self, cookie: &Credential) -> Result<(), NoStore> {
+        let store = self.store()?;
+        let key = self.store_key();
+        match store.residence() {
+            Residence::Resident => store.put(&key, cookie),
+            Residence::CheckedOut => {
+                let probe = StoreKey { account: format!("probe:{}", key.account), ..key };
+                store.put(&probe, &Credential::new("write probe".into())).and_then(|()| store.delete(&probe))
+            }
+        }
+        .map_err(|e| NoStore::Refused(store.kind(), e.to_string()))
     }
 
     /// `claim_code`: a desktop code from the phone, typed into the setup window. Leaves view-only.
     pub fn claim_code(&self, req: ClaimCodeRequest, w: &dyn Windows) -> ClaimCodeReply {
-        let reply = {
+        let no_store = |no: NoStore| ClaimCodeReply::Rejected { reason: no.rejection() };
+        let (reply, claimed) = {
             let _one = self.cred_run.lock().unwrap();
-            if let Err(detail) = self.store() {
-                return ClaimCodeReply::Rejected { reason: format!("No secret store on this computer ({detail}), so it can hold only a view-only credential.") };
+            if let Err(no) = self.store() {
+                return no_store(no);
             }
             match cp::claim(&self.http, &self.target(), &req.code, PairKind::Desktop, &self.opts.node_name) {
                 Claim::Claimed { device, cookie } => {
@@ -325,15 +387,14 @@ impl App {
                     if let Err(e) = self.save_config(|c| c.view_only = false) {
                         self.log(&format!("credential: saving desktop.json: {e}"));
                     }
-                    self.hold(PairKind::Desktop, cookie);
-                    ClaimCodeReply::Claimed { device }
+                    (self.hold(PairKind::Desktop, cookie).map_or_else(no_store, |()| ClaimCodeReply::Claimed { device }), true)
                 }
-                Claim::Refused => ClaimCodeReply::Rejected { reason: "That code was not accepted: it is wrong, used or expired. Make a new one on your phone.".into() },
-                Claim::RateLimited => ClaimCodeReply::Rejected { reason: "Too many tries. Wait a minute, then try again.".into() },
-                Claim::Failed(why) => ClaimCodeReply::Rejected { reason: why },
+                Claim::Refused => (ClaimCodeReply::Rejected { reason: "That code was not accepted: it is wrong, used or expired. Make a new one on your phone.".into() }, false),
+                Claim::RateLimited => (ClaimCodeReply::Rejected { reason: "Too many tries. Wait a minute, then try again.".into() }, false),
+                Claim::Failed(why) => (ClaimCodeReply::Rejected { reason: why }, false),
             }
         };
-        if matches!(reply, ClaimCodeReply::Claimed { .. }) {
+        if claimed {
             if let Err(e) = self.run_credential() {
                 self.log(&format!("credential: {e}"));
             }
@@ -355,7 +416,8 @@ impl App {
         Ok(())
     }
 
-    /// "Keyring locked or unavailable": opens the store again and runs the decision from the top.
+    /// "Keyring locked or unavailable", or a store that refused the credential: opens the store
+    /// again and runs the decision from the top.
     pub fn retry_credential(&self, w: &dyn Windows) -> Result<(), String> {
         {
             let mut c = self.cred.lock().unwrap();
@@ -370,9 +432,16 @@ impl App {
         Ok(())
     }
 
-    /// From the pair-state watcher: keeps `approvals` current and notices a revoked credential.
+    /// From the pair-state watcher: revokes `unrevoked` claims, keeps `approvals` current and
+    /// notices a revoked credential.
     pub fn refresh_credential(&self) {
         let Ok(_one) = self.cred_run.try_lock() else { return };
+        let unrevoked = std::mem::take(&mut self.cred.lock().unwrap().unrevoked);
+        let (done, left): (Vec<_>, Vec<_>) = unrevoked.into_iter().partition(|c| cp::revoke(&self.http, &self.target(), c).is_ok());
+        if !done.is_empty() {
+            self.log(&format!("credential: revoked {} refused claim(s)", done.len()));
+        }
+        self.cred.lock().unwrap().unrevoked.extend(left);
         let Some(cred) = self.held().credential().cloned() else { return };
         if !self.cred.lock().unwrap().settled {
             return;

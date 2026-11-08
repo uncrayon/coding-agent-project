@@ -80,7 +80,8 @@ fn desktop_json(app: &alethio_desktop::app::App) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(app.dirs.config_file()).unwrap()).unwrap()
 }
 
-/// A Secret Service that records whether the node was still alive when the shell wrote to it.
+/// A Secret Service that records whether the node was still alive when the shell wrote the
+/// credential (`desktop:<install_id>`) to it.
 struct Watching {
     inner: MemoryStore,
     node: AtomicU32,
@@ -99,6 +100,9 @@ impl SecretStore for Watching {
         self.inner.get(k)
     }
     fn put(&self, k: &StoreKey, c: &Credential) -> Result<(), StoreError> {
+        if !k.account.starts_with("desktop:") {
+            return self.inner.put(k, c);
+        }
         let pid = self.node.load(Ordering::SeqCst);
         if pid == 0 || alive(pid) {
             self.put_while_node_alive.store(true, Ordering::SeqCst);
@@ -214,6 +218,121 @@ fn no_store_means_a_viewer_with_the_reason() {
     again.boot(&Recorder::default()).unwrap();
     assert_eq!((claims(&f, "viewer"), f.live("viewer")), (1, 1), "viewer.cred is used again");
     quit_and_check(&again);
+}
+
+/// A store whose `put` fails while `refuse` is set, as macOS's Keychain does when HOME has no
+/// keychain and the "Keychain Not Found" dialog is dismissed.
+struct Refusing {
+    inner: MemoryStore,
+    refuse: AtomicBool,
+}
+
+impl Refusing {
+    fn new(residence: Residence) -> Arc<Self> {
+        Arc::new(Refusing { inner: MemoryStore::new(residence), refuse: AtomicBool::new(true) })
+    }
+}
+
+impl SecretStore for Refusing {
+    fn kind(&self) -> SecretStoreKind {
+        self.inner.kind()
+    }
+    fn residence(&self) -> Residence {
+        self.inner.residence()
+    }
+    fn get(&self, k: &StoreKey) -> Result<Option<Credential>, StoreError> {
+        self.inner.get(k)
+    }
+    fn put(&self, k: &StoreKey, c: &Credential) -> Result<(), StoreError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(StoreError::Unavailable("The authorization was canceled by the user.".into()));
+        }
+        self.inner.put(k, c)
+    }
+    fn delete(&self, k: &StoreKey) -> Result<(), StoreError> {
+        self.inner.delete(k)
+    }
+}
+
+fn app_on(f: &Fixture, store: &Arc<Refusing>) -> Arc<alethio_desktop::app::App> {
+    let store = store.clone();
+    f.app_with(Box::new(move || Ok(Box::new(store.clone()) as Box<dyn SecretStore>)))
+}
+
+fn view_reason(v: CredentialView) -> ViewReason {
+    match v {
+        CredentialView::View { reason, .. } => reason,
+        v => panic!("not a view: {v:?}"),
+    }
+}
+
+fn refused(store: SecretStoreKind) -> ViewReason {
+    ViewReason::StoreRefused { store, detail: "the secret store is unavailable: The authorization was canceled by the user.".into() }
+}
+
+#[test]
+fn a_store_that_refuses_the_credential_means_a_viewer_with_the_reason_and_a_way_back() {
+    let f = Fixture::new();
+    let store = Refusing::new(Residence::Resident);
+    let app = app_on(&f, &store);
+    app.boot(&Recorder::default()).unwrap();
+    assert_eq!(view_reason(app.credential_view()), refused(SecretStoreKind::Keychain));
+    assert_eq!(state(&app).credential, app.credential_view(), "run/state.json shows the same view");
+    assert_eq!((claims(&f, "desktop"), f.live("desktop"), f.live("viewer")), (1, 0, 1), "the desktop row the store refused is revoked");
+    assert!(matches!(app.held(), Held::Viewer(_)));
+    assert!(store.inner.is_empty());
+
+    let w = Recorder::default();
+    app.retry_credential(&w).unwrap();
+    assert_eq!(
+        app.credential_view(),
+        CredentialView::NeedsCode { reason: "No phone is paired, and getting full control back needs one: Reset pairing gives this computer a new credential.".into() },
+        "Try again opens the store again; the refused claim spent the desktop bootstrap"
+    );
+    let reply = app.claim_code(ClaimCodeRequest { code: f.phone_desktop_code() }, &w);
+    assert_eq!(reply, ClaimCodeReply::Rejected { reason: "The Keychain did not keep this computer's key (the secret store is unavailable: The authorization was canceled by the user.). Press Try again.".into() });
+    assert_eq!(view_reason(app.credential_view()), refused(SecretStoreKind::Keychain));
+    assert_eq!((claims(&f, "desktop"), f.live("desktop"), f.live("viewer")), (2, 0, 1), "the phone's desktop row is revoked too");
+
+    store.refuse.store(false, Ordering::SeqCst);
+    app.retry_credential(&w).unwrap();
+    assert!(matches!(app.credential_view(), CredentialView::NeedsCode { .. }), "{:?}", app.credential_view());
+    let ok = app.claim_code(ClaimCodeRequest { code: f.phone_desktop_code() }, &w);
+    assert!(matches!(ok, ClaimCodeReply::Claimed { .. }), "{ok:?}");
+    assert!(full(SecretStoreKind::Keychain, ApprovalsAt::PhoneOnly)(&app.credential_view()), "{:?}", app.credential_view());
+    assert_eq!((claims(&f, "desktop"), f.live("desktop"), f.live("viewer"), store.inner.len()), (3, 1, 0, 1), "full control is back, with the key at rest");
+    assert_eq!(w.navigated.lock().unwrap().len(), 4, "the main window reloads after each Try again and each claim");
+    quit_and_check(&app);
+}
+
+#[test]
+fn a_secret_service_that_refuses_writes_means_a_viewer_not_full() {
+    let f = Fixture::new();
+    let store = Refusing::new(Residence::CheckedOut);
+    let app = app_on(&f, &store);
+    app.boot(&Recorder::default()).unwrap();
+    assert_eq!(view_reason(app.credential_view()), refused(SecretStoreKind::SecretService), "the credential could not go back at quit");
+    assert_eq!((claims(&f, "desktop"), f.live("desktop"), f.live("viewer")), (1, 0, 1), "the desktop row is revoked while workerd still runs");
+    assert!(matches!(app.held(), Held::Viewer(_)));
+    assert!(store.inner.is_empty());
+    quit_and_check(&app);
+}
+
+#[test]
+fn a_refused_claim_the_control_plane_did_not_revoke_is_revoked_by_the_pair_state_watcher() {
+    let f = Fixture::new();
+    std::fs::write(f.fake("fail-revoke-once"), "").unwrap();
+    let store = Refusing::new(Residence::Resident);
+    let app = app_on(&f, &store);
+    app.boot(&Recorder::default()).unwrap();
+    assert_eq!(view_reason(app.credential_view()), refused(SecretStoreKind::Keychain));
+    assert!(!f.fake("fail-revoke-once").exists(), "the revoke of the refused claim answered 503");
+    assert_eq!((f.live("desktop"), f.live("viewer")), (1, 1), "so the refused claim is still live");
+    app.refresh_credential();
+    assert_eq!((f.live("desktop"), f.live("viewer")), (0, 1), "the watcher's next tick revokes it");
+    app.refresh_credential();
+    assert_eq!(f.requests().lines().filter(|l| l.starts_with("POST /api/me/revoke ")).count(), 2, "and only once more");
+    quit_and_check(&app);
 }
 
 #[test]

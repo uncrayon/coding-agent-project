@@ -21,7 +21,7 @@ function h(tag, attrs, ...kids) {
 function put(el, key, build) {
   if (el.dataset.key === key) return;
   el.dataset.key = key;
-  el.replaceChildren(...[build()].flat());
+  el.replaceChildren(...[build()].flat().filter((kid) => kid !== null && kid !== undefined && kid !== false));
 }
 
 let status = null;
@@ -55,6 +55,9 @@ async function act(cmd, args) {
   }
 }
 
+/** Opens the secret store again and reruns the credential decision; a stale code error goes. */
+const retryButton = () => h("button", { "data-testid": "retry-credential", on: { click: () => ((claimError = ""), act("retry_credential")) } }, "Try again");
+
 /** The credential block (docs/M5.1-PLAN.md §4). No variant holds a credential. */
 function credentialBlock(s) {
   const c = s.credential;
@@ -71,12 +74,23 @@ function credentialBlock(s) {
         h("p", {}, `Full control, key in ${store[c.store] ?? c.store}.`),
         h("p", { class: "note" }, c.approvals === "here" ? "Approvals: here and on your phone." : "Approvals: phone only (set on your phone)."),
       );
-    case "view":
+    case "view": {
+      const r = c.reason;
+      const where = store[r.store] ?? r.store;
+      if (r.t === "store_refused")
+        return h(
+          "div",
+          { ...attrs, "data-reason": r.t, "data-store": r.store },
+          h("p", {}, `View only: ${where} did not keep this computer's key (${r.detail}).`),
+          h("p", { class: "note" }, `When ${where} can store it, press Try again. Full control then needs a new code from your phone, or Reset pairing: the code this computer used is spent.`),
+          retryButton(),
+        );
       return h(
         "div",
-        { ...attrs, "data-reason": c.reason.t },
-        h("p", {}, c.reason.t === "no_secret_store" ? `View only: no secret store found (${c.reason.detail}). Start ${name} in a desktop session with a keyring to get full control.` : "View only on this computer."),
+        { ...attrs, "data-reason": r.t },
+        h("p", {}, r.t === "no_secret_store" ? `View only: no secret store found (${r.detail}). Start ${name} in a desktop session with a keyring to get full control.` : "View only on this computer."),
       );
+    }
     case "needs_code":
       return h(
         "div",
@@ -93,7 +107,7 @@ function credentialBlock(s) {
         resetBlock("Reset pairing"),
       );
     case "failed":
-      return h("div", attrs, h("p", {}, c.reason), h("button", { "data-testid": "retry-credential", on: { click: () => act("retry_credential") } }, "Try again"));
+      return h("div", attrs, h("p", {}, c.reason), retryButton());
   }
   return h("p", attrs, c.t);
 }
@@ -102,7 +116,7 @@ function credentialBlock(s) {
 function viewOnlyBlock(s) {
   const c = s.credential;
   const on = c.t === "view" && c.reason.t === "chosen";
-  const noStore = c.t === "view" && c.reason.t === "no_secret_store";
+  const noStore = c.t === "view" && c.reason.t !== "chosen";
   const phone = s.phone.t === "paired";
   const toggle = h("input", {
     type: "checkbox",

@@ -89,6 +89,7 @@ const server = http.createServer((q, r) => {
     if (q.url === "/api/me" || q.url === "/api/me/revoke") {
       const d = caller(q);
       if (!d) return send(r, 401, { error: "unauthorized" });
+      if (q.method === "POST" && q.url === "/api/me/revoke" && fs.existsSync(path.join(fake, "fail-revoke-once"))) { fs.rmSync(path.join(fake, "fail-revoke-once")); return send(r, 503, { error: "read_only" }); }
       if (q.method === "POST" && q.url === "/api/me/revoke") { const all = load(); all.devices.find((x) => x.id === d.id).revoked = true; save(all); return send(r, 204); }
       return send(r, 200, { device: d.id, name: d.name, scope: d.kind === "viewer" ? "view" : "full", kind: d.kind, permissions: perms(d.kind) });
     }
@@ -184,10 +185,11 @@ impl Fixture {
         std::fs::read_to_string(self.fake("requests")).unwrap_or_default()
     }
 
-    /// A desktop code as the phone's Settings, Pair, Desktop would mint it.
+    /// A fresh desktop code as the phone's Settings, Pair, Desktop would mint it.
     pub fn phone_desktop_code(&self) -> String {
-        let code = "4242-123456789012".to_string();
-        std::fs::write(self.fake("phone-codes"), format!("{code} desktop\n")).unwrap();
+        let before = std::fs::read_to_string(self.fake("phone-codes")).unwrap_or_default();
+        let code = format!("4242-{}", 123456789012 + before.lines().count());
+        std::fs::write(self.fake("phone-codes"), format!("{before}{code} desktop\n")).unwrap();
         code
     }
 }

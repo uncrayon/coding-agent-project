@@ -153,6 +153,8 @@ pub enum ApprovalsAt {
 #[ts(export)]
 pub enum ViewReason {
     NoSecretStore { detail: String },
+    /// The store is there but would not keep a desktop credential this run claimed; the claim is revoked.
+    StoreRefused { store: SecretStoreKind, detail: String },
     Chosen,
 }
 

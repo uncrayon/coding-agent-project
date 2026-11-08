@@ -514,6 +514,7 @@ function viewReason(v: unknown, p: string): P.ViewReason {
   const o = obj(v, p);
   const t = str(o.t, `${p}.t`);
   if (t === "no_secret_store") return { t, detail: str(o.detail, `${p}.detail`) };
+  if (t === "store_refused") return { t, store: secretStoreKind(o.store, `${p}.store`), detail: str(o.detail, `${p}.detail`) };
   if (t === "chosen") return { t };
   return fail(`${p}.t`, `unknown view reason ${JSON.stringify(t)}`);
 }
