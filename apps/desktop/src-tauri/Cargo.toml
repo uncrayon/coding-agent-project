@@ -25,7 +25,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tauri.workspace = true
+tauri = { workspace = true, features = ["process-relaunch-dangerous-allow-symlink-macos"] }
 time.workspace = true
 url.workspace = true
 zeroize.workspace = true
