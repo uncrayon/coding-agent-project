@@ -414,12 +414,8 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
         .filter(|k| i.proxy_env == ProxyEnv::Keep || !PROXY_VARS.contains(k))
         .filter_map(|k| (i.node_env)(k).map(|v| (k.to_string(), v)))
         .collect();
-    let no_proxy = |k: &str| match (i.node_env)(k) {
-        Some(v) if !v.is_empty() => format!("{v},127.0.0.1,localhost"),
-        _ => "127.0.0.1,localhost".into(),
-    };
-    env.push(("NO_PROXY".into(), no_proxy("NO_PROXY")));
-    env.push(("no_proxy".into(), no_proxy("no_proxy")));
+    env.push(("NO_PROXY".into(), crate::connector::proxy::no_proxy_with_loopback((i.node_env)("NO_PROXY"))));
+    env.push(("no_proxy".into(), crate::connector::proxy::no_proxy_with_loopback((i.node_env)("no_proxy"))));
     let node_dir = i.paths.node_bin.parent().map(s).filter(|d| !d.is_empty());
     match (env.iter_mut().find(|(k, _)| k == "PATH"), node_dir) {
         (Some((_, path)), Some(d)) => *path = format!("{d}:{path}"),

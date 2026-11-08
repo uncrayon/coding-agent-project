@@ -175,7 +175,7 @@ struct Record {
 }
 
 fn reqwest_client() -> reqwest::Client {
-    let mut b = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
+    let mut b = crate::connector::proxy::http_client(crate::connector::proxy::process_env()).connect_timeout(Duration::from_secs(20));
     if let Ok(path) = std::env::var("SSL_CERT_FILE")
         && let Ok(pem) = std::fs::read(&path)
         && let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem)
