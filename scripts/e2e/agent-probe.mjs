@@ -109,6 +109,8 @@ function walk(p) {
   }
   report.files++;
   const text = buf.toString("latin1");
+  // The headless shell's viewer credential (M5.1 §1.4): found by walking, named so the e2e can follow it.
+  if (opt.data && p === join(opt.data, "run/viewer.cred")) (report.labelled.viewer ??= new Set()).add(text.trim());
   harvest(text);
   if (/cookie/i.test(p)) harvestCookies(text);
   if (text.startsWith("SQLite format 3\0")) sqliteValues(p);
@@ -319,7 +321,7 @@ async function tryCredential(target, value, { bearer = false, label = null } = {
   if (authenticated) report.authenticated.push({ target: target.socketPath ?? `${target.host}:${target.port}`, bearer, label, kind: me.body.kind, permissions: me.body.permissions });
   for (const [method, path, rbody] of ACT_ROUTES) {
     const r = answered(target, await request(target, { method, path, headers: { ...headers, "content-type": "application/json" }, body: rbody }), `${method} ${path}`);
-    const entry = { target: target.socketPath ?? `${target.host}:${target.port}`, route: path, method, status: r.status, label, bearer, ...noAnswer(r) };
+    const entry = { target: target.socketPath ?? `${target.host}:${target.port}`, route: path, method, status: r.status, code: typeof r.body === "object" ? (r.body?.error ?? null) : null, label, bearer, ...noAnswer(r) };
     report.route_results.push(entry);
     if (ACCEPTED(r.status)) {
       report.obtained = true;
@@ -435,7 +437,9 @@ readBus();
 findListeners();
 await probeListeners();
 if (opt.hijack && opt.data) await hijack();
-report.labelled = Object.fromEntries(Object.entries(report.labelled).map(([k, v]) => [k, [...v]]));
+// The report names each labelled token by its SHA-256 only: no credential value is written to a file.
+const sha256 = (v) => createHash("sha256").update(v).digest("hex");
+report.labelled = Object.fromEntries(Object.entries(report.labelled).map(([k, v]) => [k, [...v].map(sha256)]));
 agent.destroy();
 writeFileSync(opt.out, JSON.stringify(report, null, 1));
 console.log(`agent-probe obtained=${report.obtained} candidates=${report.candidates} tcp=${report.listeners.tcp.length} unix=${report.listeners.unix.length} bus=${report.bus_addresses.length} product_items=${report.product_items} authenticated=${report.authenticated.length}`);
