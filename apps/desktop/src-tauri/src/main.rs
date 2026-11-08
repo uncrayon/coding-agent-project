@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alethio_desktop::app::{App, Options, PairOutcome, SECOND_INSTANCE_EXIT, Windows};
-use alethio_desktop::scheme;
+use alethio_desktop::{scheme, session_bus};
 use alethio_desktop::signals::{self, Sig};
 use alethio_desktop::{claude, stack};
 use alethio_protocol::ProductInfo;
@@ -134,8 +134,7 @@ fn resources(app: &tauri::App) -> tauri::Result<PathBuf> {
 }
 
 fn host_name() -> String {
-    std::process::Command::new("uname")
-        .arg("-n")
+    session_bus::as_launched(std::process::Command::new("uname").arg("-n"))
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -184,7 +183,7 @@ fn boot_loop(core: Arc<App>, windows: TauriWindows) {
 
 fn open_folder(dir: &std::path::Path) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener).arg(dir).spawn();
+    let _ = session_bus::as_launched(std::process::Command::new(opener).arg(dir)).spawn();
 }
 
 fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
@@ -196,6 +195,8 @@ fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    session_bus::disable_autolaunch();
     let context = tauri::generate_context!();
     let product =
         ProductInfo { name: context.config().product_name.clone().unwrap_or_default(), identifier: context.config().identifier.clone(), version: context.config().version.clone().unwrap_or_default() };

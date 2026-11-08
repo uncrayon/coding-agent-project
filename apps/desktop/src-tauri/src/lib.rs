@@ -15,6 +15,7 @@ pub mod lan;
 pub mod qr;
 pub mod scheme;
 pub mod secret_store;
+pub mod session_bus;
 pub mod sidecar;
 pub mod signals;
 pub mod stack;
