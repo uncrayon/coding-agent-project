@@ -155,7 +155,11 @@ fn base_env(host: &HostEnv, dirs: &AppDirs, paths: &Paths) -> Vec<(String, Strin
 /// What workerd is told about who may reach it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listen {
+    /// The held loopback listener's port, from its `local_addr()`.
     pub port: u16,
+    /// The held listener, passed to every workerd as fd 3 (`-S http=3`): the port is never free
+    /// while the shell runs, so no other process can take it when workerd is down.
+    pub fd: i32,
     /// The LAN address while LAN listening is on and an address exists.
     pub lan: Option<IpAddr>,
     /// The macOS `<LocalHostName>.local` name, an extra origin.
@@ -192,6 +196,9 @@ pub fn node_env(host: &HostEnv, dirs: &AppDirs, paths: &Paths) -> Vec<(String, S
     env
 }
 
+/// The fd number the held listener has in workerd.
+pub const HELD_FD: i32 = 3;
+
 pub fn workerd_args(dirs: &AppDirs, paths: &Paths, listen: &Listen) -> Vec<OsString> {
     let lan = match listen.lan {
         Some(a) => SocketAddr::new(a, listen.port).to_string(),
@@ -199,7 +206,7 @@ pub fn workerd_args(dirs: &AppDirs, paths: &Paths, listen: &Listen) -> Vec<OsStr
     };
     let mut disk = OsString::from("do-disk=");
     disk.push(&dirs.cp);
-    vec!["serve".into(), paths.cp_config.clone().into(), "-s".into(), format!("http=127.0.0.1:{}", listen.port).into(), "-s".into(), format!("lan={lan}").into(), "-d".into(), disk]
+    vec!["serve".into(), paths.cp_config.clone().into(), "-S".into(), format!("http={HELD_FD}").into(), "-s".into(), format!("lan={lan}").into(), "-d".into(), disk]
 }
 
 /// `spec` run under `alethio-node guard --parent <shell pid>`: the guard leads the group, and
@@ -227,9 +234,17 @@ pub fn specs(host: &HostEnv, dirs: &AppDirs, paths: &Paths, r: &Resolved, listen
         env: workerd_env(host, dirs, paths, listen, entries, epoch),
         log: dirs.log("workerd"),
         health: Some(listen.loopback()),
+        pass_fd: Some(listen.fd),
     };
-    let n =
-        SidecarSpec { name: SidecarName::Node, program: paths.alethio_node.clone(), args: serve_args(dirs, paths, r, limits), env: node_env(host, dirs, paths), log: dirs.log("node"), health: None };
+    let n = SidecarSpec {
+        name: SidecarName::Node,
+        program: paths.alethio_node.clone(),
+        args: serve_args(dirs, paths, r, limits),
+        env: node_env(host, dirs, paths),
+        log: dirs.log("node"),
+        health: None,
+        pass_fd: None,
+    };
     Specs {
         workerd: guarded(&paths.alethio_node, parent, crate::sidecar::RestartPolicy::workerd().stop_grace, w),
         node: guarded(&paths.alethio_node, parent, crate::sidecar::RestartPolicy::node().stop_grace, n),
@@ -247,6 +262,7 @@ pub enum CodeKind {
     Node,
     Device,
     Viewer,
+    Desktop,
 }
 
 /// A bootstrap code minted by `codes.mjs`. The code is a secret: its Debug form hides it.
@@ -414,7 +430,7 @@ mod tests {
     fn workerd_env_is_exactly_workerd_env_whatever_the_shell_holds() {
         let (dirs, paths) = fixture();
         let host = HostEnv::read(hostile_env);
-        let listen = Listen { port: 4000, lan: None, lan_host: None };
+        let listen = Listen { port: 4000, fd: 9, lan: None, lan_host: None };
         let env = workerd_env(&host, &dirs, &paths, &listen, &["1234:aa:bb:viewer".into()], 2);
         let mut got = keys(&env);
         got.sort_unstable();
@@ -487,17 +503,18 @@ mod tests {
     #[test]
     fn no_address_keeps_workerd_on_loopback_only() {
         let (dirs, paths) = fixture();
-        let listen = Listen { port: 4000, lan: None, lan_host: Some("mac.local".into()) };
+        let listen = Listen { port: 4000, fd: 9, lan: None, lan_host: Some("mac.local".into()) };
         let args = workerd_args(&dirs, &paths, &listen);
         assert!(args.iter().any(|a| a == "lan=127.0.0.1:0"));
-        assert!(args.iter().any(|a| a == "http=127.0.0.1:4000"));
+        assert!(args.windows(2).any(|w| w[0] == "-S" && w[1] == "http=3"), "workerd serves the held listener, never a port it binds");
+        assert!(!args.iter().any(|a| a.to_str().is_some_and(|a| a.starts_with("http=127.0.0.1"))));
         assert_eq!(listen.origins(), ["http://127.0.0.1:4000", "http://localhost:4000"]);
     }
 
     #[test]
     fn a_lan_address_adds_the_socket_and_both_origins() {
         let (dirs, paths) = fixture();
-        let listen = Listen { port: 4000, lan: Some("192.168.1.20".parse().unwrap()), lan_host: Some("mac.local".into()) };
+        let listen = Listen { port: 4000, fd: 9, lan: Some("192.168.1.20".parse().unwrap()), lan_host: Some("mac.local".into()) };
         let args = workerd_args(&dirs, &paths, &listen);
         assert!(args.iter().any(|a| a == "lan=192.168.1.20:4000"));
         assert_eq!(listen.origins(), ["http://127.0.0.1:4000", "http://localhost:4000", "http://192.168.1.20:4000", "http://mac.local:4000"]);
@@ -506,7 +523,8 @@ mod tests {
     #[test]
     fn guarded_specs_run_through_the_guard_with_the_shell_as_parent() {
         let (dirs, paths) = fixture();
-        let s = specs(&HostEnv::default(), &dirs, &paths, &Resolved { port: 4000, claude: None }, &Listen { port: 4000, lan: None, lan_host: None }, &[], 0, None);
+        let s = specs(&HostEnv::default(), &dirs, &paths, &Resolved { port: 4000, claude: None }, &Listen { port: 4000, fd: 9, lan: None, lan_host: None }, &[], 0, None);
+        assert_eq!((s.workerd.pass_fd, s.node.pass_fd), (Some(9), None), "only workerd gets the listener");
         for (spec, grace) in [(&s.workerd, "2000"), (&s.node, "5000")] {
             assert_eq!(spec.program, paths.alethio_node);
             let a: Vec<&str> = spec.args.iter().map(|a| a.to_str().unwrap()).collect();

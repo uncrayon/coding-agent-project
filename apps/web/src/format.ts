@@ -13,3 +13,12 @@ export const stateLabel = (s: SessionState | "killing") => s.replace("_", " ");
 export function tokens(n: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n);
 }
+
+/** A link from data an agent or a webhook sender wrote: an `href` only for an `https:` URL (M5.1 §1.7). */
+export function safeHref(url: string): string | undefined {
+  try {
+    return new URL(url).protocol === "https:" ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}

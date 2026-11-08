@@ -193,14 +193,24 @@ To pair a phone on your LAN, add `--listen <lan address>:8791` to
 the device cookie is not `Secure`, and the script prints a warning. To start
 over, stop both processes and delete `.data/`.
 
-## The desktop app (M5)
+## The desktop app (M5, M5.1)
 
 Since M5 the whole local stack installs as one app on a Mac (or a Linux
 desktop): the control plane on a bundled workerd, the node, a Node.js runtime
-and the Codex, Pi and `dsh` harnesses. The app's own window shows your
-sessions read-only. Approvals, new tasks and pairing stay on your phone,
-because an agent runs as your OS user and could read anything the desktop
-holds (`docs/M5-PLAN.md` §3).
+and the Codex, Pi and `dsh` harnesses. Since M5.1 the app's main window is a
+full client with the phone's screens: New task, follow-up messages, End
+session, and approvals when your phone allows them (below).
+
+The desktop's credential is held by the app, never by its web view, and kept
+at rest in the OS secret store: the login Keychain on macOS, the Secret
+Service on Linux (GNOME Keyring, KWallet or another provider on the D-Bus
+session bus, unlocked). The app reaches its control plane through itself, so
+no other program on the computer can use that credential while the app runs
+(`docs/M5.1-PLAN.md` §1.5, §3). On Linux the item is read out of the keyring
+at launch and written back at quit, so while the app is not running any
+program you run as this user can read it. With no secret store (a headless
+Linux box, no `DBUS_SESSION_BUS_ADDRESS`, no keyring daemon) the app falls
+back to M5's view-only window and the setup window says why.
 
 ### Get the DMG
 
@@ -231,8 +241,9 @@ a Mac: `pnpm install --frozen-lockfile`, `pnpm --filter @alethio/web build`,
 ### First run
 
 On first launch the app starts workerd and the node, enrolls the node, and
-opens two windows: the main window (the PWA, in view mode) and the setup
-window. The setup window shows each sidecar, each harness and Claude Code.
+opens two windows: the main window (the PWA) and the setup window. The setup
+window shows each sidecar, each harness, Claude Code, and the credential: full
+control and where it is kept, or view only and why.
 
 - **Set a key.** Pick DeepSeek or OpenRouter, paste the key, Save. The key goes
   straight to the node's secrets (`alethio-node secrets set --stdin`) and is
@@ -251,11 +262,29 @@ window. The setup window shows each sidecar, each harness and Claude Code.
   you trust. If the macOS firewall is on, allow incoming connections for
   workerd when asked. The code works once; Pair another phone from Settings on
   the paired phone.
-- **Run a session.** On the phone, New task. The desktop shows the session,
-  its events and its tree as they run, and "Approve on your phone" for an
-  approval.
-- **Lost phone.** Reset pairing in the setup window revokes every phone and
-  the desktop view, keeps sessions, and shows a new phone code.
+- **Run a session.** New task, on the desktop or on the phone. Leave "Keep it
+  open for follow-ups" on to talk to the agent after its turn: type in the box
+  under the stream and Send (or Ctrl+Enter, Cmd+Enter on a Mac); the box is
+  disabled while the agent works. End session (Stop for a one-turn task)
+  stops it from either device. Sessions belong to you, not to a device: one
+  started on the desktop shows on the phone, and the other way round.
+- **Approvals only from the phone.** On by default. While it is on, the
+  desktop shows "Approve on your phone" for an approval and can neither
+  approve nor mint pairing codes; the control plane refuses it, not just the
+  screen. Turn it off on the phone in Settings, "Approvals only from the
+  phone", and within a few seconds the desktop's window offers the approval's
+  choices. Only a phone can change this or any other setting.
+- **View only on this computer.** The setup window's switch, for a shared
+  screen: the desktop credential is revoked and the window shows sessions
+  read-only. Turning it off needs a desktop code from the phone (Settings,
+  Pair, Desktop) typed into the setup window, so it is disabled until a phone
+  is paired.
+- **Lost phone, or "Enter a code".** Reset pairing in the setup window revokes
+  every phone and desktop credential, keeps sessions, gives this computer full
+  control again and shows a new phone code. The setup window asks for a code
+  when the keyring lost the credential (a wiped or locked keyring, or a crash
+  on Linux while the credential was read out): use a desktop code from the
+  phone, or Reset pairing.
 
 The menu has Setup and pairing, Open data folder and Quit. Quitting, or a
 crash of the app, stops workerd, the node and every harness.
@@ -424,6 +453,7 @@ ignored. Real delivery from GitHub is BLOCKED here: no GitHub credentials.
 | `scripts/e2e-m2.sh` | The M2 acceptance run: the same task, skill and MCP server on every harness from the phone, through the gateway and the hub, plus isolation, denial and revocation checks. Ends with `VERDICT: PASS`. | one turn per harness, at most $0.02 |
 | `scripts/e2e-m4.sh` | The M4 acceptance run: a second node in its own Docker container, placement and the offline queue, the container and dolt providers, a signed GitHub webhook, replication from local workerd to the `alethio-dev` Worker on Cloudflare (sync) and to Celld (async) with matching chain shas and table digests, the phone on the replica, a migration, a cross-node tree sharing code through the repo remote, a hand-off from the phone and a force-promote with park-and-resend, all under a deterministic writer. Ends with `VERDICT: PASS`. | a few turns per scenario, at most $0.10 |
 | `scripts/e2e-m5.sh` | The M5 acceptance run: the `.deb` built from the tree, installed with apt and driven by `tauri-driver` as the user `alethio-e2e` under Xvfb; keys typed into the setup window and scanned for; the QR code decoded and a phone Chromium paired over the LAN; the desktop's own cookie refused on every write; a Claude Code session approved from the phone; one-word turns on Codex, Pi and `dsh`; a cold harness probe; killed sidecars; reset pairing; no process left after a quit or a crash. Ends with `VERDICT: PASS`. | a few turns, at most $0.03 |
+| `scripts/e2e-m5.1.sh` | The M5.1 acceptance run: the same installed `.deb` with gnome-keyring on a private D-Bus session; the desktop's credential in the Secret Service and nowhere else; a phone paired, and a machine paired from the phone; a Claude Code conversation started in the desktop's window, approved on the phone, followed up, approved and ended from the desktop; one follow-up each on Codex, Pi and `dsh`; a same-user agent probe of every file, process, listener and the keyring that must obtain nothing; view-only and back; screen parity at phone and desktop widths; quit and crash; reset pairing; a secret scan. Prints `GAP` lines for the user to accept and ends with `VERDICT: PASS`. | a few turns, at most $0.03 |
 | `scripts/ci-mac.sh` | Pushes `wip/m5` to run the `desktop` workflow (macOS DMGs and their smoke test), within 8 runs and 2,000 billed minutes; `--budget` prints what is used. | none |
 | `scripts/secret-scan.sh <paths>` | Looks for provider keys, session tokens and given literals in files; `--cached` scans staged files. | none |
 
@@ -432,8 +462,8 @@ In a session whose egress proxy adds the real DeepSeek key, any value works
 (`e2e-m1.sh` uses `proxy-injected`, `e2e-m2.sh` a random sentinel it then
 looks for in every log and file). Each run writes its logs, data and
 screenshots to `.e2e/run-<timestamp>/`, `.e2e/m2-<timestamp>/` or
-`.e2e/m3-<timestamp>/`, `.e2e/m4-<timestamp>/` or `.e2e/m5-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
-(`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3, `k,n,w,g,m,x,h,f,p` for M4, `i,f,k,p,v,s,h,c,r,q,w,z` for M5; `e2e-m5.sh --no-build` reuses the last `.deb`). `e2e-m4.sh` needs
+`.e2e/m3-<timestamp>/`, `.e2e/m4-<timestamp>/`, `.e2e/m5-<timestamp>/` or `.e2e/m51-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
+(`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3, `k,n,w,g,m,x,h,f,p` for M4, `i,f,k,p,v,s,h,c,r,q,w,z` for M5, `i,b,p,s,a,v,w,q,r,z` for M5.1; `--no-build` reuses the last `.deb`). `e2e-m4.sh` needs
 Docker and the Cloudflare token through the proxy; it deploys `alethio-dev`,
 wipes it at the end, redeploys it without the wipe window, and prints one
 `TEMPORARY` line per resource it created. With `--skip-cf` it puts a second
@@ -442,9 +472,13 @@ Cloudflare's is towards local) where Cloudflare would be, prints each
 Cloudflare leg as `INCONCLUSIVE quota` with the command that runs it later,
 and exits 2 when everything that ran passed. `e2e-m2.sh` also takes `--harnesses`, uses port `E2E_M2_PORT`
 (default 8805), and refuses a second concurrent run. To see the control plane
-and node logs, pass `--log`. `e2e-m5.sh` drives the app with `tauri-driver`,
-which it copies from `.probe/m5/tools/bin`; a fresh clone has none, so build it
-there once with
-`cargo install --locked --root .probe/m5/tools tauri-driver@2.1.0`. It also
-needs Xvfb and the apt packages pinned in `scripts/e2e/tools.json`
-(`webkit2gtk-driver` provides `/usr/bin/WebKitWebDriver`).
+and node logs, pass `--log`. `e2e-m5.sh` (the view-only fallback with no
+secret store) and `e2e-m5.1.sh` (the full desktop, with gnome-keyring on a
+private D-Bus session) drive the installed `.deb` with `tauri-driver` under
+Xvfb and both start with `scripts/e2e/desktop-preflight.sh`, which refuses a checkout
+the e2e user `alethio-e2e` cannot reach (any clone under the mode-700
+`/tmp/claude-0`: clone outside it), refuses when an apt package pinned in
+`scripts/e2e/tools.json` is missing (`webkit2gtk-driver` provides
+`/usr/bin/WebKitWebDriver`), and installs `tauri-driver` 2.1.0 into the
+git-ignored tool root `.tools/` with `cargo install --locked`, checking the
+crate's SHA-256 against `tools.json`. It also needs Xvfb.

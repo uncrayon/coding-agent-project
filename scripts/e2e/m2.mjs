@@ -310,6 +310,7 @@ async function startTask(page, h, nonce) {
   await chip("pick-model", MODEL).click();
   await chip("pick-effort", effort).click();
   await shot(page, `${h}-new-task`);
+  await page.getByTestId("new-task-follow-ups").uncheck();
   await page.locator("[data-testid=start]:not([disabled])").click({ timeout: 30_000 });
   await page.waitForURL(/\/s\/[0-9A-Z]{26}$/, { timeout: 15_000 });
   return { h, ulid: page.url().split("/s/")[1], effort, nonce, taps: 0, environ: [], startedAt: Date.now(), runningAt: null };

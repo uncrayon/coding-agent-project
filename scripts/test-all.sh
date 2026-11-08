@@ -38,12 +38,17 @@ fi
 run pnpm-test pnpm -r --if-present test
 [ -x scripts/dev-local.sh ] && run dev-local scripts/dev-local.sh --check
 [ -f scripts/e2e/view.mjs ] && run web-view node scripts/e2e/view.mjs --screens --settings --session --tree --machines --replication --inbox
+[ -f scripts/e2e/view.mjs ] && run web-parity node scripts/e2e/view.mjs --parity
+run web-html node scripts/check-web-html.mjs
 [ -f scripts/e2e/view.mjs ] && run web-view-desktop node scripts/e2e/view.mjs --screens --settings --session --tree --machines --desktop --design
 run workflow node scripts/check-workflow.mjs .github/workflows/desktop.yml
 run workflow-self-test node scripts/check-workflow.mjs --self-test
 run check-bundle node scripts/check-bundle.mjs --self-test
 run ci-mac-dry-run scripts/ci-mac-dry-run.sh
 run product-name bash -c '! rg -n --fixed-strings "$(node -p "require(\"./product.json\").name")" apps/web/src apps/web/public apps/desktop/ui apps/desktop/src-tauri/src apps/desktop/src-tauri/tauri.conf.json'
+
+echo "== desktop-preflight (informational): scripts/e2e/desktop-preflight.sh --for e2e-m5.1 --check"
+scripts/e2e/desktop-preflight.sh --for e2e-m5.1 --check || true
 
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILED ${failed[*]}"

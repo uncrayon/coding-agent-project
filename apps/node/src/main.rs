@@ -207,6 +207,17 @@ async fn serve(args: Args) -> Result<ExitCode> {
     };
     let (work_root_for_providers, harness_dir_for_providers) = (work_root.clone(), paths.harness_dir.clone());
     let gateway_models = local.gateway.models();
+    // A provider key set by `secrets set` while serving (the desktop's setup window) changes which
+    // models are available; the connector reports it like a harness transition.
+    let (models_tx, models_rx) = tokio::sync::watch::channel(gateway_models.clone());
+    let gateway = local.gateway.clone();
+    tokio::spawn(async move {
+        while !models_tx.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let now = gateway.models();
+            models_tx.send_if_modified(|m| *m != now && { *m = now; true });
+        }
+    });
     let model_ids: Vec<String> = gateway_models.iter().map(|m| m.id.clone()).collect();
     let missing = missing_harnesses(&paths);
     let (harnesses, harness_updates) = if peer == PeerSupport::Verified {
@@ -286,6 +297,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let mut opts = connector::Opts::new(Some(cps));
     opts.current = current_cp;
     opts.harnesses = harness_updates;
+    opts.models = Some(models_rx);
     let repush_store = store.clone();
     opts.on_moved = Some(Arc::new(move |reason| {
         if reason == MovedReason::Force {

@@ -11,11 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alethio_desktop::app::{App, Options, PairOutcome, SECOND_INSTANCE_EXIT, Windows};
+use alethio_desktop::scheme;
 use alethio_desktop::signals::{self, Sig};
 use alethio_desktop::{claude, stack};
 use alethio_protocol::ProductInfo;
 use tauri::menu::{Menu, MenuItem, Submenu};
-use tauri::{AppHandle, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::http::{Request, Response};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, RunEvent, Runtime, UriSchemeContext, UriSchemeResponder, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static QUIT_DONE: AtomicBool = AtomicBool::new(false);
@@ -43,22 +46,27 @@ impl<R: Runtime> TauriWindows<R> {
         s.build().map(|_| ())
     }
 
-    fn main_window_allows(port: u16, url: &tauri::Url) -> bool {
-        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port)
-    }
 }
 
 impl<R: Runtime> Windows for TauriWindows<R> {
+    /// `main` at `cp://localhost/`: it cannot navigate away or open a window, and it has no
+    /// capability, so the PWA cannot call the shell (docs/M5.1-PLAN.md §1.5).
     fn open(&self, main_url: &str, setup: bool) -> std::io::Result<()> {
         let url: tauri::Url = main_url.parse().map_err(std::io::Error::other)?;
-        let port = url.port().unwrap_or(0);
-        let mut main = WebviewWindowBuilder::new(&self.handle, "main", WebviewUrl::External(url)).title(&self.title).inner_size(1200.0, 820.0).on_navigation(move |u| {
-            let ok = Self::main_window_allows(port, u);
-            if !ok {
-                eprintln!("desktop: main window refused navigation to {}://{}", u.scheme(), u.host_str().unwrap_or(""));
-            }
-            ok
-        });
+        let mut main = WebviewWindowBuilder::new(&self.handle, "main", WebviewUrl::CustomProtocol(url))
+            .title(&self.title)
+            .inner_size(1200.0, 820.0)
+            .on_navigation(|u| {
+                let ok = scheme::navigation_allowed(u);
+                if !ok {
+                    eprintln!("desktop: main window refused navigation to {}://{}", u.scheme(), u.host_str().unwrap_or(""));
+                }
+                ok
+            })
+            .on_new_window(|u, _| {
+                eprintln!("desktop: main window refused a new window for {}://{}", u.scheme(), u.host_str().unwrap_or(""));
+                NewWindowResponse::Deny
+            });
         if cfg!(not(target_os = "macos")) {
             main = main.data_directory(self.webview_dir.clone());
         }
@@ -69,17 +77,47 @@ impl<R: Runtime> Windows for TauriWindows<R> {
         Ok(())
     }
 
+    /// Reloads the PWA after the held credential changed, so it reads `/api/me` again.
     fn navigate_main(&self, url: &str) {
-        // A new query makes this a new document: a fragment-only change would not reload the PWA,
-        // which reads `#view=` once at load.
-        let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
-        let url = match url.split_once('#') {
-            Some((base, frag)) => format!("{base}?reload={fresh}#{frag}"),
-            None => format!("{url}?reload={fresh}"),
-        };
         if let (Some(w), Ok(u)) = (self.handle.get_webview_window("main"), url.parse()) {
             let _ = w.navigate(u);
         }
+    }
+}
+
+/// The `cp://` handler: the webview's requests, with the held credential added, to the listener
+/// the shell holds. Answers from the async runtime and never blocks it.
+fn cp_request(ctx: UriSchemeContext<'_, tauri::Wry>, req: Request<Vec<u8>>, responder: UriSchemeResponder) {
+    let label = ctx.webview_label().to_string();
+    let handle = ctx.app_handle().clone();
+    tauri::async_runtime::spawn(async move { responder.respond(cp_forward(&handle, &label, req).await) });
+}
+
+async fn cp_forward(handle: &AppHandle, label: &str, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let json = |status: u16, error: &str| {
+        let mut h = tauri::http::HeaderMap::new();
+        h.insert(tauri::http::header::CONTENT_TYPE, tauri::http::HeaderValue::from_static("application/json"));
+        scheme::reply(tauri::http::StatusCode::from_u16(status).expect("a status"), &h, format!("{{\"error\":\"{error}\"}}").into_bytes())
+    };
+    let Some(core) = handle.try_state::<Arc<App>>() else { return json(503, "starting") };
+    let up = match scheme::forward(label, &req, &core.held(), &core.target()) {
+        Ok(up) => up,
+        Err(refusal) => return refusal.reply(),
+    };
+    let client = handle.state::<reqwest::Client>();
+    let mut r = client.request(up.method, up.url);
+    for (k, v) in up.headers {
+        r = r.header(k, v);
+    }
+    match r.body(up.body).send().await {
+        Ok(resp) => {
+            let (status, headers) = (resp.status(), resp.headers().clone());
+            match resp.bytes().await {
+                Ok(body) => scheme::reply(status, &headers, body.to_vec()),
+                Err(_) => json(502, "upstream"),
+            }
+        }
+        Err(_) => json(502, "upstream"),
     }
 }
 
@@ -139,7 +177,7 @@ fn boot_loop(core: Arc<App>, windows: TauriWindows) {
             return;
         }
     }
-    core.log(&format!("booted: http://127.0.0.1:{}", core.port()));
+    core.log(&format!("booted: control plane on 127.0.0.1:{}, main window at {}", core.port(), core.main_url()));
     core.watch_lan();
     core.watch_pair_state();
 }
@@ -163,6 +201,8 @@ fn main() {
         ProductInfo { name: context.config().product_name.clone().unwrap_or_default(), identifier: context.config().identifier.clone(), version: context.config().version.clone().unwrap_or_default() };
     let app = tauri::Builder::default()
         .manage(product)
+        .manage(alethio_desktop::cp::client())
+        .register_asynchronous_uri_scheme_protocol(scheme::SCHEME, cp_request)
         .invoke_handler(setup_commands!())
         .on_menu_event(|handle, event| {
             let core = handle.state::<Arc<App>>().inner().clone();
@@ -187,6 +227,8 @@ fn main() {
                 test_limits: std::env::var(stack::TEST_LIMITS_VAR).ok(),
                 node_name: host_name(),
                 show_setup: std::env::var("ALETHIO_DESKTOP_SHOW_SETUP").is_ok_and(|v| v == "1"),
+                store: Box::new(alethio_desktop::secret_store::open),
+                store_service: app.config().identifier.clone(),
             })?;
             app.manage(core.clone());
             app.set_menu(menu(app)?)?;

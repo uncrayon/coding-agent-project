@@ -5,8 +5,9 @@
 // own source: run/state.json is written by that pid; workerd answers /healthz; `alethio-node
 // identity` names the node and the link is connected; codex, pi and dsh are ready (each answered
 // ACP initialize on the bundled Node) and claude-code is not_installed; the node verified peer
-// binding; a viewer row appears in UserDO's SQLite and its last_seen advances, which only the PWA
-// running in the app's webview causes; and neither a quit nor a crash of the app leaves a process.
+// binding; the shell claims its own credential (a desktop row with a secret store, a viewer row
+// without one, docs/M5.1-PLAN.md §1.4) and its last_seen advances, which only the PWA running in the
+// app's webview causes, through the shell's cp:// handler; and neither a quit nor a crash of the app leaves a process.
 // Prints `OK smoke-app: …` or `FAIL smoke-app: <why>` and exits 1.
 import { execFileSync, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -49,14 +50,14 @@ const state = () => JSON.parse(readFileSync(join(data, "run/state.json"), "utf8"
 const sidecar = (n) => state().sidecars.find((s) => s.name === n);
 const healthy = (n) => sidecar(n)?.state.t === "healthy";
 const sql = (file, q) => execFileSync("python3", ["-c", "import sqlite3,sys\nc=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\nprint('\\n'.join('|'.join(map(str,r)) for r in c.execute(sys.argv[2])))", file, q], { encoding: "utf8" }).trim();
-function viewers() {
+function rows(kind) {
   const dir = join(data, "cp/control-plane-UserDO");
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite")
     .flatMap((f) => {
       try {
-        return sql(join(dir, f), "select device_id, coalesce(last_seen, '') from devices where kind = 'viewer' and revoked_at is null").split("\n").filter(Boolean);
+        return sql(join(dir, f), `select device_id, coalesce(last_seen, '') from devices where kind = '${kind}' and revoked_at is null`).split("\n").filter(Boolean);
       } catch {
         return [];
       }
@@ -121,11 +122,14 @@ async function main() {
   const nodeLog = readFileSync(join(data, "logs/node.log"), "utf8");
   if (!nodeLog.includes("serve: peer binding verified")) fail(`peer binding: ${nodeLog.match(/serve: peer binding.*/)?.[0] ?? "no line"}`);
   facts.push("peer binding verified");
-  const first = await until("a viewer row (the main window's page claimed its #view code)", 90_000, () => viewers()[0]);
-  // The claim itself proves the page ran in the app's webview: the #view code exists only in the
-  // shell's memory and the URL it loads. A hidden window on a headless runner may throttle polling.
-  const polled = await until("the viewer's last_seen advances (the page polls)", 30_000, () => viewers().some((v) => v.split("|")[0] === first.split("|")[0] && v !== first)).catch(() => false);
-  facts.push(`launch=app page_loaded=yes (viewer claimed${polled ? ", polling" : ", no poll seen in 30 s"})`);
+  const cred = await until("the shell settles its credential", 90_000, () => state().credential.t !== "checking" && state().credential);
+  const kind = { full: "desktop", view: "viewer" }[cred.t];
+  if (!kind) fail(`credential ${JSON.stringify(cred)}`);
+  const first = await until(`a ${kind} row (the shell claimed its own code)`, 30_000, () => rows(kind)[0]);
+  // The shell claims, so only the page's polls through the cp:// handler move last_seen. A hidden
+  // window on a headless runner may throttle polling.
+  const polled = await until(`the ${kind}'s last_seen advances (the page polls)`, 30_000, () => rows(kind).some((v) => v.split("|")[0] === first.split("|")[0] && v !== first)).catch(() => false);
+  facts.push(`launch=app credential=${cred.t}${cred.store ? ` store=${cred.store}` : ""} page_loaded=${polled ? "yes (polling)" : "unproven (no poll seen in 30 s)"}`);
 
   process.kill(shell.pid, "SIGTERM");
   const quit = await Promise.race([shell.exited, sleep(30_000).then(() => null)]);

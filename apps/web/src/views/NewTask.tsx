@@ -120,6 +120,7 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
   const [error, setError] = useState<string | null>(null);
   const [want, setWant] = useState<Picks>({ harness: null, model: null, effort: null, machine: null, workspace: null });
   const [allowOthers, setAllowOthers] = useState(false);
+  const [followUps, setFollowUps] = useState(true);
   const [floor, setFloor] = useState<ApprovalFloor>("escalation");
   const { value: repos } = usePoll<RepoSummary[]>(() => api.repos(), []);
   const pick = nodes ? choose(nodes, want) : null;
@@ -142,6 +143,7 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
       effort: pick!.effort,
       repo: repoOf(ready.workspace, ready.node.node, repos ?? []),
       approval_floor: effectiveFloor,
+      conversation: followUps,
       ...(allowOthers ? { nodes: "any" } : {}),
     });
     if (r.ok) return nav(`/s/${ulidOf(r.value.session)}`);
@@ -258,6 +260,9 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
             )}
           </>
         )}
+        <label class="small check">
+          <input type="checkbox" data-testid="new-task-follow-ups" checked={followUps} onChange={(e) => setFollowUps(e.currentTarget.checked)} /> Keep it open for follow-ups
+        </label>
         {hint && <p class="muted small">{hint}</p>}
         {error && (
           <p class="form-error" role="alert">

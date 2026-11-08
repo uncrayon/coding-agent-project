@@ -75,6 +75,8 @@ describe("viewer", () => {
         "INSERT INTO pairing_codes_m4 SELECT id, kind, salt, hash, created_by, expires_at, closed_by, ticket_sha256 FROM pairing_codes WHERE kind != 'viewer'",
         "DROP TABLE pairing_codes",
         "ALTER TABLE pairing_codes_m4 RENAME TO pairing_codes",
+        "DROP TABLE settings",
+        "ALTER TABLE sessions DROP COLUMN conversation",
         "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
       ],
       "SELECT 1 FROM sqlite_master WHERE name = 'devices'",
@@ -95,7 +97,7 @@ describe("viewer", () => {
       s.sql("UserDO", "SELECT kind FROM devices ORDER BY kind").map((r) => r.kind),
       ["device", "node", "viewer"],
     );
-    assert.equal(s.sql("UserDO", "SELECT value FROM meta WHERE key = 'schema_version'")[0]!.value, "9", "one migration step ran");
+    assert.equal(s.sql("UserDO", "SELECT value FROM meta WHERE key = 'schema_version'")[0]!.value, "10", "the M5 and M5.1 steps ran");
     await s.restart();
   });
 

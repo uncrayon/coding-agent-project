@@ -1,208 +1,18 @@
-//! Boot, supervision and pairing against fake sidecars: a shell-script `alethio-node`, a Node.js
-//! `workerd` that answers `/healthz` and `/api/pair/state`, and a fake `codes.mjs`.
+//! Boot, supervision and pairing against the fake sidecars in `common`.
 
-use std::io;
+mod common;
+
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use alethio_desktop::app::{App, BootStep, Options, PairOutcome, Windows};
+use alethio_desktop::app::{BootStep, PairOutcome};
 use alethio_desktop::sidecar::RestartPolicy;
-use alethio_desktop::stack::{HostEnv, NODE_ENV, WORKERD_ENV};
+use alethio_desktop::stack::{NODE_ENV, WORKERD_ENV};
 use alethio_desktop::supervisor::{SidecarSpec, Sink, Supervisor};
-use alethio_protocol::{LinkState, RunState, SidecarName, SidecarState, SidecarView};
-
-const FAKE_NODE: &str = r#"#!/bin/sh
-fake="$(cd "$(dirname "$0")/../fake" && pwd)"
-cmd="$1"; shift
-case "$cmd" in
-guard)
-  while [ "$1" != "--" ]; do shift; done; shift
-  exec env -u PWD "$@" ;;
-identity)
-  data="$2"
-  if [ -f "$data/enrolled" ]; then echo "IDENTITY node:01JB4TWKCRQRP9P82N4BENYH00 cp=x name=x"; else echo NOT_ENROLLED; fi ;;
-enroll)
-  data=""; while [ $# -gt 0 ]; do [ "$1" = "--data" ] && data="$2"; shift; done
-  read -r code
-  if [ -f "$fake/fail-enroll" ]; then rm "$fake/fail-enroll"; echo "enroll: refused" >&2; exit 1; fi
-  echo "$code" >> "$fake/enrolled-codes"
-  touch "$data/enrolled" ;;
-serve)
-  trap 'exit 0' TERM
-  echo 'STATUS {"t":"link","state":"connected","node":"node:01JB4TWKCRQRP9P82N4BENYH00"}'
-  echo 'not a status line'
-  while :; do sleep 1 & wait $!; done ;;
-secrets)
-  [ -f "$fake/keys" ] && cat "$fake/keys"; exit 0 ;;
-*) echo "fake alethio-node: $cmd" >&2; exit 2 ;;
-esac
-"#;
-
-const FAKE_WORKERD: &str = r#"#!/usr/bin/env node
-const fs = require("node:fs"), http = require("node:http"), path = require("node:path");
-const fake = path.join(__dirname, "../fake");
-if (fs.existsSync(path.join(fake, "workerd-crash-once"))) { fs.rmSync(path.join(fake, "workerd-crash-once")); process.exit(1); }
-const port = Number(process.argv.find((a) => a.startsWith("http=")).split(":")[1]);
-const phone = () => (fs.existsSync(path.join(fake, "paired")) ? "paired" : "unpaired");
-http.createServer((q, r) => {
-  if (q.url === "/healthz") return r.end("ok");
-  if (q.url === "/api/pair/state") { r.setHeader("content-type", "application/json"); return r.end(JSON.stringify({ phone: phone(), code_expires_at: null })); }
-  r.statusCode = 404; r.end();
-}).listen(port, "127.0.0.1");
-process.on("SIGTERM", () => process.exit(0));
-"#;
-
-const FAKE_CODES: &str = r#"import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
-const fake = path.join(import.meta.dirname, "../fake");
-if (fs.existsSync(path.join(fake, "fail-codes"))) { fs.rmSync(path.join(fake, "fail-codes")); console.error("codes: refused"); process.exit(1); }
-const codes = process.argv.slice(2).map((kind) => {
-  const id = String(crypto.randomInt(0, 10000)).padStart(4, "0");
-  const code = `${id}-${String(crypto.randomInt(0, 1e6)).padStart(6, "0")}${String(crypto.randomInt(0, 1e6)).padStart(6, "0")}`;
-  fs.appendFileSync(path.join(fake, "minted"), `${code}\n`);
-  return { kind, code, entry: `${id}:${crypto.randomBytes(4).toString("hex")}:${crypto.randomBytes(8).toString("hex")}:${kind}` };
-});
-console.log(JSON.stringify({ codes }));
-"#;
-
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    res: PathBuf,
-    data: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let res = tmp.path().join("res");
-        for d in ["bin", "node/bin", "cp", "fake", "harness/codex", "harness/pi"] {
-            std::fs::create_dir_all(res.join(d)).unwrap();
-        }
-        write_exec(&res.join("bin/alethio-node"), FAKE_NODE);
-        write_exec(&res.join("bin/workerd"), FAKE_WORKERD);
-        std::fs::write(res.join("cp/codes.mjs"), FAKE_CODES).unwrap();
-        std::fs::write(res.join("cp/workerd.capnp"), "").unwrap();
-        std::fs::write(res.join("bundle-manifest.json"), r#"{"claude_cli":{"floor":"2.1.316","ceiling":"3.0.0"},"key_providers":["deepseek","openrouter"]}"#).unwrap();
-        std::fs::write(res.join("gateway-profile.json"), r#"{"models":[{"id":"deepseek-flash"},{"id":"openrouter/x"}]}"#).unwrap();
-        std::os::unix::fs::symlink(which("node"), res.join("node/bin/node")).unwrap();
-        let data = tmp.path().join("data/dev.alethio.test");
-        Fixture { _tmp: tmp, res, data }
-    }
-
-    fn fake(&self, name: &str) -> PathBuf {
-        self.res.join("fake").join(name)
-    }
-
-    fn app(&self) -> Arc<App> {
-        App::new(Options {
-            data_root: self.data.clone(),
-            resources: self.res.clone(),
-            host: HostEnv::read(hostile),
-            test_limits: None,
-            claude_candidates: vec![self.res.join("no-claude-here")],
-            login_shell: None,
-            node_name: "test".into(),
-        show_setup: false,
-        })
-        .unwrap()
-    }
-}
-
-/// The shell's environment as a hostile one would be: signing material and noise everywhere.
-fn hostile(name: &str) -> Option<String> {
-    match name {
-        "HOME" => Some(std::env::var("HOME").unwrap_or_else(|_| "/root".into())),
-        "LANG" => Some("C.UTF-8".into()),
-        n if n.starts_with("ALETHIO_") => Some("sealed-secret".into()),
-        _ => None,
-    }
-}
-
-fn which(bin: &str) -> PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join(bin)).find(|p| p.is_file()).expect("on PATH")
-}
-
-fn write_exec(p: &Path, text: &str) {
-    std::fs::write(p, text).unwrap();
-    std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-}
-
-#[derive(Default)]
-struct Recorder {
-    opened: Mutex<Vec<(String, bool)>>,
-    navigated: Mutex<Vec<String>>,
-    fail_once: Mutex<bool>,
-}
-
-impl Windows for Recorder {
-    fn open(&self, main_url: &str, setup: bool) -> io::Result<()> {
-        if std::mem::take(&mut *self.fail_once.lock().unwrap()) {
-            return Err(io::Error::other("no display"));
-        }
-        self.opened.lock().unwrap().push((main_url.into(), setup));
-        Ok(())
-    }
-    fn navigate_main(&self, url: &str) {
-        self.navigated.lock().unwrap().push(url.into());
-    }
-}
-
-fn wait_for(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + within;
-    while !f() {
-        assert!(Instant::now() < end, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn state(app: &App) -> RunState {
-    serde_json::from_slice(&std::fs::read(app.dirs.state_file()).unwrap()).unwrap()
-}
-
-fn sidecar(app: &App, name: SidecarName) -> Option<SidecarView> {
-    app.status.snapshot().sidecars.get(&name).cloned()
-}
-
-fn both_healthy(app: &App) -> bool {
-    [SidecarName::Workerd, SidecarName::Node].iter().all(|n| sidecar(app, *n).is_some_and(|v| v.state == SidecarState::Healthy))
-}
-
-fn alive(pid: u32) -> bool {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok() && !zombie(pid)
-}
-
-fn zombie(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit(") ").next().is_some_and(|r| r.starts_with('Z')))
-}
-
-fn environ_keys(pid: u32) -> Vec<String> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
-    let mut k: Vec<String> = raw.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).split('=').next().unwrap().to_string()).collect();
-    k.sort();
-    k
-}
-
-fn environ(pid: u32) -> String {
-    String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/environ")).unwrap()).replace('\0', "\n")
-}
-
-fn cmdline(pid: u32) -> Vec<String> {
-    String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/cmdline")).unwrap()).split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect()
-}
-
-fn quit_and_check(app: &App) {
-    let pids: Vec<u32> = app.status.snapshot().sidecars.values().filter_map(|v| v.pid).collect();
-    assert!(app.quit(), "quit within 15 s");
-    for pid in pids {
-        assert!(!alive(pid), "pid {pid} survived quit");
-    }
-    let s = state(app);
-    assert!(s.sidecars.iter().all(|v| v.state == SidecarState::Stopped && v.pid.is_none()), "{:?}", s.sidecars);
-}
-
+use alethio_protocol::{LinkState, RunState, SidecarName, SidecarView};
+use common::*;
 #[test]
 fn boot_starts_both_sidecars_enrolls_once_and_opens_the_windows() {
     let f = Fixture::new();
@@ -214,7 +24,7 @@ fn boot_starts_both_sidecars_enrolls_once_and_opens_the_windows() {
     assert_eq!(std::fs::read_to_string(f.fake("enrolled-codes")).unwrap().lines().count(), 1);
     let opened = w.opened.lock().unwrap().clone();
     assert_eq!(opened.len(), 1);
-    assert!(opened[0].0.starts_with(&format!("http://127.0.0.1:{}/#view=", app.port())), "{opened:?}");
+    assert_eq!(opened[0].0, "cp://localhost/", "the main window loads the shell's scheme, with no code in its URL");
     assert!(opened[0].1, "first launch opens the setup window");
     assert!(std::fs::read_link(app.dirs.harness.join("codex")).is_ok_and(|t| t == f.res.join("harness/codex")));
     assert!(app.dirs.work.join("repos/scratch/.git").is_dir());
@@ -411,7 +221,7 @@ fn a_sidecar_requested_from_a_thread_that_then_exits_keeps_running() {
     let tmp = tempfile::tempdir().unwrap();
     let views = Arc::new(Views::default());
     let sup = Supervisor::start(|_| RestartPolicy::node(), views.clone());
-    let plain = SidecarSpec { name: SidecarName::Node, program: "/bin/sleep".into(), args: vec!["60".into()], env: vec![], log: tmp.path().join("n.log"), health: None };
+    let plain = SidecarSpec { name: SidecarName::Node, program: "/bin/sleep".into(), args: vec!["60".into()], env: vec![], log: tmp.path().join("n.log"), health: None, pass_fd: None };
     let spec = match guard_bin() {
         Some(g) => alethio_desktop::stack::guarded(&g, std::process::id(), Duration::from_secs(1), plain),
         None => {
@@ -427,4 +237,34 @@ fn a_sidecar_requested_from_a_thread_that_then_exits_keeps_running() {
     assert!(alive(pid), "the sidecar died with the thread that asked for it");
     assert!(sup.quit(Duration::from_secs(10)));
     wait_for("gone", Duration::from_secs(3), || !alive(pid));
+}
+
+fn socket_inode(link: &Path) -> Option<String> {
+    std::fs::read_link(link).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_string)
+}
+
+#[test]
+fn workerd_serves_the_held_listener_and_the_port_stays_bound_while_it_is_down() {
+    let f = Fixture::new();
+    let app = f.app();
+    app.boot(&Recorder::default()).unwrap();
+    wait_for("both healthy", Duration::from_secs(10), || both_healthy(&app));
+    let port = app.port();
+    assert_eq!(app.target().base.as_str(), format!("http://127.0.0.1:{port}/"), "the target comes from the held listener");
+    let w = sidecar(&app, SidecarName::Workerd).unwrap().pid.unwrap();
+    assert!(cmdline(w).windows(2).any(|a| a[0] == "-S" && a[1] == "http=3"), "{:?}", cmdline(w));
+    let inode = socket_inode(&PathBuf::from(format!("/proc/{w}/fd/3"))).expect("workerd's fd 3 is a socket");
+    let shell_has_it = std::fs::read_dir("/proc/self/fd").unwrap().flatten().any(|e| socket_inode(&e.path()).as_deref() == Some(inode.as_str()));
+    assert!(shell_has_it, "workerd's fd 3 is the shell's own listener");
+    let n = sidecar(&app, SidecarName::Node).unwrap().pid.unwrap();
+    assert!(socket_inode(&PathBuf::from(format!("/proc/{n}/fd/3"))).as_deref() != Some(inode.as_str()), "the node does not inherit the listener");
+
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(w as i32), nix::sys::signal::Signal::SIGKILL).unwrap();
+    wait_for("workerd gone", Duration::from_secs(5), || !alive(w));
+    let taken = std::net::TcpListener::bind(("127.0.0.1", port)).expect_err("another bind while workerd is down");
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+    let asked = std::thread::spawn(move || alethio_desktop::http::get(([127, 0, 0, 1], port).into(), "/healthz", Duration::from_secs(20)).map(|r| r.status));
+    wait_for("workerd restarted", Duration::from_secs(20), || sidecar(&app, SidecarName::Workerd).is_some_and(|v| v.pid.is_some_and(|p| p != w) && v.state == alethio_protocol::SidecarState::Healthy));
+    assert_eq!(asked.join().unwrap().unwrap(), 200, "a request sent while workerd was down waits in the shell's backlog");
+    quit_and_check(&app);
 }

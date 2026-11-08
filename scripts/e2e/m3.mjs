@@ -298,6 +298,7 @@ async function startTree() {
   await chip("pick-floor", "none").click();
   await chip("pick-effort", "low").click();
   await shot("t-new-task");
+  await page.getByTestId("new-task-follow-ups").uncheck();
   await page.locator("[data-testid=start]:not([disabled])").click({ timeout: 30_000 });
   await page.waitForURL(/\/s\/[0-9A-Z]{26}$/, { timeout: 15_000 });
   return { root: `session:${page.url().split("/s/")[1]}`, na, nb, startedAt: Date.now() };

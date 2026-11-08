@@ -6,7 +6,7 @@ import { relTime, stateLabel } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { useReplication } from "../poll.ts";
 import { NewTask } from "./NewTask.tsx";
-import { useViewOnly } from "../scope.ts";
+import { useCan } from "../scope.ts";
 
 const POLL_MS = 3000;
 
@@ -83,10 +83,10 @@ export function Tabs({ nav, at }: { nav: Navigate; at: (typeof TABS)[number][0] 
 export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
   const { sessions, nodes } = useDirectory();
   const { readOnly } = useReplication();
-  const viewOnly = useViewOnly();
+  const acts = useCan()("act");
   const nodeName = new Map(nodes?.map((n) => [n.node, n.name]) ?? []);
   return (
-    <main class="list">
+    <main class="list" data-testid="sessions">
       <header class="topbar">
         <h1>Sessions</h1>
         <button class="btn ghost push" data-testid="open-settings" onClick={() => nav("/settings")}>
@@ -98,7 +98,7 @@ export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
         <p class="muted pad">Loading</p>
       ) : sessions.length === 0 ? (
         <p class="muted pad" data-testid="empty-sessions">
-          {viewOnly ? "No sessions yet. Start one from your phone." : "No sessions yet. Start one with New task."}
+          {acts ? "No sessions yet. Start one with New task." : "No sessions yet. Start one from your phone."}
         </p>
       ) : (
         <ul class="rows">
@@ -135,14 +135,14 @@ export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
           ))}
         </ul>
       )}
-      {!viewOnly && (
+      {acts && (
         <div class="thumb">
           <button class="btn primary wide" data-testid="new-task" disabled={readOnly} onClick={() => nav("/new")}>
             New task
           </button>
         </div>
       )}
-      {sheet && !readOnly && !viewOnly && <NewTask nav={nav} nodes={nodes} />}
+      {sheet && !readOnly && acts && <NewTask nav={nav} nodes={nodes} />}
     </main>
   );
 }

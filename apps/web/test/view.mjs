@@ -18,11 +18,17 @@
 //                be force-promoted while its primary answers.
 // --inbox        a signed GitHub webhook replayed into a source opens a work item; Start pre-fills
 //                New task with its body.
-// --desktop      the desktop window (M5): a viewer claimed from `#view=<code>` sees every screen with
-//                no action control and "Approve on your phone", harness chips by probe state that a
-//                capabilities frame updates, `#pair=<code>` filled in, `#view=` ignored once paired.
+// --desktop      a view-only window (M5, M5.1 §1.4): a viewer claimed outside the page, as the desktop
+//                shell claims it, sees every screen with no action control and "Approve on your
+//                phone", harness chips by probe state that a capabilities frame updates,
+//                `#pair=<code>` filled in, and `#view=<code>` claims nothing.
 // --design       the design follow-ups on those screens: cut text has Show all, native controls take
 //                the tokens in both themes, and every sticky or fixed bar clears the safe area.
+// --parity       screen parity (M5.1 §1.6): scripts/e2e/parity.mjs walks every screen at 390x844 and
+//                1280x820 for a phone, a desktop with and without phone-only approvals, a viewer and
+//                a browser with no credential, each claimed outside the page, against seeded data
+//                (a conversation waiting on an approval whose agent text is hostile markup, its tree,
+//                a peer deployment, a work item) under the CSP the control plane serves.
 // Prints OBSERVE lines, then RESULT PASS or RESULT FAIL; exits non-zero unless PASS.
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -30,10 +36,12 @@ import { EVENT_TYPES } from "@alethio/protocol";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
-import { AGENT_CAPABILITIES, FakeNode } from "../../control-plane/dev/fake-node.ts";
+import { AGENT_CAPABILITIES, FAKE_CAPABILITIES, FakeNode } from "../../control-plane/dev/fake-node.ts";
+import { add, CSP_COUNTER, emptyTotal, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
+import { SCREENS } from "../src/screens.ts";
 import { stack } from "./stack.mjs";
 
-const MODES = ["screens", "settings", "session", "tree", "machines", "replication", "inbox", "desktop", "design"];
+const MODES = ["screens", "settings", "session", "tree", "machines", "replication", "inbox", "desktop", "design", "parity"];
 const { values: flags } = parseArgs({ options: Object.fromEntries(MODES.map((m) => [m, { type: "boolean" }])) });
 const runAll = MODES.every((m) => !flags[m]);
 const repo = join(import.meta.dirname, "../../..");
@@ -75,7 +83,8 @@ async function pair(page, code) {
 async function nodeOnline(s) {
   const { node, token } = await s.claimNode();
   const fake = await FakeNode.connect(s.url, token, node);
-  await fake.hello("laptop");
+  // A conversation (every New task, M5.1 §1.3) needs a node with agents.
+  await fake.hello("laptop", { ...FAKE_CAPABILITIES, features: ["agents"] });
   await fake.ping();
   return { node, token, fake };
 }
@@ -95,6 +104,16 @@ function workerEsbuildSetups() {
       return /^import [^\n]* from "esbuild";$/m.test(text) && text.includes("src/index.ts");
     })
     .map((f) => relative(repo, f));
+}
+
+/** Claims `code` as the desktop shell does, outside any page, and gives `context` the cookie. */
+async function claimInto(context, s, code, kind, name) {
+  const r = await fetch(`${s.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: s.url }, body: JSON.stringify({ code, kind, name }) });
+  if (!r.ok) throw new Error(`${kind} claim: ${r.status} ${await r.text()}`);
+  const value = r.headers.getSetCookie().map((c) => c.match(/^alethio_device=([^;]+)/)?.[1]).find(Boolean);
+  if (!value) throw new Error(`${kind} claim set no cookie`);
+  await context.addCookies([{ name: "alethio_device", value, url: s.url }]);
+  return `alethio_device=${value}`;
 }
 
 async function cookieHeader(context) {
@@ -212,13 +231,13 @@ async function screens(browser) {
     observe("disabled_harness_not_pickable", notPickable);
     observe("unavailable_model_disabled", unavailableModelDisabled);
     observe("effort_choices_dsh", dshEfforts.join(","));
-    observe("create_body", `harness=${body.harness} model=${body.model} effort=${body.effort}`);
+    observe("create_body", `harness=${body.harness} model=${body.model} effort=${body.effort} conversation=${body.conversation}`);
     observe("esbuild_imports", `${setups.length} (${setups.join(", ")})`);
     observe("screens", `${Object.keys(overflows).length} PNGs in ${shots}`);
     expect("disabled_harness_not_pickable", notPickable);
     expect("unavailable_model_disabled", unavailableModelDisabled);
     expect("effort_choices_dsh", dshEfforts.join(",") === "default,low,high,max", dshEfforts.join(","));
-    expect("create_body", body.harness === "codex" && body.model === "deepseek-flash" && body.effort === "low", JSON.stringify(body));
+    expect("create_body", body.harness === "codex" && body.model === "deepseek-flash" && body.effort === "low" && body.conversation === true, JSON.stringify(body));
     expect("create_bodies_agree", createBodies.every((b) => JSON.stringify(b) === JSON.stringify(body)));
     expect("esbuild_imports", setups.length === 1 && setups[0] === "apps/control-plane/build.mjs", setups.join(","));
 
@@ -612,6 +631,19 @@ async function machines(browser) {
   }
 }
 
+/** Adds R to L's set and waits until it has caught up. */
+async function replicate(L, R, cookie) {
+  const rep = await http(L, cookie, "/api/replication/deployments", { url: R.url, sync: null, client_request_id: `crq-${ulid()}` });
+  expect("replicate", rep.status === 200, JSON.stringify(rep.body));
+  const deadline = Date.now() + 40_000;
+  for (;;) {
+    const st = (await http(L, cookie, "/api/replication")).body;
+    if (st.deployments?.length > 1 && st.deployments.every((d) => d.lag_entries === 0)) return;
+    if (Date.now() > deadline) throw new Error(`replica never caught up: ${JSON.stringify(st)}`);
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
 async function replication(browser) {
   const dir = join(root, `view-replication-${Date.now()}`);
   const L = await stack(dir, { env: deploymentEnv("local", 1) });
@@ -620,15 +652,7 @@ async function replication(browser) {
     const { context, page } = await phone(browser, L);
     await pair(page, L.codes.device);
     const cookie = await cookieHeader(context);
-    const rep = await http(L, cookie, "/api/replication/deployments", { url: R.url, sync: null, client_request_id: `crq-${ulid()}` });
-    expect("replicate", rep.status === 200, JSON.stringify(rep.body));
-    const deadline = Date.now() + 40_000;
-    for (;;) {
-      const st = (await http(L, cookie, "/api/replication")).body;
-      if (st.deployments?.length > 1 && st.deployments.every((d) => d.lag_entries === 0)) break;
-      if (Date.now() > deadline) throw new Error(`replica never caught up: ${JSON.stringify(st)}`);
-      await new Promise((r) => setTimeout(r, 200));
-    }
+    await replicate(L, R, cookie);
 
     const handoffPosts = [];
     page.on("request", (r) => r.method() === "POST" && r.url().endsWith("/api/replication/handoff") && handoffPosts.push(r.url()));
@@ -684,6 +708,28 @@ async function replication(browser) {
   }
 }
 
+/** A GitHub source and one signed issue comment replayed into it, which opens a work item. */
+async function workItem(s, cookie, body, url = "https://github.com/acme/app/issues/42#issuecomment-7") {
+  const source = { kind: "github_source", name: "gh", repo: "acme/app", events: ["issue_comment"], trigger: "/alethio", allow_authors: ["octocat"] };
+  expect("source_put", (await http(s, cookie, "/api/registry/items/github_source/gh", source, "PUT")).status === 200);
+  const { secret } = (await http(s, cookie, "/api/sources/gh/secret", {})).body;
+  const raw = Buffer.from(
+    JSON.stringify({
+      action: "created",
+      repository: { full_name: "acme/app" },
+      issue: { number: 42, title: "Tabs are dropped" },
+      comment: { body, html_url: url, user: { login: "octocat" } },
+    }),
+  );
+  const { createHmac, randomUUID } = await import("node:crypto");
+  const hook = await fetch(`${s.url}/hooks/github/gh`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": randomUUID(), "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}` },
+    body: raw,
+  });
+  return { hook, outcome: await hook.json() };
+}
+
 async function inbox(browser) {
   const dir = join(root, `view-inbox-${Date.now()}`);
   const s = await stack(dir, { env: deploymentEnv("local", 1) });
@@ -691,24 +737,7 @@ async function inbox(browser) {
     const { context, page } = await phone(browser, s);
     await pair(page, s.codes.device);
     const cookie = await cookieHeader(context);
-    const source = { kind: "github_source", name: "gh", repo: "acme/app", events: ["issue_comment"], trigger: "/alethio", allow_authors: ["octocat"] };
-    expect("source_put", (await http(s, cookie, "/api/registry/items/github_source/gh", source, "PUT")).status === 200);
-    const { secret } = (await http(s, cookie, "/api/sources/gh/secret", {})).body;
-    const raw = Buffer.from(
-      JSON.stringify({
-        action: "created",
-        repository: { full_name: "acme/app" },
-        issue: { number: 42, title: "Tabs are dropped" },
-        comment: { body: "/alethio keep tabs in the parser\nand add a test", html_url: "https://github.com/acme/app/issues/42#issuecomment-7", user: { login: "octocat" } },
-      }),
-    );
-    const { createHmac, randomUUID } = await import("node:crypto");
-    const hook = await fetch(`${s.url}/hooks/github/gh`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": randomUUID(), "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}` },
-      body: raw,
-    });
-    const outcome = await hook.json();
+    const { hook, outcome } = await workItem(s, cookie, "/alethio keep tabs in the parser\nand add a test");
     expect("webhook_accepted", hook.status === 202 && outcome.accepted === true, JSON.stringify(outcome));
     await page.goto("/inbox");
     await page.locator("[data-testid=work-item]").waitFor();
@@ -744,8 +773,8 @@ function probingCaps(codex = { state: "broken", probe: { attempt: 0, next_at: nu
 }
 
 /** A session on `fake` started by the phone's cookie, its node events sent, an approval left pending. */
-async function pendingSession(s, cookie, fake, node, tool) {
-  const created = await http(s, cookie, "/api/sessions", { client_request_id: `crq-${ulid()}`, prompt: "write the notes", node, harness: "claude-code", model: "deepseek-flash", repo: REMOTE });
+async function pendingSession(s, cookie, fake, node, tool, o = {}) {
+  const created = await http(s, cookie, "/api/sessions", { client_request_id: `crq-${ulid()}`, prompt: o.prompt ?? "write the notes", node, harness: "claude-code", model: "deepseek-flash", repo: REMOTE, ...(o.conversation ? { conversation: true } : {}) });
   if (created.status !== 200) throw new Error(`create: ${created.status} ${JSON.stringify(created.body)}`);
   const sid = created.body.session;
   fake.ack(await fake.job(sid));
@@ -756,7 +785,8 @@ async function pendingSession(s, cookie, fake, node, tool) {
   };
   await send(ev("status", { state: "starting" }));
   await send(ev("status", { state: "running" }));
-  await send(ev("tool_call", { tool_call_id: "toolu_1", op: "create", title: "Write notes.md", kind: "edit", status: "pending", raw_input: tool, raw: {} }));
+  for (const [type, payload] of o.before ?? []) await send(ev(type, payload));
+  await send(ev("tool_call", { tool_call_id: "toolu_1", op: "create", title: o.title ?? "Write notes.md", kind: "edit", status: "pending", raw_input: tool, raw: {} }));
   const request = `apr_${ulid()}`;
   await send(ev("approval_request", { request_id: request, tool_call_id: "toolu_1", options: OPTIONS, raw: {} }));
   return { sid, ulid: sid.slice("session:".length), request };
@@ -782,13 +812,12 @@ async function desktop(browser) {
       if (r.status() === 403) forbidden.push(new URL(r.url()).pathname);
     });
     page.on("pageerror", (e) => failures.push(`desktop page error: ${e.message}`));
-    await page.goto(`/#view=${s.codes.viewer}`);
+    await claimInto(desk, s, s.codes.viewer, "viewer", "Desktop");
+    await page.goto("/");
     await page.getByTestId("view-only-banner").waitFor();
     const me = await page.evaluate(async () => (await fetch("/api/me")).json());
-    const claimed = me.scope === "view" ? "viewer" : me.scope;
-    observe("view_fragment_claims", claimed);
-    expect("view_fragment_claims", claimed === "viewer", JSON.stringify(me));
-    expect("view_fragment_removed", (await page.evaluate(() => location.hash)) === "");
+    observe("viewer_claimed_outside_page", `${me.kind} ${JSON.stringify(me.permissions)}`);
+    expect("viewer_claimed_outside_page", me.kind === "viewer" && JSON.stringify(me.permissions) === '["read"]', JSON.stringify(me));
     expect("root_scope_view", (await page.evaluate(() => document.documentElement.dataset.scope)) === "view");
     await page.reload();
     await page.getByTestId("view-only-banner").waitFor();
@@ -803,7 +832,7 @@ async function desktop(browser) {
     };
     await visit("sessions", "/", "[data-testid=session-row]");
     await visit("session", `/s/${work.ulid}`, "[data-testid=approve-on-phone]");
-    const approveShown = await page.getByTestId("approve-on-phone").isVisible();
+    const approveShown = (await page.getByTestId("approve-on-phone").isVisible()) && (await page.getByTestId("approve-on-phone").getAttribute("data-reason")) === "view";
     await visit("tree", `/trees/${work.ulid}`, "[data-testid=tree-agent]");
     await visit("machines", "/machines", "[data-testid=machine]");
     await visit("settings", "/settings", "[data-testid=harness-row]");
@@ -852,13 +881,131 @@ async function desktop(browser) {
     await ph.page.getByTestId("new-task").waitFor();
     const phoneScope = (await ph.page.evaluate(async () => (await fetch("/api/me")).json())).scope;
     const spareClaim = await fetch(`${s.url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", origin: s.url }, body: JSON.stringify({ code: spare, kind: "viewer", name: "x" }) });
-    observe("view_fragment_on_paired_phone", `scope=${phoneScope} code_unused=${spareClaim.status === 200}`);
-    expect("view_fragment_on_paired_phone", phoneScope === "full" && spareClaim.status === 200);
+    observe("view_fragment_claims_nothing", `scope=${phoneScope} code_unused=${spareClaim.status === 200}`);
+    expect("view_fragment_claims_nothing", phoneScope === "full" && spareClaim.status === 200);
 
     fake.close();
     await Promise.all([ph.context.close(), desk.close(), fresh.context.close()]);
   } finally {
     await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const HOSTILE_IMG = `<img src=x onerror="window.__pwned=1">`;
+const HOSTILE = `${HOSTILE_IMG}<script>window.__pwned=1</script><a href="javascript:window.__pwned=1">j</a> cp://localhost/api/me`;
+const PARITY_KINDS = {
+  device: ["act", "approve", "grant", "read", "settings"],
+  desktop_phone_only: ["act", "read"],
+  desktop: ["act", "approve", "grant", "read"],
+  viewer: ["read"],
+};
+
+async function parity(browser) {
+  const dir = join(root, `view-parity-${Date.now()}`);
+  const L = await stack(dir, { env: deploymentEnv("local", 1) });
+  const R = await stack(dir, { capnp: L.capnp, env: deploymentEnv("cf", 2) });
+  const T = await stack(dir, { capnp: L.capnp, env: deploymentEnv("t3", 3) });
+  const contexts = [];
+  const context = async (s) => {
+    const c = await browser.newContext({ viewport: WIDTHS[0], baseURL: s.url });
+    await c.addInitScript(CSP_COUNTER);
+    contexts.push(c);
+    const page = await c.newPage();
+    page.on("pageerror", (e) => failures.push(`parity page error: ${e.message}`));
+    return { c, page };
+  };
+  try {
+    const csp = readFileSync(join(import.meta.dirname, "../csp.txt"), "utf8").trim();
+    const served = { index: (await fetch(`${L.url}/`)).headers.get("content-security-policy"), session: (await fetch(`${L.url}/s/01JC0000000000000000000000`)).headers.get("content-security-policy"), js: (await fetch(`${L.url}/app.js`)).headers.get("content-security-policy") };
+    observe("parity_csp_header", Object.entries(served).map(([k, v]) => `${k}=${v === csp}`).join(" "));
+    expect("parity_csp_header", Object.values(served).every((v) => v === csp), JSON.stringify(served));
+
+    const dev = await context(L);
+    const phoneCookie = await claimInto(dev.c, L, L.codes.device, "device", "Phone");
+    const view = await context(L);
+    await claimInto(view.c, L, L.codes.viewer, "viewer", "Shared screen");
+    const desk = await context(L);
+    const deskCode = await http(L, phoneCookie, "/api/pair/codes", { kind: "desktop" });
+    if (deskCode.status !== 200) throw new Error(`desktop code: ${deskCode.status} ${JSON.stringify(deskCode.body)}`);
+    await claimInto(desk.c, L, deskCode.body.code, "desktop", "Desktop");
+
+    const { node, token } = await L.claimNode("laptop");
+    const fake = await FakeNode.connect(L.url, token, node);
+    await fake.hello("laptop", agentCaps(["claude-code", "codex", "pi", "dsh"]));
+    const work = await pendingSession(L, phoneCookie, fake, node, { file_path: `${HOSTILE_IMG}.md`, content: `content ${HOSTILE}` }, {
+      prompt: `prompt ${HOSTILE}`,
+      conversation: true,
+      title: `title ${HOSTILE_IMG}`,
+      before: [
+        ["message_chunk", { channel: "answer", text: `answer ${HOSTILE}`, parts: 1, meta: [null] }],
+        ["message_chunk", { channel: "thought", text: `thought ${HOSTILE}`, parts: 1, meta: [null] }],
+        ["error", { where: "hub", message: `error ${HOSTILE}`, raw: null }],
+      ],
+    });
+    const { outcome } = await workItem(L, phoneCookie, `/alethio ${HOSTILE}`);
+    expect("parity_work_item", outcome.accepted === true, JSON.stringify(outcome));
+    await replicate(L, R, phoneCookie);
+    await replicate(L, T, phoneCookie);
+    const conv = (await http(L, phoneCookie, "/api/sessions")).body.find((x) => x.session === work.sid)?.conversation;
+    expect("parity_conversation_seeded", !!conv, JSON.stringify(conv));
+
+    const total = emptyTotal();
+    const params = { session: work.ulid, tree: work.ulid };
+    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item"];
+    const run = async (label, page, o = {}) => {
+      await page.goto("/");
+      const me = o.unpaired ? null : await page.evaluate(async () => (await fetch("/api/me")).json());
+      if (!o.unpaired) expect(`parity_permissions_${label}`, JSON.stringify(me.permissions) === JSON.stringify(PARITY_KINDS[label.split("@")[0]]), JSON.stringify(me));
+      const w = await walk(playwrightDriver(page), { label, permissions: me?.permissions ?? [], data: o.data ?? data, params, unpaired: !!o.unpaired, ...(o.only ? { only: o.only } : {}) });
+      add(total, w);
+    };
+    await run("device", dev.page);
+    await run("desktop_phone_only", desk.page);
+    await run("viewer", view.page);
+    const off = await http(L, phoneCookie, "/api/me/settings", { approvals_from_phone_only: false }, "PUT");
+    expect("parity_setting_off", off.status === 200 || off.status === 204, JSON.stringify(off));
+    await run("desktop", desk.page);
+    const bare = await context(L);
+    await run("unpaired", bare.page, { unpaired: true });
+
+    // The sync replica's own Replication screen, reached with a login link: Force-promote.
+    const link = (await http(L, phoneCookie, "/api/me/links", { cp: "cf" })).body.link;
+    const rep = await context(R);
+    await rep.page.goto(link);
+    await rep.page.getByTestId("read-only-banner").waitFor({ timeout: 15_000 });
+    await run("device@cf", rep.page, { only: ["replication"], data: ["sync replica"] });
+
+    // The sync replica gone: the primary pauses claims and offers to make the other replica sync.
+    await R.kill();
+    const paused = Date.now() + 30_000;
+    while (!(await http(L, phoneCookie, "/api/replication")).body.claims_paused) {
+      if (Date.now() > paused) throw new Error("claims never paused with the sync replica down");
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    await run("device", dev.page, { only: ["replication"], data: ["claims paused"] });
+
+    await dev.page.goto(`/s/${work.ulid}`);
+    await dev.page.getByTestId("approval-card").waitFor();
+    const inert = await dev.page.evaluate(() => ({ imgs: document.querySelectorAll("img").length, pwned: window.__pwned, shown: document.body.textContent.includes('<img src=x onerror="window.__pwned=1">') }));
+    observe("parity_hostile_session", JSON.stringify(inert));
+    expect("parity_hostile_session", inert.imgs === 0 && inert.pwned === undefined && inert.shown, JSON.stringify(inert));
+
+    const listed = SCREENS.flatMap((s) => s.actions.map((a) => a.testid));
+    const unchecked = listed.filter((id) => !total.covered.has(id));
+    console.log(
+      `OBSERVE parity widths=${WIDTHS.map((w) => `${w.width}x${w.height}`).join(",")} kinds=${Object.keys(PARITY_KINDS).join(",")} screens=${total.screens.size} missing=${total.missing} hidden=${total.hidden} extra=${total.extra} csp_violations=${total.csp} ${unchecked.length ? `uncovered=${unchecked.join(",")}` : "covered"}`,
+    );
+    observe("parity_checked", `${total.checked} action checks, ${total.skipped} skipped by data`);
+    for (const p of total.problems) console.log(`OBSERVE parity_problem: ${p}`);
+    expect("parity", total.screens.size === SCREENS.length && total.missing + total.hidden + total.extra + total.csp === 0, total.problems.join("; "));
+    expect("parity_covered", unchecked.length === 0, unchecked.join(","));
+    fake.close();
+  } finally {
+    await Promise.all(contexts.map((c) => c.close()));
+    await T.stop();
+    await R.stop();
+    await L.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -987,7 +1134,8 @@ async function design(browser) {
     await page.screenshot({ path: join(shots, "design-safe-area.png") });
 
     const viewer = await phone(browser, s);
-    await viewer.page.goto(`/#view=${s.codes.viewer}`);
+    await claimInto(viewer.context, s, (await http(s, cookie, "/api/pair/codes", { kind: "viewer" })).body.code, "viewer", "Shared screen");
+    await viewer.page.goto("/");
     await viewer.page.getByTestId("view-only-banner").waitFor();
     const vcdp = await viewer.context.newCDPSession(viewer.page);
     await vcdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
@@ -1015,6 +1163,7 @@ try {
   if (runAll || flags.inbox) await inbox(browser);
   if (runAll || flags.desktop) await desktop(browser);
   if (runAll || flags.design) await design(browser);
+  if (runAll || flags.parity) await parity(browser);
 } catch (e) {
   failures.push(`crashed: ${e.stack ?? e}`);
 } finally {

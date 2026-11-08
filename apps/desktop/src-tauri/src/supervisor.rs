@@ -34,6 +34,8 @@ pub struct SidecarSpec {
     pub log: PathBuf,
     /// `GET /healthz` on this address must answer 200.
     pub health: Option<SocketAddr>,
+    /// A listening socket the shell holds, passed as fd 3 to this child only.
+    pub pass_fd: Option<i32>,
 }
 
 /// Where the supervisor reports. Implemented by `status::Status`.
@@ -326,6 +328,10 @@ fn spawn(spec: &SidecarSpec, sink: Arc<dyn Sink>) -> std::io::Result<Child> {
     cmd.args(&spec.args).env_clear().envs(spec.env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(unix)]
+    if let Some(fd) = spec.pass_fd {
+        pass_as_fd3(&mut cmd, fd);
+    }
     let mut child = cmd.spawn()?;
     let _ = writeln!(log.lock().unwrap(), "--- {} {:?} started pid {}", crate::rfc3339(SystemTime::now()), spec.name, child.id());
     let name = spec.name;
@@ -334,6 +340,30 @@ fn spawn(spec: &SidecarSpec, sink: Arc<dyn Sink>) -> std::io::Result<Child> {
     copy_lines(out, log.clone(), Some((name, sink)));
     copy_lines(err, log, None);
     Ok(child)
+}
+
+/// The held listener stays close-on-exec in the shell, so no other child inherits it; in this
+/// child, after fork, it becomes fd 3 without close-on-exec. A listener already at 3 only loses
+/// the flag (`dup2` onto itself would keep it).
+#[cfg(unix)]
+fn pass_as_fd3(cmd: &mut Command, fd: i32) {
+    use nix::libc;
+    let pass = move || {
+        // SAFETY: async-signal-safe calls on raw fds in the forked child, before exec.
+        unsafe {
+            if fd == 3 {
+                let flags = libc::fcntl(3, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else if libc::dup2(fd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: the closure only calls fcntl and dup2.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(cmd, pass) };
 }
 
 fn copy_lines(from: impl std::io::Read + Send + 'static, log: Arc<Mutex<File>>, sink: Option<(SidecarName, Arc<dyn Sink>)>) {

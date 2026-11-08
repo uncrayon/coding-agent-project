@@ -900,7 +900,7 @@ async function setup() {
   mkdirSync(XDG_DATA, { recursive: true });
   mkdirSync(join(RUN, "xdg-run"), { recursive: true, mode: 0o700 });
   copyFileSync(process.env.SSL_CERT_FILE ?? "/etc/ssl/certs/ca-certificates.crt", CA);
-  copyFileSync(join(root, ".probe/m5/tools/bin/tauri-driver"), join(RUN, "tauri-driver"));
+  copyFileSync(join(root, ".tools/bin/tauri-driver"), join(RUN, "tauri-driver"));
   sh("chmod", ["0755", join(RUN, "tauri-driver")]);
   sh("chmod", ["0644", CA]);
   sh("chown", ["-R", `${USER}:${USER}`, HOME, join(RUN, "xdg-run"), dirs.logs]);

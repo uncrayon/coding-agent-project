@@ -7,11 +7,30 @@ This file is for whoever works on the shell.
 ## Entry condition
 
 M1 deferred the desktop until either harnesses run isolated from it, or it ships
-view-only. M5 takes the second: the desktop's device is a `viewer`, and the
-control plane refuses every route but the reads to it (`403 view_only`). An agent
-runs as the same OS user and can read the webview's cookie, so the desktop holds
-nothing that approves, creates a session or mints a pairing code. Approvals and
-pairing stay on a paired phone. Desktop approvals wait for harness isolation.
+view-only. M5 shipped view-only: the desktop's device was a `viewer`. M5.1
+(docs/M5.1-PLAN.md) makes it a full client without harness isolation, by
+keeping its credential where a same-user agent cannot use it while the app
+runs:
+
+- The shell holds a `desktop` credential in memory and at rest only in the OS
+  secret store (`src/secret_store.rs`: the login Keychain on macOS; on Linux
+  the Secret Service, read out at launch and written back at quit, so it is
+  readable at rest while the app is not running). Never in the webview's
+  storage, a file, an environment, an argument list or a log.
+- The webview reaches the control plane only through the `cp:` URI scheme
+  handler in the shell process (`src/scheme.rs`), which adds the cookie and
+  sends it only to the loopback listener the shell holds and passes to
+  workerd as fd 3, so a killed workerd's port cannot be taken over.
+- The control plane checks a permission per route (`read`, `act`, `approve`,
+  `grant`, `settings`). The user's `approvals_from_phone_only` setting, on by
+  default, keeps `approve` and `grant` from desktops; `settings` is a phone's
+  only.
+- With no secret store the shell falls back to a `viewer` credential in
+  `run/viewer.cred` (mode 0600) and the setup window says why; **View only on
+  this computer** chooses the same for a shared screen.
+
+`scripts/e2e-m5.1.sh` scenario A runs `scripts/e2e/agent-probe.mjs` as the
+app's user to check that none of this hands an agent a usable credential.
 
 ## What it runs
 
@@ -41,7 +60,8 @@ Everything is under the OS app-data directory for `product.json`'s identifier:
 | `logs/` | `desktop.log`, `workerd.log`, `node.log` |
 | `run/` | `state.json` (status for support and the smoke tests; it has no field for a pairing code) and the instance lock |
 | `webview/` | WebKitGTK's store on Linux (macOS uses `~/Library/WebKit`, `Caches`, `HTTPStorages`) |
-| `desktop.json` | port, LAN switch, pairing epoch |
+| `run/viewer.cred` | the view-only credential, only when view-only (mode 0600) |
+| `desktop.json` | port, LAN switch, pairing epoch, view-only switch, `install_id` (names the secret store item) |
 
 ## Build and test
 
@@ -52,7 +72,8 @@ node apps/desktop/build.mjs --bundle deb|app|dmg   # stage.mjs, then tauri build
 apps/desktop/pack-dmg.sh <Name.app> <out.dmg>      # the DMG: one hdiutil create with LZFSE, an Applications link, seconds per phase
 node scripts/check-bundle.mjs <resources> --platform <p>
 node apps/desktop/smoke-app.mjs --app <executable> # an installed app (the .deb, or the .app from the DMG)
-scripts/e2e-m5.sh                                  # the acceptance run on the installed .deb
+scripts/e2e-m5.sh                                  # the view-only acceptance run on the installed .deb
+scripts/e2e-m5.1.sh                                # the full-client acceptance run, with gnome-keyring
 scripts/ci-mac-dry-run.sh                          # the macOS job's scripts on Linux against stubbed hdiutil, codesign, xattr
 scripts/ci-mac.sh [--snapshot arm64|both]          # the macOS DMGs, on GitHub's runners, within the budget
 ```

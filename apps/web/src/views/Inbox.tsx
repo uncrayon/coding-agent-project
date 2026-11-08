@@ -3,17 +3,17 @@
 import type { WorkItem } from "@alethio/protocol";
 import { useState } from "preact/hooks";
 import { api } from "../api.ts";
-import { relTime } from "../format.ts";
+import { relTime, safeHref } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { usePoll, useReplication } from "../poll.ts";
 import { setDraft } from "./NewTask.tsx";
 import { Tabs } from "./SessionList.tsx";
-import { useViewOnly } from "../scope.ts";
+import { useCan } from "../scope.ts";
 
 export function Inbox({ nav }: { nav: Navigate }) {
   const { value: items } = usePoll<WorkItem[]>(() => api.workItems(), []);
   const { readOnly } = useReplication();
-  const viewOnly = useViewOnly();
+  const acts = useCan()("act");
   const [open, setOpen] = useState<string | null>(null);
   const [gone, setGone] = useState<Set<string>>(new Set());
   const shown = items?.filter((i) => i.state === "open" && !gone.has(i.id)) ?? null;
@@ -33,7 +33,7 @@ export function Inbox({ nav }: { nav: Navigate }) {
         <ul class="rows">
           {shown.map((w) => (
             <li key={w.id} class="setting-row" data-testid="work-item" data-id={w.id} data-source={w.source} data-number={w.number}>
-              <button type="button" class="machine-head" aria-expanded={open === w.id} onClick={() => setOpen(open === w.id ? null : w.id)}>
+              <button type="button" class="machine-head" data-testid="work-item-open" aria-expanded={open === w.id} onClick={() => setOpen(open === w.id ? null : w.id)}>
                 <span class="mono">
                   {w.repo}#{w.number}
                 </span>
@@ -48,10 +48,12 @@ export function Inbox({ nav }: { nav: Navigate }) {
                     {w.title} · {w.source}
                   </p>
                   <p class="work-body">{w.body}</p>
-                  <a class="small" href={w.url} target="_blank" rel="noopener noreferrer">
-                    Open on GitHub
-                  </a>
-                  {!viewOnly && <div class="chips">
+                  {safeHref(w.url) && (
+                    <a class="small" href={safeHref(w.url)!} target="_blank" rel="noopener noreferrer">
+                      Open on GitHub
+                    </a>
+                  )}
+                  {acts && <div class="chips">
                     <button
                       class="btn primary"
                       data-testid="work-item-start"

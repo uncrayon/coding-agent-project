@@ -38,7 +38,7 @@ export async function loadIndex(): Promise<IndexModule> {
           setup(b) {
             b.onResolve({ filter: /^(cloudflare:workers|alethio:web-assets)$/ }, (a) => ({ path: a.path, namespace: "stub" }));
             b.onLoad({ filter: /.*/, namespace: "stub" }, (a) => ({
-              contents: a.path === "cloudflare:workers" ? "export class DurableObject {}" : "export const ASSETS = {};",
+              contents: a.path === "cloudflare:workers" ? "export class DurableObject {}" : 'export const ASSETS = {}; export const CSP = "";',
               loader: "js",
             }));
           },

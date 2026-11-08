@@ -10,7 +10,7 @@ import { usd } from "../spend.ts";
 import { usePoll, useReplication } from "../poll.ts";
 import { useDirectory } from "./SessionList.tsx";
 import { Clip } from "./Clip.tsx";
-import { useViewOnly } from "../scope.ts";
+import { useCan } from "../scope.ts";
 
 function BudgetBar({ label, spent, cap }: { label: string; spent: number; cap: number | null }) {
   if (cap === null) return null;
@@ -26,7 +26,7 @@ function BudgetBar({ label, spent, cap }: { label: string; spent: number; cap: n
 }
 
 function AgentRow({ a, nav, onKill, node, readOnly }: { a: TreeAgent; nav: Navigate; onKill: (a: TreeAgent) => void; node: { id: string; name: string } | null; readOnly: boolean }) {
-  const viewOnly = useViewOnly();
+  const acts = useCan()("act");
   const state = a.killing ? "killing" : a.state;
   return (
     <li
@@ -94,7 +94,7 @@ function AgentRow({ a, nav, onKill, node, readOnly }: { a: TreeAgent; nav: Navig
           native sub-agent, partly visible
         </span>
       ))}
-      {!a.killing && !viewOnly && !["done", "failed", "cancelled"].includes(a.state) && (
+      {!a.killing && acts && !["done", "failed", "cancelled"].includes(a.state) && (
         <button class="btn danger small-btn" data-testid="kill-agent" data-agent={a.name} disabled={readOnly} onClick={() => onKill(a)}>
           Kill
         </button>

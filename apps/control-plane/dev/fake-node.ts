@@ -4,7 +4,9 @@
 //   fake-node --url http://127.0.0.1:8794 --token TOKEN --node node:... --script events.json
 // connects, says hello, and for each start_session job replays the script into that session.
 // The script is a JSON array of { type, payload, actor? }. Each `approval_request` waits for
-// its approval_decision job before the replay goes on. Events get node eids and node_seq.
+// its approval_decision job before the replay goes on. Events get node eids and node_seq. A
+// later turn's `prompt` job (a conversation's follow-up) is answered with one turn whose result
+// is the prompt's text, ending `idle`.
 import type { Actor, CpToNode, EventId, ForkRef, HarnessId, Job, NodeCapabilities, NodeEvent, ProviderId, NodeId, Seq, SessionId } from "@alethio/protocol";
 
 import { parseArgs } from "node:util";
@@ -52,7 +54,7 @@ export class FakeNode {
   readonly frames: Frame[] = [];
   readonly closed: Promise<{ code: number; reason: string }>;
   private nodeSeq = new Map<string, number>();
-  private waiters: { match: (f: Frame) => boolean; resolve: (f: Frame) => void }[] = [];
+  private waiters: { match: (f: Frame) => boolean; resolve: (f: Frame) => void; reject: (e: Error) => void }[] = [];
   private ws: WebSocket;
   private texts: string[] = [];
   private unclaimed: Frame[] = [];
@@ -61,6 +63,10 @@ export class FakeNode {
     this.ws = ws;
     this.node = node;
     this.closed = new Promise((resolve) => ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason })));
+    // A waiter outliving the link would hold its timer, and so the process, open for its whole timeout.
+    ws.addEventListener("close", () => {
+      for (const w of this.waiters.splice(0)) w.reject(new Error("node link closed"));
+    });
     ws.addEventListener("message", (e) => {
       const text = String(e.data);
       if (!text.startsWith("{")) {
@@ -103,6 +109,10 @@ export class FakeNode {
         resolve: (f) => {
           clearTimeout(timer);
           resolve(f as T);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
         },
       });
     });
@@ -192,11 +202,28 @@ export class FakeNode {
   }
 }
 
+/** One later turn as a node runs it: `running`, the answer, the turn's result, `idle`. */
+export async function answerPrompt(fake: FakeNode, session: SessionId, turn: number, text: string): Promise<void> {
+  const turnEvents: Draft[] = [
+    { type: "status", payload: { state: "running", turn } },
+    { type: "message_chunk", payload: { channel: "answer", text, parts: 1, meta: [null] } },
+    { type: "result", payload: { turn, text, stop_reason: "end_turn", checks: [] } },
+    { type: "status", payload: { state: "idle", turn } },
+  ];
+  const r = await fake.batch(session, turnEvents.map((d) => fake.event(session, d)));
+  if (r.t === "reject") throw new Error(`rejected: ${JSON.stringify(r)}`);
+}
+
 /** Replays `script` into each started session. Runs until the socket closes. */
 export async function replay(fake: FakeNode, script: Draft[], log: (s: string) => void = console.log): Promise<void> {
   for (;;) {
     const job = await fake.job(undefined, 24 * 3600_000);
     fake.ack(job);
+    if (job.body.kind === "prompt") {
+      await answerPrompt(fake, job.session, job.body.turn, job.body.text);
+      log(`TURN ${job.session} ${job.body.turn}`);
+      continue;
+    }
     if (job.body.kind !== "start_session") continue;
     const session = job.session;
     log(`START ${session}`);

@@ -13,12 +13,24 @@ export const HASH_GAP_MS = 50;
 export const MAX_LIVE_PER_KIND = 8;
 
 /**
- * Every bootstrap code is single-use and expires an hour after UserDO first sees it. For a kind
- * marked here, the first claim of the kind also kills every later bootstrap code of that kind, and
- * none works while a credential of the kind is live (M1 §3.5). A viewer's does not die: the shell
- * hands the webview a fresh viewer code on each launch (docs/M5-PLAN.md §1.3).
+ * Every bootstrap code is single-use: its first claim closes it. For a kind marked here, the first
+ * claim of the kind also kills every later bootstrap code of that kind until the pairing epoch is
+ * raised, and none works while a credential of the kind is live (M1 §3.5). A viewer's does not
+ * die: a viewer only reads, and the shell mints one whenever it turns view-only (docs/M5.1-PLAN.md §1.2).
  */
-export const DIES_AT_FIRST_CLAIM: Record<Kind, boolean> = { node: true, device: true, viewer: false };
+export const DIES_AT_FIRST_CLAIM: Record<Kind, boolean> = { node: true, device: true, viewer: false, desktop: true };
+
+/** The phone's code is on the setup window's screen for a person to read, so it keeps M5's hour. */
+export const M5_DEVICE_TTL_MS = 60 * 60_000;
+
+/**
+ * How long a bootstrap code lives after UserDO first sees its hash. The shell claims a desktop or
+ * viewer code from its own memory at once, so a minute is plenty; `ALETHIO_BOOTSTRAP_TTL_MS`
+ * only shortens these (tests) and sets the node's.
+ */
+export const BOOTSTRAP_TTL_MS: Record<Exclude<Kind, "node">, number> = { desktop: 60_000, viewer: 60_000, device: M5_DEVICE_TTL_MS };
+
+export const bootstrapTtl = (kind: Kind, envTtlMs: number): number => (kind === "node" ? envTtlMs : Math.min(BOOTSTRAP_TTL_MS[kind], envTtlMs));
 
 export interface CodeRow {
   id: string;

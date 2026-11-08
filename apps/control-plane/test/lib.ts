@@ -136,6 +136,22 @@ export async function claimViewer(s: Stack, code = s.codes.viewer, name = "Deskt
   return { device: res.body.device, cookie, res };
 }
 
+/** A claim of any device kind; the cookie is the credential. */
+export async function claimAs(s: Stack, kind: "device" | "viewer" | "desktop", code: string, name: string = kind): Promise<{ device: string; cookie: string; res: Res }> {
+  const res = await s.api("/api/pair/claim", { body: { code, kind, name } });
+  const cookie = res.headers.get("set-cookie")?.split(";")[0] ?? "";
+  return { device: res.body.device, cookie, res };
+}
+
+/** A code of `kind` minted by a phone and claimed at once, as Settings, Pair and the setup window do. */
+export async function mintAndClaim(s: Stack, phone: string, kind: "device" | "viewer" | "desktop", name: string = kind): Promise<{ device: string; cookie: string }> {
+  const minted = await s.api("/api/pair/codes", { body: { kind }, cookie: phone });
+  if (minted.status !== 200) throw new Error(`mint ${kind}: ${minted.status} ${JSON.stringify(minted.body)}`);
+  const c = await claimAs(s, kind, minted.body.code, name);
+  if (c.res.status !== 200) throw new Error(`claim ${kind}: ${c.res.status} ${JSON.stringify(c.res.body)}`);
+  return c;
+}
+
 export async function claimNode(s: Stack, code = s.codes.node, name = "laptop"): Promise<{ node: string; token: string; res: Res }> {
   const res = await s.api("/api/pair/claim", { body: { code, kind: "node", name }, origin: null });
   return { node: res.body.node, token: res.body.token, res };

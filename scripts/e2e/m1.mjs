@@ -132,6 +132,7 @@ async function turn(ph, answer, hooks = {}) {
   await page.goto("/");
   await page.getByTestId("new-task").click();
   await page.getByTestId("prompt").fill(PROMPT);
+  await page.getByTestId("new-task-follow-ups").uncheck();
   await page.locator("[data-testid=start]:not([disabled])").click({ timeout: 30_000 });
   await page.waitForURL(/\/s\/[0-9A-Z]{26}$/, { timeout: 15_000 });
   const ulid = page.url().split("/s/")[1];

@@ -3,7 +3,8 @@
 
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,8 +13,12 @@ use alethio_protocol::{
     ClaudeCli, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, SdkState, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
 };
 
+mod cred;
+
+pub use cred::{KEYRING_LOCKED, StoreOpener};
+
 use crate::claude::{self, Range};
-use crate::config::{self, DesktopConfig};
+use crate::config::DesktopConfig;
 use crate::dirs::AppDirs;
 use crate::lan;
 use crate::sidecar::RestartPolicy;
@@ -30,6 +35,9 @@ pub enum BootStep {
     Codes,
     Workerd,
     Enroll,
+    /// The desktop credential: checked out of the store, verified, or minted and claimed. Before
+    /// the node, so no harness runs while a Secret Service item is read (docs/M5.1-PLAN.md §3).
+    Credential,
     Node,
     Windows,
 }
@@ -68,16 +76,23 @@ pub struct Options {
     /// `ALETHIO_DESKTOP_SHOW_SETUP=1` (test-only): open the setup window on every launch, as the
     /// app menu's Setup and pairing does, for a driver that cannot click native menus.
     pub show_setup: bool,
+    /// `secret_store::open` in the app, a `MemoryStore` in tests.
+    pub store: StoreOpener,
+    /// The store item's service: the product identifier.
+    pub store_service: String,
 }
 
 #[derive(Default)]
 struct State {
     lock: Option<File>,
     config: Option<DesktopConfig>,
+    /// The loopback listener workerd serves, held for the shell's whole life (§1.5).
+    listener: Option<TcpListener>,
     first_launch: bool,
     enrolled: Option<String>,
     node_code: Option<Minted>,
-    viewer: Option<Minted>,
+    /// A desktop or viewer code whose hash workerd has, to be claimed by the shell at once.
+    pending: Option<Minted>,
     /// The phone's bootstrap code: in memory only, from "Pair a phone" until a phone pairs.
     device: Option<Minted>,
     device_minted_at: Option<std::time::SystemTime>,
@@ -107,6 +122,10 @@ pub struct App {
     supervisor: Supervisor,
     st: Mutex<State>,
     keys_cache: Mutex<Option<(Instant, Vec<String>)>>,
+    cred: Mutex<cred::CredState>,
+    /// One credential run at a time: boot, the setup window's commands and the watcher.
+    cred_run: Mutex<()>,
+    http: reqwest::blocking::Client,
 }
 
 fn policy(n: SidecarName) -> RestartPolicy {
@@ -139,7 +158,23 @@ impl App {
         let (limits, why) = stack::parse_test_limits(opts.test_limits.as_deref());
         let status = Arc::new(Status::new(dirs.state_file(), 0, ClaudeCli::Missing { searched: vec![], install: claude::INSTALL.into() }));
         let supervisor = Supervisor::start(policy, status.clone());
-        let app = Arc::new(App { dirs, paths, claude_range, key_providers, claude_sdk, status, host: opts.host.clone(), limits, opts, supervisor, st: Mutex::new(State::default()), keys_cache: Mutex::new(None) });
+        let app = Arc::new(App {
+            dirs,
+            paths,
+            claude_range,
+            key_providers,
+            claude_sdk,
+            status,
+            host: opts.host.clone(),
+            limits,
+            opts,
+            supervisor,
+            st: Mutex::new(State::default()),
+            keys_cache: Mutex::new(None),
+            cred: Mutex::new(Default::default()),
+            cred_run: Mutex::new(()),
+            http: crate::cp::blocking(),
+        });
         if let Some(why) = why {
             app.log(&why);
         }
@@ -158,12 +193,7 @@ impl App {
     }
 
     pub fn main_url(&self) -> String {
-        let st = self.st.lock().unwrap();
-        let port = st.config.as_ref().map(|c| c.port).unwrap_or(0);
-        match &st.viewer {
-            Some(v) => format!("http://127.0.0.1:{port}/#view={}", v.code),
-            None => format!("http://127.0.0.1:{port}/"),
-        }
+        crate::scheme::MAIN_URL.into()
     }
 
     /// Runs every boot step from the top. Safe to call again after an error.
@@ -179,6 +209,7 @@ impl App {
         self.codes().map_err(at(BootStep::Codes))?;
         self.workerd().map_err(at(BootStep::Workerd))?;
         self.enroll().map_err(at(BootStep::Enroll))?;
+        self.credential().map_err(at(BootStep::Credential))?;
         self.node().map_err(at(BootStep::Node))?;
         self.windows(windows).map_err(at(BootStep::Windows))?;
         Ok(())
@@ -207,7 +238,23 @@ impl App {
         }
         let path = self.dirs.config_file();
         st.first_launch = !path.exists();
-        let c = DesktopConfig::load_or_create(&path, config::free_port)?;
+        let mut fresh = None;
+        let c = DesktopConfig::load_or_create(&path, || {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let port = l.local_addr()?.port();
+            fresh = Some(l);
+            Ok(port)
+        })?;
+        // Never SO_REUSEPORT: while the shell holds the port, no other process can bind it.
+        let listener = match fresh {
+            Some(l) => l,
+            None => TcpListener::bind((Ipv4Addr::LOCALHOST, c.port)).map_err(|e| {
+                let reason = format!("port {} is in use", c.port);
+                self.status.update(|s| s.credential = alethio_protocol::CredentialView::Failed { reason: reason.clone() });
+                io::Error::new(e.kind(), reason)
+            })?,
+        };
+        st.listener = Some(listener);
         if c.lan {
             st.lan = lan::detect();
             st.lan_host = lan::local_host_name();
@@ -227,23 +274,20 @@ impl App {
             }
         let st = self.st.lock().unwrap();
         let mut kinds = vec![];
-        if st.viewer.is_none() {
-            kinds.push(CodeKind::Viewer);
-        }
         if st.enrolled.is_none() && st.node_code.is_none() {
             kinds.push(CodeKind::Node);
         }
+        drop(st);
+        kinds.extend(self.premint());
         if kinds.is_empty() {
             return Ok(());
         }
-        drop(st);
         let minted = stack::mint(&self.paths, &self.dirs, &kinds)?;
         let mut st = self.st.lock().unwrap();
         for m in minted {
             match m.kind {
-                CodeKind::Viewer => st.viewer = Some(m),
                 CodeKind::Node => st.node_code = Some(m),
-                CodeKind::Device => st.device = Some(m),
+                _ => st.pending = Some(m),
             }
         }
         Ok(())
@@ -251,12 +295,14 @@ impl App {
 
     fn entries(st: &State) -> Vec<String> {
         let node = st.node_code.as_ref().filter(|_| st.enrolled.is_none());
-        node.into_iter().chain(&st.viewer).chain(&st.device).map(|m| m.entry.clone()).collect()
+        node.into_iter().chain(&st.pending).chain(&st.device).map(|m| m.entry.clone()).collect()
     }
 
     fn listen(st: &State) -> Listen {
         let c = st.config.as_ref().expect("config step ran");
-        Listen { port: c.port, lan: if c.lan { st.lan } else { None }, lan_host: st.lan_host.clone() }
+        let l = st.listener.as_ref().expect("config step ran");
+        let port = l.local_addr().map(|a| a.port()).unwrap_or(c.port);
+        Listen { port, fd: l.as_raw_fd(), lan: if c.lan { st.lan } else { None }, lan_host: st.lan_host.clone() }
     }
 
     fn specs(&self, st: &State) -> stack::Specs {
@@ -265,17 +311,20 @@ impl App {
         stack::specs(&self.host, &self.dirs, &self.paths, &resolved, &Self::listen(st), &Self::entries(st), epoch, self.limits)
     }
 
-    /// Starts workerd, or restarts it when its bootstrap entries changed since its spawn.
+    /// Starts workerd, or restarts it when it lacks a bootstrap entry the shell now holds. A code
+    /// claimed since its spawn is no reason to restart: it is single-use.
     fn workerd(&self) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
         let entries = Self::entries(&st);
         let spec = self.specs(&st).workerd;
         match &st.workerd_entries {
             None => self.supervisor.run(spec),
-            Some(e) if *e != entries => self.supervisor.restart(spec),
+            Some(e) if entries.iter().any(|x| !e.contains(x)) => self.supervisor.restart(spec),
             Some(_) => {}
         }
-        st.workerd_entries = Some(entries);
+        if st.workerd_entries.as_ref().is_none_or(|e| entries.iter().any(|x| !e.contains(x))) {
+            st.workerd_entries = Some(entries);
+        }
         drop(st);
         self.wait_healthy(SidecarName::Workerd, None).map(|_| ())
     }
@@ -448,24 +497,25 @@ impl App {
         Ok(PairOutcome::Pairing { restart })
     }
 
-    /// "Reset pairing": a raised epoch makes workerd revoke every phone and viewer; a fresh
-    /// viewer code lets the main window claim again at once.
+    /// "Reset pairing": a raised epoch makes workerd revoke every phone, desktop and viewer and
+    /// revive the bootstraps; the shell claims a new credential of its kind at once, minted with
+    /// the phone's code so one restart serves both.
     pub fn reset_pairing(&self, w: &dyn Windows) -> io::Result<()> {
         self.save_config(|c| {
             c.pairing_epoch += 1;
             c.lan = true;
         })?;
-        let minted = stack::mint(&self.paths, &self.dirs, &[CodeKind::Device, CodeKind::Viewer])?;
+        let minted = stack::mint(&self.paths, &self.dirs, &[CodeKind::Device, self.wanted_code()])?;
         let addr = lan::detect();
         {
             let mut st = self.st.lock().unwrap();
             for m in minted {
                 match m.kind {
-                    CodeKind::Viewer => st.viewer = Some(m),
-                    _ => {
+                    CodeKind::Device => {
                         st.device = Some(m);
                         st.device_minted_at = Some(std::time::SystemTime::now());
                     }
+                    _ => st.pending = Some(m),
                 }
             }
             st.asked = true;
@@ -476,6 +526,7 @@ impl App {
         self.status.update(|s| s.phone = PhoneState::Unpaired);
         let restart = self.restart_workerd()?;
         self.log(&format!("reset pairing: epoch raised, restart {} ms", restart.as_millis()));
+        self.credential_after_reset();
         w.navigate_main(&self.main_url());
         Ok(())
     }
@@ -553,6 +604,7 @@ impl App {
                 loop {
                     std::thread::sleep(Duration::from_secs(2));
                     app.poll_pair_state();
+                    app.refresh_credential();
                 }
             })
             .expect("spawn the pair-state thread");
@@ -596,6 +648,7 @@ impl App {
             keys: crate::keys::views(&self.keys(), &self.key_providers),
             lan: snap.lan.clone(),
             data_dir: self.dirs.root.display().to_string(),
+            credential: snap.credential.clone(),
         }
     }
 
@@ -609,9 +662,16 @@ impl App {
         self.supervisor.retry(name);
     }
 
-    /// Node first, then workerd. True when both stopped in time.
+    /// Node first, then workerd; then a checked-out credential goes back into the store. When a
+    /// sidecar did not stop in time it is not written back: a harness may still run.
     pub fn quit(&self) -> bool {
-        self.supervisor.quit(Duration::from_secs(15))
+        let ok = self.supervisor.quit(Duration::from_secs(15));
+        if ok {
+            self.write_back();
+        } else {
+            self.log("quit: a sidecar did not stop in time; the credential is not written back");
+        }
+        ok
     }
 
     /// Sidecar crash or test hook: the supervisor's handle.

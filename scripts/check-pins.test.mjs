@@ -76,3 +76,21 @@ test('fails on a FROM that images.json does not list', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('apt pins: an absent package is skipped with its run, a wrong version fails', () => {
+  const dir = scratch();
+  try {
+    const tools = (apt) => writeFileSync(join(dir, 'scripts/e2e/tools.json'), JSON.stringify({ apt }));
+    execFileSync('mkdir', ['-p', join(dir, 'scripts/e2e')]);
+    tools([{ package: 'alethio-no-such-package', version: '1.0', needed_by: 'e2e-m5.1' }]);
+    const skipped = run(dir);
+    assert.equal(skipped.code, 0);
+    assert.match(skipped.out, /^OK pins: [^\n]*\nOK apt: 0 of 1 pinned packages installed at their version\nSKIP alethio-no-such-package not installed \(needed by e2e-m5\.1\)$/);
+    const dpkg = spawnSync('dpkg-query', ['-W', '-f=${Version}', 'dpkg'], { encoding: 'utf8' });
+    if (dpkg.status !== 0) return;
+    tools([{ package: 'dpkg', version: '0.0-wrong' }]);
+    assert.deepEqual(run(dir), { code: 1, out: `APT dpkg ${dpkg.stdout.trim()} installed, tools.json pins 0.0-wrong` });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
