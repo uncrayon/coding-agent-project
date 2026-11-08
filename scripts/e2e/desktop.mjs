@@ -2,7 +2,7 @@
 // runner, /proc readers, a plain HTTP client, the W3C WebDriver calls against tauri-driver, the
 // installed app (its files, Xvfb, the driver tree, quit and cleanup), the phone Chromium and the
 // file scans. Nothing here reads what the product says about itself.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -333,6 +333,8 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
   const XDG_RUN = join(run, "xdg-run");
   const CA = join(run, "ca.crt");
   const TD_PORT = port + 1;
+  /** The app without a bus address: the driver's is unset again, so the shell's own override is what keeps it off a bus. */
+  const NO_BUS_APP = join(run, "alethio-desktop-no-bus");
   const dirs = { logs: join(run, "logs"), screens: join(run, "screens"), phone: join(run, "phone"), n2: join(run, "n2"), probe: join(run, "probe") };
   const spawned = [];
   const wd = new WebDriver(`http://127.0.0.1:${TD_PORT}`, BIN, dirs.screens);
@@ -410,6 +412,7 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
       copyFileSync(process.env.SSL_CERT_FILE ?? "/etc/ssl/certs/ca-certificates.crt", CA);
       copyFileSync(join(root, ".tools/bin/tauri-driver"), join(run, "tauri-driver"));
       sh("chmod", ["0755", join(run, "tauri-driver")]);
+      writeFileSync(NO_BUS_APP, `#!/bin/sh\nunset DBUS_SESSION_BUS_ADDRESS\nexec ${BIN} "$@"\n`, { mode: 0o755 });
       sh("chmod", ["0644", CA]);
       sh("chown", ["-R", `${USER}:${USER}`, HOME, XDG_RUN, dirs.logs, dirs.probe]);
       sh("chmod", ["0777", dirs.logs]);
@@ -444,10 +447,14 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
       if (keyring) {
         // The password arrives on stdin, so no argv or environ ever holds it.
         const inBus = 'read -r pw; printf %s "$pw" | gnome-keyring-daemon --unlock --components=secrets > /dev/null && unset pw && exec "$@" < /dev/null';
+        wd.application = BIN;
         app.driver = asUser(USER, "dbus-run-session", ["--", "sh", "-c", inBus, "sh", ...td], app.appEnv(path), log, spawned);
         app.driver.stdin.end(`${keyring}\n`);
       } else {
-        app.driver = asUser(USER, td[0], td.slice(1), app.appEnv(path), log, spawned);
+        // WebKitWebDriver is GLib: with DISPLAY set and no bus address it autolaunches a session bus
+        // that outlives the run. The app is still started with the variable unset.
+        wd.application = NO_BUS_APP;
+        app.driver = asUser(USER, td[0], td.slice(1), { ...app.appEnv(path), DBUS_SESSION_BUS_ADDRESS: "disabled:" }, log, spawned);
       }
       await until("tauri-driver listening", 20_000, () => fetch(`http://127.0.0.1:${TD_PORT}/status`).then((r) => r.ok).catch(() => false));
       const tdPid = [app.driver.pid, ...descendants(app.driver.pid)].find((p) => exe(p) === join(run, "tauri-driver"));
@@ -493,6 +500,12 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
         .split("\n")
         .filter((f) => f && !/^\/tmp\/\.X11-unix|^\/tmp\/\.X\d+-lock/.test(f))
         .filter((f) => !(f === ccSocks || (f.startsWith(`${ccSocks}/`) && statSync(f, { throwIfNoEntry: false })?.isSocket())));
+    },
+    /** Session-bus files of the app's user (`~/.dbus/session-bus/*`, `/tmp/dbus-*`) and its live `dbus-daemon`s. */
+    strayBus() {
+      const files = spawnSync("find", [HOME, "/tmp", "-maxdepth", "3", "-user", USER, "(", "-path", "*/.dbus/session-bus/*", "-o", "-name", "dbus-*", ")"], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+      const daemons = spawnSync("pgrep", ["-a", "-u", USER, "-x", "dbus-daemon"], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+      return { files, daemons };
     },
     /** Stops the app, the drivers, the bus, the keyring, Xvfb and everything else the e2e spawned. */
     async cleanup() {

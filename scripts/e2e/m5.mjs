@@ -551,6 +551,10 @@ async function scenarioQ() {
   const tmp = app.tmpFilesSince(RUN_START);
   const ccSocks = `/tmp/cc-socks-${sh("id", ["-u", "alethio-e2e"]).trim()}`;
   observe("q.claude_cli_sockets_in_tmp", existsSync(ccSocks) ? readdirSync(ccSocks).length : 0);
+  const stray = app.strayBus();
+  observe("q.stray_bus_files", stray.files.join(",") || "none");
+  observe("q.bus_daemons", stray.daemons.join(",") || "none");
+  expect("no session bus started", stray.files.length + stray.daemons.length === 0, JSON.stringify(stray));
   observe("q.files_outside_app_data", outside.length + tmp.length);
   expect("no file outside the app's directories or in /tmp", outside.length + tmp.length === 0, [...outside, ...tmp].slice(0, 8).join(", "));
 }

@@ -783,8 +783,10 @@ async function scenarioV() {
   const viewer2 = live("viewer").find((d) => !viewersBefore.includes(d.device_id));
   expect("the headless main window shows no new-task", !(await mainScreen()).newTask);
   await wd.shot("v-headless-setup");
-  const strayBus = spawnSync("find", [HOME, "/tmp", "-maxdepth", "3", "-user", USER, "(", "-path", "*/.dbus/session-bus/*", "-o", "-name", "dbus-*", ")"], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
-  observe("v.headless_stray_bus_files", strayBus.length ? strayBus.join(",") : "none");
+  const stray = app.strayBus();
+  observe("v.headless_stray_bus_files", stray.files.join(",") || "none");
+  observe("v.headless_bus_daemons", stray.daemons.join(",") || "none");
+  expect("the headless start left no session bus", stray.files.length + stray.daemons.length === 0, JSON.stringify(stray));
   const a2 = await runProbe("a2", ["--roots", ROOTS()]);
   const viewerValue = readFileSync(join(DATA, "run/viewer.cred"), "utf8").trim();
   const found = (a2.labelled.viewer ?? []).includes(sha256(viewerValue)) && sha256(viewerValue) === viewer2.credential;
