@@ -1,5 +1,0 @@
-{
-  "identifier": "local",
-  "windows": ["local"],
-  "permissions": ["allow-ping", "allow-secret"]
-}

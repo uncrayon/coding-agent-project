@@ -1,1 +1,0 @@
-{"setup":{"identifier":"setup","description":"The bundled setup window, and only it, may call the shell (docs/M5-PLAN.md §1.5).","local":true,"windows":["setup"],"permissions":["allow-desktop-status","allow-set-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main"]}}
