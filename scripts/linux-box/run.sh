@@ -26,7 +26,8 @@
 #   --no-sync    skip copying the working tree into the box (rerun the same tree).
 #
 # Before each run the Mac working tree is copied into the volume alethio-linux-box-src, mounted at
-# /srv/alethio: git ls-files -co --exclude-standard, plus .git and .env. Nested repos (such as
+# /srv/alethio: git ls-files -co --exclude-standard, plus .git and .env; from a git worktree, .git
+# is assembled from its own git dir and the main checkout's. Nested repos (such as
 # .claude/worktrees/*) and the --out directory are skipped. The box never sees the Mac tree itself,
 # so node_modules and target/ stay Linux-native. Each of target/, node_modules, .tools/, ~/.cargo,
 # the pnpm store and the nested dockerd's images has a volume of its own, so reruns are incremental.
@@ -109,14 +110,31 @@ fi
 
 docker network inspect "$vol" >/dev/null 2>&1 || docker network create --subnet "$subnet" "$vol" >/dev/null
 
+# The box gets a plain .git directory. A worktree's .git is a file naming its own git dir (HEAD,
+# index, per-worktree refs), which shares objects, refs and config with the main checkout's.
+gitdir=$(git -C "$repo" rev-parse --absolute-git-dir)
+common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
+git_files() {
+  if [ "$gitdir" -ef "$common" ]; then
+    find "$gitdir" \( -type f -o -type l \)
+    return
+  fi
+  find "$gitdir" \( -type f -o -type l \) ! -path "$gitdir/commondir" ! -path "$gitdir/gitdir" ! -path "$gitdir/locked"
+  (cd "$common" && find objects refs info hooks logs/refs config packed-refs shallow \( -type f -o -type l \) \
+    ! -path 'refs/bisect/*' ! -path 'refs/worktree/*' ! -path 'refs/rewritten/*' 2>/dev/null || true) | sed "s|^|$common/|"
+}
+bre() { printf '%s' "$1" | sed 's/[].[*^$\\]/\\&/g'; }
+
 if [ "$sync" = 1 ]; then
   list=$(mktemp)
   {
     git -C "$repo" -c core.quotepath=off ls-files -co --exclude-standard | sort -u \
       | comm -23 - <(git -C "$repo" ls-files -d | sort -u)
-    (cd "$repo" && { [ ! -f .env ] || echo .env; find .git \( -type f -o -type l \); })
+    [ ! -f "$repo/.env" ] || echo .env
+    git_files
   } | grep -v -e '/$' -e '^\.e2e-linux/' ${rel_out:+-e "^$rel_out/"} | sort -u >"$list"
   COPYFILE_DISABLE=1 tar -c -f - --no-recursion --no-xattrs --no-mac-metadata -C "$repo" -T "$list" \
+    -s ",^$(bre "$gitdir")/,.git/," -s ",^$(bre "$common")/,.git/," \
     | docker run --rm -i --platform "$platform" -v "$vol-src:/srv" "$image" sync
   say "synced $(wc -l <"$list" | tr -d ' ') files"
   rm -f "$list"
