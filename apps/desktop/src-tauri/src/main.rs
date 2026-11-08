@@ -43,7 +43,7 @@ impl<R: Runtime> TauriWindows<R> {
         if cfg!(not(target_os = "macos")) {
             s = s.data_directory(self.webview_dir.clone());
         }
-        s.build().map(|_| ())
+        no_network_proxy(&s.build()?)
     }
 
 }
@@ -70,7 +70,7 @@ impl<R: Runtime> Windows for TauriWindows<R> {
         if cfg!(not(target_os = "macos")) {
             main = main.data_directory(self.webview_dir.clone());
         }
-        main.build().map_err(std::io::Error::other)?;
+        no_network_proxy(&main.build().map_err(std::io::Error::other)?).map_err(std::io::Error::other)?;
         if setup {
             self.open_setup().map_err(std::io::Error::other)?;
         }
@@ -83,6 +83,22 @@ impl<R: Runtime> Windows for TauriWindows<R> {
             let _ = w.navigate(u);
         }
     }
+}
+
+/// The webviews reach the control plane only through `cp://`, so they need no network proxy;
+/// WebKitGTK's default follows `HTTP_PROXY` even to loopback, where a link's target is the shell's
+/// own listener.
+fn no_network_proxy<R: Runtime>(w: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    w.with_webview(|pw| {
+        use webkit2gtk::{NetworkProxyMode, WebViewExt, WebsiteDataManagerExt};
+        if let Some(m) = pw.inner().website_data_manager() {
+            m.set_network_proxy_settings(NetworkProxyMode::NoProxy, None);
+        }
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = w;
+    Ok(())
 }
 
 /// The `cp://` handler: the webview's requests, with the held credential added, to the listener

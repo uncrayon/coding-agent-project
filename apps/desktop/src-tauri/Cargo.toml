@@ -38,6 +38,7 @@ security-framework.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service.workspace = true
+webkit2gtk.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

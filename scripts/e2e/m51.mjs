@@ -36,7 +36,8 @@ const PATH = "/opt/node22/bin:/usr/bin:/bin";
 const NO_BUS_DETAIL = /\| 9 \| `PROBE_M51 no_bus=0 detail=([^`]+)`/.exec(readFileSync(join(root, "docs/M5.1-P0.md"), "utf8"))?.[1];
 
 // The app's environment (§6): HTTP_PROXY and ALL_PROXY at the trap, the real HTTPS_PROXY, and an
-// empty NO_PROXY, so only the shell's `.no_proxy()` keeps its plain-HTTP loopback requests away.
+// empty NO_PROXY, so only the product's own rules keep loopback away from the proxy: the shell's
+// `.no_proxy()`, the node's loopback exemption and the webviews' NoProxy.
 const app = desktopApp({
   run: RUN,
   port: PORT,
@@ -195,7 +196,7 @@ const harnessHit = (h) => h.comm === "WebKitWebDriver" || h.comm === "tauri-driv
  * role, not a leak. Anything else, a loopback or LAN target above all, is.
  */
 const httpsTunnel = (h) => !process.env.HTTPS_PROXY && h.targets.length > 0 && h.targets.every((t) => /^CONNECT [^:]+:443$/.test(t) && !/^CONNECT (127\.|localhost:|\[|10\.|192\.168\.|172\.)/.test(t) && !t.startsWith(`CONNECT ${LAN}:`));
-const productHits = () => trapHits.filter((h) => !harnessHit(h) && !httpsTunnel(h) && h.bytes > 0);
+const productHits = () => trapHits.filter((h) => !harnessHit(h) && !httpsTunnel(h));
 const describeHits = (hs) => hs.map((h) => `${h.comm ?? "?"}(${h.pid ?? "?"})->${h.targets.join("|") || "no request"}`).join(", ");
 function observeTrap(key) {
   const harness = trapHits.filter(harnessHit);
@@ -864,10 +865,9 @@ async function scenarioW() {
   // the window's limits.
   await wd.main();
   const handles = (await wd.handles()).length;
-  // Here any request but the harness's counts, a TLS tunnel to example.com included. WebKit opens a
-  // connection to the proxy on a link's click before the shell refuses the navigation; one that
-  // never sends a byte carries nothing and is counted apart.
-  const seen = () => trapHits.filter((h) => !harnessHit(h) && h.bytes > 0);
+  // Here any connection but the harness's counts, a TLS tunnel to example.com and one that never
+  // sends a byte included: the webviews use no network proxy.
+  const seen = () => trapHits.filter((h) => !harnessHit(h));
   const silent = () => trapHits.filter((h) => !harnessHit(h) && h.bytes === 0).length;
   const silent0 = silent();
   const hits0 = seen().length;

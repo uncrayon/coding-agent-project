@@ -39,6 +39,7 @@ url = "=2.5.8"
 zeroize = "=1.9.1"
 security-framework = "=3.7.0"
 dbus-secret-service = "=4.1.0"
+webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
 
 # Full DWARF made each test binary about 190 MB and test-all.sh's two cold `cargo test` runs about
 # 11 GB of target/debug; with this, 57 MB and 2.7 GB. Line tables keep file:line in backtraces.

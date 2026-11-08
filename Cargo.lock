@@ -85,6 +85,7 @@ dependencies = [
  "tempfile",
  "time",
  "url",
+ "webkit2gtk",
  "zeroize",
 ]
 
