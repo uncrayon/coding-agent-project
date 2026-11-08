@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   alive, cmdline, decodeQr, descendants, desktopApp, environ, exe, expect, fail, http, Inconclusive, launchPhoneBrowser, LIB, listening, names, observer, pageCookie, phonePage, pids, pshot, RES,
-  runScenarios, scanFor, sh, statOf, until,
+  runScenarios, scanFor, sh, statOf, until, USER,
 } from "./desktop.mjs";
 import { lanAddress, root, sleep, sqlite } from "./lib.mjs";
 
@@ -36,7 +36,7 @@ const app = desktopApp({
   lan: LAN,
   env: { HTTPS_PROXY: process.env.HTTPS_PROXY ?? "", NO_PROXY: `127.0.0.1,localhost,${LAN}`, ALETHIO_DESKTOP_GATEWAY_TEST_LIMITS: "max_calls=60,max_output_tokens=2048" },
 });
-const { wd, dirs, DATA, CA, state, healthy, guarded, userDb, devices, live, nodeRow, harnessStates, identity, cpUrl, lanUrl, productProcs } = app;
+const { wd, dirs, DATA, HOME, CA, state, healthy, guarded, userDb, devices, live, nodeRow, harnessStates, identity, cpUrl, lanUrl, productProcs } = app;
 const obs = observer();
 const { observe } = obs;
 const ulidOf = (s) => s.slice(s.indexOf(":") + 1);
