@@ -82,6 +82,9 @@ fn credential_of(bytes: Vec<u8>) -> Result<Credential, StoreError> {
     std::str::from_utf8(&bytes).map(|s| Credential::new(s.to_string())).map_err(|_| StoreError::Unavailable("the stored item is not text".into()))
 }
 
+/// The `ViewReason::NoSecretStore` detail on Linux when the shell has no session bus.
+pub const NO_BUS: &str = "no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS was not set when the app started)";
+
 /// The platform store, or the `ViewReason::NoSecretStore` detail.
 pub fn open() -> Result<Box<dyn SecretStore>, String> {
     platform::open()
@@ -206,16 +209,15 @@ mod secret_service {
     /// How long an unlock prompt of the service may take before the call gives up.
     const PROMPT_S: u64 = 30;
     const CONNECT: Duration = Duration::from_secs(3);
-    pub const NO_BUS: &str = "no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is not set)";
 
     /// The default collection of the session's Secret Service. A connection is opened per call:
     /// libdbus connections are not `Sync`, and the shell calls a few times per run.
     pub struct Service;
 
-    /// Only with `DBUS_SESSION_BUS_ADDRESS` set: without it libdbus autolaunches a bus when
-    /// `DISPLAY` is set (M5.1 P0 row 9). Connecting is bounded by 3 s.
+    /// Only with a bus address: the shell sets `session_bus::DISABLED` when it has none, and
+    /// connecting to that fails with a parse error. Connecting is bounded by 3 s.
     pub fn open() -> Result<Box<dyn SecretStore>, String> {
-        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        if crate::session_bus::absent() {
             return Err(NO_BUS.into());
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -311,7 +313,7 @@ mod secret_service {
 
         #[test]
         fn no_bus_address_means_no_store_and_no_autolaunch() {
-            if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            if !crate::session_bus::absent() {
                 return;
             }
             let t0 = std::time::Instant::now();
