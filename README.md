@@ -210,7 +210,16 @@ no other program on the computer can use that credential while the app runs
 at launch and written back at quit, so while the app is not running any
 program you run as this user can read it. With no secret store (a headless
 Linux box, no `DBUS_SESSION_BUS_ADDRESS`, no keyring daemon) the app falls
-back to M5's view-only window and the setup window says why.
+back to M5's view-only window and the setup window says why. So does a
+secret store that refuses to keep the credential (a locked keychain, a
+Secret Service that rejects writes): the app gives the credential back to
+the control plane rather than run with one it cannot keep, shows the store's
+reason, and offers Try again.
+
+On macOS the Keychain item may be read only by this build of the app. The app
+is signed ad hoc, so after an update macOS asks once whether the new build
+may use it: choose Always Allow. A Developer ID signature would end that
+prompt.
 
 ### Get the DMG
 
@@ -457,10 +466,28 @@ ignored. Real delivery from GitHub is BLOCKED here: no GitHub credentials.
 | `scripts/ci-mac.sh` | Pushes `wip/m5` to run the `desktop` workflow (macOS DMGs and their smoke test), within 8 runs and 2,000 billed minutes; `--budget` prints what is used. | none |
 | `scripts/secret-scan.sh <paths>` | Looks for provider keys, session tokens and given literals in files; `--cached` scans staged files. | none |
 
-The acceptance scripts store the provider key the node uses as a node secret.
-In a session whose egress proxy adds the real DeepSeek key, any value works
-(`e2e-m1.sh` uses `proxy-injected`, `e2e-m2.sh` a random sentinel it then
-looks for in every log and file). Each run writes its logs, data and
+The acceptance scripts store the provider key the node uses as a node secret:
+`DEEPSEEK_API_KEY` when it is set, and `e2e-m4.sh` reads `CLOUDFLARE_API_TOKEN`
+and `CLOUDFLARE_ACCOUNT_ID` the same way. In a cloud session whose egress proxy
+adds the real keys, leave them unset: the scripts then send a placeholder (`proxy-injected`, or
+in `e2e-m2.sh` to `e2e-m4.sh` a random sentinel), which the proxy replaces.
+`e2e-m2.sh` to `e2e-m4.sh` look for the key or sentinel in every log and
+file.
+
+The Linux-only scripts (`e2e-m1.sh` to `e2e-m5.1.sh` and `test-all.sh`'s
+desktop suite) run on a Mac through `scripts/linux-box/run.sh`, which copies
+the working tree into a privileged Ubuntu 24.04 container on a native x86_64
+Docker engine and copies the results back to `.e2e-linux/`. Docker Desktop's
+Rosetta emulation cannot run the desktop runs, so forward a Linux machine's
+engine instead:
+
+```sh
+ssh -fN -L "$TMPDIR/box.sock:/var/run/docker.sock" <linux-host>
+DOCKER_HOST="unix://$TMPDIR/box.sock" scripts/linux-box/run.sh -- scripts/e2e-m5.1.sh
+```
+
+The keys go in from `.env` at the repo root (git-ignored) or your shell; the
+header of `run.sh` has the rest. Each run writes its logs, data and
 screenshots to `.e2e/run-<timestamp>/`, `.e2e/m2-<timestamp>/` or
 `.e2e/m3-<timestamp>/`, `.e2e/m4-<timestamp>/`, `.e2e/m5-<timestamp>/` or `.e2e/m51-<timestamp>/`, on a pass too. To run some scenarios only, pass `--only`
 (`a,a2,r,s,b` for M1, `s,h,d` for M2, `s,t,d,a,p` for M3, `k,n,w,g,m,x,h,f,p` for M4, `i,f,k,p,v,s,h,c,r,q,w,z` for M5, `i,b,p,s,a,v,w,q,r,z` for M5.1; `--no-build` reuses the last `.deb`). `e2e-m4.sh` needs
