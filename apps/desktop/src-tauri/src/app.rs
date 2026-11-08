@@ -565,11 +565,10 @@ impl App {
 
     /// Starts the 15 s LAN re-detection.
     pub fn watch_lan(self: &Arc<Self>) {
-        let (a, b) = (self.clone(), self.clone());
-        let start = self.st.lock().unwrap().lan;
+        let (a, b, served) = (self.clone(), self.clone(), self.clone());
         lan::watch(
             lan::REDETECT_EVERY,
-            start,
+            move || served.st.lock().unwrap().lan,
             move || a.st.lock().unwrap().config.as_ref().is_some_and(|c| c.lan),
             lan::detect,
             move |addr| {
