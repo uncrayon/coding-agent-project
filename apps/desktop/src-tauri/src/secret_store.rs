@@ -83,7 +83,7 @@ fn credential_of(bytes: Vec<u8>) -> Result<Credential, StoreError> {
 }
 
 /// The `ViewReason::NoSecretStore` detail on Linux when the shell has no session bus.
-pub const NO_BUS: &str = "no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS was not set when the app started)";
+pub const NO_BUS: &str = "no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is not set)";
 
 /// The platform store, or the `ViewReason::NoSecretStore` detail.
 pub fn open() -> Result<Box<dyn SecretStore>, String> {
@@ -317,7 +317,7 @@ mod secret_service {
                 return;
             }
             let t0 = std::time::Instant::now();
-            assert_eq!(open().err().as_deref(), Some(NO_BUS));
+            assert_eq!(open().err().as_deref(), Some("no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is not set)"), "P0 row 9's detail");
             assert!(t0.elapsed() < Duration::from_millis(100));
         }
     }
