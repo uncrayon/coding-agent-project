@@ -24,7 +24,17 @@ for later spikes.
 
 Never print, log or commit a real key.
 
+## On a local machine
+
+Outside a cloud session nothing injects keys: set the real keys as
+environment variables (`DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`,
+`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) and run `gh auth login`. The
+e2e scripts still hard-code `proxy-injected` in a few places; see
+`docs/HANDOFF.md` §3 before running them. The acceptance scripts need Linux.
+
+
 ## Where things are
 
+- `docs/HANDOFF.md`: current state, branches and how to resume (read first).
 - `docs/ARCHITECTURE.md`: the design, decisions and open questions.
 - `spikes/`: throwaway M0 prototypes; `spikes/README.md` is the contract.
