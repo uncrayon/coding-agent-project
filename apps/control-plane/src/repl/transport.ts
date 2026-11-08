@@ -42,6 +42,12 @@ export class Replicator {
   private running: Promise<void> | null = null;
   private streams = 0;
   private inflight = new Map<CpId, Promise<void>>();
+  /**
+   * The push hand-off's `assume` call out to `to`, until its reply is applied. The target kicks its
+   * own alarm as it assumes, so its first ship can reach us before the reply: read first, that
+   * higher epoch deposes us, and `handed` is then refused. A ship or import from `to` waits for this.
+   */
+  private assuming: { to: CpId; done: Promise<void> } | null = null;
   /** True while no deployment we can reach names a primary (`detached` in status). */
   detached = false;
 
@@ -245,6 +251,16 @@ export class Replicator {
     if (!url || stateGet(this.obj.sql, "handoff_go") !== "1" || this.obj.busy()) return;
     const t = this.obj.tip();
     if (!sameTip(this.obj.peer(target).acked, t)) return;
+    const done = this.assumeAt(url, target, t);
+    this.assuming = { to: target, done };
+    try {
+      await done;
+    } finally {
+      this.assuming = null;
+    }
+  }
+
+  private async assumeAt(url: string, target: CpId, t: Tip): Promise<void> {
     const res = await this.send(url, "assume", { from: this.self!.cp, tip: t, mode: "handoff" });
     const reply = res.body as HandoffReply;
     if (res.status !== 200 || !reply.ok) return;
@@ -435,6 +451,7 @@ export class Replicator {
     const { body } = (msg ?? {}) as { body?: unknown };
     const o = this.obj;
     const b = (body ?? {}) as Record<string, unknown>;
+    if (this.assuming && (op === "ship" || op === "import") && b.from === this.assuming.to) await this.assuming.done.catch(() => {});
     const reply = this.inbound(op, body);
     if (reply !== undefined) return reply;
     switch (op) {

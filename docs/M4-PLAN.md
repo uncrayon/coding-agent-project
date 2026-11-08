@@ -655,7 +655,11 @@ of §1.2:
 - **Push** (link P→R, for example local to Cloudflare): P becomes
   `draining(R)`, ships to R's tip, calls `assume`; R checks its tip equals the
   one given, mints the next epoch, writes the `epoch` entry, answers the
-  epoch; P becomes R's replica (and pulls, since it has the link P→R).
+  epoch; P becomes R's replica (and pulls, since it has the link P→R). R ships
+  to P as soon as it has assumed, so its first ship can beat the reply: P holds
+  a ship or import from R until its own `assume` call is answered and applied,
+  else the higher epoch deposes P (park, re-snapshot) in the middle of its own
+  hand-off.
 - **Pull** (link R→P only, for example Cloudflare primary to local replica): P
   becomes `draining(R)`; R's next pull sees `handoff_to: R` and the tip, pulls
   to it, calls `release`; P checks nothing moved, becomes R's replica; R

@@ -30,13 +30,18 @@ describe("repl-handoff-steps (real workerd)", () => {
     const h = await api(L, cookie, "/api/replication/handoff", { to: "cf", client_request_id: "h1" });
     assert.equal(h.status, 200, JSON.stringify(h.body));
     const assuming = new Set<number>();
+    const answered: string[] = [];
     const done = await until("the hand-off to end", async () => {
       const s = (await api(L, cookie, "/api/replication")).body;
-      if (s.handoff?.phase === "assume") assuming.add(s.handoff.remaining);
+      if (s.handoff?.phase === "assume") {
+        assuming.add(s.handoff.remaining);
+        for (const w of s.handoff.waiting) if (w.last !== null) answered.push(`${w.name}: ${w.last}`);
+      }
       return s.last_handoff;
     }, 60_000);
     assert.equal(done.outcome, "assumed", JSON.stringify(done));
     console.log(`OBSERVE handoff_ms: ${Date.parse(done.ended_at) - Date.parse(done.started_at)} (tick ${TICK_MS} ms), remaining seen in assume: ${[...assuming]}`);
     assert.deepEqual([...assuming].filter((n) => n > 0 && n < SESSIONS.length + 1), [], "an assume step left part of the set behind");
+    assert.deepEqual([...new Set(answered)], [], "an object or UserDO answered an assume with anything but having become a replica");
   });
 });
