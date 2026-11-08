@@ -358,7 +358,8 @@ pub fn enroll(paths: &Paths, dirs: &AppDirs, host: &HostEnv, port: u16, code: &M
 }
 
 /// `work/repos/scratch` with one commit, so a first session has a repository. Skipped, with a
-/// reason, when `git` is not installed.
+/// reason, when `git` is not installed. The user's git config is not read: a `commit.gpgsign`
+/// there would make the shell sign with their key, or fail.
 pub fn scratch_repo(dirs: &AppDirs, host: &HostEnv, paths: &Paths) -> io::Result<Option<String>> {
     let repo = dirs.work.join("repos/scratch");
     if repo.join(".git").is_dir() {
@@ -375,6 +376,7 @@ pub fn scratch_repo(dirs: &AppDirs, host: &HostEnv, paths: &Paths) -> io::Result
             .env_clear()
             .envs(base_env(host, dirs, paths))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "desktop")
             .env("GIT_AUTHOR_EMAIL", "desktop@localhost")
             .env("GIT_COMMITTER_NAME", "desktop")
@@ -532,6 +534,20 @@ mod tests {
         }
         assert_eq!(s.workerd.args[6], paths.workerd.as_os_str());
         assert_eq!(s.node.args[7], "serve");
+    }
+
+    #[test]
+    fn the_scratch_commit_ignores_the_users_git_config() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".gitconfig"), "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n").unwrap();
+        let dirs = AppDirs::new(&t.path().join("app"));
+        let (_, paths) = fixture();
+        let host = HostEnv { home: Some(home.to_string_lossy().into_owned()), ..HostEnv::default() };
+        assert_eq!(scratch_repo(&dirs, &host, &paths).unwrap(), None);
+        let log = Command::new("git").args(["log", "--format=%s %G?"]).current_dir(dirs.work.join("repos/scratch")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout), "scratch N\n");
     }
 
     #[test]

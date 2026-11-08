@@ -142,7 +142,8 @@ fn a_desktop_credential_is_never_written_to_a_file() {
         assert!(matches!(app.held(), Held::Desktop(_)));
         let root = f._tmp.path();
         assert_eq!(files_holding(root, value.as_bytes()), Vec::<String>::new(), "{residence:?}: a file holds the desktop credential");
-        for pid in app.status.snapshot().sidecars.values().filter_map(|v| v.pid) {
+        // A sidecar's environment and command line are read from /proc, which only Linux has.
+        for pid in app.status.snapshot().sidecars.values().filter_map(|v| v.pid).filter(|_| cfg!(target_os = "linux")) {
             assert!(!environ(pid).contains(&value) && !cmdline(pid).join(" ").contains(&value), "a sidecar's environment or command line holds it");
         }
         quit_and_check(&app);

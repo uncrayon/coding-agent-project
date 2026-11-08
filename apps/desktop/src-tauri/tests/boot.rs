@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use alethio_desktop::app::{BootStep, PairOutcome};
 use alethio_desktop::sidecar::RestartPolicy;
-use alethio_desktop::stack::{NODE_ENV, WORKERD_ENV};
 use alethio_desktop::supervisor::{SidecarSpec, Sink, Supervisor};
 use alethio_protocol::{LinkState, RunState, SidecarName, SidecarView};
 use common::*;
@@ -98,6 +97,8 @@ fn a_workerd_crash_at_first_spawn_is_restarted_within_one_boot() {
     quit_and_check(&app);
 }
 
+// Reads the sidecars' /proc/<pid>/environ and cmdline, which only Linux has.
+#[cfg(target_os = "linux")]
 #[test]
 fn workerd_and_node_environments_are_exactly_the_closed_lists() {
     let f = Fixture::new();
@@ -106,6 +107,7 @@ fn workerd_and_node_environments_are_exactly_the_closed_lists() {
     wait_for("both healthy", Duration::from_secs(10), || both_healthy(&app));
     let w = sidecar(&app, SidecarName::Workerd).unwrap().pid.unwrap();
     let n = sidecar(&app, SidecarName::Node).unwrap().pid.unwrap();
+    use alethio_desktop::stack::{NODE_ENV, WORKERD_ENV};
     let mut want_w: Vec<String> = WORKERD_ENV.iter().map(|s| s.to_string()).collect();
     want_w.sort();
     assert_eq!(environ_keys(w), want_w);
@@ -141,7 +143,8 @@ fn run_state_never_holds_a_code() {
         let secret = &code[5..];
         assert!(!state_text.contains(secret), "state.json holds a code");
         assert!(!desktop_log.contains(secret), "desktop.log holds a code");
-        for pid in app.status.snapshot().sidecars.values().filter_map(|v| v.pid) {
+        // A sidecar's environment and command line are read from /proc, which only Linux has.
+        for pid in app.status.snapshot().sidecars.values().filter_map(|v| v.pid).filter(|_| cfg!(target_os = "linux")) {
             assert!(!environ(pid).contains(secret) && !cmdline(pid).join(" ").contains(secret), "a sidecar's environment or command line holds a code");
         }
     }
@@ -168,6 +171,8 @@ fn a_paired_phone_drops_the_code_from_memory() {
     quit_and_check(&app);
 }
 
+// Reads workerd's /proc/<pid>/cmdline and environ, which only Linux has.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_address_change_restarts_workerd_with_the_new_lan_socket_and_origins() {
     let f = Fixture::new();
@@ -252,12 +257,15 @@ fn workerd_serves_the_held_listener_and_the_port_stays_bound_while_it_is_down() 
     let port = app.port();
     assert_eq!(app.target().base.as_str(), format!("http://127.0.0.1:{port}/"), "the target comes from the held listener");
     let w = sidecar(&app, SidecarName::Workerd).unwrap().pid.unwrap();
-    assert!(cmdline(w).windows(2).any(|a| a[0] == "-S" && a[1] == "http=3"), "{:?}", cmdline(w));
-    let inode = socket_inode(&PathBuf::from(format!("/proc/{w}/fd/3"))).expect("workerd's fd 3 is a socket");
-    let shell_has_it = std::fs::read_dir("/proc/self/fd").unwrap().flatten().any(|e| socket_inode(&e.path()).as_deref() == Some(inode.as_str()));
-    assert!(shell_has_it, "workerd's fd 3 is the shell's own listener");
-    let n = sidecar(&app, SidecarName::Node).unwrap().pid.unwrap();
-    assert!(socket_inode(&PathBuf::from(format!("/proc/{n}/fd/3"))).as_deref() != Some(inode.as_str()), "the node does not inherit the listener");
+    // Command lines and fds are read from /proc, which only Linux has.
+    if cfg!(target_os = "linux") {
+        assert!(cmdline(w).windows(2).any(|a| a[0] == "-S" && a[1] == "http=3"), "{:?}", cmdline(w));
+        let inode = socket_inode(&PathBuf::from(format!("/proc/{w}/fd/3"))).expect("workerd's fd 3 is a socket");
+        let shell_has_it = std::fs::read_dir("/proc/self/fd").unwrap().flatten().any(|e| socket_inode(&e.path()).as_deref() == Some(inode.as_str()));
+        assert!(shell_has_it, "workerd's fd 3 is the shell's own listener");
+        let n = sidecar(&app, SidecarName::Node).unwrap().pid.unwrap();
+        assert!(socket_inode(&PathBuf::from(format!("/proc/{n}/fd/3"))).as_deref() != Some(inode.as_str()), "the node does not inherit the listener");
+    }
 
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(w as i32), nix::sys::signal::Signal::SIGKILL).unwrap();
     wait_for("workerd gone", Duration::from_secs(5), || !alive(w));
