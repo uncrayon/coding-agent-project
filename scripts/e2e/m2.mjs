@@ -101,7 +101,9 @@ class Fail extends Error {}
 const dirs = Object.fromEntries(["cp", "node", "work", "tickets", "screens", "logs", "home", "repos"].map((d) => [d, join(RUN, d)]));
 for (const [k, d] of Object.entries(dirs)) if (k !== "cp") mkdirSync(d, { recursive: true });
 const NODE_BIN = opt["node-bin"];
-const SENTINEL = `sentinel-${randomBytes(8).toString("hex")}`;
+// The DeepSeek key the node holds, and the literal every leak scan looks for: the real key when
+// DEEPSEEK_API_KEY is set, else a sentinel that a cloud session's proxy swaps for the real key.
+const SENTINEL = process.env.DEEPSEEK_API_KEY || `sentinel-${randomBytes(8).toString("hex")}`;
 const TICKET_SECRET = randomBytes(12).toString("hex");
 const SKILL_WORD = `quill${randomBytes(3).toString("hex")}`;
 const TICKET_LOG = join(dirs.tickets, "log.jsonl");

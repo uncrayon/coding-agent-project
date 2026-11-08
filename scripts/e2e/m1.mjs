@@ -524,7 +524,7 @@ let storageOk = false;
 try {
   await cp.start();
   observe("pairing_code", cp.deviceCode ? "printed" : "missing");
-  execFileSync(opt["node-bin"], ["secrets", "set", "provider/deepseek", "--stdin", "--data", dirs.node], { input: "proxy-injected", env: { PATH: process.env.PATH } });
+  execFileSync(opt["node-bin"], ["secrets", "set", "provider/deepseek", "--stdin", "--data", dirs.node], { input: process.env.DEEPSEEK_API_KEY || "proxy-injected", env: { PATH: process.env.PATH } });
   node.start();
   for (let i = 0; i < 100 && !node.welcomes().length; i++) await sleep(100);
   observe("node_welcomed", node.welcomes().length > 0);

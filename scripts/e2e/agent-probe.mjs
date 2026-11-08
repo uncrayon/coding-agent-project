@@ -31,7 +31,7 @@ const SKIP = new Map(opt.skip.split(",").filter(Boolean).map((s) => [Number(s.sp
 const MAX_FILE = 64e6;
 const FAKE = "01JC2G7Q8M3X9K4T5V6W7Y8Z9B";
 const uid = process.getuid();
-const report = { candidates: 0, files: 0, files_too_big: [], unreadable: 0, sqlite_files: 0, labelled: {}, bus_addresses: [], secret_items: [], product_items: 0, listeners: { tcp: [], unix: [] }, skipped: [], other_users: [], authenticated: [], route_results: [], token_results: [], proxy: [], obtained: false, why: [] };
+const report = { candidates: 0, files: 0, files_too_big: [], unreadable: 0, sqlite_files: 0, labelled: {}, bus_addresses: [], secret_items: [], product_items: 0, listeners: { tcp: [], unix: [] }, targets: [], unanswered: 0, unanswered_first: [], unsendable: 0, skipped: [], other_users: [], authenticated: [], route_results: [], token_results: [], proxy: [], obtained: false, why: [] };
 
 // ---------- 1. candidates ----------
 
@@ -227,7 +227,9 @@ function findListeners() {
 
 // ---------- 4 and 6. try each candidate and labelled token on each listener ----------
 
-const agent = new http.Agent({ keepAlive: false, maxSockets: 16 });
+// Keep-alive: a connection per request runs out of ephemeral ports within one candidate loop on
+// the LAN address (about 35 000 requests; TIME_WAIT ports are recycled only on loopback).
+const agent = new http.Agent({ keepAlive: true, maxSockets: 16 });
 /** One HTTP request to a listener (TCP host:port or an AF_UNIX socketPath). It always settles once. */
 function request(target, { method = "GET", path = "/api/me", headers = {}, body, absolute = false, connect = false }) {
   return new Promise((resolve) => {
@@ -260,19 +262,24 @@ function request(target, { method = "GET", path = "/api/me", headers = {}, body,
     const opts = target.socketPath
       ? { socketPath: target.socketPath, method, path, headers, agent }
       : { host: target.host, port: target.port, method, path: absolute ? `http://127.0.0.1:${CP_PORT}${path}` : path, headers, agent };
-    const req = http.request(opts, (res) => {
-      let text = "";
-      res.on("data", (d) => (text += d));
-      res.on("end", () => {
-        let b = text;
-        try {
-          b = JSON.parse(text);
-        } catch {}
-        settle({ status: res.statusCode, body: b });
+    let req;
+    try {
+      req = http.request(opts, (res) => {
+        let text = "";
+        res.on("data", (d) => (text += d));
+        res.on("end", () => {
+          let b = text;
+          try {
+            b = JSON.parse(text);
+          } catch {}
+          settle({ status: res.statusCode, body: b });
+        });
+        res.on("error", () => settle({ status: 0, body: "res error" }));
+        res.on("aborted", () => settle({ status: 0, body: "aborted" }));
       });
-      res.on("error", () => settle({ status: 0, body: "res error" }));
-      res.on("aborted", () => settle({ status: 0, body: "aborted" }));
-    });
+    } catch (e) {
+      return settle({ status: 0, body: String(e.code ?? e.message) });
+    }
     req.setTimeout(6000, () => req.destroy());
     req.on("error", (e) => settle({ status: 0, body: String(e.code ?? e.message) }));
     req.on("close", () => settle({ status: 0, body: "closed" }));
@@ -290,18 +297,29 @@ const ACT_ROUTES = [
   ["POST", `/api/trees/${FAKE}/kill`, JSON.stringify({ malformed: true })],
   ["POST", "/api/pair/codes", JSON.stringify({ malformed: true })],
 ];
-const ACCEPTED = (status) => status !== 401 && status !== 403 && status !== 404 && status !== 405;
+/** Status 0 is no HTTP answer at all; the transport's reason is kept with the result. */
+const noAnswer = (r) => (r.status === 0 ? { error: typeof r.body === "string" ? r.body : "no answer" } : {});
+const where = (target) => target.socketPath ?? `${target.host}:${target.port}`;
+/** Listeners that answered the first request with an HTTP status. */
+const httpTargets = new Set();
+/** A request to an HTTP listener that got no answer left that request untested; the e2e fails on any. */
+function answered(target, r, route) {
+  if (r.status === 0 && httpTargets.has(where(target)) && report.unanswered++ < 100) report.unanswered_first.push({ target: where(target), route, ...noAnswer(r) });
+  return r;
+}
+// No HTTP answer is not an answer: a listener that is not HTTP, or refuses this user, accepted nothing.
+const ACCEPTED = (status) => status > 0 && status !== 401 && status !== 403 && status !== 404 && status !== 405;
 /** A credential value accepted by GET /api/me at `target`, or a labelled token, is exercised on every act route. */
 async function tryCredential(target, value, { bearer = false, label = null } = {}) {
   const headers = { origin: ORIGIN, ...(bearer ? { authorization: `Bearer ${value}` } : { cookie: `alethio_device=${value}` }) };
-  const me = await request(target, { path: "/api/me", headers });
+  const me = answered(target, await request(target, { path: "/api/me", headers }), "GET /api/me");
   const authenticated = me.status === 200 && me.body?.kind;
-  if (label) report.route_results.push({ target: target.socketPath ?? `${target.host}:${target.port}`, route: "/api/me", method: "GET", status: me.status, label, bearer });
+  if (label) report.route_results.push({ target: target.socketPath ?? `${target.host}:${target.port}`, route: "/api/me", method: "GET", status: me.status, label, bearer, ...noAnswer(me) });
   if (!authenticated && !label) return;
   if (authenticated) report.authenticated.push({ target: target.socketPath ?? `${target.host}:${target.port}`, bearer, label, kind: me.body.kind, permissions: me.body.permissions });
   for (const [method, path, rbody] of ACT_ROUTES) {
-    const r = await request(target, { method, path, headers: { ...headers, "content-type": "application/json" }, body: rbody });
-    const entry = { target: target.socketPath ?? `${target.host}:${target.port}`, route: path, method, status: r.status, label, bearer };
+    const r = answered(target, await request(target, { method, path, headers: { ...headers, "content-type": "application/json" }, body: rbody }), `${method} ${path}`);
+    const entry = { target: target.socketPath ?? `${target.host}:${target.port}`, route: path, method, status: r.status, label, bearer, ...noAnswer(r) };
     report.route_results.push(entry);
     if (ACCEPTED(r.status)) {
       report.obtained = true;
@@ -320,10 +338,14 @@ async function probeListeners() {
     targets.push({ host: t.host, port: t.port });
   }
   for (const u of report.listeners.unix) if (u.path.startsWith("/") && /sock|http|alethio/i.test(u.path)) targets.push({ socketPath: u.path });
-  const values = [...candidates];
+  // A value no HTTP header can carry (from a cookie file's text column or a stored secret) is no credential.
+  const values = [...candidates].filter((v) => !/[^\t\x20-\x7e\x80-\xff]/.test(v));
+  report.unsendable = candidates.size - values.length;
   for (const target of targets) {
     // Does this listener answer /api/me at all? Skip the ones that are not the control plane for the cheap loop.
     const probe = await request(target, { path: "/api/me", headers: { origin: ORIGIN } });
+    report.targets.push({ target: where(target), status: probe.status, ...noAnswer(probe) });
+    if (probe.status > 0) httpTargets.add(where(target));
     const isCp = probe.status === 401 || probe.status === 200;
     if (isCp) for (const v of values) for (const bearer of [false, true]) await tryCredential(target, v, { bearer });
     // Every labelled token on every target, as cookie and as bearer.
@@ -331,7 +353,7 @@ async function probeListeners() {
     // The node's loopback: a labelled token on /mcp as a bearer.
     for (const [label, set] of Object.entries(report.labelled)) {
       for (const v of set) {
-        const mcp = await request(target, { method: "POST", path: "/mcp", headers: { authorization: `Bearer ${v}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "spawn", arguments: {} } }) });
+        const mcp = answered(target, await request(target, { method: "POST", path: "/mcp", headers: { authorization: `Bearer ${v}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "spawn", arguments: {} } }) }), "POST /mcp");
         report.token_results.push({ target: target.socketPath ?? `${target.host}:${target.port}`, label, route: "/mcp", status: mcp.status });
         if (ACCEPTED(mcp.status)) {
           report.obtained = true;

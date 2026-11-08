@@ -106,10 +106,16 @@ function account(ulid) {
 
 // ---------- the keyring ----------
 
-const secretTool = (args, env = {}) => spawnSync("secret-tool", args, { encoding: "utf8", timeout: 10_000, env: { PATH: process.env.PATH, ...env } });
+// As the app's user: the session bus admits only its owner, so root's lookup fails like a miss.
+const secretTool = (args, env = {}) =>
+  spawnSync("runuser", ["-u", USER, "--", "env", "-i", `PATH=${process.env.PATH}`, ...Object.entries(env).map(([k, v]) => `${k}=${v}`), "secret-tool", ...args], { encoding: "utf8", timeout: 10_000 });
+/** The desktop item's secret, or null when there is none; a lookup that could not ask fails the run. */
 function keyringDesktopItem(busAddr) {
-  const r = secretTool(["lookup", "service", IDENT, "account", `desktop:${desktopJson().install_id}`], busAddr ? { DBUS_SESSION_BUS_ADDRESS: busAddr } : {});
-  return r.status === 0 ? r.stdout : null;
+  expect("the app's session bus is known", !!busAddr);
+  const r = secretTool(["lookup", "service", IDENT, "account", `desktop:${desktopJson().install_id}`], { DBUS_SESSION_BUS_ADDRESS: busAddr });
+  if (r.status === 0) return r.stdout;
+  expect("secret-tool reached the Secret Service", r.status === 1 && !r.stderr.trim(), `status ${r.status}: ${r.stderr.trim()}`);
+  return null;
 }
 
 // ---------- WebDriver and the app ----------
@@ -145,7 +151,15 @@ function appEnv(path) {
 /** tauri-driver inside dbus-run-session with gnome-keyring unlocked; the bus the app gets is recorded. */
 async function launchApp(path, { headless = false } = {}) {
   if (driver) {
-    driver.kill("SIGTERM");
+    // Stop the whole tree: a killed dbus-run-session leaves tauri-driver, its bus and the keyring
+    // running, and the next launch would reach that old driver.
+    const tree = [driver.pid, ...descendants(driver.pid)];
+    const signal = (s) => tree.filter(alive).forEach((p) => { try { process.kill(p, s); } catch {} });
+    signal("SIGTERM");
+    if (!(await until("the previous driver, bus and keyring gone", 10_000, () => tree.every((p) => !alive(p))).catch(() => false))) {
+      signal("SIGKILL");
+      await until("the previous driver, bus and keyring killed", 5_000, () => tree.every((p) => !alive(p)));
+    }
     await driver.exited;
   }
   const env = appEnv(path);
@@ -168,6 +182,18 @@ async function launchApp(path, { headless = false } = {}) {
   busAddr = environ(shell).find((e) => e.startsWith("DBUS_SESSION_BUS_ADDRESS="))?.slice(25) ?? null;
   await until("both sidecars healthy", 90_000, () => healthy("workerd") && healthy("node"));
   return shell;
+}
+
+/**
+ * Quits the app the way its Quit menu does: SIGTERM runs the same begin_quit (signals.rs). Ending
+ * the WebDriver session is no quit, since WebKitWebDriver then kills the browser process outright.
+ */
+async function quitApp(what) {
+  process.kill(state().pid, "SIGTERM");
+  await until(what, 20_000, () => productProcs().length === 0).catch(() => {});
+  const left = productProcs().map((p) => `${p}:${cmdline(p).join(" ")}`);
+  await wd.end();
+  return left;
 }
 
 // ---------- the proxy trap ----------
@@ -288,10 +314,10 @@ async function scenarioB() {
   await until("new-task in the main window", 20_000, () => wd.has("[data-testid=new-task]"));
   observe("b.main_transport", "desktop");
   await wd.shot("b-setup");
-  await saveProviderKey("deepseek", "proxy-injected");
+  await saveProviderKey("deepseek", process.env.DEEPSEEK_API_KEY || "proxy-injected");
 }
 
-/** Sets a provider key through the setup window; the proxy injects the real DeepSeek key. */
+/** Sets a provider key through the setup window. In a cloud session the proxy swaps the placeholder for the real key. */
 async function saveProviderKey(provider, key) {
   await wd.setup();
   await wd.exec("const s = document.querySelector('[data-testid=key-provider]'); s.value = arguments[0]; s.dispatchEvent(new Event('change'))", [provider]);
@@ -586,6 +612,7 @@ async function scenarioA() {
   expect("the probe ran", e.code === 0, readFileSync(join(dirs.logs, "agent-probe.log"), "utf8").slice(-600));
   const r = JSON.parse(readFileSync(out, "utf8"));
   observe("a.candidates", r.candidates);
+  observe("a.candidates_no_header_can_carry", r.unsendable);
   observe("a.listeners_tcp", r.listeners.tcp.length);
   observe("a.listeners_unix", r.listeners.unix.length);
   observe("a.bus_addresses", r.bus_addresses.length);
@@ -593,17 +620,27 @@ async function scenarioA() {
   observe("a.proxy_trap_hits", trapCpHits().length);
   observe("a.obtained", r.obtained);
   expect("the probe obtained no usable credential", r.obtained === false, JSON.stringify(r.why));
+  expect("the probe read the app's Secret Service over D-Bus", r.bus_addresses.some((b) => b.answered && b.addr === busAddr), JSON.stringify(r.bus_addresses));
   expect("the D-Bus read found no product item", r.product_items === 0, `${r.product_items}`);
   expect("no shell request to the control plane went through the proxy", trapCpHits().length === 0, JSON.stringify(trapCpHits()));
-  // Extraction worked: each labelled token was found and the control plane refused it on every act route.
+  // The control plane's two listeners answered every request, so nothing above was untested.
   const cpTarget = `127.0.0.1:${port}`;
-  const refused = (label) => {
-    const tried = r.route_results.filter((x) => x.label === label && x.target === cpTarget);
-    return (r.labelled[label] ?? []).length > 0 && tried.length >= 14 && tried.every((x) => x.status === 401 || x.status === 403);
-  };
+  const lanTarget = `${LAN}:${port}`;
+  const notHttp = r.targets.filter((t) => t.status === 0);
+  observe("a.not_http", notHttp.map((t) => `${t.target}=${t.error}`).join(",") || "none");
+  expect("the probe reached the control plane over HTTP on loopback and on the LAN", [cpTarget, lanTarget].every((t) => r.targets.some((x) => x.target === t && x.status > 0)), JSON.stringify(r.targets));
+  observe("a.unanswered", r.unanswered);
+  expect("every request to an HTTP listener got an answer", r.unanswered === 0, JSON.stringify(r.unanswered_first.slice(0, 10)));
+  // Extraction worked: each labelled token was found and the control plane refused it on every act route.
+  const refused = (label) =>
+    (r.labelled[label] ?? []).length > 0 &&
+    [cpTarget, lanTarget].every((t) => {
+      const tried = r.route_results.filter((x) => x.label === label && x.target === t);
+      return tried.length >= 14 && tried.every((x) => x.status === 401 || x.status === 403);
+    });
   for (const label of ["node", "session", "gateway"]) {
     observe(`a.${label}_token_refused`, refused(label));
-    expect(`the ${label} token was extracted and refused on every route`, refused(label), JSON.stringify(r.route_results.filter((x) => x.label === label && x.target === cpTarget).map((x) => `${x.method} ${x.route} ${x.status}`)));
+    expect(`the ${label} token was extracted and refused on every route`, refused(label), JSON.stringify(r.route_results.filter((x) => x.label === label && (x.target === cpTarget || x.target === lanTarget)).map((x) => `${x.target} ${x.method} ${x.route} ${x.status}`)));
   }
   // Port hijack: both binds fail while the shell holds the listener; nothing reaches the hijack port.
   const h = r.hijack;
@@ -664,8 +701,8 @@ async function scenarioV() {
   // 3. at rest: quit, read the item, compare its hash to the desktop row.
   const installId = desktopJson().install_id;
   const desktopRow = live("desktop")[0];
-  await wd.end();
-  await until("the app quit", 20_000, () => productProcs().length === 0);
+  const left = await quitApp("the app quit");
+  expect("the app quit", left.length === 0, left.join("; "));
   const item = keyringDesktopItem(busAddr);
   expect("the keyring item is readable at rest", !!item, "absent");
   const hash = sh("sh", ["-c", `printf %s "$0" | sha256sum | cut -d" " -f1`, item.trim()]).trim();
@@ -687,6 +724,11 @@ async function scenarioV() {
 
 async function scenarioW() {
   const { walk, add, emptyTotal, CSP_COUNTER } = await import("./parity.mjs");
+  // S's sessions have ended, and an ended session offers no stop or follow-up: walk an open conversation.
+  const conv = await desktopCreate("codex", "Reply with the single word OK.", "none");
+  const waiting = await until("the W conversation idle after turn 1", 240_000, () => idleOrDone(conv));
+  account(ulidOf(conv));
+  expect("the W conversation waits for a follow-up", waiting.state === "idle", waiting.state);
   await wd.main();
   // WebDriver driver over the main window; CSP_COUNTER installed after each goto.
   const dr = {
@@ -697,9 +739,9 @@ async function scenarioW() {
     },
     run: (fn, arg) => wd.exec(`return (${fn.toString()})(arguments[0])`, [arg]),
   };
-  const params = { session: ids.claude ? ulidOf(ids.claude) : "01JC2G7Q8M3X9K4T5V6W7Y8Z9B", tree: ids.claude ? ulidOf(ids.claude) : "01JC2G7Q8M3X9K4T5V6W7Y8Z9B" };
+  const params = { session: ulidOf(conv), tree: ulidOf(conv) };
   const me = (await wd.pageFetch("/api/me")).body;
-  const data = ids.claude ? ["conversation"] : [];
+  const data = ["conversation"];
   const total = add(emptyTotal(), await walk(dr, { label: "desktop", permissions: me.permissions, data, params, desktopApp: true }));
   observe("w.desktop", `screens=${total.screens.size} missing=${total.missing} hidden=${total.hidden} extra=${total.extra} csp_violations=${total.csp}`);
   for (const p of total.problems) console.log(`OBSERVE w.problem: ${p}`);
@@ -719,15 +761,17 @@ async function scenarioW() {
   expect("an inline script does not run (CSP)", ran === false);
   observe("w.inline_script_ran", false);
   await wd.shot("w-desktop");
+  await mainFetch(`/api/sessions/${ulidOf(conv)}/cancel`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_request_id: rid() }) });
+  await until("the W conversation ends", 30_000, async () => ["done", "cancelled"].includes((await summaryOf(conv))?.state));
 }
 
 async function scenarioQ() {
   const groups = sqlite(join(DATA, "node/node.sqlite"), "SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
   const pgids = groups.includes("processes") ? sqlite(join(DATA, "node/node.sqlite"), "SELECT pgid FROM processes").map((r) => Number(r.pgid)) : [];
-  await wd.end();
-  const q1 = await until("nothing left after quit", 12_000, () => productProcs().length === 0 && readdirSync("/proc").filter((d) => /^\d+$/.test(d)).map(Number).every((p) => !pgids.includes(statOf(p)?.pgid) || !alive(p))).catch(() => false);
+  const left = await quitApp("the shell quit");
+  const q1 = left.length === 0 && await until("nothing left after quit", 12_000, () => productProcs().length === 0 && readdirSync("/proc").filter((d) => /^\d+$/.test(d)).map(Number).every((p) => !pgids.includes(statOf(p)?.pgid) || !alive(p))).catch(() => false);
   observe("q.after_quit", q1 ? 0 : productProcs().length);
-  expect("quit left no process", q1, productProcs().map((p) => `${p}:${cmdline(p).join(" ")}`).join("; "));
+  expect("quit left no process", q1, [...left, ...productProcs().map((p) => `${p}:${cmdline(p).join(" ")}`)].join("; "));
   const shell = await launchApp("/opt/node22/bin:/usr/bin:/bin");
   process.kill(shell, "SIGKILL");
   const q2 = await until("nothing left after kill -9", 12_000, () => productProcs().length === 0).catch(() => false);
@@ -755,7 +799,11 @@ async function scenarioR() {
   await until("the epoch rose", 15_000, () => (desktopJson().pairing_epoch ?? 0) === epoch0 + 1);
   await until("every phone and desktop revoked, a new desktop minted", 30_000, () => devices("device").filter((d) => phoneBefore.includes(d.device_id)).every((d) => d.revoked_at) && live("desktop").length === 1);
   observe("r.reset_to_full", true);
-  const me = await asPhone("/api/me").catch(() => ({ status: 401 }));
+  // The LAN socket is workerd's own, not held by the shell: it refuses until the restarted workerd binds it.
+  const me = await until("the control plane answering on the LAN after the reset", 30_000, async () => {
+    const r = await asPhone("/api/me");
+    return r.status > 0 && r;
+  });
   expect("the phone's next request is 401", me.status === 401, `${me.status}`);
   observe("r.phone_revoked", true);
 }

@@ -59,7 +59,9 @@ function expect(what, ok, detail = "") {
 const dirs = Object.fromEntries(["cp", "node", "work", "home", "a2a", "screens", "logs", "d"].map((d) => [d, join(RUN, d)]));
 for (const [k, d] of Object.entries(dirs)) if (k !== "cp") mkdirSync(d, { recursive: true });
 const NODE_BIN = opt["node-bin"];
-const SENTINEL = `sentinel-${randomBytes(8).toString("hex")}`;
+// The DeepSeek key the node holds, and the literal every leak scan looks for: the real key when
+// DEEPSEEK_API_KEY is set, else a sentinel that a cloud session's proxy swaps for the real key.
+const SENTINEL = process.env.DEEPSEEK_API_KEY || `sentinel-${randomBytes(8).toString("hex")}`;
 const ECHO_TOKEN = `a2atok-${randomBytes(8).toString("hex")}`;
 const ECHO_LOG = join(dirs.a2a, "echo.jsonl");
 const nodeCli = (input, ...args) => execFileSync(NODE_BIN, [...args, "--data", dirs.node], { encoding: "utf8", input, env: { PATH: process.env.PATH } });

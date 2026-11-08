@@ -2,7 +2,8 @@
 // from this tree is installed with apt and launched by tauri-driver as the non-root user
 // alethio-e2e under Xvfb; the phone is a phone-sized Chromium on the LAN address. Every check reads
 // an independent source: workerd's SQLite, node.sqlite, /proc, ss, the WebDriver DOM and
-// screenshots, jsQR, the webview's cookie file and find.
+// screenshots, jsQR, the shell's run/viewer.cred and find. Since M5.1 this is the headless path: no
+// session bus, so the app holds a viewer, and its main window is at cp://localhost.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync, appendFileSync } from "node:fs";
@@ -32,6 +33,8 @@ const req = createRequire(join(root, "apps/desktop/package.json"));
 const jsQR = req("jsqr");
 const { PNG } = req("pngjs");
 const SPEND_CEILING = 30_000_000;
+/** The main window's origin: the shell's custom scheme (M5.1 §1.5). */
+const MAIN = "cp://localhost";
 const RUN_START = new Date();
 
 const results = [];
@@ -188,12 +191,11 @@ function listening(pid) {
   return out;
 }
 
-/** The desktop's device cookie, read from the webview's cookie file the way an agent could (P0 row 3). */
+/** The desktop's viewer cookie, read from the shell's `run/viewer.cred` the way an agent could (M5.1 §1.4). */
 function desktopCookie() {
-  const file = join(DATA, "webview/cookies");
-  const line = readFileSync(file, "utf8").split("\n").find((l) => l.startsWith("#HttpOnly_127.0.0.1\t") && l.split("\t")[5] === "alethio_device");
-  if (!line) throw new Error(`no alethio_device cookie for 127.0.0.1 in ${file}`);
-  return `alethio_device=${line.split("\t")[6]}`;
+  const value = readFileSync(join(DATA, "run/viewer.cred"), "utf8").trim();
+  if (!value) throw new Error("run/viewer.cred is empty");
+  return `alethio_device=${value}`;
 }
 
 // ---------- WebDriver against tauri-driver ----------
@@ -251,7 +253,7 @@ class WebDriver {
     return this.window((u) => u.startsWith("tauri://") || u.includes("tauri.localhost"));
   }
   main() {
-    return this.window((u) => u.startsWith("http://127.0.0.1:"));
+    return this.window((u) => u.startsWith(MAIN));
   }
   async shot(name) {
     const png = await this.req("GET", this.s("/screenshot")).catch(() => null);
@@ -385,7 +387,8 @@ async function scenarioF() {
   observe("f.claude", "missing");
   await wd.shot("f-setup");
   const WORKERD_ENV = ["ALETHIO_BOOTSTRAP_CODES", "ALETHIO_ORIGINS", "ALETHIO_PAIRING_EPOCH", "HOME", "LANG", "PATH", "TMPDIR"];
-  const NODE_ENV = ["HOME", "HTTPS_PROXY", "LANG", "NO_PROXY", "PATH", "SSL_CERT_FILE", "TMPDIR"];
+  // The proxy variables pass through only when the app has them set (stack.rs NODE_ENV_PASSED).
+  const NODE_ENV = ["HOME", ...(process.env.HTTPS_PROXY ? ["HTTPS_PROXY"] : []), "LANG", "NO_PROXY", "PATH", "SSL_CERT_FILE", "TMPDIR"];
   expect("workerd's environment is exactly the closed list", names(environ(w)).join() === WORKERD_ENV.join(), names(environ(w)).join());
   expect("the node's environment is exactly the closed list", names(environ(n)).join() === NODE_ENV.join(), names(environ(n)).join());
   for (const pid of [w, n]) expect("no signing material in an environment", !environ(pid).some((e) => /^ALETHIO_(SEAL_KEY|REPL_SECRET|CP_)/.test(e)));
@@ -449,7 +452,7 @@ async function scenarioK() {
     OR_KEY = `sk-or-sentinel-${randomBytes(20).toString("hex")}`;
     observe("k.openrouter_key", "absent, sentinel typed");
   }
-  const childSeen = (await saveKey("deepseek", "proxy-injected")) + (await saveKey("openrouter", OR_KEY));
+  const childSeen = (await saveKey("deepseek", process.env.DEEPSEEK_API_KEY || "proxy-injected")) + (await saveKey("openrouter", OR_KEY));
   observe("k.child_seen", childSeen);
   const names = sqlite(join(DATA, "node/node.sqlite"), "SELECT name FROM secrets ORDER BY name").map((r) => r.name);
   expect("node.sqlite holds both provider keys", names.includes("provider/deepseek") && names.includes("provider/openrouter"), names.join());
@@ -688,7 +691,7 @@ async function claudeSession() {
   await sleep(5000);
   expect("no approval event after the desktop's attempt", !(await eventsOf(s)).some((e) => e.type === "approval"));
   await wd.main();
-  await wd.req("POST", wd.s("/url"), { url: `${cpUrl()}/s/${ulidOf(s)}` });
+  await wd.req("POST", wd.s("/url"), { url: `${MAIN}/s/${ulidOf(s)}` });
   await until("approve-on-phone in the desktop's window, no approval option", 20_000, async () => (await wd.has("[data-testid=approve-on-phone]")) && !(await wd.has("[data-testid=approval-option]")));
   await wd.shot("s-desktop-approval");
   await phone.goto(`${lanUrl()}/s/${ulidOf(s)}`);
@@ -771,7 +774,7 @@ async function scenarioC() {
   expect("/healthz after the restart", (await http(cpUrl(), "/healthz", { raw: true })).status === 200);
   await until("the node's link back (last_seen moves)", 30_000, () => nodeRow(ids.node).last_seen !== seen);
   await wd.main();
-  await wd.req("POST", wd.s("/url"), { url: `${cpUrl()}/` });
+  await wd.req("POST", wd.s("/url"), { url: `${MAIN}/` });
   await until("the desktop shows the session list again", 30_000, () => wd.has("[data-testid=session-row]"));
   await phone.goto(`${lanUrl()}/`);
   await phone.getByTestId("session-row").first().waitFor({ timeout: 30_000 });
@@ -806,7 +809,11 @@ async function scenarioR() {
   expect("sessions kept", sqlite(userDb(), "SELECT count(*) AS n FROM sessions")[0].n === sessions0);
   expect("the node kept", live("node").some((d) => d.device_id === ids.node));
   observe("r.sessions_kept", true);
-  const me = await asPhone("/api/me");
+  // The LAN socket is workerd's own, not held by the shell: it refuses until the restarted workerd binds it.
+  const me = await until("the control plane answering on the LAN after the reset", 30_000, async () => {
+    const r = await asPhone("/api/me");
+    return r.status > 0 && r;
+  });
   expect("the phone's next /api/me is 401", me.status === 401, `${me.status}`);
   await until("the main window claims a new viewer", 30_000, () => live("viewer").some((d) => !viewers0.includes(d.device_id)));
   await until("the main window shows the session list", 30_000, async () => (await wd.main()) && wd.has("[data-testid=session-row]"));
@@ -833,10 +840,12 @@ function filesOutsideAppData() {
 async function scenarioQ() {
   const groups = sqlite(join(DATA, "node/node.sqlite"), "SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
   const pgids = groups.includes("processes") ? sqlite(join(DATA, "node/node.sqlite"), "SELECT pgid FROM processes").map((r) => Number(r.pgid)) : [];
-  await wd.end();
+  // The Quit menu's path (signals.rs); ending the WebDriver session would kill the shell instead.
+  process.kill(state().pid, "SIGTERM");
   const q1 = await until("nothing left 10 s after the quit", 10_000, () => productProcs().length === 0 && pids().every((p) => !pgids.includes(statOf(p)?.pgid) || !alive(p))).catch(() => false);
   observe("q.after_quit", q1 ? 0 : productProcs().length);
   expect("the quit left no process", q1, productProcs().map((p) => `${p}:${cmdline(p).join(" ")}`).join("; "));
+  await wd.end();
   const shell = await launchApp("/usr/bin:/bin");
   process.kill(shell, "SIGKILL");
   const q2 = await until("nothing left 10 s after the shell's SIGKILL", 10_000, () => productProcs().length === 0).catch(() => false);
@@ -859,7 +868,7 @@ async function scenarioQ() {
 async function scenarioW() {
   await launchApp("/usr/bin:/bin");
   await wd.main();
-  await wd.req("POST", wd.s("/url"), { url: `${cpUrl()}/s/${ulidOf(ids.claude ?? `session:${FAKE}`)}` });
+  await wd.req("POST", wd.s("/url"), { url: `${MAIN}/s/${ulidOf(ids.claude ?? `session:${FAKE}`)}` });
   await sleep(3000);
   const cut = await wd.exec(
     "return [...document.querySelectorAll('*')].filter(e => { const s = getComputedStyle(e); return s.overflowY === 'hidden' && s.maxHeight !== 'none' && e.scrollHeight > e.clientHeight + 2 && !(e.parentElement && e.parentElement.querySelector('[data-testid=expand]')); }).length",
