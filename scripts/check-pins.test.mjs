@@ -67,7 +67,7 @@ test('fails on a FROM that images.json does not list', () => {
   try {
     cpSync(join(repo, 'scripts/e2e/images.json'), join(dir, 'scripts/e2e/images.json'));
     cpSync(join(repo, 'scripts/e2e/node2/Dockerfile'), join(dir, 'scripts/e2e/node2/Dockerfile'));
-    assert.match(run(dir).out, /^OK pins: .*\nOK images: 3 by digest, 1 binary by sha256, every docker reference listed/);
+    assert.match(run(dir).out, /^OK pins: .*\nOK images: 4 by digest, 1 binary by sha256, every docker reference listed/);
     edit(dir, 'scripts/e2e/node2/Dockerfile', 'FROM node:22.23.3-bookworm@', 'FROM node:22.23.2-bookworm@');
     const r = run(dir);
     assert.equal(r.code, 1);
