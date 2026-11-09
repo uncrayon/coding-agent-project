@@ -335,6 +335,8 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
   const TD_PORT = port + 1;
   /** The app without a bus address: the driver's is unset again, so the shell's own override is what keeps it off a bus. */
   const NO_BUS_APP = join(run, "alethio-desktop-no-bus");
+  /** dbus-run-session's config: the stock session bus, listening in XDG_RUNTIME_DIR instead of /tmp. */
+  const BUS_CONF = join(run, "session-bus.conf");
   const dirs = { logs: join(run, "logs"), screens: join(run, "screens"), phone: join(run, "phone"), n2: join(run, "n2"), probe: join(run, "probe") };
   const spawned = [];
   const wd = new WebDriver(`http://127.0.0.1:${TD_PORT}`, BIN, dirs.screens);
@@ -413,6 +415,12 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
       copyFileSync(join(root, ".tools/bin/tauri-driver"), join(run, "tauri-driver"));
       sh("chmod", ["0755", join(run, "tauri-driver")]);
       writeFileSync(NO_BUS_APP, `#!/bin/sh\nunset DBUS_SESSION_BUS_ADDRESS\nexec ${BIN} "$@"\n`, { mode: 0o755 });
+      // The e2e's own bus is the user's runtime-dir bus, as on a desktop, so /tmp holds no file of
+      // ours and any /tmp/dbus-* is a bus something else started.
+      const stock = readFileSync("/usr/share/dbus-1/session.conf", "utf8");
+      const conf = stock.replace("<listen>unix:tmpdir=/tmp</listen>", `<listen>unix:dir=${XDG_RUN}</listen>`);
+      if (conf === stock) throw new Error("session.conf has no <listen>unix:tmpdir=/tmp</listen> to replace");
+      writeFileSync(BUS_CONF, conf, { mode: 0o644 });
       sh("chmod", ["0644", CA]);
       sh("chown", ["-R", `${USER}:${USER}`, HOME, XDG_RUN, dirs.logs, dirs.probe]);
       sh("chmod", ["0777", dirs.logs]);
@@ -448,7 +456,7 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
         // The password arrives on stdin, so no argv or environ ever holds it.
         const inBus = 'read -r pw; printf %s "$pw" | gnome-keyring-daemon --unlock --components=secrets > /dev/null && unset pw && exec "$@" < /dev/null';
         wd.application = BIN;
-        app.driver = asUser(USER, "dbus-run-session", ["--", "sh", "-c", inBus, "sh", ...td], app.appEnv(path), log, spawned);
+        app.driver = asUser(USER, "dbus-run-session", [`--config-file=${BUS_CONF}`, "--", "sh", "-c", inBus, "sh", ...td], app.appEnv(path), log, spawned);
         app.driver.stdin.end(`${keyring}\n`);
       } else {
         // WebKitWebDriver is GLib: with DISPLAY set and no bus address it autolaunches a session bus
