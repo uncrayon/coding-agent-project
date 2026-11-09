@@ -181,6 +181,12 @@ question 6)?
 - `e2e-m5` and `e2e-m5.1` cannot run from a mode-700 directory and need
   `.probe/m5/tools/bin/tauri-driver` (README has the `cargo install` line).
 
+**From M5.1:**
+
+- After a `kill -9` of the shell and a reclaim with a phone code, the crashed
+  shell's old `desktop` row stays unrevoked: e2e-m5.1 Q observes
+  `q.unrevoked_desktop_rows: 2`. Recorded, not fixed.
+
 **Other:**
 
 - Product name: "Alethio" is a working name; research in
