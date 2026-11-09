@@ -16,7 +16,7 @@ import { advertisement, parseUpload, uploadResponse } from "./git/upload.ts";
 import { MIRROR_URL, OPEN, REASSIGN_MS, type MirrorJob, type MirrorState } from "./git/mirror.ts";
 import { isAncestor, putCommits, putPack } from "./git/store.ts";
 import { Alarms, ReadOnlyError, Repl, UNKNOWN_OUTCOME, migrateReplicated, resend, sealed } from "./repl/hooks.ts";
-import { fail, iso, json, type Failure } from "./util.ts";
+import { fail, iso, json, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
   [
@@ -201,20 +201,20 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   /** `PUT /api/repos/:name`: creates the repo, or changes its trunk. */
-  createRepo(name: string, trunk: string): void {
+  createRepo(name: string, trunk: string, writeId = ulid()): void {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
       this.create(name, trunk);
       this.sql.exec("UPDATE settings SET value = ? WHERE key = 'trunk'", trunk);
     } finally {
-      this.repl.commit(resend("createRepo", { name, trunk }, `${name}:${trunk}`));
+      this.repl.commit(resend("createRepo", { name, trunk, writeId }, writeId));
       if (this.setting("registered") === "0") this.wake(0);
     }
   }
 
   /** Only the human sets this, through `PUT /api/repos/:name` with a device cookie (§1.8). Null removes it. */
-  setMirror(mirror: MirrorSettings | null): Failure | null {
+  setMirror(mirror: MirrorSettings | null, writeId = ulid()): Failure | null {
     const readOnly = this.repl.writable();
     if (readOnly) return readOnly;
     try {
@@ -230,7 +230,7 @@ export class RepoDO extends DurableObject<Env> {
       if (tip !== ZERO) this.enqueueMirror(trunk, tip, iso());
       return null;
     } finally {
-      this.repl.commit(resend("setMirror", { mirror }, `mirror:${mirror?.url ?? "none"}`));
+      this.repl.commit(resend("setMirror", { mirror, writeId }, writeId));
       if (this.mirrorJob("pending")) this.wake(0);
     }
   }
