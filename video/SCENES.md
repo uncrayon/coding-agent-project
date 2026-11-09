@@ -20,4 +20,4 @@ Scene timelines were authored on a 96 BPM grid (A(bar, beat) in `index.html`) an
 | 10 | Approvals on the phone | 62.524 to 70.524 s | full | Phone: push banner, Sessions list, approval card ("Codex wants to run a command"), cursor taps Approve once, card becomes "Approved once", Codex keeps running. | peak |
 | 11 | End card | 70.524 to 78.924 s | last phrase, last hit 77.32, tail | Wordmark "Alethio", tagline, "Alpha opening soon", alethio.pages.dev, @uarayon on X, trademark line. | resolve |
 
-A row of 31 hairline ticks at the bottom of every frame marks the current bar (it doubles as a visible metronome while music is being chosen).
+A row of 49 hairline ticks at the bottom of every frame marks the current bar of the music.
