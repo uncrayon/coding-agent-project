@@ -5,7 +5,7 @@ import type { RegistryItem, RegistrySnapshot, RegistryVersion } from "@alethio/p
 
 type RegistryKind = RegistryItem["kind"];
 import { Alarms, Repl, migrateReplicated, resend } from "./repl/hooks.ts";
-import { fail, iso, sha256Hex, type Failure } from "./util.ts";
+import { fail, iso, sha256Hex, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
   [
@@ -97,7 +97,7 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   /** Appends a `put`. Putting the live item again is a no-op that returns the current version. */
-  async put(item: RegistryItem, device: DeviceId): Promise<Write> {
+  async put(item: RegistryItem, device: DeviceId, writeId = ulid()): Promise<Write> {
     const readOnly = this.repl.writable();
     if (readOnly) return readOnly;
     try {
@@ -112,11 +112,11 @@ export class RegistryDO extends DurableObject<Env> {
         return { version: this.append(item.kind, item.name, "put", body, sha, device) };
       });
     } finally {
-      this.repl.commit(resend("put", { item, device }, `${item.kind}/${item.name}`));
+      this.repl.commit(resend("put", { item, device, writeId }, writeId));
     }
   }
 
-  async remove(kind: RegistryKind, name: string, device: DeviceId): Promise<Write> {
+  async remove(kind: RegistryKind, name: string, device: DeviceId, writeId = ulid()): Promise<Write> {
     const readOnly = this.repl.writable();
     if (readOnly) return readOnly;
     try {
@@ -125,7 +125,7 @@ export class RegistryDO extends DurableObject<Env> {
         return { version: this.append(kind, name, "delete", null, null, device) };
       });
     } finally {
-      this.repl.commit(resend("remove", { kind, name, device }, `${kind}/${name}`));
+      this.repl.commit(resend("remove", { kind, name, device, writeId }, writeId));
     }
   }
 

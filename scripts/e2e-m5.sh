@@ -28,6 +28,7 @@ mkdir -p .e2e
 exec 9>.e2e/m5.lock
 flock -n 9 || { echo "VERDICT: FAIL another e2e-m5 run holds .e2e/m5.lock"; exit 1; }
 id alethio-e2e >/dev/null 2>&1 || useradd --create-home --shell /bin/bash alethio-e2e
+scripts/e2e/desktop-preflight.sh --for e2e-m5 || exit 2
 deb_dir=target/release/bundle/deb
 if [ "$build" = 1 ] || ! ls $deb_dir/*.deb >/dev/null 2>&1; then
   node scripts/check-disk.mjs --need-gb 5

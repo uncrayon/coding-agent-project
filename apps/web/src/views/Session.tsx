@@ -1,5 +1,5 @@
 import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonValue, type Party, type SessionId, type SessionView, type SwarmNotice, type ToolCallState } from "@alethio/protocol";
-import type { SessionSummary } from "@alethio/protocol";
+import type { ConversationInfo, SessionSummary } from "@alethio/protocol";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, requestId, ulidOf, type Failure } from "../api.ts";
 import { tokens } from "../format.ts";
@@ -7,9 +7,10 @@ import type { Navigate } from "../main.tsx";
 import { usd } from "../spend.ts";
 import { endedReason, initialStream, openStream, streamUrl, type Ended, type RawRow, type Stream, type StreamState } from "../store.ts";
 import { StatePill } from "./SessionList.tsx";
-import { useReplication } from "../poll.ts";
+import { usePoll, useReplication } from "../poll.ts";
 import { Clip } from "./Clip.tsx";
-import { useViewOnly } from "../scope.ts";
+import { allows, approveElsewhere, useAccess, useCan } from "../scope.ts";
+import { pollSocket, STREAM_POLL_MS, transport } from "../transport.ts";
 
 type Obj = { [k: string]: JsonValue };
 const isObj = (v: JsonValue | undefined): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -65,7 +66,7 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
   };
 
   const { readOnly } = useReplication();
-  const viewOnly = useViewOnly();
+  const access = useAccess();
   const chosen = a.decision && a.request.options.find((o) => o.option_id === a.decision?.option_id);
   return (
     <div class="card approval" data-testid="approval-card" data-request-id={a.request.request_id} data-pending={String(pending)}>
@@ -75,9 +76,9 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
       </div>
       {path && <span class="mono muted">{path}</span>}
       {body && <Clip text={body} />}
-      {pending && viewOnly ? (
-        <p class="muted small" data-testid="approve-on-phone">
-          Approve on your phone
+      {pending && !allows(access, "approve") ? (
+        <p class="muted small" data-testid="approve-on-phone" data-reason={approveElsewhere(access)}>
+          {approveElsewhere(access) === "view" ? "View only: approve on your phone" : "Approve on your phone: approvals are phone-only"}
         </p>
       ) : pending ? (
         <div class="approval-actions">
@@ -346,6 +347,97 @@ function RawEvents({ rows, open }: { rows: RawRow[]; open: boolean }) {
   );
 }
 
+function sendErrorText(e: Failure): string {
+  switch (e.error) {
+    case "busy":
+      return e.why === "descendants" ? "Agents this session started are still running. Send when they finish." : "The agent is still on the last message. Send when it is done.";
+    case "turn_limit":
+      return `This conversation reached its limit of ${e.max_turns} turns.`;
+    case "too_large":
+      return "The message is longer than 32 KB.";
+    case "not_conversation":
+      return "This session does not take follow-up messages.";
+    case "session_ended":
+      return "The session has ended.";
+    case "network":
+      return "Can't reach the control plane. Try again.";
+    default:
+      return `Could not send (${e.error}).`;
+  }
+}
+
+const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** "Turn 3 of 32, ends at 14:20", or which limit ended it. */
+function Limits({ c, ended }: { c: ConversationInfo; ended: boolean }) {
+  const limit = !ended ? null : c.turn >= c.max_turns ? "turn" : Date.now() >= Date.parse(c.ends_at) ? "time" : null;
+  return (
+    <p class="muted small limits" data-testid="conversation-limits" data-turn={c.turn} data-max-turns={c.max_turns} data-ends-at={c.ends_at} data-limit={limit ?? ""}>
+      {limit === "turn"
+        ? `Ended at its limit of ${c.max_turns} turns.`
+        : limit === "time"
+          ? `Ended at its time limit, ${clock(c.ends_at)}.`
+          : ended
+            ? `Ended after ${c.turn} of ${c.max_turns} turns.`
+            : `Turn ${c.turn} of ${c.max_turns}, ends at ${clock(c.ends_at)}. Stop ends the session.`}
+    </p>
+  );
+}
+
+/**
+ * The follow-up message box of a conversation (M5.1 §1.3). It takes text only while the root is
+ * idle with no live descendants and turns are left; the control plane checks the same and answers
+ * busy, turn_limit, too_large or not_conversation, shown inline.
+ */
+function Composer({ ulid, c, idle, descendants, readOnly }: { ulid: string; c: ConversationInfo; idle: boolean; descendants: number; readOnly: boolean }) {
+  const [text, setText] = useState("");
+  const [id, setId] = useState(requestId);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<{ code: Failure["error"]; text: string } | null>(null);
+  const open = idle && descendants === 0 && c.turn < c.max_turns && !readOnly;
+  const hint = readOnly ? null : c.turn >= c.max_turns ? "No turns left." : descendants > 0 ? `Waiting for ${descendants} agent${descendants === 1 ? "" : "s"} to finish.` : !idle ? "The agent is working." : null;
+  const send = async (e: Event) => {
+    e.preventDefault();
+    if (!open || sending || !text.trim()) return;
+    setSending(true);
+    setError(null);
+    const r = await api.message(ulid, id, text);
+    setSending(false);
+    if (r.ok) {
+      setText("");
+      setId(requestId());
+      return;
+    }
+    setError({ code: r.failure.error, text: sendErrorText(r.failure) });
+    // A lost reply keeps the id, so sending again cannot store the message twice.
+    if (r.failure.error !== "network") setId(requestId());
+  };
+  return (
+    <form class="composer" data-testid="composer" onSubmit={send}>
+      <textarea
+        data-testid="follow-up"
+        aria-label="Follow-up message"
+        placeholder={open ? "Reply to the agent" : (hint ?? "")}
+        rows={2}
+        value={text}
+        disabled={!open}
+        onInput={(e) => setText(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send(e);
+        }}
+      />
+      <button class="btn primary" data-testid="follow-up-send" type="submit" disabled={!open || sending || !text.trim()}>
+        {sending ? "Sending" : "Send"}
+      </button>
+      {error && (
+        <p class="form-error" role="alert" data-testid="follow-up-error" data-error={error.code}>
+          {error.text}
+        </p>
+      )}
+    </form>
+  );
+}
+
 const ENDED: Record<Exclude<Ended, "unauthorized">, string> = {
   not_found: "Session not found",
   forbidden: "Not allowed",
@@ -355,18 +447,20 @@ const ENDED: Record<Exclude<Ended, "unauthorized">, string> = {
 export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav: Navigate; onUnauthorized: () => void }) {
   const session = `session:${ulid}` as SessionId;
   const [s, setS] = useState<StreamState>(() => initialStream(session));
-  const [summary, setSummary] = useState<SessionSummary | null>(null);
+  const { value: sessions } = usePoll<SessionSummary[]>(() => api.sessions(), [ulid]);
+  const summary = sessions?.find((x) => x.session === session) ?? null;
+  const descendants = sessions?.filter((x) => x.tree?.root === session && x.session !== session && !TERMINAL.has(x.state)).length ?? 0;
   const [names, setNames] = useState<Map<string, string>>(new Map());
   const { readOnly } = useReplication();
-  const viewOnly = useViewOnly();
+  const can = useCan();
   const [rawOpen, setRawOpen] = useState(false);
   const [stopId, setStopId] = useState<string | null>(null);
   const stream = useRef<Stream | null>(null);
   const ended = endedReason(s.conn);
 
   useEffect(() => {
-    stream.current = openStream(session, setS, { url: streamUrl(ulid) });
-    void api.sessions().then((r) => r.ok && setSummary(r.value.find((x) => x.session === session) ?? null));
+    const polled = transport() === "desktop" ? { open: (url: string) => pollSocket(url, STREAM_POLL_MS, (after) => api.events(ulid, after)) } : {};
+    stream.current = openStream(session, setS, { url: streamUrl(ulid), ...polled });
     void api.nodes().then((r) => r.ok && setNames(new Map(r.value.map((n) => [n.node, n.name]))));
     return () => stream.current?.close();
   }, [ulid]);
@@ -410,9 +504,9 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           ‹
         </button>
         <span class="session-title">{v.title || summary?.title || "Session"}</span>
-        {live && v.last_seq > 0 && !viewOnly ? (
+        {live && v.last_seq > 0 && can("act") ? (
           <button class="btn danger" data-testid="stop" disabled={stopId !== null || v.cancel_requested || readOnly} onClick={stop}>
-            {v.cancel_requested || stopId ? "Stopping" : "Stop"}
+            {summary?.conversation ? (v.cancel_requested || stopId ? "Ending" : "End session") : v.cancel_requested || stopId ? "Stopping" : "Stop"}
           </button>
         ) : (
           <span />
@@ -476,6 +570,8 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           )}
         </p>
       )}
+      {summary?.conversation && <Limits c={summary.conversation} ended={!live} />}
+      {summary?.conversation && live && can("act") && <Composer ulid={ulid} c={summary.conversation} idle={v.state === "idle"} descendants={descendants} readOnly={readOnly} />}
       <section class="raw">
         <button class="btn ghost" data-testid="raw-toggle" aria-expanded={rawOpen} onClick={() => setRawOpen(!rawOpen)}>
           Raw events ({s.raw.length})

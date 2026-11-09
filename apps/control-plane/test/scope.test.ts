@@ -1,5 +1,6 @@
-// Device scope over the real route table (docs/M5-PLAN.md §1.2): the table is the only dispatch, a
-// view credential reaches only VIEW routes, and a phone keeps everything it had in M4.
+// Device scope over the real route table (docs/M5-PLAN.md §1.2, docs/M5.1-PLAN.md §1.2): the table
+// is the only dispatch, a viewer reaches only `read` routes, and a phone keeps everything it had in M4.
+// permissions.test.ts walks every kind against every permission.
 import type { NodeId, SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
@@ -77,8 +78,8 @@ describe("scope", () => {
     assert.match(page.headers.get("content-type") ?? "", /html/);
   });
 
-  test("scope: every FULL route answers 403 view_only to a viewer, and to a phone a 2xx or a validation 4xx", async () => {
-    const full = table.filter((e) => isDevice(e.auth) && e.auth.device === "full");
+  test("scope: every route past read answers 403 view_only to a viewer, and to a phone a 2xx or a validation 4xx", async () => {
+    const full = table.filter((e) => isDevice(e.auth) && e.auth.device !== "read");
     assert.ok(full.length >= 15, `the table has its FULL routes (${full.length})`);
     for (const e of full) {
       for (const path of samplePaths(e.path)) {
@@ -100,8 +101,8 @@ describe("scope", () => {
     }
   });
 
-  test("scope: every VIEW route and the stream answer a viewer with 2xx", async () => {
-    const view = table.filter((e) => isDevice(e.auth) && e.auth.device === "view");
+  test("scope: every read route and the stream answer a viewer with 2xx", async () => {
+    const view = table.filter((e) => isDevice(e.auth) && e.auth.device === "read" && e.method === "GET");
     assert.ok(view.length >= 12, `the table has its VIEW routes (${view.length})`);
     for (const e of view) {
       assert.equal(e.method, "GET", `${e.path} is a read`);

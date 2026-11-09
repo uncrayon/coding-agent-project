@@ -90,6 +90,16 @@ pub fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, ParseError> {
     typed(json(text)?)
 }
 
+/// A `SendMessageRequest`, with `too_large` for text past `MAX_MESSAGE_BYTES` after trimming.
+pub fn parse_send_message(text: &str) -> Result<crate::api::SendMessageRequest, ParseError> {
+    let r: crate::api::SendMessageRequest = parse_json(text)?;
+    let n = crate::api::trim_js(&r.text).len();
+    if n > crate::api::MAX_MESSAGE_BYTES {
+        return Err(err(ParseErrorCode::TooLarge, format!("text is {n} bytes")));
+    }
+    Ok(r)
+}
+
 pub fn parse_event(text: &str) -> Result<Event, ParseError> {
     parse_json(text)
 }

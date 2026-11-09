@@ -1,11 +1,11 @@
-import { parseApi, REGISTRY_KINDS, type ApiBody, type DeviceId, type NodeId, type RegistryItem, type RegistryVersion, type ReplicationStatus, type SessionId } from "@alethio/protocol";
-import { ASSETS } from "alethio:web-assets";
+import { parseApi, REGISTRY_KINDS, type ApiBody, type ApiError, type DeviceId, type NodeId, type RegistryItem, type RegistryVersion, type ReplicationStatus, type SessionId } from "@alethio/protocol";
+import { ASSETS, CSP } from "alethio:web-assets";
 import { board, config, node, registry, session, swarm, user, type Env } from "./env.ts";
 import { CLOSE } from "./node-do.ts";
 import { MAX_SNAPSHOT_BYTES } from "./registry-do.ts";
 import { claimRequest, codesRequest, sourceOf } from "./pairing.ts";
 import { a2aRoute } from "./a2a.ts";
-import { FULL, isDevice, scopeOf, VIEW, type Auth, type Ctx, type DeviceScope, type Route } from "./scope.ts";
+import { ACT, APPROVE, DEFAULT_SETTINGS, GRANT, isDevice, permissionsOf, READ, SETTINGS, type Auth, type Ctx, type DeviceKind, type Permission, type Route } from "./scope.ts";
 import { check, claims, COOKIE_TTL_S, mint, TICKET_TTL_S } from "./links.ts";
 import { WEBHOOK_MAX_BYTES } from "./sources.ts";
 import { closedSocket, fail, failure, json, sha256Hex, STREAM_CLOSE, type Failure } from "./util.ts";
@@ -44,6 +44,7 @@ export const RepoDO = seam(RepoDOBase);
 const COOKIE = "alethio_device";
 const COOKIE_MAX_AGE_S = 400 * 24 * 3600;
 const ULID = "([0-7][0-9A-HJKMNP-TV-Z]{25})";
+const MESSAGE_BODY_MAX_BYTES = 1 << 20;
 
 
 const RESERVED_SERVERS = ["agents", "board", "topic", "a2a"] as const;
@@ -113,16 +114,16 @@ export const ROUTES: Route[] = [
   [
     "POST",
     /^\/api\/sources\/([a-z][a-z0-9-]{0,31})\/secret$/,
-    FULL,
+    GRANT,
     true,
     async (c) => reply(await user(c.env).mintSourceSecret(c.params[0]!)),
   ],
-  ["GET", /^\/api\/work-items$/, VIEW, false, async (c) => json(await user(c.env).listWorkItems())],
-  ["POST", /^\/api\/work-items\/(wi_[0-7][0-9A-HJKMNP-TV-Z]{25})\/dismiss$/, FULL, true, async (c) => reply(await user(c.env).dismissWorkItem({ id: c.params[0]! }))],
+  ["GET", /^\/api\/work-items$/, READ, false, async (c) => json(await user(c.env).listWorkItems())],
+  ["POST", /^\/api\/work-items\/(wi_[0-7][0-9A-HJKMNP-TV-Z]{25})\/dismiss$/, ACT, true, async (c) => reply(await user(c.env).dismissWorkItem({ id: c.params[0]! }))],
   [
     "POST",
     /^\/api\/me\/links$/,
-    FULL,
+    GRANT,
     false,
     async (c) => {
       const req = await body(c, "me_links_request");
@@ -154,8 +155,10 @@ export const ROUTES: Route[] = [
     },
   ],
   // The replication API checks the role itself: force runs on the sync replica, hand-off on the primary.
-  ["GET", /^\/api\/replication(\/objects)?$/, FULL, false, replication],
-  ["POST", /^\/api\/replication\/(deployments|sync|handoff|force|cancel)$/, FULL, false, replication],
+  ["GET", /^\/api\/replication(\/objects)?$/, ACT, false, replication],
+  // sync and cancel move nothing to a new place; a new deployment, a hand-off or a force can make another deployment primary.
+  ["POST", /^\/api\/replication\/(sync|cancel)$/, ACT, false, replication],
+  ["POST", /^\/api\/replication\/(deployments|handoff|force)$/, GRANT, false, replication],
 
   [
     "POST",
@@ -178,7 +181,7 @@ export const ROUTES: Route[] = [
   [
     "POST",
     /^\/api\/pair\/codes$/,
-    FULL,
+    GRANT,
     true,
     async (c) => {
       const req = codesRequest(await c.req.text());
@@ -186,16 +189,38 @@ export const ROUTES: Route[] = [
     },
   ],
 
-  ["GET", /^\/api\/me$/, VIEW, false, async (c) => json(await user(c.env).me(c.who as DeviceId))],
+  ["GET", /^\/api\/me$/, READ, false, async (c) => json(await user(c.env).me(c.who as DeviceId))],
+  ["GET", /^\/api\/me\/settings$/, READ, false, async (c) => json(await user(c.env).settings())],
+  [
+    "PUT",
+    /^\/api\/me\/settings$/,
+    SETTINGS,
+    true,
+    async (c) => {
+      const req = await body(c, "user_settings");
+      return req ? reply(await user(c.env).putSettings(req)) : badRequest();
+    },
+  ],
+  // Revoking oneself only lowers the caller's own power, so reading is enough.
+  [
+    "POST",
+    /^\/api\/me\/revoke$/,
+    READ,
+    true,
+    async (c) => {
+      const r = await user(c.env).revokeSelf(c.who as DeviceId);
+      return isFailure(r) ? failure(r) : new Response(null, { status: 204 });
+    },
+  ],
 
-  ["GET", /^\/api\/nodes$/, VIEW, false, async (c) => json(await user(c.env).nodeViews())],
+  ["GET", /^\/api\/nodes$/, READ, false, async (c) => json(await user(c.env).nodeViews())],
 
-  ["GET", /^\/api\/sessions$/, VIEW, false, async (c) => json(await user(c.env).listSessions())],
+  ["GET", /^\/api\/sessions$/, READ, false, async (c) => json(await user(c.env).listSessions())],
 
   [
     "POST",
     /^\/api\/sessions$/,
-    FULL,
+    ACT,
     true,
     async (c) => {
       const text = await c.req.text();
@@ -207,7 +232,7 @@ export const ROUTES: Route[] = [
   [
     "GET",
     new RegExp(`^/api/sessions/${ULID}/events$`),
-    VIEW,
+    READ,
     false,
     async (c) => {
       const after = Number(c.url.searchParams.get("after") ?? 0);
@@ -221,7 +246,7 @@ export const ROUTES: Route[] = [
   [
     "GET",
     new RegExp(`^/api/sessions/${ULID}/events/by-eid/(.+)$`),
-    VIEW,
+    READ,
     false,
     async (c) => {
       const seq = await sessionOf(c).seqByEid(decodeURIComponent(c.params[1]!));
@@ -232,7 +257,7 @@ export const ROUTES: Route[] = [
   [
     "GET",
     new RegExp(`^/api/sessions/${ULID}/stream$`),
-    VIEW,
+    READ,
     false,
     async (c) => {
       if (!upgrade(c.req)) return new Response("expected a WebSocket upgrade", { status: 426 });
@@ -244,7 +269,7 @@ export const ROUTES: Route[] = [
   [
     "POST",
     new RegExp(`^/api/sessions/${ULID}/approvals$`),
-    FULL,
+    APPROVE,
     true,
     async (c) => {
       const req = await body(c, "decide_request");
@@ -255,7 +280,7 @@ export const ROUTES: Route[] = [
   [
     "POST",
     new RegExp(`^/api/sessions/${ULID}/cancel$`),
-    FULL,
+    ACT,
     true,
     async (c) => {
       const req = await body(c, "cancel_session_request");
@@ -263,10 +288,24 @@ export const ROUTES: Route[] = [
     },
   ],
 
+  // A follow-up message of a conversation (docs/M5.1-PLAN.md §1.3). A body past this cannot hold a valid message even fully escaped.
+  [
+    "POST",
+    new RegExp(`^/api/sessions/${ULID}/messages$`),
+    ACT,
+    true,
+    async (c) => {
+      if (Number(c.req.headers.get("content-length") ?? 0) > MESSAGE_BODY_MAX_BYTES) return failure(fail(413, { error: "too_large" }));
+      const parsed = parseApi("send_message_request", await c.req.text());
+      if (!parsed.ok) return parsed.code === "too_large" ? failure(fail(413, { error: "too_large" })) : badRequest();
+      return reply(await sessionOf(c).message(c.who as DeviceId, parsed.value));
+    },
+  ],
+
   [
     "GET",
     new RegExp(`^/api/trees/${ULID}$`),
-    VIEW,
+    READ,
     false,
     async (c) => {
       const view = await swarm(c.env, `session:${c.params[0]}`).view();
@@ -277,7 +316,7 @@ export const ROUTES: Route[] = [
   [
     "GET",
     new RegExp(`^/api/trees/${ULID}/board$`),
-    VIEW,
+    READ,
     false,
     async (c) => {
       const root = `session:${c.params[0]}`;
@@ -289,7 +328,7 @@ export const ROUTES: Route[] = [
   [
     "POST",
     new RegExp(`^/api/trees/${ULID}/kill$`),
-    FULL,
+    ACT,
     true,
     async (c) => {
       let req: { agent?: unknown; client_request_id?: unknown };
@@ -309,7 +348,7 @@ export const ROUTES: Route[] = [
   [
     "POST",
     /^\/api\/a2a\/endpoints\/([a-z][a-z0-9-]{0,31})\/tokens$/,
-    FULL,
+    GRANT,
     true,
     async (c) => {
       const snap = (await registry(c.env).snapshot())!;
@@ -318,14 +357,14 @@ export const ROUTES: Route[] = [
     },
   ],
 
-  ["DELETE", /^\/api\/a2a\/endpoints\/([a-z][a-z0-9-]{0,31})\/tokens$/, FULL, true, async (c) => json(await user(c.env).revokeA2aTokens(c.params[0]!))],
+  ["DELETE", /^\/api\/a2a\/endpoints\/([a-z][a-z0-9-]{0,31})\/tokens$/, GRANT, true, async (c) => json(await user(c.env).revokeA2aTokens(c.params[0]!))],
 
-  ["GET", /^\/api\/registry$/, VIEW, false, async (c) => json(await registry(c.env).snapshot())],
+  ["GET", /^\/api\/registry$/, READ, false, async (c) => json(await registry(c.env).snapshot())],
 
   [
     "GET",
     /^\/api\/registry\/versions\/(\d{1,15})$/,
-    VIEW,
+    READ,
     false,
     async (c) => {
       const snap = await registry(c.env).snapshot(Number(c.params[0]) as RegistryVersion);
@@ -336,7 +375,7 @@ export const ROUTES: Route[] = [
   [
     "PUT",
     /^\/api\/registry\/items\/([^/]+)\/([^/]+)$/,
-    FULL,
+    GRANT,
     true,
     async (c) => {
       const name = decoded(c.params[1]!);
@@ -349,7 +388,7 @@ export const ROUTES: Route[] = [
   [
     "DELETE",
     /^\/api\/registry\/items\/([^/]+)\/([^/]+)$/,
-    FULL,
+    GRANT,
     true,
     async (c) => {
       const kind = c.params[0]!;
@@ -422,9 +461,19 @@ function originAllowed(req: Request, auth: Auth, env: Env): boolean {
   return config(env).origins.has(origin);
 }
 
-/** Who is calling and, for a device, with what scope; null when the credential is missing or bad. */
-async function authenticate(req: Request, auth: Auth, env: Env): Promise<{ id: string; scope: DeviceScope | null } | null> {
-  if (auth === "none" || auth === "self") return { id: "", scope: null };
+interface Caller {
+  id: string;
+  kind: DeviceKind | null;
+  permissions: Permission[];
+}
+
+/**
+ * Who is calling and, for a device, its kind and permissions, from one UserDO call; null when the
+ * credential is missing or bad. A device route reads only the cookie and a node route only the
+ * bearer token, so no other kind of secret authenticates as a device.
+ */
+async function authenticate(req: Request, auth: Auth, env: Env): Promise<Caller | null> {
+  if (auth === "none" || auth === "self") return { id: "", kind: null, permissions: [] };
   const device = isDevice(auth);
   const raw = device ? cookie(req) : req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1];
   if (!raw) return null;
@@ -433,10 +482,11 @@ async function authenticate(req: Request, auth: Auth, env: Env): Promise<{ id: s
     const cfg = config(env);
     if (!cfg.sealKey || !cfg.cp) return null;
     const c = await check(cfg.sealKey, "cookie", raw, cfg.cp.id);
-    return "error" in c || !(await user(env).deviceLive(c.device)) ? null : { id: c.device, scope: scopeOf("device") };
+    return "error" in c || !(await user(env).deviceLive(c.device)) ? null : { id: c.device, kind: "device", permissions: permissionsOf("device", DEFAULT_SETTINGS) };
   }
   const found = await user(env).authenticate(await sha256Hex(raw), device ? "device" : "node");
-  return found && { id: found.id, scope: device ? scopeOf(found.kind) : null };
+  if (!found) return null;
+  return device ? { id: found.id, kind: found.kind as DeviceKind, permissions: found.permissions } : { id: found.id, kind: null, permissions: [] };
 }
 
 /** Prefixes that are never assets: an unknown path under one is a plain 404. */
@@ -446,7 +496,7 @@ function asset(url: URL): Response | null {
   if (NOT_ASSETS.some((p) => url.pathname.startsWith(p))) return null;
   const hit = ASSETS[url.pathname] ?? (url.pathname.includes(".") ? undefined : ASSETS["/index.html"]);
   if (!hit) return null;
-  return new Response(Uint8Array.from(atob(hit[1]), (ch) => ch.charCodeAt(0)), { headers: { "content-type": hit[0] } });
+  return new Response(Uint8Array.from(atob(hit[1]), (ch) => ch.charCodeAt(0)), { headers: { "content-type": hit[0], ...(CSP ? { "content-security-policy": CSP } : {}) } });
 }
 
 /** Cloudflare's plan limits surface as exceptions from storage; name them instead of a bare 1101. */
@@ -479,15 +529,17 @@ async function route(req: Request, env: Env): Promise<Response> {
       if (stream) return closedSocket(STREAM_CLOSE.unauthorized, "no valid device cookie");
       return auth === "node" && upgrade(req) ? closedSocket(CLOSE.badToken, "bad or revoked token") : failure(fail(401, { error: "unauthorized" }));
     }
-    if (isDevice(auth) && auth.device === "full" && who.scope === "view") {
-      return stream ? closedSocket(STREAM_CLOSE.forbidden, "view_only") : failure(fail(403, { error: "view_only" }));
+    // Before any body is read: a malformed body reaches its 400 only with the permission held.
+    if (isDevice(auth) && !who.permissions.includes(auth.device)) {
+      const why: ApiError = who.kind === "viewer" ? { error: "view_only" } : { error: "permission_denied", needs: auth.device };
+      return stream ? closedSocket(STREAM_CLOSE.forbidden, why.error) : failure(fail(403, why));
     }
     if (writes) {
       const role = await user(env).replRole();
       if (role === "draining") return failure(fail(503, { error: "draining", retry_after_ms: 200 }));
       if (role !== "primary") return failure(fail(409, { error: "read_only", primary: null }));
     }
-    return run({ req, env, url, params: m.slice(1), who: who.id, scope: who.scope });
+    return run({ req, env, url, params: m.slice(1), who: who.id, kind: who.kind, permissions: who.permissions });
   }
   if (pathMatched) return new Response("method not allowed", { status: 405 });
   if (req.method === "GET") return asset(url) ?? new Response("not found", { status: 404 });

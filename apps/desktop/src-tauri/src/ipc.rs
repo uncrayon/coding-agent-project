@@ -1,11 +1,11 @@
-//! The six commands the setup page calls. Only `capabilities/setup.json` grants them, to the
+//! The commands the setup page calls. Only `capabilities/setup.json` grants them, to the
 //! `setup` window; each also checks for itself that the caller is that window showing the
 //! bundled page, so a capability mistake alone cannot hand them to the PWA's origin.
 
 use std::sync::Arc;
 
 use alethio_desktop::app::App;
-use alethio_protocol::{DesktopStatus, ProductInfo, SetProviderKeyReply, SetProviderKeyRequest};
+use alethio_protocol::{ClaimCodeReply, ClaimCodeRequest, DesktopStatus, ProductInfo, SetProviderKeyReply, SetProviderKeyRequest};
 use tauri::{Manager, Runtime, State, WebviewWindow};
 
 /// The bundled page's origin: `tauri://localhost`, or `http(s)://tauri.localhost` where Tauri
@@ -73,10 +73,47 @@ pub async fn open_main<R: Runtime>(window: WebviewWindow<R>) -> Result<(), Strin
     main.show().and_then(|_| main.unminimize()).and_then(|_| main.set_focus()).map_err(|e| e.to_string())
 }
 
+/// A `desktop` code from the phone, typed into the setup window (docs/M5.1-PLAN.md §1.4).
+#[tauri::command]
+pub async fn claim_code<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, req: ClaimCodeRequest) -> Result<ClaimCodeReply, String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    let windows = crate::TauriWindows::new(window.app_handle().clone(), &core);
+    blocking(move || core.claim_code(req, &windows)).await
+}
+
+/// The setup window's **View only on this computer**; refused while no phone is paired.
+#[tauri::command]
+pub async fn set_view_only<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, on: bool) -> Result<(), String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    let windows = crate::TauriWindows::new(window.app_handle().clone(), &core);
+    blocking(move || core.set_view_only(on, &windows)).await?
+}
+
+/// Tries the secret store again after "Keyring locked or unavailable".
+#[tauri::command]
+pub async fn retry_credential<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>) -> Result<(), String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    let windows = crate::TauriWindows::new(window.app_handle().clone(), &core);
+    blocking(move || core.retry_credential(&windows)).await?
+}
+
 #[macro_export]
 macro_rules! setup_commands {
     () => {
-        tauri::generate_handler![$crate::ipc::desktop_status, $crate::ipc::set_provider_key, $crate::ipc::pair_phone, $crate::ipc::reset_pairing, $crate::ipc::set_lan, $crate::ipc::open_main]
+        tauri::generate_handler![
+            $crate::ipc::desktop_status,
+            $crate::ipc::set_provider_key,
+            $crate::ipc::pair_phone,
+            $crate::ipc::reset_pairing,
+            $crate::ipc::set_lan,
+            $crate::ipc::open_main,
+            $crate::ipc::claim_code,
+            $crate::ipc::set_view_only,
+            $crate::ipc::retry_credential
+        ]
     };
 }
 
@@ -88,13 +125,16 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    const COMMANDS: [(&str, &str); 6] = [
+    const COMMANDS: [(&str, &str); 9] = [
         ("desktop_status", "{}"),
         ("set_provider_key", r#"{"req":{"provider":"deepseek","key":"sk-test"}}"#),
         ("pair_phone", "{}"),
         ("reset_pairing", "{}"),
         ("set_lan", r#"{"on":true}"#),
         ("open_main", "{}"),
+        ("claim_code", r#"{"req":{"code":"0421-123456789012"}}"#),
+        ("set_view_only", r#"{"on":true}"#),
+        ("retry_credential", "{}"),
     ];
 
     #[test]
@@ -130,7 +170,9 @@ mod tests {
             claude_candidates: vec![],
             login_shell: None,
             node_name: "t".into(),
-        show_setup: false,
+            show_setup: false,
+            store: Box::new(|| Ok(Box::new(alethio_desktop::secret_store::MemoryStore::new(alethio_desktop::secret_store::Residence::CheckedOut)))),
+            store_service: "dev.alethio.test".into(),
         })
         .unwrap()
     }
@@ -152,7 +194,7 @@ mod tests {
     /// A capability that grants the six commands to every window and to the PWA's origin: with it
     /// the ACL no longer refuses, so what refuses is the guard.
     const WIDENED: &str = r#"{"identifier":"widened","windows":["*"],"webviews":["*"],"remote":{"urls":["http://127.0.0.1:*"]},
-        "permissions":["allow-desktop-status","allow-set-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main"]}"#;
+        "permissions":["allow-desktop-status","allow-set-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-claim-code","allow-set-view-only","allow-retry-credential"]}"#;
 
     #[test]
     fn each_command_from_a_main_window_or_an_off_bundle_setup_window_is_refused() {

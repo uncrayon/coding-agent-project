@@ -88,7 +88,7 @@ function cfApi(method, path, body) {
 }
 let accountId = null;
 const account = () => (accountId ??= cfApi("GET", "/accounts").result[0].id);
-const cfEnv = () => ({ ...process.env, CLOUDFLARE_API_TOKEN: "proxy-injected", CLOUDFLARE_ACCOUNT_ID: account(), WRANGLER_SEND_METRICS: "false" });
+const cfEnv = () => ({ ...process.env, CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || "proxy-injected", CLOUDFLARE_ACCOUNT_ID: account(), WRANGLER_SEND_METRICS: "false" });
 
 const probeKey = (() => {
   const f = join(base, "probe-key");

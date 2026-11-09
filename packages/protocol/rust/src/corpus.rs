@@ -14,8 +14,11 @@ macro_rules! api_bodies {
     ($($name:literal => $ty:ty),* $(,)?) => {
         pub const API_BODIES: &[&str] = &[$($name),*];
 
+        // `send_message_request` has its own entry point, for its `too_large`; its table row is shadowed.
+        #[allow(unreachable_patterns)]
         fn parse_api(name: &str, text: &str) -> Result<Value, ParseError> {
             match name {
+                "send_message_request" => to_value(&parse_send_message(text)?),
                 $($name => to_value(&parse_json::<$ty>(text)?),)*
                 _ => panic!("unknown api body {name}"),
             }
@@ -75,6 +78,11 @@ api_bodies! {
     "handoff_request" => HandoffRequest,
     "force_request" => ForceRequest,
     "sync_request" => SyncRequest,
+    "user_settings" => UserSettings,
+    "send_message_request" => SendMessageRequest,
+    "credential_view" => crate::desktop::CredentialView,
+    "claim_code_request" => crate::desktop::ClaimCodeRequest,
+    "claim_code_reply" => crate::desktop::ClaimCodeReply,
 }
 
 const NODE_TO_CP: &[&str] = &["hello", "capabilities", "events", "job_ack", "coord", "budget_lease"];

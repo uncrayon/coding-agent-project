@@ -67,11 +67,29 @@ test('fails on a FROM that images.json does not list', () => {
   try {
     cpSync(join(repo, 'scripts/e2e/images.json'), join(dir, 'scripts/e2e/images.json'));
     cpSync(join(repo, 'scripts/e2e/node2/Dockerfile'), join(dir, 'scripts/e2e/node2/Dockerfile'));
-    assert.match(run(dir).out, /^OK pins: .*\nOK images: 3 by digest, 1 binary by sha256, every docker reference listed/);
+    assert.match(run(dir).out, /^OK pins: .*\nOK images: 4 by digest, 1 binary by sha256, every docker reference listed/);
     edit(dir, 'scripts/e2e/node2/Dockerfile', 'FROM node:22.23.3-bookworm@', 'FROM node:22.23.2-bookworm@');
     const r = run(dir);
     assert.equal(r.code, 1);
     assert.match(r.out, /^IMAGE scripts\/e2e\/node2\/Dockerfile names node:22\.23\.2-bookworm@sha256:[0-9a-f]{64}, which scripts\/e2e\/images.json does not list$/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('apt pins: an absent package is skipped with its run, a wrong version fails', () => {
+  const dir = scratch();
+  try {
+    const tools = (apt) => writeFileSync(join(dir, 'scripts/e2e/tools.json'), JSON.stringify({ apt }));
+    execFileSync('mkdir', ['-p', join(dir, 'scripts/e2e')]);
+    tools([{ package: 'alethio-no-such-package', version: '1.0', needed_by: 'e2e-m5.1' }]);
+    const skipped = run(dir);
+    assert.equal(skipped.code, 0);
+    assert.match(skipped.out, /^OK pins: [^\n]*\nOK apt: 0 of 1 pinned packages installed at their version\nSKIP alethio-no-such-package not installed \(needed by e2e-m5\.1\)$/);
+    const dpkg = spawnSync('dpkg-query', ['-W', '-f=${Version}', 'dpkg'], { encoding: 'utf8' });
+    if (dpkg.status !== 0) return;
+    tools([{ package: 'dpkg', version: '0.0-wrong' }]);
+    assert.deepEqual(run(dir), { code: 1, out: `APT dpkg ${dpkg.stdout.trim()} installed, tools.json pins 0.0-wrong` });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

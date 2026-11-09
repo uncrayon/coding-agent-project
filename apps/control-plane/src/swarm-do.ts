@@ -82,6 +82,8 @@ const SCHEMA = [
        returned_tokens INTEGER NOT NULL DEFAULT 0, returned_nanousd INTEGER NOT NULL DEFAULT 0,
        spent_tokens INTEGER NOT NULL DEFAULT 0, spent_nanousd INTEGER NOT NULL DEFAULT 0)`,
   ],
+  // M5.1: a root that stays open between turns until the person stops it or a limit ends it (docs/M5.1-PLAN.md §1.3).
+  ["ALTER TABLE agents ADD COLUMN conversation INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
@@ -116,6 +118,8 @@ export interface TreeInit {
   nodes?: NodeAllow;
   on_offline?: OnOffline;
   move_after_ms?: number;
+  /** M5.1: the root is a conversation; absent before M5.1 (one turn). */
+  conversation?: boolean;
 }
 
 type Row = {
@@ -156,6 +160,7 @@ type Row = {
   writes: number;
   node: NodeId | null;
   repo: string | null;
+  conversation: number;
 };
 
 type MsgRow = { id: string; n: number; sender: string; from_party: string; target: string; kind: string; text: string; files: string; data: string | null; label: string | null; created_at: number; expires_at: number | null; read_at: number | null; causation: string | null };
@@ -336,8 +341,8 @@ export class SwarmDO extends DurableObject<Env> {
         if (this.init_()) return;
         this.meta.set("tree", JSON.stringify(t));
         this.sql.exec(
-          `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo)
-           VALUES ('root', ?, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, '[]', '[]', '[]', ?, ?, ?)`,
+          `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo, conversation)
+           VALUES ('root', ?, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, '[]', '[]', '[]', ?, ?, ?, ?)`,
           t.root,
           t.harness,
           t.model,
@@ -347,8 +352,9 @@ export class SwarmDO extends DurableObject<Env> {
           Date.now(),
           t.node,
           t.repo ? JSON.stringify(t.repo) : null,
+          t.conversation ? 1 : 0,
         );
-        this.logOp("tree", { root: t.root, limits: t.limits, floor: t.floor, origin: t.origin });
+        this.logOp("tree", { root: t.root, limits: t.limits, floor: t.floor, origin: t.origin, ...(t.conversation ? { conversation: true } : {}) });
       });
       this.alarms.set("own", Date.now() + ALARM_EVERY_MS);
     } finally {
@@ -1088,6 +1094,42 @@ export class SwarmDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * What a follow-up message to `sessionId` needs from the tree (docs/M5.1-PLAN.md §1.3): whether
+   * it is a conversation root and how many of its descendants still run. SessionDO decides the
+   * rest inside its own transaction. A read: no descendant can start while the root is idle.
+   */
+  conversationOf(sessionId: SessionId): { conversation: boolean; live_descendants: number } {
+    const a = this.bySession(sessionId);
+    if (!a || a.parent !== null || !a.conversation) return { conversation: false, live_descendants: 0 };
+    return { conversation: true, live_descendants: this.liveDescendants(a).length };
+  }
+
+  /**
+   * Stop of a conversation: the root's SessionDO already wrote its cancel and close in one
+   * transaction, so the root is only marked closing here (no second close, and no engine prompt
+   * or wall-time kill after it); its live descendants are killed as a cancel kills them.
+   */
+  async stopConversation(by: Party, running: boolean): Promise<SessionId[]> {
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      const root = this.agent("root");
+      if (!root || !root.conversation) return [];
+      const killed = this.ctx.storage.transactionSync(() => {
+        if (root.closing || root.killing) return [];
+        const seq = this.logOp("stop", { by, running });
+        this.sql.exec("UPDATE agents SET closing = 1, killing = ? WHERE name = 'root'", running ? 1 : 0);
+        return this.children(root.name).flatMap((c) => this.killInTx(c, "cancelled", by, `stop/${seq}`));
+      });
+      this.settleWaiters();
+      await this.flush();
+      return killed;
+    } finally {
+      this.repl.commit(resend("stopConversation", { by, running }, "stop"));
+    }
+  }
+
   // ---------- progress and the turn engine ----------
 
   /** SessionDO's feed (§1.9): every event after its watermark, at least once, in order. */
@@ -1229,7 +1271,8 @@ export class SwarmDO extends DurableObject<Env> {
         return;
       }
       if (live.length) return;
-      if (!a.parent) {
+      // A conversation root waits for the person's next message, a Stop, or its wall time.
+      if (!a.parent && !a.conversation) {
         this.sql.exec("UPDATE agents SET closing = 1 WHERE name = ?", a.name);
         this.emit(a, tag, [{ type: "close_request", payload: { reason: "done", by: SWARM } }]);
       }

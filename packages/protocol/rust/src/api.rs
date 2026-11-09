@@ -12,6 +12,32 @@ pub enum PairKind {
     Node,
     /// M5: a device whose scope is `view` (the desktop's webview).
     Viewer,
+    /// M5.1: the desktop shell's own credential; `device` stays the phone.
+    Desktop,
+}
+
+/// What a device credential may do (docs/M5.1-PLAN.md §1.1). The route table names one per route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Permission {
+    Read,
+    Act,
+    Approve,
+    Grant,
+    Settings,
+}
+
+impl Permission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Act => "act",
+            Self::Approve => "approve",
+            Self::Grant => "grant",
+            Self::Settings => "settings",
+        }
+    }
 }
 
 /// Derived on the server from the credential's kind, never chosen by a client.
@@ -83,7 +109,73 @@ pub struct PairCodesResponse {
 pub struct MeResponse {
     pub device: DeviceId,
     pub name: String,
+    /// Kept for M5 clients: `view` exactly when `kind` is `viewer`.
     pub scope: DeviceScope,
+    /// Never `node`: a node token is not a device credential.
+    #[serde(deserialize_with = "device_kind")]
+    pub kind: PairKind,
+    /// Sorted by name, no duplicates.
+    #[serde(deserialize_with = "permission_set")]
+    pub permissions: Vec<Permission>,
+}
+
+fn device_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PairKind, D::Error> {
+    match PairKind::deserialize(d)? {
+        PairKind::Node => Err(serde::de::Error::custom("kind node is not a device")),
+        k => Ok(k),
+    }
+}
+
+fn permission_set<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Permission>, D::Error> {
+    let v = Vec::<Permission>::deserialize(d)?;
+    if v.windows(2).any(|w| w[0].as_str() >= w[1].as_str()) {
+        return Err(serde::de::Error::custom("permissions must be sorted by name with no duplicates"));
+    }
+    Ok(v)
+}
+
+/// `GET` and `PUT /api/me/settings`. `GET` answers the effective value: an unset setting is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct UserSettings {
+    pub approvals_from_phone_only: bool,
+}
+
+/// A conversation root's turn count and limits; `ends_at` is the tree's start plus its `wall_ms`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct ConversationInfo {
+    pub turn: u32,
+    pub max_turns: u32,
+    #[serde(deserialize_with = "rfc3339")]
+    pub ends_at: String,
+}
+
+/// The most UTF-8 bytes a follow-up may hold after trimming; more is `too_large`.
+pub const MAX_MESSAGE_BYTES: usize = 32_768;
+
+/// `POST /api/sessions/:id/messages` → `SeqResponse`. Parse with [`crate::parse::parse_send_message`],
+/// which answers `too_large` past [`MAX_MESSAGE_BYTES`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct SendMessageRequest {
+    pub client_request_id: String,
+    #[serde(deserialize_with = "message_text")]
+    pub text: String,
+}
+
+/// `String.prototype.trim` as JavaScript sees it, so the Rust and TS parsers measure the same text:
+/// Unicode White_Space without U+0085, plus U+FEFF.
+pub fn trim_js(s: &str) -> &str {
+    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+}
+
+fn message_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if trim_js(&s).is_empty() { Err(serde::de::Error::custom("text is empty")) } else { Ok(s) }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -124,6 +216,10 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tree: Option<TreeRef>,
+    /// M5.1: absent unless the session is a conversation root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub conversation: Option<ConversationInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -170,6 +266,9 @@ pub struct CreateSessionRequest {
     #[serde(default, deserialize_with = "move_after_ms")]
     #[ts(type = "number | null")]
     pub move_after_ms: Option<u64>,
+    /// M5.1: a root that stays open between turns. Absent or null is false (M1 to M5 bodies).
+    #[serde(default)]
+    pub conversation: Option<bool>,
 }
 
 fn move_after_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -375,7 +474,11 @@ pub enum ApiError {
     /// M3: a limit above the server's ceiling, a floor the harness cannot enforce.
     BadLimits { message: String },
     FloorUnenforceable,
-    Busy,
+    /// 409. M5.1 conversations always say why; the replication routes' `busy` (M4) has no `why`.
+    Busy {
+        #[serde(default)]
+        why: Option<BusyWhy>,
+    },
     UnsupportedVerdict,
     TooLarge,
     /// 409 on any writing route of a deployment that is not primary.
@@ -408,7 +511,24 @@ pub enum ApiError {
     InAnotherSet { set: crate::ids::SetId },
     /// 403: a view-scoped credential on a route that is not a read.
     ViewOnly,
+    /// 403: a device credential without the route's permission (a viewer gets `view_only`).
+    PermissionDenied { needs: Permission },
+    /// 409: a message to a session that is not a conversation root.
+    NotConversation,
+    /// 409: a message to a conversation already at its `max_turns`.
+    TurnLimit { max_turns: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BusyWhy {
+    /// The root is running or awaiting an approval.
+    Turn,
+    /// The root is idle but agents it spawned are still live.
+    Descendants,
 }
 
 crate::object_only!(TreeRef, NodeAgent, NodeView, MeLinksRequest, MeLinksResponse, LoginRequest, MirrorSettings, RepoPutRequest, RepoRefTip, RepoPutResponse);
+crate::object_only!(UserSettings, ConversationInfo, SendMessageRequest);
 crate::object_only!(PairClaimRequest, PairClaimResponse, PairCodesRequest, PairCodesResponse, PairStateResponse, MeResponse, NodeSummary, SessionSummary, CreateSessionRequest, CreateSessionResponse, EventsPage, SeqResponse, StreamFrame, DecideRequest, CancelSessionRequest, ApiError);

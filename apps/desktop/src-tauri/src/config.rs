@@ -12,24 +12,34 @@ pub struct DesktopConfig {
     /// LAN listening. Off until "Pair a phone"; the LAN switch turns it off.
     #[serde(default)]
     pub lan: bool,
-    /// Raised only by "Reset pairing"; workerd revokes every phone and viewer when it grows.
+    /// Raised only by "Reset pairing"; workerd revokes every phone, desktop and viewer when it grows.
     #[serde(default)]
     pub pairing_epoch: u32,
+    /// The setup window's **View only on this computer** (docs/M5.1-PLAN.md §1.4).
+    #[serde(default)]
+    pub view_only: bool,
+    /// 32 random hex characters, written once: names the desktop credential's store item.
+    #[serde(default)]
+    pub install_id: String,
 }
 
 impl DesktopConfig {
     /// Reads the file, or creates it with a port from `pick_port` when it is absent. A file that
     /// does not parse is an error, never silently replaced: its port names the webview's origin.
+    /// A file without an `install_id` (M5) gets one, saved at once.
     pub fn load_or_create(path: &Path, pick_port: impl FnOnce() -> io::Result<u16>) -> io::Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let c = DesktopConfig { port: pick_port()?, lan: false, pairing_epoch: 0 };
-                c.save(path)?;
-                Ok(c)
+        let mut c = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => DesktopConfig { port: pick_port()?, lan: false, pairing_epoch: 0, view_only: false, install_id: String::new() },
+            Err(e) => return Err(e),
+        };
+        if c.install_id.is_empty() || !path.exists() {
+            if c.install_id.is_empty() {
+                c.install_id = new_install_id()?;
             }
-            Err(e) => Err(e),
+            c.save(path)?;
         }
+        Ok(c)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -37,9 +47,10 @@ impl DesktopConfig {
     }
 }
 
-/// A port nothing listens on now, from the kernel.
-pub fn free_port() -> io::Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+fn new_install_id() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -51,9 +62,21 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("desktop.json");
         let a = DesktopConfig::load_or_create(&p, || Ok(41234)).unwrap();
-        assert_eq!(a, DesktopConfig { port: 41234, lan: false, pairing_epoch: 0 });
+        assert_eq!((a.port, a.lan, a.pairing_epoch, a.view_only), (41234, false, 0, false));
+        assert!(a.install_id.len() == 32 && a.install_id.bytes().all(|b| b.is_ascii_hexdigit()), "{}", a.install_id);
         let b = DesktopConfig::load_or_create(&p, || panic!("port picked twice")).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn an_m5_file_gets_an_install_id_once() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("desktop.json");
+        std::fs::write(&p, r#"{"port":4000,"lan":true,"pairing_epoch":2}"#).unwrap();
+        let a = DesktopConfig::load_or_create(&p, || panic!("no port pick")).unwrap();
+        assert_eq!((a.port, a.lan, a.pairing_epoch, a.view_only), (4000, true, 2, false));
+        assert_eq!(a.install_id.len(), 32);
+        assert_eq!(DesktopConfig::load_or_create(&p, || panic!()).unwrap().install_id, a.install_id);
     }
 
     #[test]

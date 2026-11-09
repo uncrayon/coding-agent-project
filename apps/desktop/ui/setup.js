@@ -21,11 +21,13 @@ function h(tag, attrs, ...kids) {
 function put(el, key, build) {
   if (el.dataset.key === key) return;
   el.dataset.key = key;
-  el.replaceChildren(...[build()].flat());
+  el.replaceChildren(...[build()].flat().filter((kid) => kid !== null && kid !== undefined && kid !== false));
 }
 
 let status = null;
 let confirming = false;
+let confirmingViewOnly = false;
+let claimError = "";
 let busy = false;
 
 /** `1234-567890123456` grouped 4-6-6. */
@@ -51,6 +53,109 @@ async function act(cmd, args) {
     busy = false;
     await poll();
   }
+}
+
+/** Opens the secret store again and reruns the credential decision; a stale code error goes. */
+const retryButton = () => h("button", { "data-testid": "retry-credential", on: { click: () => ((claimError = ""), act("retry_credential")) } }, "Try again");
+
+/** The credential block (docs/M5.1-PLAN.md §4). No variant holds a credential. */
+function credentialBlock(s) {
+  const c = s.credential;
+  const name = s.product.name;
+  const store = { keychain: "the Keychain", secret_service: "the Secret Service" };
+  const attrs = { "data-testid": "credential", "data-state": c.t };
+  switch (c.t) {
+    case "checking":
+      return h("p", attrs, "Checking this computer's access…");
+    case "full":
+      return h(
+        "div",
+        { ...attrs, "data-store": c.store, "data-approvals": c.approvals },
+        h("p", {}, `Full control, key in ${store[c.store] ?? c.store}.`),
+        h("p", { class: "note" }, c.approvals === "here" ? "Approvals: here and on your phone." : "Approvals: phone only (set on your phone)."),
+      );
+    case "view": {
+      const r = c.reason;
+      const where = store[r.store] ?? r.store;
+      if (r.t === "store_refused")
+        return h(
+          "div",
+          { ...attrs, "data-reason": r.t, "data-store": r.store },
+          h("p", {}, `View only: ${where} did not keep this computer's key (${r.detail}).`),
+          h("p", { class: "note" }, `When ${where} can store it, press Try again. Full control then needs a new code from your phone, or Reset pairing: the code this computer used is spent.`),
+          retryButton(),
+        );
+      return h(
+        "div",
+        { ...attrs, "data-reason": r.t },
+        h("p", {}, r.t === "no_secret_store" ? `View only: no secret store found (${r.detail}). Start ${name} in a desktop session with a keyring to get full control.` : "View only on this computer."),
+      );
+    }
+    case "needs_code":
+      return h(
+        "div",
+        attrs,
+        h("p", {}, c.reason),
+        h(
+          "form",
+          { class: "row", autocomplete: "off", on: { submit: claimCode } },
+          h("input", { "data-testid": "claim-code-input", id: "claim-code", inputmode: "numeric", autocomplete: "off", spellcheck: "false", placeholder: "1234 567890 123456", "aria-label": "Code from your phone" }),
+          h("button", { "data-testid": "claim-code-submit", type: "submit" }, "Connect"),
+        ),
+        claimError ? h("p", { class: "warn", "data-testid": "claim-code-error", role: "alert" }, claimError) : null,
+        h("p", { class: "note" }, "No phone?"),
+        resetBlock("Reset pairing"),
+      );
+    case "failed":
+      return h("div", attrs, h("p", {}, c.reason), retryButton());
+  }
+  return h("p", attrs, c.t);
+}
+
+/** **View only on this computer**: off needs a paired phone to come back from, so it is disabled without one. */
+function viewOnlyBlock(s) {
+  const c = s.credential;
+  const on = c.t === "view" && c.reason.t === "chosen";
+  const noStore = c.t === "view" && c.reason.t !== "chosen";
+  const phone = s.phone.t === "paired";
+  const toggle = h("input", {
+    type: "checkbox",
+    "data-testid": "view-only-toggle",
+    checked: on,
+    disabled: (!phone && !on) || noStore || c.t === "checking",
+    on: { change: (e) => (e.target.checked ? ((confirmingViewOnly = true), render()) : act("set_view_only", { on: false })) },
+  });
+  const out = [h("label", { class: "switch" }, toggle, " View only on this computer")];
+  if (!phone && !on) out.push(h("p", { class: "note", "data-testid": "view-only-reason" }, "Pair a phone first: getting full control back needs it."));
+  if (confirmingViewOnly)
+    out.push(
+      h(
+        "div",
+        { class: "confirm" },
+        h("p", {}, "Turning this on removes this computer's full access; getting it back needs your phone."),
+        h(
+          "div",
+          { class: "row" },
+          h("button", { "data-testid": "view-only-confirm", on: { click: () => ((confirmingViewOnly = false), act("set_view_only", { on: true })) } }, "Turn on view only"),
+          h("button", { "data-testid": "view-only-cancel", on: { click: () => ((confirmingViewOnly = false), render()) } }, "Cancel"),
+        ),
+      ),
+    );
+  return out;
+}
+
+async function claimCode(e) {
+  e.preventDefault();
+  const input = $("claim-code");
+  const code = input.value.replace(/\s+/g, "").replace(/^(\d{4})-?(\d{12})$/, "$1-$2");
+  input.value = "";
+  try {
+    const r = await invoke("claim_code", { req: { code } });
+    claimError = r.t === "claimed" ? "" : r.reason;
+  } catch (err) {
+    claimError = /\d{4}-\d{12}|digits/.test(String(err)) ? "A code is 16 digits, as your phone shows it." : String(err);
+  }
+  await poll();
 }
 
 function resetBlock(label) {
@@ -94,9 +199,9 @@ function phoneBlock(s) {
     case "expired":
       return [h("p", { "data-testid": "phone-expired" }, "Code expired."), newCode()];
     case "paired":
-      return [h("p", { "data-testid": "phone-paired" }, "Phone paired. Pair another phone from Settings on it."), resetBlock("Reset pairing (lost phone)")];
+      return [h("p", { "data-testid": "phone-paired" }, "Phone paired. Pair another phone from Settings on it."), s.credential.t === "needs_code" ? null : resetBlock("Reset pairing (lost phone)")];
     case "locked":
-      return [h("p", { "data-testid": "phone-locked" }, "No phone can pair: the first pairing code was used and no phone is paired now."), resetBlock("Reset pairing")];
+      return [h("p", { "data-testid": "phone-locked" }, "No phone can pair: the first pairing code was used and no phone is paired now."), s.credential.t === "needs_code" ? null : resetBlock("Reset pairing")];
   }
   return h("p", {}, p.t);
 }
@@ -139,10 +244,12 @@ function harnessChips(s) {
 function render() {
   const s = status;
   if (!s) return;
+  put($("credential"), JSON.stringify([s.credential, s.phone.t, confirming, claimError]), () => credentialBlock(s));
+  put($("view-only"), JSON.stringify([s.credential, s.phone.t, confirmingViewOnly]), () => viewOnlyBlock(s));
   document.title = `${s.product.name} setup`;
   $("title").textContent = `${s.product.name} setup`;
   $("open-main").textContent = `Open ${s.product.name}`;
-  put($("phone"), JSON.stringify([s.phone, s.lan.address, confirming]), () => phoneBlock(s));
+  put($("phone"), JSON.stringify([s.phone, s.lan.address, confirming, s.credential.t === "needs_code"]), () => phoneBlock(s));
   $("lan").checked = s.lan.enabled;
   put($("provider"), JSON.stringify(s.keys.map((k) => k.provider)), () => s.keys.map((k) => h("option", { value: k.provider }, k.provider)));
   put($("keys"), JSON.stringify(s.keys), () => s.keys.filter((k) => k.set).map((k) => h("p", { "data-testid": "key-saved", "data-provider": k.provider }, `Key saved for ${k.provider}`)));

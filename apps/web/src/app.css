@@ -252,3 +252,9 @@ a.card { display: grid; color: inherit; text-decoration: none; }
 [data-scope="view"] .session.has-tray { padding-bottom: calc(260px + env(safe-area-inset-bottom)); }
 .pill[data-state="not_installed"] { --c: var(--ink-muted); }
 .chip-note { font-family: var(--font-sans); font-size: 12px; }
+.check-row .setting-head { justify-content: flex-start; gap: 10px; }
+.code-out { font-size: 18px; letter-spacing: 0.04em; overflow-wrap: anywhere; }
+.limits { padding: 0 16px; }
+.composer { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; padding: 8px 16px 16px; }
+.composer textarea { min-height: 44px; resize: vertical; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+.composer .form-error { grid-column: 1 / -1; margin: 0; }

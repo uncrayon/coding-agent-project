@@ -43,7 +43,7 @@ async fn rpc(client: &reqwest::Client, url: &reqwest::Url, bearer: Option<&str>,
 
 /// The client for [`call`]: it never follows a redirect, so a 3xx is an error, not a new host.
 pub fn client() -> reqwest::Client {
-    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("static client config")
+    crate::connector::proxy::http_client(crate::connector::proxy::process_env()).redirect(reqwest::redirect::Policy::none()).build().expect("static client config")
 }
 
 /// The card's JSON-RPC URL, resolved against the card URL and required to share its origin.

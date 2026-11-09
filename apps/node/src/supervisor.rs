@@ -629,6 +629,7 @@ impl Supervisor {
                 let prompt = prompt.to_string();
                 let new_session = self.new_session_params(&cwd, acp, token);
                 let config = acp.config.clone();
+                let rename = acp.rename;
                 async move |cx| {
                     let turn = Turn {
                         sup: me,
@@ -641,7 +642,7 @@ impl Supervisor {
                         answer: String::new(),
                         last_answer: String::new(),
                     };
-                    turn.run(cx, new_session, config, &prompt, in_rx, commands, ctx).await
+                    turn.run(cx, new_session, config, rename, &prompt, in_rx, commands, ctx).await
                 }
             })
             .await
@@ -821,6 +822,7 @@ impl Turn {
         cx: agent_client_protocol::v1::ConnectionTo<Agent>,
         new_session: Value,
         config: Vec<(String, Value)>,
+        rename: bool,
         prompt: &str,
         mut inbound: mpsc::UnboundedReceiver<FromAgent>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
@@ -844,6 +846,12 @@ impl Turn {
             let _ = writeln!(self.wire, "{line}");
             if id == "mode" {
                 mode = r["configOptions"].as_array().into_iter().flatten().find(|o| o["id"] == "mode").and_then(|o| o["currentValue"].as_str().map(str::to_string));
+            }
+        }
+        if rename {
+            let blocks = vec![ContentBlock::Text(TextContent::new(format!("/rename {}", self.session)))];
+            if let Err(e) = cx.send_request(PromptRequest::new(sid.clone(), blocks)).block_task().await {
+                self.sup.error(&self.session, "acp", format!("rename: {e}"));
             }
         }
         let mut turn: u64 = 1;

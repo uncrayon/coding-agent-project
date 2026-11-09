@@ -1,5 +1,6 @@
 // Fails on any dependency that is not pinned exactly, and on a missing lockfile.
 // Usage: node scripts/check-pins.mjs [repo_root]
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
@@ -131,9 +132,27 @@ if (existsSync(imagesFile)) {
   imagesLine = `OK images: ${images.length} by digest, ${binaries.length} binary by sha256, every docker reference listed`;
 }
 
+// Every apt package in scripts/e2e/tools.json is at its pinned version where installed; one that is
+// absent is skipped with the run that needs it, which refuses on its own (desktop-preflight.sh).
+const toolsFile = join(root, 'scripts/e2e/tools.json');
+const aptLines = [];
+if (existsSync(toolsFile)) {
+  const { apt = [] } = JSON.parse(readFileSync(toolsFile, 'utf8'));
+  let ok = 0;
+  for (const p of apt) {
+    const q = spawnSync('dpkg-query', ['-W', '-f=${Version}', p.package], { encoding: 'utf8' });
+    const installed = q.status === 0 ? q.stdout.trim() : '';
+    if (!installed) aptLines.push(`SKIP ${p.package} not installed (needed by ${p.needed_by ?? 'the desktop build'})`);
+    else if (installed !== p.version) problems.push(`APT ${p.package} ${installed} installed, tools.json pins ${p.version}`);
+    else ok++;
+  }
+  aptLines.unshift(`OK apt: ${ok} of ${apt.length} pinned packages installed at their version`);
+}
+
 if (problems.length > 0) {
   for (const p of problems) console.log(p);
   process.exit(1);
 }
 console.log(`OK pins: ${npmExact} npm exact, ${cargoExact} cargo "=", 0 ranges, 0 overrides, ${harnessWithSha} harness packages with sha512, 0 harness build scripts, ${newBuildScripts} new build scripts, resolved @openai/codex ${codex} in ^0.165.0, packageManager ${PACKAGE_MANAGER}`);
 if (imagesLine) console.log(imagesLine);
+for (const l of aptLines) console.log(l);

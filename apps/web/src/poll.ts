@@ -3,7 +3,7 @@
 import type { ReplicationStatus } from "@alethio/protocol";
 import { useEffect, useState } from "preact/hooks";
 import { api } from "./api.ts";
-import { useViewOnly } from "./scope.ts";
+import { useCan } from "./scope.ts";
 
 export const POLL_MS = 2000;
 
@@ -68,14 +68,14 @@ function pollReplication(): void {
 
 /**
  * This deployment's replication status, or null on a single deployment (the API answers 404 there)
- * and for a view credential, which may not read it (M5 §1.2).
+ * and for a credential without `act`, which may not read it (M5.1 §1.2).
  * `readOnly` is true on any copy that is not the primary: new tasks, approvals and kills are off.
  */
 export function useReplication(): { status: ReplicationStatus | null; readOnly: boolean } {
-  const viewOnly = useViewOnly();
-  const [status, setStatus] = useState<ReplicationStatus | null>(viewOnly ? null : shared);
+  const reads = useCan()("act");
+  const [status, setStatus] = useState<ReplicationStatus | null>(reads ? shared : null);
   useEffect(() => {
-    if (viewOnly) return;
+    if (!reads) return;
     subscribers.add(setStatus);
     pollReplication();
     return () => void subscribers.delete(setStatus);

@@ -155,6 +155,9 @@ const FIXTURES: Record<string, { name: string; calls: Record<string, unknown[]> 
       enroll: [{ device_id: "device:00000000000000000000000009", kind: "device", name: "x", credential: "0".repeat(64), at: "2026-11-05T00:00:00.000Z" }],
       mintCode: ["device:00000000000000000000000001", "node"],
       authenticate: ["0".repeat(64), "device"],
+      settings: [],
+      putSettings: [{ approvals_from_phone_only: false }],
+      revokeSelf: ["device:00000000000000000000000009"],
       me: ["device:00000000000000000000000001"],
       listNodes: [],
       createSession: ["device:00000000000000000000000001", { client_request_id: "crq-fixture", prompt: "hi", node: null, harness: "claude-code", model: "deepseek-flash", effort: null, repo: { provider: "node_local", node: "node:00000000000000000000000001", name: "scratch" } }, {}],
@@ -208,6 +211,7 @@ const FIXTURES: Record<string, { name: string; calls: Record<string, unknown[]> 
       seqByEid: ["cp/x/y"],
       decide: ["device:00000000000000000000000001", { request_id: "r1", decision: "allow", client_request_id: "c1" }],
       cancel: ["device:00000000000000000000000001", "c2"],
+      message: ["device:00000000000000000000000001", { client_request_id: "c3", text: "next" }],
     },
   },
   SwarmDO: {
@@ -235,6 +239,8 @@ const FIXTURES: Record<string, { name: string; calls: Record<string, unknown[]> 
       isLive: ["session:00000000000000000000000001"],
       rootStatus: [],
       lease: ["node:00000000000000000000000001", { tokens: 10, nanousd: 10 }, { tokens: 0, nanousd: 0 }],
+      conversationOf: ["session:00000000000000000000000001"],
+      stopConversation: [{ kind: "user", device: "device:00000000000000000000000001" }, false],
     },
   },
   TaskBoardDO: {

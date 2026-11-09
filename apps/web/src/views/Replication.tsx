@@ -7,6 +7,7 @@ import { api, requestId } from "../api.ts";
 import { relTime } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { useReplication } from "../poll.ts";
+import { useCan } from "../scope.ts";
 
 /** Commands a deposed primary parked and cannot re-send (method and key, never arguments). */
 
@@ -14,8 +15,9 @@ type Confirm = { kind: "handoff"; to: string; lag: number } | { kind: "force"; l
 
 function DeploymentRow({ d, status, onHandoff, onSync }: { d: DeploymentStatus; status: ReplicationStatus; onHandoff: (d: DeploymentStatus) => void; onSync: (cp: string) => void }) {
   const self = d.cp.cp === status.self.cp;
+  const grants = useCan()("grant");
   // A hand-off fences and drains before the target assumes, so a replica that is behind can still take it.
-  const canHandoff = status.self.role === "primary" && !self && d.role === "replica" && !d.last_error && status.handoff === null;
+  const canHandoff = grants && status.self.role === "primary" && !self && d.role === "replica" && !d.last_error && status.handoff === null;
   return (
     <li class="setting-row" data-testid="repl-deployment" data-cp={d.cp.cp} data-role={d.role} data-lag={d.lag_entries} data-sync={String(d.cp.sync)}>
       <div class="setting-head">
@@ -52,6 +54,9 @@ export function Replication({ nav }: { nav: Navigate }) {
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [crq] = useState(requestId);
+  const can = useCan();
+  const grants = can("grant");
+  const acts = can("act");
 
   const go = async (c: Confirm) => {
     setError(null);
@@ -69,7 +74,7 @@ export function Replication({ nav }: { nav: Navigate }) {
           </button>
           <h1>Replication</h1>
         </header>
-        <p class="muted pad">This control plane is not replicated.</p>
+        <p class="muted pad">{acts ? "This control plane is not replicated." : "Replication is shown on devices that can act."}</p>
       </main>
     );
 
@@ -105,7 +110,7 @@ export function Replication({ nav }: { nav: Navigate }) {
           <DeploymentRow key={d.cp.cp} d={d} status={status} onHandoff={(x) => setConfirm({ kind: "handoff", to: x.cp.cp, lag: x.lag_entries })} onSync={(cp) => void api.makeSync(cp)} />
         ))}
       </ul>
-      {isSync && (
+      {isSync && grants && (
         <div class="pad">
           <button class="btn danger wide" data-testid="repl-force" data-enabled={String(status.force.allowed)} disabled={!status.force.allowed} onClick={() => setConfirm({ kind: "force", lag: status.force.lag_entries })}>
             Force-promote this copy

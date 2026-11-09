@@ -101,7 +101,9 @@ class Fail extends Error {}
 const dirs = Object.fromEntries(["cp", "node", "work", "tickets", "screens", "logs", "home", "repos"].map((d) => [d, join(RUN, d)]));
 for (const [k, d] of Object.entries(dirs)) if (k !== "cp") mkdirSync(d, { recursive: true });
 const NODE_BIN = opt["node-bin"];
-const SENTINEL = `sentinel-${randomBytes(8).toString("hex")}`;
+// The DeepSeek key the node holds, and the literal every leak scan looks for: the real key when
+// DEEPSEEK_API_KEY is set, else a sentinel that a cloud session's proxy swaps for the real key.
+const SENTINEL = process.env.DEEPSEEK_API_KEY || `sentinel-${randomBytes(8).toString("hex")}`;
 const TICKET_SECRET = randomBytes(12).toString("hex");
 const SKILL_WORD = `quill${randomBytes(3).toString("hex")}`;
 const TICKET_LOG = join(dirs.tickets, "log.jsonl");
@@ -310,6 +312,7 @@ async function startTask(page, h, nonce) {
   await chip("pick-model", MODEL).click();
   await chip("pick-effort", effort).click();
   await shot(page, `${h}-new-task`);
+  await page.getByTestId("new-task-follow-ups").uncheck();
   await page.locator("[data-testid=start]:not([disabled])").click({ timeout: 30_000 });
   await page.waitForURL(/\/s\/[0-9A-Z]{26}$/, { timeout: 15_000 });
   return { h, ulid: page.url().split("/s/")[1], effort, nonce, taps: 0, environ: [], startedAt: Date.now(), runningAt: null };

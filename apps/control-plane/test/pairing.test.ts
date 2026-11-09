@@ -85,7 +85,7 @@ describe("pairing", () => {
     const second = await claimDevice(s, deviceCode.body.code, "second phone");
     assert.equal(second.res.status, 200);
     const me = await s.api("/api/me", { cookie: second.cookie });
-    assert.deepEqual(me.body, { device: second.device, name: "second phone", scope: "full" });
+    assert.deepEqual(me.body, { device: second.device, name: "second phone", scope: "full", kind: "device", permissions: ["act", "approve", "grant", "read", "settings"] });
     assert.equal((await claimDevice(s, nodeCode.body.code)).res.status, 401, "a node code does not enroll a device");
     await done(s);
   });
@@ -174,11 +174,12 @@ describe("pairing", () => {
       s.data,
       "UserDO",
       [
-        ...["nodes", "source_secrets", "work_items", "login_nonces"].map((t) => `DROP TABLE ${t}`),
+        ...["nodes", "source_secrets", "work_items", "login_nonces", "settings"].map((t) => `DROP TABLE ${t}`),
         "ALTER TABLE pairing_codes DROP COLUMN ticket_sha256",
         "ALTER TABLE pairing_codes ADD COLUMN failures INTEGER NOT NULL DEFAULT 5",
         "UPDATE pairing_codes SET closed_by = 'burned'",
         "ALTER TABLE sessions DROP COLUMN tree",
+        "ALTER TABLE sessions DROP COLUMN conversation",
         "ALTER TABLE create_requests DROP COLUMN tree",
         "DROP TABLE a2a_tokens",
         "DROP TABLE a2a_tasks",

@@ -43,7 +43,9 @@ async fn connect_proxy() -> (String, Arc<Mutex<Vec<String>>>) {
                     return;
                 };
                 seen.lock().unwrap().push(target.to_string());
-                let Ok(mut upstream) = TcpStream::connect(target).await else { return };
+                // Every name the test gives the control plane is the fake one on loopback.
+                let port = target.rsplit_once(':').map_or("", |(_, p)| p);
+                let Ok(mut upstream) = TcpStream::connect(format!("127.0.0.1:{port}")).await else { return };
                 client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             });
@@ -57,12 +59,12 @@ fn env(pairs: &[(&str, &str)]) -> Env {
     Arc::new(move |k: &str| map.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
 }
 
-async fn link_through(cp: &FakeCp, e: Env) -> tokio::task::JoinHandle<connector::Stop> {
+async fn link_through(cp: &FakeCp, cp_url: String, e: Env) -> tokio::task::JoinHandle<connector::Stop> {
     let dir = temp_dir("proxy");
     let store = Arc::new(Store::open(&dir.join("node.sqlite"), NodeId::parse(cp.node.clone()).unwrap()).unwrap());
     let link = Link {
         coord: None,
-        cp_url: cp.url(),
+        cp_url,
         token: cp.token.clone(),
         name: "n".into(),
         version: "0".into(),
@@ -87,20 +89,85 @@ async fn hello(cp: &FakeCp) {
 async fn ws_through_a_local_connect_proxy() {
     let cp = FakeCp::start("tok-proxy").await;
     let (proxy, seen) = connect_proxy().await;
-    let task = link_through(&cp, env(&[("HTTP_PROXY", &proxy)])).await;
+    let remote = format!("http://cp.example:{}", cp.addr.port());
+    let task = link_through(&cp, remote, env(&[("HTTP_PROXY", &proxy)])).await;
     hello(&cp).await;
     task.abort();
-    assert_eq!(*seen.lock().unwrap(), vec![cp.addr.to_string()], "the link went through CONNECT");
+    assert_eq!(*seen.lock().unwrap(), vec![format!("cp.example:{}", cp.addr.port())], "the link went through CONNECT");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_proxy_bypasses_the_proxy() {
-    let cp = FakeCp::start("tok-noproxy").await;
+async fn a_loopback_control_plane_never_goes_through_the_proxy_whatever_no_proxy_says() {
+    let cp = FakeCp::start("tok-loopback").await;
     let (proxy, seen) = connect_proxy().await;
-    let task = link_through(&cp, env(&[("HTTP_PROXY", &proxy), ("NO_PROXY", "localhost,127.0.0.0/8")])).await;
+    let task = link_through(&cp, cp.url(), env(&[("HTTP_PROXY", &proxy), ("HTTPS_PROXY", &proxy), ("NO_PROXY", "")])).await;
     hello(&cp).await;
     task.abort();
-    assert!(seen.lock().unwrap().is_empty(), "NO_PROXY sent the link direct");
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new(), "the node's bearer never reaches the proxy");
+}
+
+/// A plain HTTP listener that answers every request with `body` and records its request line.
+async fn answering(body: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s2 = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = l.accept().await.unwrap();
+            let seen = s2.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if c.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                seen.lock().unwrap().push(String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string());
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_nodes_http_clients_go_direct_to_loopback_and_through_the_proxy_elsewhere() {
+    let (direct, direct_seen) = answering("direct").await;
+    let (proxy, proxy_seen) = answering("proxy").await;
+    let p = format!("http://127.0.0.1:{proxy}");
+    let client = proxy::http_client(env(&[("HTTP_PROXY", &p), ("HTTPS_PROXY", &p), ("NO_PROXY", "")])).build().unwrap();
+    for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]"] {
+        let body = client.get(format!("http://{host}:{direct}/git/x")).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "direct", "{host}");
+    }
+    let body = client.get(format!("http://cp.example:{direct}/git/x")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "proxy");
+    assert_eq!(*proxy_seen.lock().unwrap(), vec![format!("GET http://cp.example:{direct}/git/x HTTP/1.1")]);
+    assert_eq!(direct_seen.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_node_side_git_process_is_told_loopback_is_direct() {
+    let e = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    let got = alethio_node::gitproxy::net_env_from(e(&[("HTTP_PROXY", "http://proxy.example:3128"), ("SSL_CERT_FILE", "/ca.pem"), ("PATH", "/bin")]));
+    let want: Vec<(String, String)> = [("HTTP_PROXY", "http://proxy.example:3128"), ("SSL_CERT_FILE", "/ca.pem"), ("NO_PROXY", "127.0.0.1,localhost"), ("no_proxy", "127.0.0.1,localhost")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    assert_eq!(got, want);
+    let got = alethio_node::gitproxy::net_env_from(e(&[("NO_PROXY", "corp"), ("no_proxy", "")]));
+    assert_eq!(got, vec![("NO_PROXY".to_string(), "corp,127.0.0.1,localhost".to_string()), ("no_proxy".to_string(), "127.0.0.1,localhost".to_string())]);
+}
+
+#[test]
+fn loopback_is_direct_in_every_spelling() {
+    let e = env(&[("HTTP_PROXY", "http://proxy.example:3128"), ("HTTPS_PROXY", "http://proxy.example:3128"), ("NO_PROXY", "")]);
+    for direct in ["ws://127.0.0.1:8820/node/connect", "wss://127.9.9.9/x", "ws://127.1:9/x", "ws://localhost:9/x", "wss://LOCALHOST./x", "ws://cp.localhost:9/x", "ws://[::1]:9/x", "wss://[0:0:0:0:0:0:0:1]/x", "ws://[::ffff:127.0.0.1]:9/x", "http://127.0.0.1:9/git", "https://[::ffff:7f00:2]/x"] {
+        assert_eq!(proxy::proxy_for(&e, direct), None, "{direct}");
+    }
+    for proxied in ["ws://128.0.0.1:9/x", "ws://localhost.example:9/x", "wss://[::2]/x", "ws://[::ffff:10.0.0.1]:9/x", "http://10.0.0.1:9/git"] {
+        assert_eq!(proxy::proxy_for(&e, proxied).as_deref(), Some("http://proxy.example:3128"), "{proxied}");
+    }
 }
 
 #[test]

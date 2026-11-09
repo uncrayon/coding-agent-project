@@ -3,7 +3,7 @@
 // session's own token before it forwarded the request (§1.7).
 import { parseApi } from "@alethio/protocol";
 import { repo, user, type Env } from "../env.ts";
-import { FULL, VIEW, type Ctx, type Route } from "../scope.ts";
+import { GRANT, READ, type Ctx, type Route } from "../scope.ts";
 import { fail, failure, json } from "../util.ts";
 import { MIRROR_URL } from "./mirror.ts";
 import { PUSHER, trunkOk } from "./receive.ts";
@@ -60,7 +60,7 @@ export const REPO_ROUTES: Route[] = [
   ["GET", new RegExp(`^/git/${NAME}/a/([^/]+)/info/refs$`), "node", false, git],
   ["POST", new RegExp(`^/git/${NAME}/a/([^/]+)/git-upload-pack$`), "node", false, git],
   ["POST", new RegExp(`^/git/${NAME}/a/([^/]+)/git-receive-pack$`), "node", true, git],
-  ["GET", /^\/api\/repos$/, VIEW, false, list],
-  ["GET", new RegExp(`^/api/repos/${NAME}/refs$`), VIEW, false, refs],
-  ["PUT", new RegExp(`^/api/repos/${NAME}$`), FULL, true, put],
+  ["GET", /^\/api\/repos$/, READ, false, list],
+  ["GET", new RegExp(`^/api/repos/${NAME}/refs$`), READ, false, refs],
+  ["PUT", new RegExp(`^/api/repos/${NAME}$`), GRANT, true, put],
 ];

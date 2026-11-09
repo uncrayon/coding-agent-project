@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { bootstrapCodes, mintCode } from "../dev/codes.ts";
 import { onFreePort, startWorkerd, type Workerd } from "../dev/workerd.ts";
 
@@ -86,41 +86,45 @@ export async function stack(env: Record<string, string> = {}): Promise<Stack> {
   return s;
 }
 
-/** Rows from a Durable Object's SQLite file, read with python3 like M0-1 did. */
+const objectFiles = (dir: string) => readdirSync(dir).filter((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite");
+const missingSchema = (e: unknown) => /no such (table|column)/.test(String(e));
+
+/**
+ * Rows from a Durable Object's SQLite file, read with node:sqlite (upstream SQLite: Apple's can't
+ * open a WAL file read-only once its -shm is gone). A reader waits out workerd's locks, such as its
+ * WAL recovery right after a restart, instead of failing with "database is locked".
+ */
 export function readSqlite(data: string, cls: string, query: string, file?: string): Record<string, unknown>[] {
   const dir = join(data, `control-plane-${cls}`);
-  const files = file ? [file] : readdirSync(dir).filter((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite");
-  const script = `
-import json, sqlite3, sys
-out = []
-for f in sys.argv[2:]:
-    c = sqlite3.connect(f"file:{sys.argv[1]}/{f}?mode=ro", uri=True)
-    c.row_factory = sqlite3.Row
-    try:
-        out += [dict(r) for r in c.execute(${JSON.stringify(query)})]
-    except sqlite3.OperationalError:
-        pass
-print(json.dumps(out))`;
-  return JSON.parse(execFileSync("python3", ["-c", script, dir, ...files], { encoding: "utf8" }));
+  return (file ? [file] : objectFiles(dir)).flatMap((f) => {
+    const db = new DatabaseSync(join(dir, f), { readOnly: true, timeout: 5_000 });
+    try {
+      return db.prepare(query).all().map((r) => ({ ...r }));
+    } catch (e) {
+      if (missingSchema(e)) return [];
+      throw e;
+    } finally {
+      db.close();
+    }
+  });
 }
 
 /** Writes to a DO's SQLite file. Only while workerd is stopped. */
 export function writeSqlite(data: string, cls: string, statements: string[], where: string): void {
   const dir = join(data, `control-plane-${cls}`);
-  const script = `
-import sqlite3, sys, os
-for f in os.listdir(sys.argv[1]):
-    if not f.endswith(".sqlite") or f == "metadata.sqlite":
-        continue
-    c = sqlite3.connect(os.path.join(sys.argv[1], f))
-    if c.execute(sys.argv[2]).fetchone():
-        for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 5) = 'repl_'").fetchall():
-            c.execute(f'DROP TRIGGER "{t}"')
-        for s in sys.argv[3:]:
-            c.execute(s)
-        c.commit()
-    c.close()`;
-  execFileSync("python3", ["-c", script, dir, where, ...statements]);
+  for (const f of objectFiles(dir)) {
+    const db = new DatabaseSync(join(dir, f));
+    try {
+      if (!db.prepare(where).get()) continue;
+      const triggers = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 5) = 'repl_'").all() as { name: string }[];
+      for (const { name } of triggers) db.exec(`DROP TRIGGER "${name}"`);
+      db.exec("BEGIN");
+      for (const st of statements) db.exec(st);
+      db.exec("COMMIT");
+    } finally {
+      db.close();
+    }
+  }
 }
 
 export async function claimDevice(s: Stack, code = s.codes.device, name = "phone"): Promise<{ device: string; cookie: string; res: Res }> {
@@ -134,6 +138,22 @@ export async function claimViewer(s: Stack, code = s.codes.viewer, name = "Deskt
   const res = await s.api("/api/pair/claim", { body: { code, kind: "viewer", name } });
   const cookie = res.headers.get("set-cookie")?.split(";")[0] ?? "";
   return { device: res.body.device, cookie, res };
+}
+
+/** A claim of any device kind; the cookie is the credential. */
+export async function claimAs(s: Stack, kind: "device" | "viewer" | "desktop", code: string, name: string = kind): Promise<{ device: string; cookie: string; res: Res }> {
+  const res = await s.api("/api/pair/claim", { body: { code, kind, name } });
+  const cookie = res.headers.get("set-cookie")?.split(";")[0] ?? "";
+  return { device: res.body.device, cookie, res };
+}
+
+/** A code of `kind` minted by a phone and claimed at once, as Settings, Pair and the setup window do. */
+export async function mintAndClaim(s: Stack, phone: string, kind: "device" | "viewer" | "desktop", name: string = kind): Promise<{ device: string; cookie: string }> {
+  const minted = await s.api("/api/pair/codes", { body: { kind }, cookie: phone });
+  if (minted.status !== 200) throw new Error(`mint ${kind}: ${minted.status} ${JSON.stringify(minted.body)}`);
+  const c = await claimAs(s, kind, minted.body.code, name);
+  if (c.res.status !== 200) throw new Error(`claim ${kind}: ${c.res.status} ${JSON.stringify(c.res.body)}`);
+  return c;
 }
 
 export async function claimNode(s: Stack, code = s.codes.node, name = "laptop"): Promise<{ node: string; token: string; res: Res }> {

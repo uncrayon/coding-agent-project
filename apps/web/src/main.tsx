@@ -11,7 +11,8 @@ import { Inbox } from "./views/Inbox.tsx";
 import { Machines } from "./views/Machines.tsx";
 import { Replication } from "./views/Replication.tsx";
 import { useReplication } from "./poll.ts";
-import { ScopeContext, type Scope } from "./scope.ts";
+import { accessOf, NO_ACCESS, PermissionsContext, type Access } from "./scope.ts";
+import { transport } from "./transport.ts";
 
 export type Route =
   | { name: "sessions" }
@@ -44,22 +45,20 @@ function routeOf(path: string): Route {
 
 type Auth = "loading" | "paired" | "unpaired" | "offline";
 
-type Fragment = { login: string } | { pair: { code: string; ticket: string | null } } | { view: string };
+type Fragment = { login: string } | { pair: { code: string; ticket: string | null } };
 
 /**
  * A link in the fragment, which browsers never send to a server: `#login=<ticket>` (a login link
- * for this deployment, M4 §1.11), `#pair=<code>` with an optional `.<ticket>` (a pairing link, filled
- * in for the person to confirm), or `#view=<code>` (the desktop's viewer code, M5 §1.3, claimed with
- * no tap). Read once and removed from the address bar and history.
+ * for this deployment, M4 §1.11) or `#pair=<code>` with an optional `.<ticket>` (a pairing link,
+ * filled in for the person to confirm). Read once and removed from the address bar and history.
+ * The desktop's own credential is claimed by its shell, never through the page (M5.1 §1.4).
  */
 function takeFragment(): Fragment | null {
   const login = location.hash.match(/^#login=([A-Za-z0-9_.-]+)$/)?.[1];
   const pair = location.hash.match(/^#pair=([\d-]+)(?:\.([A-Za-z0-9_-]+))?$/);
-  const view = location.hash.match(/^#view=([\d-]+)$/)?.[1];
-  if (!login && !pair && !view) return null;
+  if (!login && !pair) return null;
   history.replaceState(null, "", location.pathname);
-  if (login) return { login };
-  return pair ? { pair: { code: pair[1]!, ticket: pair[2] ?? null } } : { view: view! };
+  return login ? { login } : { pair: { code: pair![1]!, ticket: pair![2] ?? null } };
 }
 
 /** Under the top bar in view mode: what this window is for and where the actions are. */
@@ -68,6 +67,16 @@ function ViewOnlyBanner() {
     <div class="banner view-only" data-testid="view-only-banner">
       View only. Approvals and new tasks are on your phone.
     </div>
+  );
+}
+
+/** The desktop's main window without a credential: the setup window, not this page, connects it. */
+function DesktopNeedsSetup() {
+  return (
+    <main class="center" data-testid="desktop-needs-setup">
+      <p>Finish connecting this computer in the setup window.</p>
+      <p class="muted small">Open it from the menu: Setup and pairing.</p>
+    </main>
   );
 }
 
@@ -102,9 +111,12 @@ try {
   // Storage blocked: index.html cannot count reloads either.
 }
 
+/** Permissions change on another device (the phone's approvals setting), so every screen sees it within one poll. */
+const ME_POLL_MS = 3000;
+
 function App() {
   const [auth, setAuth] = useState<Auth>("loading");
-  const [scope, setScope] = useState<Scope>("full");
+  const [access, setAccess] = useState<Access>(NO_ACCESS);
   const [route, setRoute] = useState(() => routeOf(location.pathname));
   const [fragment] = useState(takeFragment);
 
@@ -112,21 +124,36 @@ function App() {
   const check = () => {
     inflight.current ??= settle(api.me, (ms) => new Promise((done) => setTimeout(done, ms))).then((r) => {
       inflight.current = null;
-      if (r.ok) setScope(r.value.scope);
+      if (r.ok) {
+        setAccess(accessOf(r.value));
+        document.documentElement.dataset.scope = r.value.scope;
+      }
       setAuth(reachOf(r));
       return r;
     });
     return inflight.current;
   };
   useEffect(() => {
+    document.documentElement.dataset.transport = transport();
     if (fragment && "login" in fragment) void api.login(fragment.login).then(check);
-    else if (fragment && "view" in fragment)
-      void check().then(async (r) => {
-        // Already paired: the code is not needed and expires unused within the hour.
-        if (!r.ok && r.failure.error === "unauthorized" && (await api.claim(fragment.view, "Desktop", null, "viewer")).ok) await check();
-      });
     else void check();
   }, []);
+  /** One `/api/me` with no retries, for the views' polls: a lost reply keeps what is shown. */
+  const refresh = () =>
+    void api.me().then((r) => {
+      if (r.ok) setAccess(accessOf(r.value));
+      else if (r.failure.error === "unauthorized") setAuth("unpaired");
+    });
+  useEffect(() => {
+    if (auth !== "paired") return;
+    const again = () => document.visibilityState === "visible" && refresh();
+    const t = setInterval(again, ME_POLL_MS);
+    document.addEventListener("visibilitychange", again);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", again);
+    };
+  }, [auth]);
   useEffect(() => {
     if (auth !== "offline") return;
     const again = () => void check();
@@ -138,8 +165,8 @@ function App() {
     };
   }, [auth]);
   useEffect(() => {
-    document.documentElement.dataset.scope = scope;
-  }, [scope]);
+    document.documentElement.dataset.kind = access.kind;
+  }, [access.kind]);
   useEffect(() => {
     const onPop = () => setRoute(routeOf(location.pathname));
     addEventListener("popstate", onPop);
@@ -163,12 +190,13 @@ function App() {
         </button>
       </main>
     );
+  if (auth === "unpaired" && transport() === "desktop") return <DesktopNeedsSetup />;
   if (auth === "unpaired") return <Pair onPaired={() => void check()} link={fragment && "pair" in fragment ? fragment.pair : null} />;
   return (
-    <ScopeContext.Provider value={scope}>
-      {scope === "view" ? <ViewOnlyBanner /> : <ReadOnlyBanner />}
+    <PermissionsContext.Provider value={{ ...access, refresh }}>
+      {access.kind === "viewer" ? <ViewOnlyBanner /> : <ReadOnlyBanner />}
       <Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} />
-    </ScopeContext.Provider>
+    </PermissionsContext.Provider>
   );
 }
 

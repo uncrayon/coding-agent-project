@@ -175,7 +175,7 @@ export class NodeDO extends DurableObject<Env> {
     await Promise.all(all.map((r) => this.deliver(r.session)));
   }
 
-  /** A harness changed state after the hello (docs/M5-PLAN.md §1.4): the whole set replaces the stored one. */
+  /** A harness changed state or a provider key was stored after the hello (docs/M5-PLAN.md §1.4): the whole set replaces the stored one. */
   private async capabilities(ws: CfWebSocket, caps: NodeCapabilities): Promise<void> {
     if (this.welcomed() !== ws) return ws.close(CLOSE.badProtocol, "capabilities before hello");
     await this.storeCapabilities(this.meta.get("node") as NodeId, caps);

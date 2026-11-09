@@ -3,17 +3,13 @@
 # two budget limits in scripts/e2e/tools.json (ci.runs_max runs of desktop.yml on the repository, any
 # event, any branch, re-run attempts included; 2,000 billed macOS minutes, counting this run's worst case),
 # runs the local gates, force-pushes one commit to refs/heads/wip/m5 and nowhere else, follows the run
-# to its end, downloads its artifacts and logs into .probe/m5/ci/<id>/, and prints
+# to its end, downloads its artifacts and logs into .probe/ci-mac/<id>/, and prints
 #   CI_RUN <k>/<runs_max> id=<id> sha=<sha> billed=<m>/2000 conclusion=<c>
 # It never re-runs a run, never opens a pull request, and never pushes another ref.
 #
 #   scripts/ci-mac.sh                 push HEAD; the tree must be clean and HEAD carry a CI-Arches trailer
 #   scripts/ci-mac.sh --snapshot A    push a snapshot commit of the working tree (child of HEAD, no local
 #                                     ref moves) with the trailer `CI-Arches: A` (arm64 or both)
-#   scripts/ci-mac.sh --probe [--parts a,b]
-#                                     P0's macOS half: a snapshot with scripts/probe/m5/desktop-probe.yml
-#                                     as .github/workflows/desktop.yml, arm64 only; --parts (a
-#                                     `CI-Probe-Parts` trailer) reruns only those parts of macos.mjs
 #   scripts/ci-mac.sh --budget        print CI_BUDGET and exit
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,13 +25,11 @@ repo=$(git remote get-url origin | sed -E 's#^(https://github.com/|git@github.co
 
 mode="head"
 arches=
-parts=
 case "${1:-}" in
   "") ;;
   --snapshot) mode=snapshot; arches=${2:?--snapshot needs arm64 or both} ;;
-  --probe) mode=probe; arches=arm64; [ "${2:-}" = --parts ] && parts=${3:?--parts needs a list} ;;
   --budget) mode=budget ;;
-  *) echo "usage: scripts/ci-mac.sh [--snapshot arm64|both | --probe | --budget]" >&2; exit 2 ;;
+  *) echo "usage: scripts/ci-mac.sh [--snapshot arm64|both | --budget]" >&2; exit 2 ;;
 esac
 [ -z "$arches" ] || [ "$arches" = arm64 ] || [ "$arches" = both ] || { echo "REFUSED CI-Arches must be arm64 or both" >&2; exit 2; }
 
@@ -88,13 +82,7 @@ else
   trap 'rm -f "$idx"' EXIT
   GIT_INDEX_FILE=$idx git read-tree HEAD
   GIT_INDEX_FILE=$idx git add -A -- . ':(exclude)spikes'
-  if [ "$mode" = probe ]; then
-    blob=$(git hash-object -w scripts/probe/m5/desktop-probe.yml)
-    GIT_INDEX_FILE=$idx git update-index --add --cacheinfo "100644,$blob,$WORKFLOW"
-    wf_src=scripts/probe/m5/desktop-probe.yml
-  else
-    wf_src=$WORKFLOW
-  fi
+  wf_src=$WORKFLOW
   tree=$(GIT_INDEX_FILE=$idx git write-tree)
   changed=$(git diff --name-only HEAD "$tree" | grep -v "^$WORKFLOW\$" || true)
   if [ -n "$changed" ]; then
@@ -103,25 +91,20 @@ else
     # shellcheck disable=SC2086
     scripts/secret-scan.sh "${lits[@]+"${lits[@]}"}" $changed > /dev/null || { echo "REFUSED secret-scan found something in the snapshot" >&2; exit 1; }
   fi
-  if git diff --name-only HEAD "$tree" | grep -qE '^(spikes/|\.probe/|\.e2e/|target/)|node_modules/'; then
+  if git diff --name-only HEAD "$tree" | grep -qE '^(spikes/|\.probe/|\.e2e/|\.tools/|target/)|node_modules/'; then
     echo "REFUSED the snapshot holds a path that is never pushed" >&2
     exit 1
   fi
-  trailers="CI-Arches: $arches"
-  [ -n "$parts" ] && trailers="$trailers
-CI-Probe-Parts: $parts"
-  sha=$(git commit-tree "$tree" -p HEAD -m "CI snapshot of $(git rev-parse --short HEAD) plus the working tree ($mode)" -m "$trailers")
+  sha=$(git commit-tree "$tree" -p HEAD -m "CI snapshot of $(git rev-parse --short HEAD) plus the working tree" -m "CI-Arches: $arches")
 fi
 
 # Local gates.
 node scripts/check-workflow.mjs "$wf_src"
-if [ "$mode" != probe ]; then
-  while IFS= read -r gate; do
-    [ -n "$gate" ] || continue
-    echo "GATE $gate"
-    bash -c "$gate" || { echo "REFUSED gate failed: $gate" >&2; exit 1; }
-  done < <(node -e 'for (const g of require(process.argv[1]).ci.gates ?? []) console.log(g)' "$root/$tools")
-fi
+while IFS= read -r gate; do
+  [ -n "$gate" ] || continue
+  echo "GATE $gate"
+  bash -c "$gate" || { echo "REFUSED gate failed: $gate" >&2; exit 1; }
+done < <(node -e 'for (const g of require(process.argv[1]).ci.gates ?? []) console.log(g)' "$root/$tools")
 
 git push -f origin "$sha:refs/heads/$BRANCH"
 
@@ -132,7 +115,7 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 [ -n "$id" ] || { echo "CI_RUN none sha=$sha: no run started within 300 s" >&2; exit 1; }
-out=.probe/m5/ci/$id
+out=.probe/ci-mac/$id
 mkdir -p "$out"
 echo "CI_WATCH id=$id sha=$sha https://github.com/$repo/actions/runs/$id"
 status=
@@ -151,11 +134,6 @@ read -r this_billed source < <(billed_of "$id")
 attempts=0
 while read -r rid attempt; do [ -n "$rid" ] && attempts=$((attempts + attempt)); done < <(runs_of_workflow)
 total=$((used_billed + this_billed))
-echo "$id $sha $this_billed $source $conclusion" >> .probe/m5/ci/ledger.tsv
+echo "$id $sha $this_billed $source $conclusion" >> .probe/ci-mac/ledger.tsv
 echo "CI_RUN $attempts/$RUNS_MAX id=$id sha=$sha billed=$total/$BILLED_MAX conclusion=$conclusion (this run $this_billed, from $source)"
-if [ "$mode" = probe ]; then
-  line=$(grep -ao 'PROBE_M5_MAC .*' "$out/run.log" | tail -1 || true)
-  echo "${line:-PROBE_M5_MAC missing} billed=$this_billed"
-  if [ -f scripts/probe/m5-probe.mjs ]; then node scripts/probe/m5-probe.mjs --doc --mac "$out" || true; fi
-fi
 [ "$conclusion" = success ]

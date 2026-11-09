@@ -1,5 +1,6 @@
 //! The node link through an HTTP proxy (M4 §1.12): `wss://` goes through `HTTPS_PROXY` and
 //! `ws://` through `HTTP_PROXY` with an HTTP `CONNECT` tunnel, unless `NO_PROXY` names the host.
+//! Loopback never goes through a proxy, whatever `NO_PROXY` says: the node's bearer would reach it.
 //! TLS trusts the native roots, which include `SSL_CERT_FILE` (the proxy's CA here).
 
 use std::net::IpAddr;
@@ -76,16 +77,43 @@ pub fn bypass(env: &Env, host: &str) -> bool {
     })
 }
 
+/// `localhost` (and its subdomains), 127.0.0.0/8, `::1` or a v4-mapped 127.0.0.0/8, in any
+/// spelling the URL parser normalises (`127.1`, `[0:0:0:0:0:0:0:1]`).
+pub fn is_loopback(url: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else { return false };
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Err(_) => {
+            let name = host.trim_end_matches('.');
+            name == "localhost" || name.ends_with(".localhost")
+        }
+    }
+}
+
+/// `NO_PROXY` for a child process that honours the proxy variables itself: `value` plus loopback.
+pub fn no_proxy_with_loopback(value: Option<String>) -> String {
+    match value {
+        Some(v) if !v.is_empty() => format!("{v},127.0.0.1,localhost"),
+        _ => "127.0.0.1,localhost".into(),
+    }
+}
+
 /// The proxy URL a request to `url` goes through, if any.
 pub fn proxy_for(env: &Env, url: &str) -> Option<String> {
     let (scheme, host, _) = host_port(url)?;
-    if bypass(env, &host) {
+    if is_loopback(url) || bypass(env, &host) {
         return None;
     }
     match scheme.as_str() {
         "wss" | "https" => env("HTTPS_PROXY").or_else(|| env("https_proxy")),
         _ => env("HTTP_PROXY").or_else(|| env("http_proxy")),
     }
+}
+
+/// An HTTP client builder whose proxy choice is [`proxy_for`]'s, read from `env` per request.
+pub fn http_client(env: Env) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().proxy(reqwest::Proxy::custom(move |u| proxy_for(&env, u.as_str())))
 }
 
 /// A TCP stream to `host:port` through the proxy's `CONNECT`.

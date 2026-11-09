@@ -1,6 +1,6 @@
 # Handoff: from the cloud session to the Mac
 
-Written 2026-11-08, when work moved from a Claude Code cloud session to a
+Written 2026-11-08 (updated 2026-11-09 after M5.1 acceptance), when work moved from a Claude Code cloud session to a
 local session on the user's Mac Pro. Read this first, then `CLAUDE.md`,
 `README.md` and `docs/ARCHITECTURE.md`.
 
@@ -14,7 +14,7 @@ local session on the user's Mac Pro. Read this first, then `CLAUDE.md`,
 | M3 agent graph, A2A | Done, verified. | `main` |
 | M4 run anywhere | Done, verified (five fix rounds; see §5). | `main` at `49c9b90` |
 | M5 desktop app (DMG) | Done, verified on Linux, macOS CI green on arm64 and x64. | `main` at `b9a464a` |
-| **M5.1 every device a full client** | **In progress, not committed.** Integration was about 80 % done. | branch `wip/m5.1` |
+| **M5.1 every device a full client** | **Accepted on Linux, not pushed.** Waiting for the user's go to push (§2). | branch `wip/m5.1` |
 | M5.2 light and ARM | Planned (§4). | |
 | M6 computer use | Plan written. | `docs/M6-PLAN.md` |
 | M7 high-level mode | Not planned yet. | ARCHITECTURE §9 |
@@ -26,8 +26,8 @@ when the milestone is done and tested.
 ### Branches
 
 - `main`: verified work only.
-- `wip/m5.1`: the M5.1 working tree as it was when the cloud session stopped,
-  committed once on top of `main`. **Resume M5.1 from here** (§2).
+- `wip/m5.1`: M5.1 in logical commits on top of `main`, accepted (§2).
+  **Push from here** once the user agrees.
 - `wip/m5.1-snapshot`, `wip/m5-prerebase`, `wip/m4`, `wip/m4-fix`,
   `wip/m5`, `wip/m5-snapshot`, `wip/m5-plan`: backups from the cloud session.
   `wip/m5` is the branch whose pushes trigger the macOS workflow
@@ -55,34 +55,31 @@ only from the phone" setting is enforced by the control plane. Screen parity
 at phone and desktop widths is tested. Plan: `docs/M5.1-PLAN.md`; probe
 results: `docs/M5.1-P0.md`.
 
-**Done before the stop:** P0 probes; U0 foundation (pins, CSP, preflight,
-clutter removed); U1 protocol shapes; the control-plane, desktop and web
-builders. The integrator had `scripts/e2e-m5.1.sh` passing scenarios I, B, P
-and S (start on the desktop, approve on the phone, the phone-only setting on
-and off), one full PASS, then a later run failed:
+**State (2026-11-09).** Done and accepted at `wip/m5.1` (merge `b87d606`),
+all on the Evo X2 through `scripts/linux-box/run.sh` (§3):
 
-- `timed out after 30000 ms waiting for pick-model offers deepseek-flash`.
-  The integrator was in the middle of making the node's gateway model
-  availability live (like harness state) when the session stopped, so that
-  change may be half done. Check `git diff main wip/m5.1 -- apps/node` first.
-- Earlier, fixed: stale permissions in the main window after the setting
-  flips (an app-level `/api/me` poll), and the attacker probe
-  (`scripts/e2e/agent-probe.mjs`) hanging and crashing on AF_UNIX targets; a
-  port-hijack step was added to the probe.
+- `e2e-m5.1` PASS twice in a row, with one gap reported to the user:
+  `a.secret_service_at_rest` (the Secret Service item is readable by any
+  same-user process while the app is not running; that is the OS store's
+  model, not ours).
+- Regressions: `e2e-m5`, `e2e-m1`, `e2e-m2`, `e2e-m3` PASS; `e2e-m4
+  --skip-cf` LOCAL PASS (exit 2, `g.real_github` BLOCKED as expected).
+  The full Cloudflare `e2e-m4` (deploys to and wipes `alethio-dev`) PASS
+  at `29c058d`: 27 370 Durable Object rows, under its 32 000 budget. It
+  first needed `29c058d`: `agentctl deploy` and the row counter had relied
+  on the cloud proxy for the token and now send `CLOUDFLARE_API_TOKEN`.
+- `scripts/test-all.sh` ALL GREEN (19 suites). On the Mac the control-plane
+  (316 tests), desktop and node (`--features test-auto-allow`) suites pass.
+- README and the roadmap in ARCHITECTURE §12 are updated.
+- Code review on a different model: its two real findings are fixed. The
+  Linux Secret Service session is now encrypted (Diffie-Hellman, pure-Rust
+  crypto, `8c21adb`); replication resend keys name the write, not the value,
+  so a write of an earlier value is no longer dropped after a force-promotion
+  (`4739890`, with a true/false/true test). Its low findings are in §5.
+- The attacker verification was not run in this session; decide with the
+  user whether it is needed before the push.
 
-**Still to do:** finish that change; `e2e-m5.1` passing twice in a row; the
-regressions (`e2e-m5`, `e2e-m1` to `e2e-m4`); `scripts/test-all.sh` ALL
-GREEN; README updates (typing on the desktop, the phone-only setting, Linux
-needs a Secret Service); record the roadmap (§4) in ARCHITECTURE §12; commit
-in logical commits; then two independent verifiers on a different model (one
-plays the attacker: as the same and a second Unix user, read every app-data
-file, every process's env and cmdline, call every local port and socket, and
-try every credential found against create, message, stop and approve; one
-reviews the code), a fix round, and only then push to `main`.
-
-**New on the Mac:** the Keychain path has never run on a real Mac. Test it
-there: build the app (§3), run it, check the credential is in the Keychain
-and nowhere on disk, and that another process cannot use it.
+**Left:** the user's go for the push to `main`.
 
 ## 3. Working on the Mac
 
@@ -95,11 +92,9 @@ keys as environment variables and log in to GitHub:
   `OPENROUTER_API_KEY`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
 - `gh auth login`.
 
-**Known gap:** the e2e scripts hard-code `proxy-injected` as the DeepSeek key
-(`scripts/e2e/m1.mjs:527`, `m5.mjs:452`, `m51.mjs:291`) and as
-`CLOUDFLARE_API_TOKEN` (`scripts/e2e/m4.mjs:226`), plus a few probes. Before
-running them off the cloud, make them read the real variable and fall back to
-`proxy-injected` only when it is unset. Never print or commit a key.
+The e2e scripts read `DEEPSEEK_API_KEY` and `CLOUDFLARE_API_TOKEN` and fall
+back to `proxy-injected` only when they are unset. Never print or commit a
+key.
 
 ### What runs where
 
@@ -122,9 +117,10 @@ running them off the cloud, make them read the real variable and fall back to
   crash leave no processes).
 - **Needs Linux:** the acceptance scripts `e2e-m1` to `e2e-m5.1` (Xvfb, the
   `.deb`, `/proc`, Docker, a second Unix user, bind mounts) and parts of
-  `test-all.sh`. Use the AMD Evo X2 (the planned home node) or a Linux VM or
-  container on the Mac. Some steps need root; keep them off the personal
-  macOS account.
+  `test-all.sh`. They run on the Evo X2 inside a privileged Ubuntu 24.04
+  container: `scripts/linux-box/run.sh -- scripts/e2e-m5.1.sh` with
+  `DOCKER_HOST` pointing at the Evo's forwarded Docker socket (the top of
+  `run.sh` has the `ssh -L` line). Rosetta cannot run the desktop runs.
 
 ### Actions budget
 
@@ -134,7 +130,7 @@ refuses a push to `wip/m5` over budget. Build DMGs on the Mac instead. The
 last CI run nearly hit its step limits (DMG packing 20 of 22 min on arm64,
 37 of 38 on x64; Spotlight on the runner was the suspect).
 
-## 4. Roadmap (agreed with the user, not yet in ARCHITECTURE §12)
+## 4. Roadmap (agreed with the user, recorded in ARCHITECTURE §12)
 
 1. **M5.1** every device a full client (§2).
 2. **M5.2 light and ARM:** a headless install of the node and workerd as a
@@ -180,6 +176,27 @@ question 6)?
   (M5.1 should make this moot).
 - `e2e-m5` and `e2e-m5.1` cannot run from a mode-700 directory and need
   `.probe/m5/tools/bin/tauri-driver` (README has the `cargo install` line).
+
+**From M5.1:**
+
+- After a `kill -9` of the shell and a reclaim with a phone code, the crashed
+  shell's old `desktop` row stays unrevoked: e2e-m5.1 Q observes
+  `q.unrevoked_desktop_rows: 2`. Recorded, not fixed. Related: the shell
+  writes its credential state back only on a clean quit, so SIGKILL, SIGHUP
+  or logout leave that row behind too.
+- Low findings from the code review, not fixed: the quit-time write-back can
+  race a code claim or a switch to view-only (`cred_run` is not held in
+  quit); `mint_and_claim` treats an expired code as a dead bootstrap; the
+  `ipc.rs` test does not use the real `cp://` main window; `scanFor` skips
+  unreadable or large files silently; the phone-only setting does not stop
+  creating a session with no approval floor (deliberate, plan §8);
+  `tests/features.rs` fails without `--features test-auto-allow`.
+- Resend keys are now per write, so a client retrying `subscribe` or
+  `createRepo` after a lost reply makes a second write; both look
+  idempotent, not checked one by one.
+- macOS: the Keychain may prompt again after an update (ad-hoc signature,
+  new cdhash); whether WKWebView sends loopback through a system proxy has
+  not been checked (Linux webviews use no proxy, `2fc698a`).
 
 **Other:**
 

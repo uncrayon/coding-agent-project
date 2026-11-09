@@ -158,7 +158,7 @@ export function sqliteFiles(d: Deployment, cls: string): string[] {
 }
 
 export function readDb(file: string): DatabaseSync {
-  return new DatabaseSync(file, { readOnly: true });
+  return new DatabaseSync(file, { readOnly: true, timeout: 5_000 });
 }
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
