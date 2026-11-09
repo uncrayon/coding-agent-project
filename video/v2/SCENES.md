@@ -29,7 +29,7 @@ Checks: the 10 ms RMS across each join tracks the source on both sides. The larg
 | 6a | Dip: "Close the laptop." The lid swings shut over the bar | 22.4 to 24.0 | 14 | 56.124 to 57.724, bar 34 (join at 22.4) |
 | 6b | Hit: black for one beat, then "The work goes on." with the session still running on cloud, laptop lid closed, control plane: Cloudflare | 24.0 to 25.6 | 15 | 57.724 to 59.324, bar 35 (big return) |
 | 7 | Record: summary, then session log, then raw event #1042 (each zooms through on a bar), approval #1051 and the git commit naming agent and harness. "Every event. One level deeper." | 25.6 to 30.4 | 16 to 18 | 59.324 to 64.124, bars 36 to 38 |
-| 8 | Keys: your key, then the gateway, then four session tokens; per-call prices to a $0.138 total. "Your keys never reach the agents." | 30.4 to 33.6 | 19 to 20 | 64.124 to 67.324, bars 39 to 40 |
+| 8 | Keys: your key, then the gateway, then four session tokens; per-call prices to a $0.138 total. "Your keys stay on your machine." | 30.4 to 33.6 | 19 to 20 | 64.124 to 67.324, bars 39 to 40 |
 | 9 | Split: "Say what you want." (one sentence typed, then "Two attempts. Keep one.", Accept) beside "Choose every detail." (pickers snap on every beat) | 33.6 to 38.4 | 21 to 23 | 67.324 to 72.124, bars 41 to 43 |
 | 10 | A few clicks: Install / Add machines / Pair phone, one per beat, then the platform row | 38.4 to 41.6 | 24 to 25 | 72.124 to 75.324, bars 44 to 45 |
 | 11 | End: Alethio, `ALPHA_LINE`, alethio.pages.dev, @uarayon on X, one per beat; hard cut to black on the last hit | 41.6 to 43.6, black to 44.4 | 26 to 27 | 75.324 to 77.324 (last hit), tail to 78.124 |
