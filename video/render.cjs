@@ -1,6 +1,6 @@
 // Renders video/index.html frame by frame (t = i/30 s) with Playwright and encodes with ffmpeg.
-// Usage: node render.cjs [--frames a-b] [--out file.mp4] [--stills t1,t2,...] [--no-audio]
-// A full render writes out/alethio-preview-silent.mp4, then muxes assets/clear-intent.mp3 into the --out file.
+// Usage: node render.cjs [--track soft-architecture|clear-intent] [--frames a-b] [--out file.mp4] [--stills t1,t2,...] [--no-audio]
+// A full render writes out/alethio-preview-<track>-silent.mp4, then muxes assets/<track>.mp3 into out/alethio-preview-<track>.mp4.
 const { chromium } = require('playwright');
 const { spawn } = require('child_process');
 const path = require('path');
@@ -9,8 +9,9 @@ const fs = require('fs');
 const args = process.argv.slice(2);
 const opt = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
 const OUT_DIR = path.join(__dirname, 'out');
-const OUT = opt('--out', path.join(OUT_DIR, 'alethio-preview.mp4'));
-const AUDIO = path.join(__dirname, 'assets', 'clear-intent.mp3');
+const TRACK = opt('--track', 'soft-architecture');
+const OUT = opt('--out', path.join(OUT_DIR, `alethio-preview-${TRACK}.mp4`));
+const AUDIO = path.join(__dirname, 'assets', `${TRACK}.mp3`);
 const SILENT = OUT.replace(/\.mp4$/, '-silent.mp4');
 const POSTER_T = 12.4; // title scene, fully revealed
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -18,7 +19,7 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
 (async () => {
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
-  await page.goto('file://' + path.join(__dirname, 'index.html'));
+  await page.goto('file://' + path.join(__dirname, 'index.html') + '?track=' + encodeURIComponent(TRACK));
   await page.evaluate(async () => {
     const faces = ['400 20px "Instrument Sans"', '500 20px "Instrument Sans"', '600 20px "Instrument Sans"', '700 20px "Instrument Sans"',
       '400 20px "IBM Plex Mono"', '500 20px "IBM Plex Mono"', '600 20px "IBM Plex Mono"'];

@@ -1,5 +1,26 @@
 # Scenes
 
+## Soft Architecture (default)
+
+About 99.5 BPM (a beat every 0.600 s), 74.344 s. The timing slips about a third of a beat near 28 s, so cuts sit on detected beats rather than a fixed grid.
+
+| # | Scene | Start | Music |
+|---|---|---|---|
+| 1 | The problem | 0.000 | intro, off the grid |
+| 2 | Title | 6.478 | groove enters |
+| 3 | One setup | 12.481 | phrase |
+| 4 | One record | 19.691 | the drop (bass jumps from -68 to -13 dB) |
+| 5 | Keys | 26.889 | phrase |
+| 6 | Teams of agents | 31.289 | pulls back, builds to a hit at 36.688 |
+| 7 | Every machine | 39.079 | phrase |
+| 8a | Say what you want | 44.489 | falls into the breakdown |
+| 8b | Choose every detail | 51.107 | deepest point |
+| 9 | A few clicks | 57.678 | big return |
+| 10 | Approvals on the phone | 62.497 | phrase, peak at 65.480 |
+| 11 | End card | 69.079 to 74.344 | groove ends, tail |
+
+## Clear Intent
+
 Music: "Clear Intent" (`assets/clear-intent.mp3`), 150 BPM, 4/4. One beat = 0.4 s, one bar = 1.6 s; bars start at 1.724 + 1.6 n s (the track opens with a pickup).
 Total: 78.924 s, to the end of the track's tail. Every cut is a hard cut on one of the track's bar lines, at its section changes:
 intro hit 6.524, full groove 12.924, one-bar break 24.124 to 25.724, breakdown 44.924, big return 57.724, last hit 77.32.

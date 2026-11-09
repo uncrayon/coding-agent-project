@@ -1,6 +1,6 @@
 # Alethio alpha preview video
 
-A 1920x1080, 30 fps, 78.9 s product preview with music ("Clear Intent", `assets/clear-intent.mp3`, 150 BPM). Every scene change lands on one of the track's bar lines at its section changes (see `SCENES.md`). The render writes `out/alethio-preview.mp4` (with music) and `out/alethio-preview-silent.mp4`.
+A 1920x1080, 30 fps product preview with music. Two tracks are set up: "Soft Architecture" (default, `assets/soft-architecture.mp3`, about 99.5 BPM, 74.3 s) and "Clear Intent" (`assets/clear-intent.mp3`, 150 BPM, 78.9 s). Every scene change lands on a beat at one of the track's section changes (see `SCENES.md`). `node video/render.cjs --track <name>` writes `out/alethio-preview-<name>.mp4` (with music) and a `-silent` copy.
 
 ## How it works
 
@@ -23,5 +23,5 @@ Requires Node with `playwright` resolvable (`require('playwright')`), an install
 ## Things you may want to change
 
 - End-card date line: the constant `ALPHA_LINE` at the top of the script in `index.html` (currently "Alpha opening soon"). `END_URL` and `END_HANDLE` sit next to it.
-- Timing: scene cuts are `CUTS` (seconds, on the music's bars `MUSIC_T0 + n * MUSIC_BAR`). Inside a scene, times are authored as `A(bar, beat)` on a 96 BPM grid and scaled to the scene's length. A new track needs new `CUTS`, `MUSIC_T0` and `MUSIC_BAR`.
+- Timing: each track in `TRACKS` (in `index.html`) has its scene cuts `cuts` (seconds, on the music's beats) and the bar grid for the tick row. Inside a scene, times are authored as `A(bar, beat)` on a 96 BPM grid and scaled to the scene's length. A new track needs a new `TRACKS` entry and `assets/<name>.mp3`.
 - Output is git-ignored (`video/out/`).

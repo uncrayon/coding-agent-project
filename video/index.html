@@ -380,10 +380,21 @@ const TOTAL_BARS = 31;
    internal timeline, authored on the 96 BPM grid above, is scaled to the scene's real length.
    Section map: intro hit 6.524, full groove 12.924, one-bar break 24.124, return 25.724,
    breakdown 44.924, big return 57.724, last hit 77.32, silent by 78.92. */
-const MUSIC_T0 = 1.724, MUSIC_BAR = 1.6;
-const mb = n => +(MUSIC_T0 + n * MUSIC_BAR).toFixed(3);
-const CUTS = [0, mb(3), mb(7), mb(11), mb(15), mb(18), mb(23), mb(27), mb(31), mb(35), mb(38), mb(43), 78.924];
-const DURATION = CUTS[CUTS.length - 1];                   // 78.924 s, the end of the music's tail
+const mb = (t0, bar, n) => +(t0 + n * bar).toFixed(3);
+const TRACKS = {
+  'clear-intent': { t0: 1.724, bar: 1.6,
+    cuts: [0, ...[3, 7, 11, 15, 18, 23, 27, 31, 35, 38, 43].map(n => mb(1.724, 1.6, n)), 78.924] },
+  /* "Soft Architecture" (video/assets/soft-architecture.mp3): about 99.5 BPM, a beat every 0.600 s; its timing
+     slips about a third of a beat near 28 s, so cuts sit on detected beats, not on a fixed grid.
+     Groove enters 6.478, the drop 19.691, pulls back 31.289, breakdown 44.489, deepest 51.107,
+     big return 57.678, peak 65.480, groove ends 69.079, track ends 74.344. */
+  'soft-architecture': { t0: 0.491, bar: 2.4,
+    cuts: [0, 6.478, 12.481, 19.691, 26.889, 31.289, 39.079, 44.489, 51.107, 57.678, 62.497, 69.079, 74.344] },
+};
+const TRACK_ID = new URLSearchParams(location.search).get('track') || 'soft-architecture';
+const TRACK = TRACKS[TRACK_ID];
+const MUSIC_T0 = TRACK.t0, MUSIC_BAR = TRACK.bar, CUTS = TRACK.cuts;
+const DURATION = CUTS[CUTS.length - 1];                   // the end of the track
 const MUSIC_BARS = Math.ceil((DURATION - MUSIC_T0) / MUSIC_BAR);   // ticks along the bottom pulse on the music's bars
 const ALPHA_LINE = 'Alpha opening soon';                  // end card date line: change this one constant to set a date
 const END_URL = 'alethio.pages.dev', END_HANDLE = '@uarayon on X';
@@ -774,7 +785,7 @@ window.render = function (t) {
   [...$('#ticks').children].forEach((e, i) => e.className = i === bi ? 'now' : '');
 };
 document.addEventListener('DOMContentLoaded', () => { init(); window.render(0); });
-window.__meta = { FPS, BPM, BAR, DURATION, TOTAL_BARS, CUTS, scenes: () => S.map(s => ({ id: s.id, start: s.start, end: s.end, scale: +s.scale.toFixed(3), energy: s.energy })) };
+window.__meta = { FPS, BPM, BAR, DURATION, TOTAL_BARS, CUTS, TRACK_ID, scenes: () => S.map(s => ({ id: s.id, start: s.start, end: s.end, scale: +s.scale.toFixed(3), energy: s.energy })) };
 </script>
 </body>
 </html>
