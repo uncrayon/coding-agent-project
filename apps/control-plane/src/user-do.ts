@@ -391,7 +391,7 @@ export class UserDO extends DurableObject<Env> {
   }
 
   /** `PUT /api/me/settings`. Idempotent. */
-  putSettings(s: UserSettings): UserSettings | Failure {
+  putSettings(s: UserSettings, writeId = ulid()): UserSettings | Failure {
     const readOnly = this.repl.writable();
     if (readOnly) return readOnly;
     try {
@@ -401,7 +401,7 @@ export class UserDO extends DurableObject<Env> {
       );
       return this.settings();
     } finally {
-      this.repl.commit(resend("putSettings", { s }, `settings/${s.approvals_from_phone_only}`));
+      this.repl.commit(resend("putSettings", { s, writeId }, writeId));
     }
   }
 
@@ -772,7 +772,7 @@ export class UserDO extends DurableObject<Env> {
     }
   }
 
-  revokeA2aTokens(endpoint: string): { revoked: number } {
+  revokeA2aTokens(endpoint: string, writeId = ulid()): { revoked: number } {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
@@ -780,7 +780,7 @@ export class UserDO extends DurableObject<Env> {
       this.sql.exec("UPDATE a2a_tokens SET revoked_at = ? WHERE endpoint = ? AND revoked_at IS NULL", iso(), endpoint);
       return { revoked: n };
     } finally {
-      this.repl.commit(resend("revokeA2aTokens", { endpoint }, `revoke/${endpoint}`));
+      this.repl.commit(resend("revokeA2aTokens", { endpoint, writeId }, writeId));
     }
   }
 

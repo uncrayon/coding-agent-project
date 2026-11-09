@@ -5,7 +5,7 @@ import type { AgentName, SessionId } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env.ts";
 import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend } from "./repl/hooks.ts";
-import { iso } from "./util.ts";
+import { iso, ulid } from "./util.ts";
 
 const SCHEMA = [["CREATE TABLE log(seq INTEGER PRIMARY KEY, ts TEXT, op TEXT, payload TEXT)", "CREATE TABLE subscribers(agent TEXT PRIMARY KEY, session TEXT)"]];
 
@@ -22,7 +22,7 @@ export class TopicDO extends DurableObject<Env> {
     migrateReplicated(this.sql, SCHEMA, "TopicDO");
   }
 
-  subscribe(agent: AgentName, session: SessionId): void {
+  subscribe(agent: AgentName, session: SessionId, writeId = ulid()): void {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
@@ -31,7 +31,7 @@ export class TopicDO extends DurableObject<Env> {
         this.sql.exec("INSERT INTO log(ts, op, payload) VALUES (?, 'subscribe', ?)", iso(), JSON.stringify({ agent, session }));
       });
     } finally {
-      this.repl.commit(resend("subscribe", { agent, session }, `${agent}/${session}`));
+      this.repl.commit(resend("subscribe", { agent, session, writeId }, writeId));
     }
   }
 

@@ -56,7 +56,7 @@ test("repl-resend-args: every adapter names the parameters its call site stores,
   assert.ok(checked.includes("RepoDO.createRepo") && checked.includes("TopicDO.subscribe"), checked.join(" "));
 });
 
-test("repl-resend-args: a re-sent createRepo calls createRepo(name, trunk)", () => {
-  const cmd = resend("createRepo", { name: "f-repo", trunk: "main" }, "f-repo:main");
-  assert.deepEqual(resendArgs("RepoDO", "createRepo", (cmd as { args: unknown }).args), ["f-repo", "main"]);
+test("repl-resend-args: a re-sent createRepo preserves its write identity", () => {
+  const cmd = resend("createRepo", { name: "f-repo", trunk: "main", writeId: "write-1" }, "write-1");
+  assert.deepEqual(resendArgs("RepoDO", "createRepo", (cmd as { args: unknown }).args), ["f-repo", "main", "write-1"]);
 });

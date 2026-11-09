@@ -6,7 +6,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env.ts";
 import { ackReplicated } from "./repl/classes.ts";
 import { Alarms, ReadOnlyError, Repl, UNKNOWN_OUTCOME, migrateReplicated, resend } from "./repl/hooks.ts";
-import { iso, Meta, type Failure } from "./util.ts";
+import { iso, Meta, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
   [
@@ -85,10 +85,10 @@ export class TaskBoardDO extends DurableObject<Env> {
    * only once the sync replica holds them (`ACK_REPLICATED`), else `UNKNOWN_OUTCOME`, and the caller
    * retries with the same call id.
    */
-  async write(by: AgentName, w: BoardWrite, label: "flagged" | null, call: string | null = null): Promise<BoardResult | Failure> {
+  async write(by: AgentName, w: BoardWrite, label: "flagged" | null, call: string | null = null, writeId = ulid()): Promise<BoardResult | Failure> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
-    const cmd = resend("write", { by, w, label, call }, call ?? `${by}/${w.op}/${"task" in w ? w.task : "key" in w ? w.key : w.name}`);
+    const cmd = resend("write", { by, w, label, call, writeId }, call ?? writeId);
     let result: BoardResult;
     try {
       result = this.ctx.storage.transactionSync((): BoardResult => {
