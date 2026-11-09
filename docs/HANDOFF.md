@@ -64,8 +64,10 @@ all on the Evo X2 through `scripts/linux-box/run.sh` (§3):
   model, not ours).
 - Regressions: `e2e-m5`, `e2e-m1`, `e2e-m2`, `e2e-m3` PASS; `e2e-m4
   --skip-cf` LOCAL PASS (exit 2, `g.real_github` BLOCKED as expected).
-  The full Cloudflare `e2e-m4` run (deploys to and wipes `alethio-dev`) was
-  approved once by the user and has not been run yet.
+  The full Cloudflare `e2e-m4` (deploys to and wipes `alethio-dev`) PASS
+  at `29c058d`: 27 370 Durable Object rows, under its 32 000 budget. It
+  first needed `29c058d`: `agentctl deploy` and the row counter had relied
+  on the cloud proxy for the token and now send `CLOUDFLARE_API_TOKEN`.
 - `scripts/test-all.sh` ALL GREEN (19 suites). On the Mac the control-plane
   (316 tests), desktop and node (`--features test-auto-allow`) suites pass.
 - README and the roadmap in ARCHITECTURE §12 are updated.
@@ -77,8 +79,7 @@ all on the Evo X2 through `scripts/linux-box/run.sh` (§3):
 - The attacker verification was not run in this session; decide with the
   user whether it is needed before the push.
 
-**Left:** the user's go for the Cloudflare `e2e-m4` run and the push to
-`main`.
+**Left:** the user's go for the push to `main`.
 
 ## 3. Working on the Mac
 
