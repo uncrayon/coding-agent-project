@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { budgetVerdict, byWindow, dailyRowCap, measure, rowsWritten, workersPlan } from "./e2e/cf-rows.mjs";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { budgetVerdict, byWindow, curlConfig, dailyRowCap, measure, rowsWritten, workersPlan } from "./e2e/cf-rows.mjs";
 
 test("a run over the budget fails on the measured rows, whatever the log-based estimate said", () => {
   assert.equal(budgetVerdict({ rows: 26_654, settled: true }, 25_000), "fail");
@@ -74,4 +76,33 @@ test("each rows query differs from the last, so analytics cannot answer it with 
   assert.notEqual(sent[0], sent[1]);
   assert.notEqual(sent[0].match(/limit: (\d+)/)[1], sent[1].match(/limit: (\d+)/)[1], "the limit differs too, in case the cache keys on the SQL");
   assert.deepEqual([a.rows, a.last, b.rows], [7, "2026-11-07T07:47:00Z", 7]);
+});
+
+test("curl reads the token and the body from the stdin config, never argv; the proxy's placeholder sends no header", async () => {
+  const seen = [];
+  const srv = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      seen.push([req.headers.authorization, body]);
+      res.end("{}");
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/graphql`;
+  const run = (cfg) => new Promise((resolve, reject) => {
+    const c = spawn("curl", ["-sS", "-X", "POST", url, "-H", "content-type: application/json", "-K", "-"], { stdio: ["pipe", "ignore", "inherit"] });
+    c.on("error", reject);
+    c.on("close", resolve);
+    c.stdin.end(cfg);
+  });
+  const body = { query: 'a "quoted" \\ value', variables: { a: "acc" } };
+  try {
+    await run(curlConfig(body, "test-token-abc"));
+    await run(curlConfig(body, "proxy-injected"));
+    await run(curlConfig(null, undefined));
+    assert.deepEqual(seen, [["Bearer test-token-abc", JSON.stringify(body)], [undefined, JSON.stringify(body)], [undefined, ""]]);
+  } finally {
+    srv.close();
+  }
 });

@@ -39,3 +39,28 @@ test("cfRequest returns any other error at once", async () => {
     srv.close();
   }
 });
+
+test("cfRequest sends CLOUDFLARE_API_TOKEN as a bearer token, and nothing for the proxy's placeholder", async () => {
+  const seen: (string | undefined)[] = [];
+  const srv = createServer((req, res) => {
+    seen.push(req.headers.authorization);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const before = process.env.CLOUDFLARE_API_TOKEN;
+  try {
+    const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}/accounts`;
+    process.env.CLOUDFLARE_API_TOKEN = "test-token-abc";
+    await cfRequest(url, 1);
+    process.env.CLOUDFLARE_API_TOKEN = "proxy-injected";
+    await cfRequest(url, 1);
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    await cfRequest(url, 1);
+    assert.deepEqual(seen, ["Bearer test-token-abc", undefined, undefined]);
+  } finally {
+    if (before === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+    else process.env.CLOUDFLARE_API_TOKEN = before;
+    srv.close();
+  }
+});
