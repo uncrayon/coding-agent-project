@@ -9,3 +9,4 @@ dist/
 *.sqlite-wal
 apps/control-plane/src/generated/web-assets.ts
 .probe/
+video/out/
