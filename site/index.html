@@ -261,6 +261,40 @@ section { border-top: 1px solid var(--line); padding: 72px 0; }
 .alpha h2 { font-size: clamp(28px, 4vw, 40px); }
 .alpha .sub { margin-bottom: var(--space-32); }
 
+/* Alpha list form */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+.join { max-width: 560px; }
+.join-row { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.join input[type="email"] { flex: 1 1 240px; min-width: 0; height: 44px; padding: 0 var(--space-12); border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+  background: var(--surface-sunken); color: var(--ink); font: 400 15px/1 var(--font-sans); }
+.join input[type="email"]::placeholder { color: var(--ink-faint); }
+.join input[type="email"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.btn.primary { height: 44px; background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; }
+.btn.primary:hover { background: var(--accent); filter: brightness(1.06); }
+.btn.primary[disabled] { opacity: .6; cursor: progress; }
+.join-note { margin: var(--space-8) 0 0; font-size: 12.5px; line-height: 18px; color: var(--ink-faint); }
+.join-note a { color: var(--ink-muted); }
+.join-err { margin: var(--space-8) 0 0; font-size: 13.5px; color: var(--status-failed); }
+.join-ok { display: flex; align-items: center; gap: var(--space-8); margin: 0 0 var(--space-12); font-weight: 600; }
+.join-ok svg { width: 14px; height: 14px; color: var(--status-done); }
+.join-more { border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); padding: var(--space-16); }
+.join-more p.ask { margin: 0 0 var(--space-12); color: var(--ink-muted); font-size: 13.5px; }
+.join fieldset { border: 0; margin: 0 0 var(--space-12); padding: 0; }
+.join legend { padding: 0; margin-bottom: var(--space-8); font: 600 11px/14px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-faint); }
+.opts { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.opt { position: relative; }
+.opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.opt span { display: inline-flex; align-items: center; gap: var(--space-6); height: 32px; padding: 0 var(--space-12); border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+  background: var(--surface-raised); color: var(--ink-muted); font: 500 13px/1 var(--font-sans); }
+.opt span b { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: var(--radius-xs); border: 1px solid var(--line-strong); font: 600 9.5px/1 var(--font-mono); }
+.opt input:checked + span { color: var(--ink); background: var(--surface-hover); border-color: var(--ink-faint); box-shadow: inset 0 0 0 1px var(--ink-faint); }
+.opt input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+.saved { font: 500 12px/16px var(--font-mono); color: var(--ink-faint); min-height: 16px; margin: 0; }
+.or-x { margin-top: var(--space-16); font-size: 13.5px; color: var(--ink-faint); }
+.or-x a { color: var(--ink-muted); }
+.privacy { flex-basis: 100%; max-width: 760px; margin: 0; line-height: 19px; }
+
 footer { border-top: 1px solid var(--line); padding: var(--space-32) 0 var(--space-48); color: var(--ink-faint); font-size: 13px; }
 footer .wrap { display: flex; flex-wrap: wrap; gap: var(--space-12) var(--space-32); justify-content: space-between; }
 footer a { color: var(--ink-muted); }
@@ -302,10 +336,41 @@ footer a { color: var(--ink-muted); }
           <li class="chip"><b>PI</b>Pi</li>
           <li class="chip"><b>DS</b>DeepSeek Harness</li>
         </ul>
-        <div class="follow">
-          <a class="btn" href="https://x.com/uarayon" rel="noopener"><svg aria-hidden="true"><use href="#g-x"/></svg>Follow @uarayon for the alpha</a>
-          <span>Alpha opening soon.</span>
-        </div>
+        <form class="join" action="/api/signup" method="post">
+          <input type="hidden" name="source" value="hero">
+          <div class="hp" aria-hidden="true"><label>Company <input name="company" tabindex="-1" autocomplete="off"></label></div>
+          <div class="join-step1">
+            <div class="join-row">
+              <label class="sr" for="email-hero">Email</label>
+              <input id="email-hero" type="email" name="email" required maxlength="254" autocomplete="email" placeholder="you@example.com">
+              <button type="submit" class="btn primary">Join the alpha list</button>
+            </div>
+            <p class="join-note">Only to tell you about the alpha. Unsubscribe any time. <a href="#privacy">Privacy</a></p>
+          </div>
+          <div class="join-more" hidden>
+            <p class="join-ok"><svg aria-hidden="true"><use href="#g-done"/></svg>You're on the list. We'll email you when the alpha opens.</p>
+            <p class="ask">Two optional questions help us pick the first testers.</p>
+            <fieldset>
+              <legend>I'm a</legend>
+              <div class="opts">
+                <label class="opt"><input type="radio" name="role" value="vibe-coder"><span>Vibe coder</span></label>
+                <label class="opt"><input type="radio" name="role" value="software-engineer"><span>Software engineer</span></label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>I use</legend>
+              <div class="opts">
+                <label class="opt"><input type="checkbox" name="harnesses" value="claude-code"><span><b>CC</b>Claude Code</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="codex"><span><b>CX</b>Codex</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="pi"><span><b>PI</b>Pi</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="deepseek-harness"><span><b>DS</b>DeepSeek Harness</span></label>
+              </div>
+            </fieldset>
+            <p class="saved" aria-live="polite"></p>
+          </div>
+          <p class="join-err" role="alert" hidden></p>
+        </form>
+        <p class="or-x">Or follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a> for the date.</p>
       </div>
 
       <div class="panel" role="img" aria-label="Example session in Alethio: a Claude Code lead with a Codex agent on a cloud server and a Pi reviewer, and Codex asking for approval to run the tests">
@@ -539,8 +604,42 @@ footer a { color: var(--ink-muted); }
       <div class="alpha">
         <p class="lbl">Alpha</p>
         <h2>Alpha opening soon.</h2>
-        <p class="sub">We're opening Alethio to a small group of vibe coders and software engineers who already work with coding agents. The date will be announced on X.</p>
-        <a class="btn" href="https://x.com/uarayon" rel="noopener"><svg aria-hidden="true"><use href="#g-x"/></svg>Follow @uarayon</a>
+        <p class="sub">We're opening Alethio to a small group of vibe coders and software engineers who already work with coding agents. Leave your email and we'll write when your spot is ready.</p>
+        <form class="join" action="/api/signup" method="post">
+          <input type="hidden" name="source" value="alpha">
+          <div class="hp" aria-hidden="true"><label>Company <input name="company" tabindex="-1" autocomplete="off"></label></div>
+          <div class="join-step1">
+            <div class="join-row">
+              <label class="sr" for="email-alpha">Email</label>
+              <input id="email-alpha" type="email" name="email" required maxlength="254" autocomplete="email" placeholder="you@example.com">
+              <button type="submit" class="btn primary">Join the alpha list</button>
+            </div>
+            <p class="join-note">Only to tell you about the alpha. Unsubscribe any time. <a href="#privacy">Privacy</a></p>
+          </div>
+          <div class="join-more" hidden>
+            <p class="join-ok"><svg aria-hidden="true"><use href="#g-done"/></svg>You're on the list. We'll email you when the alpha opens.</p>
+            <p class="ask">Two optional questions help us pick the first testers.</p>
+            <fieldset>
+              <legend>I'm a</legend>
+              <div class="opts">
+                <label class="opt"><input type="radio" name="role" value="vibe-coder"><span>Vibe coder</span></label>
+                <label class="opt"><input type="radio" name="role" value="software-engineer"><span>Software engineer</span></label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>I use</legend>
+              <div class="opts">
+                <label class="opt"><input type="checkbox" name="harnesses" value="claude-code"><span><b>CC</b>Claude Code</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="codex"><span><b>CX</b>Codex</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="pi"><span><b>PI</b>Pi</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="deepseek-harness"><span><b>DS</b>DeepSeek Harness</span></label>
+              </div>
+            </fieldset>
+            <p class="saved" aria-live="polite"></p>
+          </div>
+          <p class="join-err" role="alert" hidden></p>
+        </form>
+        <p class="or-x">Or follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a> for the date.</p>
       </div>
     </div>
   </section>
@@ -550,7 +649,67 @@ footer a { color: var(--ink-muted); }
   <div class="wrap">
     <span>© 2026 Alethio · <a href="https://x.com/uarayon" rel="noopener">@uarayon</a></span>
     <span>Claude Code, Codex, Pi and DeepSeek Harness are trademarks of their owners. Alethio is not affiliated with them.</span>
+    <p class="privacy" id="privacy"><b>Privacy.</b> If you join the alpha list we keep your email, your optional answers, the country your request came from and when you joined. We use them only to invite you to the alpha and tell you about Alethio. We don't sell or share them. To be removed, reply to any email from us or message <a href="https://x.com/uarayon" rel="noopener">@uarayon</a>, and we'll delete your entry.</p>
   </div>
 </footer>
+
+
+<script>
+(function () {
+  var ERRORS = {
+    email: "That email doesn't look right.",
+    rate: 'Too many tries from this connection. Try again in an hour.'
+  };
+  [].forEach.call(document.querySelectorAll('form.join'), wire);
+
+  function send(body) {
+    return fetch('/api/signup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json().catch(function () { return { ok: false }; }); })
+      .catch(function () { return { ok: false }; });
+  }
+
+  function wire(form) {
+    var err = form.querySelector('.join-err'), saved = form.querySelector('.saved'), btn = form.querySelector('button[type=submit]');
+    var email = null, timer = null;
+    function showErr(code) { err.textContent = ERRORS[code] || "Couldn't save that. Try again in a minute."; err.hidden = false; }
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.hidden = true;
+      btn.disabled = true;
+      var value = form.email.value.trim();
+      send({ email: value, source: form.source.value, company: form.company.value }).then(function (res) {
+        btn.disabled = false;
+        if (!res.ok) return showErr(res.error);
+        email = value;
+        form.querySelector('.join-step1').hidden = true;
+        form.querySelector('.join-more').hidden = false;
+      });
+    });
+
+    // Optional answers save as soon as they change.
+    form.querySelector('.join-more').addEventListener('change', function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        var role = form.querySelector('[name=role]:checked');
+        var hs = [].map.call(form.querySelectorAll('[name=harnesses]:checked'), function (i) { return i.value; });
+        saved.textContent = 'Saving…';
+        send({ email: email, source: form.source.value, role: role ? role.value : undefined, harnesses: hs }).then(function (res) {
+          saved.textContent = res.ok ? 'Saved' : '';
+          if (!res.ok) showErr(res.error);
+        });
+      }, 400);
+    });
+  }
+
+  // After a form post without JavaScript, the worker redirects back with ?joined=1 or ?error=…
+  var q = new URLSearchParams(location.search);
+  if (q.has('joined') || q.has('error')) {
+    var f = document.querySelector('#alpha form');
+    if (f && q.has('joined')) { f.querySelector('.join-step1').hidden = true; f.querySelector('.join-more').hidden = false; f.querySelector('.ask').hidden = true; f.querySelector('fieldset').parentNode.querySelectorAll('fieldset').forEach(function (x) { x.hidden = true; }); }
+    if (f && q.has('error')) { var e2 = f.querySelector('.join-err'); e2.textContent = ERRORS[q.get('error')] || "Couldn't save that. Try again in a minute."; e2.hidden = false; }
+  }
+})();
+</script>
 </body>
 </html>
