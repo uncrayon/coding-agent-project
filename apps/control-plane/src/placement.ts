@@ -34,6 +34,8 @@ export interface Need {
   allowed: NodeAllow;
   /** Never chosen (the node a session is moving away from). */
   exclude: NodeId[];
+  /** M5.1: a conversation's later turns go only to a node that runs agent trees. */
+  agents?: boolean;
 }
 
 export type Placed =
@@ -54,6 +56,8 @@ const workspaceOf = (n: NodeRow, need: Need) => (n.caps ? (n.caps.workspaces ?? 
 const CHECKS: readonly [IneligibleWhy, (n: NodeRow, need: Need) => boolean][] = [
   ["not_allowed", (n, need) => need.allowed !== "any" && !need.allowed.includes(n.node)],
   ["harness_missing", (n, need) => n.caps !== null && !harnessOf(n, need)],
+  // IneligibleWhy has no value for a missing feature; a node whose harness cannot take later turns lacks the harness this session needs.
+  ["harness_missing", (n, need) => need.agents === true && n.caps !== null && !(n.caps.features ?? []).includes("agents")],
   ["harness_not_ready", (n, need) => harnessOf(n, need) !== undefined && harnessOf(n, need)!.state !== "ready"],
   ["workspace_missing", (n, need) => n.caps !== null && !workspaceOf(n, need)],
   ["workspace_not_ready", (n, need) => workspaceOf(n, need) !== undefined && !workspaceOf(n, need)!.ready],

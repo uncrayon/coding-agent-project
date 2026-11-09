@@ -4,9 +4,10 @@
 // --dev runs the debug shell with a resources dir assembled from this repo (the release node,
 // the repo's workerd, this Node.js, the control-plane bundle, apps/node/harness) under Xvfb.
 // It prints one `OK smoke: …` line, or `FAIL smoke: <why>` and exits 1.
-// --ui drives the setup and main windows through tauri-driver instead and prints `OK ui: …`.
+// --ui drives the setup and main windows through tauri-driver instead, inside a D-Bus session with
+// an unlocked gnome-keyring, and prints `OK ui: …` and `OK smoke dev credential=…` (M5.1 D2).
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, copyFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, copyFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -24,7 +25,7 @@ const WORKERD_ENV = ["ALETHIO_ORIGINS", "ALETHIO_BOOTSTRAP_CODES", "ALETHIO_PAIR
 const NODE_ENV = ["PATH", "HOME", "LANG", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"];
 const PASSED = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"];
 const ui = argv.includes("--ui");
-const tauriDriver = opt("--tauri-driver", join(repo, ".probe/m5/tools/bin/tauri-driver"));
+const tauriDriver = opt("--tauri-driver", join(repo, ".tools/bin/tauri-driver"));
 
 const root = mkdtempSync(join(tmpdir(), "alethio-smoke-"));
 const home = join(root, "home");
@@ -150,15 +151,39 @@ function leftovers() {
   return out;
 }
 
-function viewerRows(cpDir) {
+/** Unrevoked `devices` rows of `kind` in UserDO's SQLite, read independently of the product. */
+function liveRows(cpDir, kind) {
   const dir = join(cpDir, "control-plane-UserDO");
   if (!existsSync(dir)) return 0;
   let n = 0;
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite")) {
-    const py = "import sqlite3,sys\nc=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\ntry:\n print(c.execute(\"select count(*) from devices where kind='viewer'\").fetchone()[0])\nexcept Exception:\n print(0)";
-    n += Number(execFileSync("python3", ["-c", py, join(dir, f)], { encoding: "utf8" }).trim());
+    const py = "import sqlite3,sys\nc=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\ntry:\n print(c.execute(\"select count(*) from devices where kind=? and revoked_at is null\",(sys.argv[2],)).fetchone()[0])\nexcept Exception:\n print(0)";
+    n += Number(execFileSync("python3", ["-c", py, join(dir, f), kind], { encoding: "utf8" }).trim());
   }
   return n;
+}
+
+const socketInode = (link) => {
+  try {
+    return /^socket:\[(\d+)\]$/.exec(readlinkSync(link))?.[1] ?? null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * `held` when the port's only loopback listener in /proc/net/tcp is a socket both the shell and workerd
+ * hold. workerd takes the passed fd 3 and renumbers it, so the match is by inode, not fd number.
+ */
+function listenerFacts(shellPid, workerdPid, port) {
+  const inodes = (pid) => new Set(readdirSync(`/proc/${pid}/fd`).map((fd) => socketInode(`/proc/${pid}/fd/${fd}`)).filter(Boolean));
+  const hex = port.toString(16).toUpperCase().padStart(4, "0");
+  const listeners = readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1).map((l) => l.trim().split(/\s+/)).filter((f) => f[1] === `0100007F:${hex}` && f[3] === "0A");
+  if (listeners.length !== 1) return `${listeners.length} listeners on 127.0.0.1:${port}`;
+  const inode = listeners[0][9];
+  if (!inodes(shellPid).has(inode)) return `the listener on 127.0.0.1:${port} (socket ${inode}) is not an fd of the shell`;
+  if (!inodes(workerdPid).has(inode)) return `workerd does not serve the shell's listener (socket ${inode})`;
+  return "held";
 }
 
 async function main() {
@@ -184,8 +209,11 @@ async function main() {
     return h.length && h.every((x) => x.state !== "broken" || !x.probe || x.probe.next_at === null) && h;
   });
   facts.push(`harnesses ready=${ready.filter((h) => h.state === "ready").map((h) => h.id).sort().join(",") || "none"}`);
-  await until("a viewer row in UserDO (the main window claimed its #view code)", 60_000, () => viewerRows(join(data, "cp")) > 0);
-  facts.push("viewer claimed");
+  await until("a viewer row in UserDO (no session bus: the shell claims a viewer)", 60_000, () => liveRows(join(data, "cp"), "viewer") > 0);
+  const cred = state().credential;
+  if (cred.t !== "view" || cred.reason.t !== "no_secret_store") fail(`without a session bus the credential is ${JSON.stringify(cred)}`);
+  if (liveRows(join(data, "cp"), "desktop") !== 0) fail("a desktop row without a secret store");
+  facts.push(`viewer claimed by the shell (${cred.reason.detail})`);
 
   const w = guarded(healthy("workerd").pid);
   const n = guarded(healthy("node").pid);
@@ -291,7 +319,13 @@ async function uiMain() {
   const display = await startXvfb();
   const env = shellEnv(display);
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const td = spawn(tauriDriver, ["--port", String(port), "--native-port", String(port + 1), "--native-driver", "/usr/bin/WebKitWebDriver"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const xdg = join(root, "xdg");
+  mkdirSync(xdg, { recursive: true });
+  chmodSync(xdg, 0o700);
+  const keyring = `smoke-${randomBytes(6).toString("hex")}`;
+  const inBus = 'printf %s "$SMOKE_KEYRING_PW" | gnome-keyring-daemon --unlock --components=secrets > /dev/null && unset SMOKE_KEYRING_PW && exec "$@"';
+  const tdArgs = ["--port", String(port), "--native-port", String(port + 1), "--native-driver", "/usr/bin/WebKitWebDriver"];
+  const td = spawn("dbus-run-session", ["--", "sh", "-c", inBus, "sh", tauriDriver, ...tdArgs], { env: { ...env, XDG_RUNTIME_DIR: xdg, SMOKE_KEYRING_PW: keyring }, stdio: ["ignore", "pipe", "pipe"] });
   spawned.push(td);
   const tdLog = join(root, "tauri-driver.log");
   td.stdout.on("data", (d) => appendFileSync(tdLog, d));
@@ -302,10 +336,19 @@ async function uiMain() {
   const facts = [];
   await until("workerd and node healthy", 60_000, () => dataDir() && healthy("workerd") && healthy("node"));
   const cpPort = state().port;
+  const shellPid = state().pid;
+  if (!readFileSync(`/proc/${shellPid}/environ`, "utf8").split("\0").some((e) => e.startsWith("DBUS_SESSION_BUS_ADDRESS="))) fail("the shell runs without the session bus");
   const setup = await until("the setup window", 30_000, () => wd.window((u) => u.startsWith("tauri://") || u.includes("tauri.localhost")));
   await until("two healthy sidecars in the setup window", 30_000, async () => (await wd.exec("return [...document.querySelectorAll('[data-testid=sidecar][data-state=healthy]')].length")) === 2);
-  const chips = await wd.exec("return [...document.querySelectorAll('[data-testid=harness]')].map(e => e.dataset.id + '=' + e.dataset.view)");
-  if (!chips.length) fail("the setup window shows no harness");
+  const credEl = await until("the credential block settles", 30_000, () => wd.exec("const e = document.querySelector('[data-testid=credential]'); return e && e.dataset.state !== 'checking' && { state: e.dataset.state, store: e.dataset.store ?? null, approvals: e.dataset.approvals ?? null, text: e.textContent }"));
+  if (credEl.state !== "full" || credEl.store !== "secret_service") fail(`the setup window shows ${JSON.stringify(credEl)}`);
+  const runCred = state().credential;
+  if (runCred.t !== "full" || runCred.store !== "secret_service") fail(`state.json credential is ${JSON.stringify(runCred)}`);
+  facts.push(`setup shows full control (${credEl.text.trim()})`);
+  const chips = await until("harness chips in the setup window", 30_000, async () => {
+    const c = await wd.exec("return [...document.querySelectorAll('[data-testid=harness]')].map(e => e.dataset.id + '=' + e.dataset.view)");
+    return c.length && c;
+  }).catch(async (e) => fail(`${e.message}; setup page: ${await wd.exec("return document.querySelector('main').innerText + ' | ' + document.getElementById('key-result').textContent")}`));
   facts.push(`setup shows sidecars and harnesses (${chips.join(",")})`);
 
   const key = `sk-smoke-${randomBytes(16).toString("hex")}`;
@@ -331,8 +374,28 @@ async function uiMain() {
   facts.push("phone code and QR shown after it");
   if (readFileSync(join(dataDir(), "run/state.json"), "utf8").includes(shown.replaceAll(" ", "").slice(4))) fail("state.json holds the phone code");
 
-  await until("the main window", 10_000, () => wd.window((u) => u.startsWith(`http://127.0.0.1:${cpPort}`)));
-  const cmds = [["desktop_status", {}], ["set_provider_key", { req: { provider: "deepseek", key: "x" } }], ["pair_phone", {}], ["reset_pairing", {}], ["set_lan", { on: true }], ["open_main", {}]];
+  const mainUrl = await until("the main window at cp://localhost", 10_000, async () => (await wd.window((u) => u.startsWith("cp://localhost"))) && wd.exec("return location.href"));
+  const me = await wd.execAsync("const done = arguments[arguments.length - 1]; fetch('/api/me').then(async (r) => done({ status: r.status, body: await r.json().catch(() => null) }), (e) => done({ error: String(e) }))");
+  if (me.status !== 200 || me.body?.kind !== "desktop") fail(`the main window's GET /api/me answered ${JSON.stringify(me)}`);
+  facts.push(`main window's /api/me is the desktop (${me.body.permissions.join(",")})`);
+  const cookies = await wd.exec("return document.cookie");
+  if (cookies) fail(`the main window can read cookies: ${cookies}`);
+  const desktopRows = liveRows(join(dataDir(), "cp"), "desktop");
+  const viewerRowsNow = liveRows(join(dataDir(), "cp"), "viewer");
+  const workerdNow = guarded(await until("workerd healthy after the pairing restart", 30_000, () => healthy("workerd")?.pid));
+  const listener = listenerFacts(shellPid, workerdNow, cpPort);
+  if (desktopRows !== 1 || viewerRowsNow !== 0 || listener !== "held") fail(`desktop_rows=${desktopRows} viewer_rows=${viewerRowsNow} listener=${listener}`);
+  const cmds = [
+    ["desktop_status", {}],
+    ["set_provider_key", { req: { provider: "deepseek", key: "x" } }],
+    ["pair_phone", {}],
+    ["reset_pairing", {}],
+    ["set_lan", { on: true }],
+    ["open_main", {}],
+    ["claim_code", { req: { code: "0421-123456789012" } }],
+    ["set_view_only", { on: true }],
+    ["retry_credential", {}],
+  ];
   const results = await wd.execAsync(
     "const done = arguments[arguments.length - 1]; const i = window.__TAURI_INTERNALS__; if (!i) return done(arguments[0].map(() => 'absent'));" +
       "Promise.all(arguments[0].map(([c, a]) => i.invoke(c, a).then(() => 'ok', (e) => 'refused: ' + e))).then(done);",
@@ -341,11 +404,15 @@ async function uiMain() {
   const allowed = results.map((r, i) => [cmds[i][0], r]).filter(([, r]) => !(r === "absent" || r.startsWith("refused")));
   if (allowed.length) fail(`the main window invoked ${allowed.map(([c]) => c)}`);
   facts.push("main window invoke of each command refused");
+  const handles = (await wd.req("GET", wd.s("/window/handles"))).length;
   await wd.exec("location.href = 'http://example.com/'");
   await sleep(1500);
+  await wd.exec("window.open('https://example.com/')");
+  await sleep(1000);
   const after = await wd.exec("return location.href");
-  if (!after.startsWith(`http://127.0.0.1:${cpPort}`)) fail(`the main window navigated to ${after}`);
-  facts.push("main window refuses navigation to http://example.com");
+  if (!after.startsWith("cp://localhost")) fail(`the main window navigated to ${after}`);
+  if ((await wd.req("GET", wd.s("/window/handles"))).length !== handles) fail("window.open opened a window");
+  facts.push("main window refuses navigation to http://example.com and new windows");
   void setup;
   const { pid } = state();
   const sidecarPids = state().sidecars.map((v) => v.pid).filter(Boolean);
@@ -354,6 +421,7 @@ async function uiMain() {
   await until("the shell and its sidecars exit after SIGTERM", 30_000, () => [pid, ...sidecarPids].every(gone));
   await wd.req("DELETE", `/session/${wd.id}`).catch(() => {});
   console.log(`OK ui: ${facts.join(", ")}`);
+  console.log(`OK smoke dev credential=${runCred.t} store=${runCred.store} main=${new URL(mainUrl).protocol}//${new URL(mainUrl).host} desktop_rows=${desktopRows} viewer_rows=${viewerRowsNow} listener=${listener}`);
 }
 
 let code = 0;

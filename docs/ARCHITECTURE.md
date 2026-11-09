@@ -743,8 +743,27 @@ docs/
   first; approvals stay on a paired phone (see `apps/desktop/README.md`).
   The node builds and runs on macOS. Moved ahead of computer use on the
   user's request (2026-11-06) so the product can be tested on their machine.
-- **M6, CUA** in a VM, host opt-in (`docs/M6-PLAN.md`).
+- **M5.1, every device a full client:** the desktop starts, messages, stops
+  and approves; the phone keeps full control. The desktop's credential lives
+  in the OS secret store (macOS Keychain, Linux Secret Service), never in the
+  web view, which reaches the control plane through the shell's `cp://`
+  scheme; no secret store means view-only with the reason shown. A per-user
+  "approvals only from the phone" setting, on by default, is enforced by the
+  control plane (`docs/M5.1-PLAN.md`).
+- **M5.2, light and ARM:** a headless install of the node and workerd as a
+  service (systemd, launchd); linux-arm64 builds; a client-only desktop mode
+  that connects to a remote control plane instead of running sidecars;
+  memory-based session limits per machine; ARM acceptance under emulation and
+  on real hardware. workerd has no 32-bit ARM build, so a Raspberry Pi needs a
+  64-bit OS.
+- **M6, CUA** in a VM, host opt-in (`docs/M6-PLAN.md`, revision 2; it was
+  numbered M5 before the desktop app moved ahead of it).
 - **M7, high-level mode** with recipes.
+
+Device test order (the user's): a Mac Pro as the full local desktop first,
+then an AMD Evo X2 (128 GB, Linux) as the always-on home node and second
+machine, then a MacBook Air (8 GB) as the light client and low-memory local
+run. No ARM Linux hardware yet.
 
 **M5 decision.** The desktop ships as a `.deb` built and tested in the Linux container and as per-arch DMGs, ad hoc signed, built by the `desktop` workflow on macOS runners and kept as run artifacts; `scripts/ci-mac.sh` is the only trigger and holds the milestone to 8 runs and 2,000 billed minutes. A universal app would need both Codex binaries.
 

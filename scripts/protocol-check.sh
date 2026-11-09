@@ -30,6 +30,17 @@ node scripts/protocol-compare.mjs "$tmp/rust.jsonl" "$tmp/ts.jsonl" "$tmp/rust-v
 target/debug/jcs-check "$proto/fixtures/replication/log.json" >"$tmp/jcs.json"
 node scripts/protocol-m4.mjs "$tmp/rust.jsonl" "$tmp/ts.jsonl" "$tmp/jcs.json" "$proto/fixtures/replication/log.json"
 
+# M5.1: the summary with the fixtures new since M5, and every M5 valid fixture parsed again.
+m5=b9a464a
+git cat-file -e "$m5^{commit}" 2>/dev/null || { echo "FAIL compat: commit $m5 (M5) is not in this clone; fetch it"; exit 1; }
+mkdir -p "$tmp/m5"
+git archive "$m5" "$proto/fixtures/valid" | tar -x -C "$tmp/m5"
+mapfile -t m5_fixtures < <(find "$tmp/m5" -name '*.json' | sort)
+target/debug/parse-corpus "${m5_fixtures[@]}" >"$tmp/m5-rust.jsonl"
+node "$proto/ts/test/parse-corpus.ts" "${m5_fixtures[@]}" >"$tmp/m5-ts.jsonl"
+comm -13 <(git ls-tree -r --name-only "$m5" "$proto/fixtures/valid" "$proto/fixtures/invalid" | sort) <(printf '%s\n' "${fixtures[@]}" | sort) | sed "s#^$proto/fixtures/##" >"$tmp/new.txt"
+node scripts/protocol-compat.mjs "$tmp/rust.jsonl" "$tmp/ts.jsonl" "$tmp/m5-rust.jsonl" "$tmp/m5-ts.jsonl" "$gen" "$tmp/new.txt"
+
 brands_file=$proto/ts/test/brands.check.ts
 expected=$(grep -c '@ts-expect-error' "$brands_file")
 (cd "$proto/ts" && node_modules/.bin/tsc -p tsconfig.json)

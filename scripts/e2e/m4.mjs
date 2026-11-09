@@ -84,7 +84,11 @@ function expect(what, ok, detail = "") {
 }
 const dirs = Object.fromEntries(["cp-local", "node1", "home1", "work", "cf", "screens", "logs", "repos", "n2ctx"].map((d) => [d, join(RUN, d)]));
 for (const [k, d] of Object.entries(dirs)) if (k !== "cp-local") mkdirSync(d, { recursive: true });
-const SENTINEL = `sentinel-${randomBytes(8).toString("hex")}`;
+// The DeepSeek key the node holds, and the literal every leak scan looks for: the real key when
+// DEEPSEEK_API_KEY is set, else a sentinel that a cloud session's proxy swaps for the real key.
+/** The CA bundle node 2 and Celld trust: the cloud session's (its proxy re-signs TLS), else the system's. */
+const CA_BUNDLE = [process.env.SSL_CERT_FILE, process.env.NODE_EXTRA_CA_CERTS, "/root/.ccr/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"].find((f) => f && existsSync(f));
+const SENTINEL = process.env.DEEPSEEK_API_KEY || `sentinel-${randomBytes(8).toString("hex")}`;
 const REPL_SECRET = randomBytes(32).toString("hex");
 const SEAL_KEY = randomBytes(32).toString("base64");
 const secrets = { sentinel: SENTINEL, repl: REPL_SECRET, seal: SEAL_KEY };
@@ -213,8 +217,9 @@ class LocalCp {
 
 function startHelper(script, args, sink, env = {}) {
   const proc = spawn(process.execPath, [join(root, script), ...args], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
-  const ready = new Promise((resolve) => {
+  const ready = new Promise((resolve, reject) => {
     createInterface({ input: proc.stdout }).on("line", (l) => (sink.push(l), (l.startsWith("LISTENING") || l.startsWith("RELAY")) && resolve(l)));
+    proc.on("exit", (code, signal) => reject(new Fail(`${script} exited ${code ?? signal} before it listened: ${sink.slice(-3).join(" | ")}`)));
   });
   createInterface({ input: proc.stderr }).on("line", (l) => sink.push(l));
   return { proc, ready };
@@ -223,7 +228,7 @@ const gate = async (open) => (await fetch(`http://127.0.0.1:${PORT + 2}/__gate`,
 
 /** agentctl as a child process; async, so the writer and pollers keep running while it works. */
 async function agentctl(args, input = "") {
-  const proc = spawn(process.execPath, [join(root, "packages/agentctl/src/main.ts"), ...args, "--state", join(dirs.cf, "agentctl.json")], { env: { ...process.env, CLOUDFLARE_API_TOKEN: "proxy-injected" }, stdio: ["pipe", "pipe", "pipe"] });
+  const proc = spawn(process.execPath, [join(root, "packages/agentctl/src/main.ts"), ...args, "--state", join(dirs.cf, "agentctl.json")], { env: { ...process.env, CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || "proxy-injected" }, stdio: ["pipe", "pipe", "pipe"] });
   proc.stdin.end(input);
   let stdout = "";
   let stderr = "";
@@ -513,9 +518,8 @@ async function startCelld() {
   const cfg = JSON.parse(readFileSync(join(root, "apps/control-plane/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
   cfg.vars = { ALETHIO_ORIGINS: CELLD.url, ALETHIO_CP_ID: CELLD.cp, ALETHIO_CP_INDEX: "3", ALETHIO_CP_URL: CELLD.url, ALETHIO_REPL_SECRET: REPL_SECRET, ALETHIO_REPL_TICK_MS: "1500", ALETHIO_LIVENESS_MS: "10000" };
   writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify(cfg, null, 1), { mode: 0o600 });
-  const ca = process.env.SSL_CERT_FILE ?? process.env.NODE_EXTRA_CA_CERTS ?? "/root/.ccr/ca-bundle.crt";
   const proxy = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? "";
-  const r = spawnSync("docker", ["run", "-d", "--name", CELLD.name, "--label", `alethio.e2e-m4=${root}`, "--network", "host", "-v", `${dir}:/app`, "-v", `${ESBUILD_BIN}:/usr/local/bin/esbuild:ro`, "-v", `${ca}:/etc/alethio/ca.crt:ro`, "-e", "CELLD_ESBUILD=/usr/local/bin/esbuild", "-e", `HTTPS_PROXY=${proxy}`, "-e", `NO_PROXY=127.0.0.1,localhost,${BRIDGE}`, "-e", "DENO_CERT=/etc/alethio/ca.crt", PIN.celld, "dev", "/app", "--host", BRIDGE, "--port", String(PORT + 7), "--clean", "--no-watch", "--logs"], { encoding: "utf8" });
+  const r = spawnSync("docker", ["run", "-d", "--name", CELLD.name, "--label", `alethio.e2e-m4=${root}`, "--network", "host", "-v", `${dir}:/app`, "-v", `${ESBUILD_BIN}:/usr/local/bin/esbuild:ro`, "-v", `${CA_BUNDLE}:/etc/alethio/ca.crt:ro`, "-e", "CELLD_ESBUILD=/usr/local/bin/esbuild", "-e", `HTTPS_PROXY=${proxy}`, "-e", `NO_PROXY=127.0.0.1,localhost,${BRIDGE}`, "-e", "DENO_CERT=/etc/alethio/ca.crt", PIN.celld, "dev", "/app", "--host", BRIDGE, "--port", String(PORT + 7), "--clean", "--no-watch", "--logs"], { encoding: "utf8" });
   if (r.status !== 0) return `docker run: ${r.stderr.trim().split("\n").at(-1)}`;
   temporary.push(["container", CELLD.name]);
   for (let i = 0; i < 60; i++) {
@@ -590,7 +594,7 @@ async function setup() {
   temporary.push(["image", N2_IMAGE]);
 
   const upstream = process.env.HTTPS_PROXY ?? process.env.https_proxy;
-  fwd = startHelper("scripts/e2e/forward.mjs", ["--listen", `${BRIDGE}:${PORT + 3}`, "--upstream", upstream], logs.fwd);
+  fwd = startHelper("scripts/e2e/forward.mjs", ["--listen", `${BRIDGE}:${PORT + 3}`, ...(upstream ? ["--upstream", upstream] : [])], logs.fwd);
   relay = startHelper("scripts/egress-relay.mjs", ["--port", String(PORT + 2)], logs.relay, { NODE_USE_ENV_PROXY: "1" });
   await Promise.all([fwd.ready, relay.ready]);
 
@@ -643,8 +647,7 @@ async function setup() {
   // Node 2: its own container, enrolled through docker exec with a code minted from the page.
   const code = await pageFetch(page, "/api/pair/codes", "POST", { kind: "node" });
   if (code.status !== 200) throw new Error(`node code: ${code.status}`);
-  const ca = process.env.SSL_CERT_FILE ?? process.env.NODE_EXTRA_CA_CERTS ?? "/root/.ccr/ca-bundle.crt";
-  docker("run", "-d", "--name", N2_NAME, "--label", `alethio.e2e-m4=${root}`, "--hostname", "n2", "-v", `${ca}:/etc/alethio/ca.crt:ro`, "-e", `HTTPS_PROXY=http://${BRIDGE}:${PORT + 3}`, "-e", `https_proxy=http://${BRIDGE}:${PORT + 3}`, "-e", `NO_PROXY=${BRIDGE}`, "-e", `no_proxy=${BRIDGE}`, "-e", "SSL_CERT_FILE=/etc/alethio/ca.crt", "-e", "NODE_EXTRA_CA_CERTS=/etc/alethio/ca.crt", N2_IMAGE);
+  docker("run", "-d", "--name", N2_NAME, "--label", `alethio.e2e-m4=${root}`, "--hostname", "n2", "-v", `${CA_BUNDLE}:/etc/alethio/ca.crt:ro`, "-e", `HTTPS_PROXY=http://${BRIDGE}:${PORT + 3}`, "-e", `https_proxy=http://${BRIDGE}:${PORT + 3}`, "-e", `NO_PROXY=${BRIDGE}`, "-e", `no_proxy=${BRIDGE}`, "-e", "SSL_CERT_FILE=/etc/alethio/ca.crt", "-e", "NODE_EXTRA_CA_CERTS=/etc/alethio/ca.crt", N2_IMAGE);
   temporary.push(["container", N2_NAME]);
   dockerIn(`${code.body.code}\n`, "exec", "-i", N2_NAME, "alethio-node", "enroll", "--cp", DEP.local.lan, "--data", "/home/node/data", "--work-root", "/home/node/work", "--code-stdin", "--name", "n2", "--harness-dir", "/opt/alethio/harness", "--node-bin", "/usr/local/bin/node", "--claude-bin", "/nonexistent/claude");
   dockerIn(`${SENTINEL}\n`, "exec", "-i", N2_NAME, "alethio-node", "secrets", "set", "provider/deepseek", "--stdin", "--data", "/home/node/data");

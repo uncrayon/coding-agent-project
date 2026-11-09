@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { attach, call, conf, converged, deployment, post, role, SECRET, until, type Deployment } from "./repl-stack.ts";
+import { attach, call, conf, converged, deployment, post, repl, role, SECRET, TEST_SET, until, type Deployment } from "./repl-stack.ts";
 
 const TOPIC = "TopicDO";
 const NODE = "node:00000000000000000000000001";
@@ -169,6 +169,126 @@ describe("repl-promote (real workerd)", () => {
     for (let i = 1; i <= 6; i++) assert.equal(c.get(ev(i).eid), 1, `event ${i} once`);
     const outcomes = (await call(L, "SessionDO", name, "__query", ["SELECT outcome FROM repl_quarantine WHERE outcome IN ('applied', 'already_present')"])).result.map((r: { outcome: string }) => r.outcome);
     assert.ok(outcomes.includes("already_present") && outcomes.includes("applied"), JSON.stringify(outcomes));
+  });
+
+  test("repl-promote: settings true, false, true survives force-promotion and a repeated resend lands once", async () => {
+    const cls = "UserDO";
+    const name = "user:settings-resend";
+    const settings = (value: boolean) => ({ approvals_from_phone_only: value });
+    assert.deepEqual(await call(L, cls, name, "putSettings", [settings(false)]), { result: settings(false), error: null });
+    await attach([L, R1], cls, name);
+    await converged([L, R1], cls, name);
+    assert.deepEqual(await call(L, cls, name, "putSettings", [settings(true)]), { result: settings(true), error: null });
+    await converged([L, R1], cls, name);
+    assert.deepEqual(await call(L, cls, name, "putSettings", [settings(false)]), { result: settings(false), error: null });
+    await converged([L, R1], cls, name);
+
+    await gate.gate(false);
+    try {
+      assert.deepEqual(await call(L, cls, name, "putSettings", [settings(true)]), { result: settings(true), error: null });
+      assert.deepEqual((await call(R1, cls, name, "settings")).result, settings(false), "the last write is isolated on the old primary");
+      assert.equal((await rpc(R1, cls, name, "force")).result.ok, true);
+      await until("the settings write to be parked", async () => (await rpc(L, cls, name, "quarantine")).result.parked > 0);
+    } finally {
+      await gate.gate(true);
+    }
+    await until("the parked settings write to be re-sent", async () => (await role(L, cls, name)).role === "replica" && (await rpc(L, cls, name, "quarantine")).result.parked === 0);
+    await converged([L, R1], cls, name);
+    for (const d of [L, R1]) assert.deepEqual((await call(d, cls, name, "settings")).result, settings(true), `${d.cp} keeps the final true write`);
+
+    const parked = (await call(L, cls, name, "__query", ["SELECT entry, outcome FROM repl_quarantine WHERE json_extract(entry, '$.cmds[0].method') = 'putSettings'"])).result;
+    assert.equal(parked.length, 1);
+    assert.equal(parked[0].outcome, "applied", "an earlier true is a different write");
+    const cmd = JSON.parse(parked[0].entry).cmds[0];
+    const before = (await role(R1, cls, name)).tip;
+    assert.deepEqual(await repl(R1, cls, name, "resend", { set: TEST_SET, cmd }), { status: 200, body: { ok: true, outcome: "already_present" } });
+    assert.deepEqual((await role(R1, cls, name)).tip, before, "resending the same write adds no log entry");
+  });
+
+  const skill = (body: string) => ({ kind: "skill", name: "resend", description: "resend", body, files: [] });
+  const device = "device:00000000000000000000000001";
+  type Mutation = { method: string; args: unknown[] };
+  const cases: { label: string; cls: string; name: string; setup: Mutation[]; history: Mutation[]; parked: Mutation; query: string; expected: unknown }[] = [
+    {
+      label: "registry put", cls: "RegistryDO", name: "registry:resend-put",
+      setup: [{ method: "put", args: [skill("base"), device] }],
+      history: [{ method: "put", args: [skill("A"), device] }, { method: "put", args: [skill("B"), device] }],
+      parked: { method: "put", args: [skill("A"), device] },
+      query: "SELECT json_extract(body, '$.body') AS body FROM revisions ORDER BY version DESC LIMIT 1", expected: [{ body: "A" }],
+    },
+    {
+      label: "registry remove", cls: "RegistryDO", name: "registry:resend-remove",
+      setup: [{ method: "put", args: [skill("A"), device] }],
+      history: [{ method: "remove", args: ["skill", "resend", device] }, { method: "put", args: [skill("A"), device] }],
+      parked: { method: "remove", args: ["skill", "resend", device] },
+      query: "SELECT op FROM revisions ORDER BY version DESC LIMIT 1", expected: [{ op: "delete" }],
+    },
+    {
+      label: "repo trunk", cls: "RepoDO", name: "repo:default:resend-trunk",
+      setup: [{ method: "createRepo", args: ["resend-trunk", "base"] }],
+      history: [{ method: "createRepo", args: ["resend-trunk", "main"] }, { method: "createRepo", args: ["resend-trunk", "other"] }],
+      parked: { method: "createRepo", args: ["resend-trunk", "main"] },
+      query: "SELECT value FROM settings WHERE key = 'trunk'", expected: [{ value: "main" }],
+    },
+    {
+      label: "repo mirror", cls: "RepoDO", name: "repo:default:resend-mirror",
+      setup: [{ method: "createRepo", args: ["resend-mirror", "main"] }],
+      history: [{ method: "setMirror", args: [{ url: "https://github.com/alethio/resend.git" }] }, { method: "setMirror", args: [null] }],
+      parked: { method: "setMirror", args: [{ url: "https://github.com/alethio/resend.git" }] },
+      query: "SELECT json_extract(value, '$.url') AS url FROM settings WHERE key = 'mirror'", expected: [{ url: "https://github.com/alethio/resend.git" }],
+    },
+    {
+      label: "topic subscription", cls: TOPIC, name: "topic:00000000000000000000000720:resend",
+      setup: [{ method: "subscribe", args: ["root", "session:00000000000000000000000001"] }],
+      history: [{ method: "subscribe", args: ["root", "session:00000000000000000000000002"] }, { method: "subscribe", args: ["root", "session:00000000000000000000000003"] }],
+      parked: { method: "subscribe", args: ["root", "session:00000000000000000000000002"] },
+      query: "SELECT session FROM subscribers WHERE agent = 'root'", expected: [{ session: "session:00000000000000000000000002" }],
+    },
+    {
+      label: "board write without call id", cls: "TaskBoardDO", name: "board:00000000000000000000000721",
+      setup: [{ method: "write", args: ["root", { op: "decide", key: "choice", text: "base" }, null] }],
+      history: [{ method: "write", args: ["root", { op: "decide", key: "choice", text: "A" }, null] }, { method: "write", args: ["root", { op: "decide", key: "choice", text: "B" }, null] }],
+      parked: { method: "write", args: ["root", { op: "decide", key: "choice", text: "A" }, null] },
+      query: "SELECT text FROM decisions WHERE key = 'choice'", expected: [{ text: "A" }],
+    },
+    {
+      label: "token revocation after a new mint", cls: "UserDO", name: "user:resend-revoke",
+      setup: [{ method: "mintA2aToken", args: ["https://a2a.example/resend"] }],
+      history: [{ method: "revokeA2aTokens", args: ["https://a2a.example/resend"] }, { method: "mintA2aToken", args: ["https://a2a.example/resend"] }],
+      parked: { method: "revokeA2aTokens", args: ["https://a2a.example/resend"] },
+      query: "SELECT count(*) AS n FROM a2a_tokens WHERE revoked_at IS NULL", expected: [{ n: 0 }],
+    },
+  ];
+  for (const c of cases) test(`repl-promote: ${c.label} keeps distinct writes and deduplicates genuine resends`, async () => {
+    const mutate = async (m: Mutation) => {
+      const r = await call(L, c.cls, c.name, m.method, m.args);
+      assert.equal(r.error, null, JSON.stringify(r));
+      assert.ok(!r.result?.error, JSON.stringify(r));
+    };
+    for (const m of c.setup) await mutate(m);
+    await attach([L, R1], c.cls, c.name);
+    await converged([L, R1], c.cls, c.name);
+    for (const m of c.history) {
+      await mutate(m);
+      await converged([L, R1], c.cls, c.name);
+    }
+    await gate.gate(false);
+    try {
+      await mutate(c.parked);
+      assert.equal((await rpc(R1, c.cls, c.name, "force")).result.ok, true);
+      await until(`${c.label} to be parked`, async () => (await rpc(L, c.cls, c.name, "quarantine")).result.parked > 0);
+    } finally {
+      await gate.gate(true);
+    }
+    await until(`${c.label} to be re-sent`, async () => (await role(L, c.cls, c.name)).role === "replica" && (await rpc(L, c.cls, c.name, "quarantine")).result.parked === 0);
+    await converged([L, R1], c.cls, c.name);
+    for (const d of [L, R1]) assert.deepEqual((await call(d, c.cls, c.name, "__query", [c.query])).result, c.expected, `${d.cp}: ${c.label}`);
+    const rows = (await call(L, c.cls, c.name, "__query", ["SELECT entry, outcome FROM repl_quarantine WHERE outcome = 'applied'"])).result;
+    assert.equal(rows.length, 1, "the isolated write was applied");
+    const cmd = JSON.parse(rows[0].entry).cmds[0];
+    const before = (await role(R1, c.cls, c.name)).tip;
+    assert.deepEqual(await repl(R1, c.cls, c.name, "resend", { set: TEST_SET, cmd }), { status: 200, body: { ok: true, outcome: "already_present" } });
+    assert.deepEqual((await role(R1, c.cls, c.name)).tip, before);
   });
 
   test("repl-promote: a parked mintA2aToken is listed not_resendable and never sent", async () => {

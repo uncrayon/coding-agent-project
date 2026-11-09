@@ -54,6 +54,11 @@ impl AppDirs {
         self.run.join("lock")
     }
 
+    /// The viewer credential (view power only), mode 0600. The desktop credential has no file.
+    pub fn viewer_cred(&self) -> PathBuf {
+        self.run.join("viewer.cred")
+    }
+
     pub fn log(&self, name: &str) -> PathBuf {
         self.logs.join(format!("{name}.log"))
     }

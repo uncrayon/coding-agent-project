@@ -1,6 +1,6 @@
-// What a view credential can read (docs/M5-PLAN.md §3): with every kind of secret seeded, no VIEW
+// What a view credential can read (docs/M5-PLAN.md §3): with every kind of secret seeded, no read
 // response and no frame of the session stream carries one, in any common encoding. A route that
-// leaked one would have to move to FULL.
+// leaked one would have to move past read.
 import type { NodeId, SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
@@ -118,12 +118,12 @@ describe("sentinel", () => {
     await s?.stop();
   });
 
-  test("sentinel: no VIEW response body or header and no stream frame of the first 5 s carries a seeded secret", async () => {
+  test("sentinel: no read response body or header and no stream frame of the first 5 s carries a seeded secret", async () => {
     const eid = (await events(s, p, session)).at(-1).eid as string;
     const version = (await s.api("/api/registry", { cookie: p.cookie })).body.version as number;
     assert.equal((await s.api("/api/repos/a", { method: "PUT", body: {}, cookie: p.cookie })).status, 200);
     const values = { "[0-7][0-9A-HJKMNP-TV-Z]{25}": session.slice("session:".length), ".+": encodeURIComponent(eid), "\\d{1,15}": String(version), "[a-z][a-z0-9-]{0,31}": "a" };
-    const view = entries(await loadIndex()).filter((e) => isDevice(e.auth) && e.auth.device === "view");
+    const view = entries(await loadIndex()).filter((e) => isDevice(e.auth) && e.auth.device === "read" && e.method === "GET");
     let read = 0;
     for (const e of view) {
       for (const path of samplePaths(e.path, values)) {
@@ -141,7 +141,7 @@ describe("sentinel", () => {
         assert.deepEqual(leaks([...r.headers].map(([k, v]) => `${k}: ${v}`).join("\n"), secrets), [], `${path} headers`);
       }
     }
-    assert.ok(read >= 12, `read ${read} VIEW responses`);
+    assert.ok(read >= 12, `read ${read} read responses`);
     const items = (await (await fetch(`${s.url}/api/work-items`, { headers: { cookie: viewer } })).json()) as unknown[];
     assert.equal(items.length, 1, "the work item the webhook made is visible, without its secret");
   });

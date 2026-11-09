@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    CpId, CpToNode, EventId, HarnessInfo, Job, JobResult, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities, PROTOCOL_VERSION,
+    CpId, CpToNode, EventId, GatewayModel, HarnessInfo, Job, JobResult, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities, PROTOCOL_VERSION,
     RejectReason, Seq, SessionId, parse_cp_to_node,
 };
 use futures::future::BoxFuture;
@@ -75,6 +75,10 @@ pub struct Opts {
     /// `hello`. A change after `welcome` closes the link (debounced 2 s) so the next `hello`
     /// carries it, since this control plane takes no `capabilities` frame.
     pub harnesses: Option<tokio::sync::watch::Receiver<Vec<HarnessInfo>>>,
+    /// The gateway's models with whether a key is stored for each, replacing
+    /// `Link::capabilities.gateway.models` the same way: a key set while the node runs makes
+    /// its models available on every client.
+    pub models: Option<tokio::sync::watch::Receiver<Vec<GatewayModel>>>,
 }
 
 /// How long harness changes are gathered before the link reconnects to report them.
@@ -86,7 +90,7 @@ const NOT_YET_RETRY: Duration = Duration::from_millis(250);
 
 impl Opts {
     pub fn new(cps: Option<Arc<CpUrls>>) -> Self {
-        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default(), harnesses: None }
+        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default(), harnesses: None, models: None }
     }
 }
 
@@ -222,9 +226,13 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
     };
 
     let mut harnesses = opts.harnesses.clone();
+    let mut models = opts.models.clone();
     let mut capabilities = link.capabilities.clone();
     if let Some(rx) = harnesses.as_mut() {
         capabilities.harnesses = rx.borrow_and_update().clone();
+    }
+    if let Some(rx) = models.as_mut() {
+        capabilities.gateway.models = rx.borrow_and_update().clone();
     }
     let hello = json!({
         "t": "hello",
@@ -244,18 +252,12 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
     let mut ping = tokio::time::interval(link.ping_every);
     ping.tick().await;
     let mut report_at: Option<tokio::time::Instant> = None;
-    let mut sent = capabilities.harnesses.clone();
+    let mut sent = (capabilities.harnesses.clone(), capabilities.gateway.models.clone());
     let mut updates = false;
-    let changed = async |h: &mut Option<tokio::sync::watch::Receiver<Vec<HarnessInfo>>>| -> Option<Vec<HarnessInfo>> {
-        let Some(rx) = h else { return std::future::pending().await };
-        let closed = rx.changed().await.is_err();
-        let now = rx.borrow_and_update().clone();
-        if closed {
-            *h = None;
-        }
-        Some(now)
-    };
     let mut latest = sent.clone();
+    let due = |latest: &(Vec<HarnessInfo>, Vec<GatewayModel>), sent: &(Vec<HarnessInfo>, Vec<GatewayModel>), at: Option<tokio::time::Instant>| {
+        if latest == sent { None } else { Some(at.unwrap_or_else(|| tokio::time::Instant::now() + REPORT_DEBOUNCE)) }
+    };
     let report = async |at: Option<tokio::time::Instant>| match at {
         Some(t) => tokio::time::sleep_until(t).await,
         None => std::future::pending().await,
@@ -352,12 +354,15 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
             }
             now = changed(&mut harnesses) => {
                 if let Some(now) = now {
-                    if now == sent {
-                        report_at = None;
-                    } else {
-                        report_at.get_or_insert(tokio::time::Instant::now() + REPORT_DEBOUNCE);
-                    }
-                    latest = now;
+                    latest.0 = now;
+                    report_at = due(&latest, &sent, report_at);
+                }
+                continue;
+            }
+            now = changed(&mut models) => {
+                if let Some(now) = now {
+                    latest.1 = now;
+                    report_at = due(&latest, &sent, report_at);
                 }
                 continue;
             }
@@ -368,7 +373,7 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
                     let _ = ws.close(None).await;
                     return Ok(Outcome::Closed { welcomed });
                 }
-                capabilities.harnesses = latest.clone();
+                (capabilities.harnesses, capabilities.gateway.models) = latest.clone();
                 ws.send(Message::text(json!({ "t": "capabilities", "capabilities": capabilities }).to_string())).await?;
                 eprintln!("connector: reported harness state in a capabilities frame");
                 sent = latest.clone();
@@ -379,6 +384,17 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
             send_batches(store, &mut ws, &mut in_flight, &parked).await?;
         }
     }
+}
+
+/// The next value of a watched capability, or never once its sender is gone and the last value was taken.
+async fn changed<T: Clone>(h: &mut Option<tokio::sync::watch::Receiver<T>>) -> Option<T> {
+    let Some(rx) = h else { return std::future::pending().await };
+    let closed = rx.changed().await.is_err();
+    let now = rx.borrow_and_update().clone();
+    if closed {
+        *h = None;
+    }
+    Some(now)
 }
 
 /// Decides whether a rejected session can be resent. On a gap the control plane lacks rows

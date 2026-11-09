@@ -1,6 +1,7 @@
 // Bundles the Worker into dist/worker.js (or <dir>/worker.js with --out <dir>) with the PWA from
 // apps/web/dist inlined as the `alethio:web-assets` module, then fails if the gzipped bundle is
 // over the budget. The only esbuild setup for the Worker: apps/web/test/stack.mjs calls this too.
+// `apps/web/csp.txt` rides along as the `Content-Security-Policy` of every asset reply.
 import { build } from "esbuild";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -44,6 +45,8 @@ function assets() {
 }
 
 const webAssets = assets();
+// One policy for the phone and the desktop shell, which sends the same file on its scheme replies.
+const csp = readFileSync(join(here, "../web/csp.txt"), "utf8").trim();
 await build({
   entryPoints: [join(here, "src/index.ts")],
   outfile,
@@ -59,7 +62,7 @@ await build({
       setup(b) {
         b.onResolve({ filter: /^alethio:web-assets$/ }, (a) => ({ path: a.path, namespace: "web-assets" }));
         b.onLoad({ filter: /.*/, namespace: "web-assets" }, () => ({
-          contents: `export const ASSETS = ${JSON.stringify(webAssets)};`,
+          contents: `export const ASSETS = ${JSON.stringify(webAssets)};\nexport const CSP = ${JSON.stringify(csp)};`,
           loader: "js",
         }));
       },

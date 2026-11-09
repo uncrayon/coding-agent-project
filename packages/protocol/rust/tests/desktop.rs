@@ -57,8 +57,12 @@ fn run_state_has_no_room_for_a_code() {
     let state = json!({ "pid": 1, "port": 8860, "lan": { "enabled": false, "address": null, "host": null, "url": null },
         "sidecars": [{ "name": "workerd", "state": { "t": "healthy" }, "pid": 2, "restarts": 0, "last_exit": null }],
         "node": { "state": "connected", "node": NODE }, "harnesses": [harness()], "phone": "locked",
-        "claude": { "t": "missing", "searched": [], "install": "x" } });
+        "claude": { "t": "missing", "searched": [], "install": "x" },
+        "credential": { "t": "full", "device": "device:01JC2G7Q8M3X9K4T5V6W7Y8Z9D", "store": "secret_service", "approvals": "phone_only" } });
     ok::<RunState>(state.clone());
+    let mut without = state.clone();
+    without.as_object_mut().unwrap().remove("credential");
+    bad::<RunState>(without);
     let mut with_code = state.clone();
     with_code["phone"] = json!({ "code": "1234-567890-123456" });
     bad::<RunState>(with_code);
@@ -72,4 +76,10 @@ fn provider_key_request_hides_the_key() {
     let r: SetProviderKeyRequest = serde_json::from_value(json!({ "provider": "deepseek", "key": "sk-secret" })).unwrap();
     assert!(!format!("{r:?}").contains("sk-secret"));
     bad::<SetProviderKeyRequest>(json!({ "provider": { "id": "deepseek" }, "key": "k" }));
+}
+
+#[test]
+fn claim_code_request_hides_the_code() {
+    let r: ClaimCodeRequest = serde_json::from_value(json!({ "code": "0421-123456789012" })).unwrap();
+    assert!(!format!("{r:?}").contains("123456789012"));
 }

@@ -3,12 +3,34 @@
   "productName": "alethio-desktop",
   "version": "0.1.0",
   "identifier": "dev.alethio.desktop.unnamed",
-  "build": { "frontendDist": "../ui" },
-  "app": { "windows": [], "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' data:" } },
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' data:"
+    }
+  },
   "bundle": {
     "active": true,
-    "targets": ["deb"],
-    "icon": ["icons/icon.png", "icons/icon.ico"],
-    "macOS": { "signingIdentity": "-", "minimumSystemVersion": "13.0" }
+    "targets": [
+      "deb"
+    ],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "13.0"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libdbus-1-3"
+        ]
+      }
+    }
   }
 }

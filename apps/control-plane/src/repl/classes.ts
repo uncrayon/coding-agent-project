@@ -98,11 +98,13 @@ export const ON_EPOCH: Partial<Record<ReplClass, (sql: Sql, body: EpochEntryBody
 /**
  * How the resend route calls each resendable method: the names of its parameters, in order, as
  * the call site wrote them into `resend(method, {…}, key)`; "*" passes the whole object.
+ * Mutable writes without a caller's request id store a generated `writeId` and replay it here:
+ * repeating a value is a new write, while resending one write keeps its original key.
  */
 export const RESEND: Record<ReplClass, Record<string, readonly string[] | "*">> = {
   UserDO: {
     createSession: ["device", "req", "o"],
-    revokeA2aTokens: ["endpoint"],
+    revokeA2aTokens: ["endpoint", "writeId"],
     a2aCreate: "*",
     createChild: "*",
     registerObject: ["name", "cls"],
@@ -110,13 +112,15 @@ export const RESEND: Record<ReplClass, Record<string, readonly string[] | "*">> 
     putSource: "*",
     dismissWorkItem: "*",
     putDeployment: "*",
+    putSettings: ["s", "writeId"],
+    revokeSelf: ["device"],
   },
-  RegistryDO: { put: ["item", "device"], remove: ["kind", "name", "device"] },
-  SessionDO: { append: ["from", "events"], appendCp: ["drafts"], decide: ["device", "d"], cancel: ["device", "clientRequestId"], closeRequest: "*" },
-  SwarmDO: { coord: ["sessionId", "call", "tool", "rawArgs", "fork"], kill: ["name", "reason", "by"], progress: ["sessionId", "items", "upto"], lease: ["from", "want", "spent"] },
-  TaskBoardDO: { write: ["by", "w", "label", "call"] },
-  TopicDO: { subscribe: ["agent", "session"], publish: ["from", "message_id"] },
-  RepoDO: { createRepo: ["name", "trunk"], setMirror: ["mirror"] },
+  RegistryDO: { put: ["item", "device", "writeId"], remove: ["kind", "name", "device", "writeId"] },
+  SessionDO: { append: ["from", "events"], appendCp: ["drafts"], decide: ["device", "d"], cancel: ["device", "clientRequestId"], closeRequest: "*", message: ["device", "req"] },
+  SwarmDO: { coord: ["sessionId", "call", "tool", "rawArgs", "fork"], kill: ["name", "reason", "by"], progress: ["sessionId", "items", "upto"], lease: ["from", "want", "spent"], stopConversation: ["by", "running"] },
+  TaskBoardDO: { write: ["by", "w", "label", "call", "writeId"] },
+  TopicDO: { subscribe: ["agent", "session", "writeId"], publish: ["from", "message_id"] },
+  RepoDO: { createRepo: ["name", "trunk", "writeId"], setMirror: ["mirror", "writeId"] },
 };
 
 /** The positional arguments a stored command calls its method with, or null when it has no adapter. */

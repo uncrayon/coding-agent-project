@@ -36,4 +36,8 @@ on_offline: OnOffline | null,
 /**
  * 10 000 to 3 600 000; null is 60 000.
  */
-move_after_ms: number | null, };
+move_after_ms: number | null, 
+/**
+ * M5.1: a root that stays open between turns. Absent or null is false (M1 to M5 bodies).
+ */
+conversation: boolean | null, };

@@ -132,6 +132,7 @@ async function turn(ph, answer, hooks = {}) {
   await page.goto("/");
   await page.getByTestId("new-task").click();
   await page.getByTestId("prompt").fill(PROMPT);
+  await page.getByTestId("new-task-follow-ups").uncheck();
   await page.locator("[data-testid=start]:not([disabled])").click({ timeout: 30_000 });
   await page.waitForURL(/\/s\/[0-9A-Z]{26}$/, { timeout: 15_000 });
   const ulid = page.url().split("/s/")[1];
@@ -523,7 +524,7 @@ let storageOk = false;
 try {
   await cp.start();
   observe("pairing_code", cp.deviceCode ? "printed" : "missing");
-  execFileSync(opt["node-bin"], ["secrets", "set", "provider/deepseek", "--stdin", "--data", dirs.node], { input: "proxy-injected", env: { PATH: process.env.PATH } });
+  execFileSync(opt["node-bin"], ["secrets", "set", "provider/deepseek", "--stdin", "--data", dirs.node], { input: process.env.DEEPSEEK_API_KEY || "proxy-injected", env: { PATH: process.env.PATH } });
   node.start();
   for (let i = 0; i < 100 && !node.welcomes().length; i++) await sleep(100);
   observe("node_welcomed", node.welcomes().length > 0);

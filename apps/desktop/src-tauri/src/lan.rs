@@ -36,10 +36,12 @@ pub fn local_host_name() -> Option<String> {
 }
 
 /// Runs `detect` every `every` and calls `changed` with the new address when it differs from
-/// the last one seen. `enabled` is read each round; while it is false nothing is detected.
+/// `current`, the address workerd serves now: "Pair a phone" sets that address too, so turning
+/// LAN listening on is not seen as a change. `enabled` is read each round; while it is false
+/// nothing is detected.
 pub fn watch(
     every: Duration,
-    start: Option<IpAddr>,
+    current: impl Fn() -> Option<IpAddr> + Send + 'static,
     enabled: impl Fn() -> bool + Send + 'static,
     detect: impl Fn() -> Option<IpAddr> + Send + 'static,
     changed: impl Fn(Option<IpAddr>) + Send + 'static,
@@ -47,15 +49,13 @@ pub fn watch(
     std::thread::Builder::new()
         .name("lan".into())
         .spawn(move || {
-            let mut last = start;
             loop {
                 std::thread::sleep(every);
                 if !enabled() {
                     continue;
                 }
                 let now = detect();
-                if now != last {
-                    last = now;
+                if now != current() {
                     changed(now);
                 }
             }
@@ -74,6 +74,40 @@ mod tests {
         assert_eq!(usable("169.254.3.4".parse().unwrap()), None);
         assert_eq!(usable("192.0.2.2".parse().unwrap()), Some("192.0.2.2".parse().unwrap()));
         assert_eq!(usable("10.1.2.3".parse().unwrap()), Some("10.1.2.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn only_an_address_other_than_the_served_one_is_a_change() {
+        use std::sync::{Arc, Mutex};
+        let a: IpAddr = "192.0.2.2".parse().unwrap();
+        let b: IpAddr = "192.0.2.3".parse().unwrap();
+        // Off at launch (None), then "Pair a phone" serves `a`: the watcher must not report `a`.
+        let served = Arc::new(Mutex::new(Some(a)));
+        let seen = Arc::new(Mutex::new(vec![]));
+        let on_net = Arc::new(Mutex::new(Some(a)));
+        let (s1, s2, n) = (served.clone(), served.clone(), on_net.clone());
+        let log = seen.clone();
+        watch(
+            Duration::from_millis(5),
+            move || *s1.lock().unwrap(),
+            || true,
+            move || *n.lock().unwrap(),
+            move |addr| {
+                log.lock().unwrap().push(addr);
+                *s2.lock().unwrap() = addr;
+            },
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(*seen.lock().unwrap(), vec![]);
+        *on_net.lock().unwrap() = Some(b);
+        for _ in 0..400 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(*seen.lock().unwrap(), vec![Some(b)]);
     }
 
     #[test]

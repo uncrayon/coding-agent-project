@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use alethio_protocol::{ClaudeCli, HarnessInfo, LanView, LinkState, NodeLinkView, NodeStatusLine, PhoneState, RunState, SidecarName, SidecarView};
+use alethio_protocol::{ClaudeCli, CredentialView, HarnessInfo, LanView, LinkState, NodeLinkView, NodeStatusLine, PhoneState, RunState, SidecarName, SidecarView};
 
 use crate::supervisor::Sink;
 
@@ -26,6 +26,7 @@ pub struct Snapshot {
     pub peer: Option<Peer>,
     pub phone: PhoneState,
     pub claude: ClaudeCli,
+    pub credential: CredentialView,
 }
 
 pub struct Status {
@@ -46,6 +47,7 @@ impl Status {
                 peer: None,
                 phone: PhoneState::Unpaired,
                 claude,
+                credential: CredentialView::Checking,
             }),
         }
     }
@@ -82,6 +84,7 @@ pub fn run_state(s: &Snapshot) -> RunState {
         harnesses: s.harnesses.clone(),
         phone: s.phone,
         claude: s.claude.clone(),
+        credential: s.credential.clone(),
     }
 }
 

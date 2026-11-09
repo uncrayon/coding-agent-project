@@ -275,3 +275,52 @@ async fn after_a_welcome_with_capability_updates_a_transition_is_one_capabilitie
     assert_eq!(kinds.last().map(String::as_str), Some("harnesses:Ready"), "{kinds:?}");
     println!("OBSERVE status_lines={kinds:?}");
 }
+
+/// A provider key stored with `secrets set` while serving (the desktop's setup window does this)
+/// makes that provider's models available in a `capabilities` frame, with no restart: before it,
+/// every client's New task offered them disabled until the node restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_key_set_while_serving_reports_its_models_available_in_a_capabilities_frame() {
+    let dir = temp_dir("probe-key");
+    let cp = FakeCp::start("node-token-for-tests").await;
+    cp.set_script(common::Script { capability_updates: true, ..Default::default() });
+    let tree = probe_tree(&dir, &[("pi", "ok")]);
+    let data = enroll(&dir, &cp, &tree, "none").await;
+    let mut serve = tokio::process::Command::new(env!("CARGO_BIN_EXE_alethio-node"))
+        .arg("serve").arg("--data").arg(&data).args(["--claude-bin", "none"])
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while cp.log.lock().unwrap().last_hello.is_none() {
+        assert!(t.elapsed() < Duration::from_secs(20), "no hello");
+        tokio::time::sleep(MS(20)).await;
+    }
+    let hello = cp.log.lock().unwrap().last_hello.clone().unwrap();
+    let deepseek = |caps: &Value| -> Vec<bool> {
+        caps["capabilities"]["gateway"]["models"].as_array().unwrap().iter().filter(|m| m["provider"] == "deepseek").map(|m| m["available"].as_bool().unwrap()).collect()
+    };
+    assert!(!deepseek(&hello).is_empty() && deepseek(&hello).iter().all(|a| !a), "{hello}");
+    let mut set = std::process::Command::new(env!("CARGO_BIN_EXE_alethio-node"))
+        .args(["secrets", "set", "provider/deepseek", "--stdin"]).arg("--data").arg(&data)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut set.stdin.take().unwrap(), b"sk-test-deepseek").unwrap();
+    assert!(set.wait().unwrap().success());
+    let set_at = Instant::now();
+    let frame = loop {
+        if let Some(f) = cp.log.lock().unwrap().capabilities.iter().find(|f| deepseek(f).iter().any(|a| *a)).cloned() {
+            break f;
+        }
+        assert!(set_at.elapsed() < Duration::from_secs(10), "no capabilities frame with deepseek available");
+        tokio::time::sleep(MS(50)).await;
+    };
+    assert!(alethio_protocol::parse_node_to_cp(&frame.to_string()).is_ok());
+    assert!(deepseek(&frame).iter().all(|a| *a), "{frame}");
+    assert_eq!(cp.log.lock().unwrap().hellos, 1, "no reconnect");
+    serve.start_kill().unwrap();
+    println!("OBSERVE key_to_frame_ms={}", set_at.elapsed().as_millis());
+}

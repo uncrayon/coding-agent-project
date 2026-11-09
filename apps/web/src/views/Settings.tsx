@@ -1,10 +1,10 @@
 import type { ApprovalModel, AuthMode, GatewayModel, NodeView } from "@alethio/protocol";
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { api } from "../api.ts";
 import type { Navigate } from "../main.tsx";
 import { useReplication } from "../poll.ts";
 import { useDirectory } from "./SessionList.tsx";
-import { harnessView, HARNESS_VIEW_LABEL, useViewOnly, type Harness } from "../scope.ts";
+import { harnessView, HARNESS_VIEW_LABEL, useAccess, useCan, type Harness } from "../scope.ts";
 
 const APPROVAL: Record<ApprovalModel, string> = {
   per_tool: "asks per tool",
@@ -94,25 +94,61 @@ function NodeSection({ n }: { n: NodeView }) {
   );
 }
 
-/**
- * Links that carry this device elsewhere: a single-use login link per deployment of the set
- * (§1.11), and a pairing link for another device (carry-over a). Minted on tap, shown once.
- */
+/** The per-user approval setting: a phone changes it, every other device reads it (M5.1 §1.1). */
+function Approvals() {
+  const can = useCan();
+  const { refresh } = useAccess();
+  const [on, setOn] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    void api.settings().then((r) => r.ok && setOn(r.value.approvals_from_phone_only));
+  }, []);
+  const change = async (next: boolean) => {
+    setError(null);
+    const r = await api.putSettings({ approvals_from_phone_only: next });
+    if (!r.ok) return setError(`Could not save (${typeof r.body?.error === "string" ? r.body.error : r.status || "network"}).`);
+    setOn(next);
+    refresh();
+  };
+  if (on === null) return null;
+  return (
+    <section class="settings-node" data-testid="settings-approvals">
+      <h3 class="settings-sub">Approvals</h3>
+      {can("settings") ? (
+        <label class="setting-row check-row">
+          <span class="setting-head">
+            <input type="checkbox" data-testid="approvals-phone-only" checked={on} onChange={(e) => void change(e.currentTarget.checked)} />
+            Approvals only from the phone
+          </span>
+          <span class="muted small">Your computers can start, message and stop sessions; approvals and new pairings need this phone.</span>
+        </label>
+      ) : (
+        <p class="setting-row muted small" data-testid="approvals-phone-only-state" data-on={String(on)}>
+          {on ? "Approvals only from the phone: on. Approve on your phone; it can turn this off." : "Approvals only from the phone: off. Approvals can be made here too."}
+        </p>
+      )}
+      {error && (
+        <p class="form-error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** Login links to the other deployments of the set (M4 §1.11), minted on tap, shown once. */
 function Links({ nav }: { nav: Navigate }) {
-  const { status, readOnly } = useReplication();
+  const { status } = useReplication();
+  const can = useCan();
   const [links, setLinks] = useState<Record<string, string>>({});
-  const [pairLink, setPairLink] = useState<string | null>(null);
   const mint = async (cp: string) => {
     const r = await api.link(cp);
     if (r.ok) setLinks({ ...links, [cp]: r.value.link });
   };
-  const pair = async () => {
-    const r = await api.pairLink();
-    if (r.ok && typeof r.body?.link === "string") setPairLink(`${location.origin}/${r.body.link}`);
-  };
+  if (!status) return null;
   return (
     <section class="settings-node" data-testid="settings-links">
-      {status && (
+      {can("grant") && (
         <>
           <h3 class="settings-sub">Open on another deployment</h3>
           <ul class="rows">
@@ -132,20 +168,66 @@ function Links({ nav }: { nav: Navigate }) {
               </li>
             ))}
           </ul>
-          <button class="btn ghost" data-testid="open-replication" onClick={() => nav("/replication")}>
-            Replication
-          </button>
         </>
       )}
+      <button class="btn ghost" data-testid="open-replication" onClick={() => nav("/replication")}>
+        Replication
+      </button>
+    </section>
+  );
+}
+
+type CodeKind = "device" | "node" | "desktop";
+const CODE_KINDS: [CodeKind, string, string][] = [
+  ["device", "Phone", "Open the link on the phone, or enter the code there."],
+  ["node", "Machine", "Enter the code where the new machine's node asks for a pairing code."],
+  ["desktop", "Desktop", "Enter the code in the desktop's setup window."],
+];
+
+/** A code for another phone, a machine or a desktop (`POST /api/pair/codes`), minted on tap, shown once. */
+function PairAnother() {
+  const { readOnly } = useReplication();
+  const [kind, setKind] = useState<CodeKind>("device");
+  const [minted, setMinted] = useState<{ kind: CodeKind; code: string; link: string | null } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const mint = async () => {
+    setError(null);
+    const r = await api.pairCode(kind);
+    if (r.ok && typeof r.body?.code === "string") setMinted({ kind, code: r.body.code, link: kind === "device" && typeof r.body.link === "string" ? `${location.origin}/${r.body.link}` : null });
+    else setError(`Could not make a code (${typeof r.body?.error === "string" ? r.body.error : r.status || "network"}).`);
+  };
+  return (
+    <section class="settings-node" data-testid="settings-pair">
       <h3 class="settings-sub">Pair another device</h3>
       <div class="setting-row">
-        <button class="btn secondary" data-testid="mint-pair-link" disabled={readOnly} onClick={() => void pair()}>
-          Pairing link
+        <div class="chips" role="radiogroup" aria-label="What to pair" data-testid="pair-kind">
+          {CODE_KINDS.map(([k, label]) => (
+            <button key={k} type="button" role="radio" class="chip pick" aria-checked={k === kind} data-value={k} onClick={() => {
+                setKind(k);
+                setMinted(null);
+              }}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <span class="muted small">{CODE_KINDS.find(([k]) => k === kind)![2]}</span>
+        <button class="btn secondary" data-testid="mint-pair-link" disabled={readOnly} onClick={() => void mint()}>
+          Pairing code
         </button>
-        {pairLink && (
-          <a class="mono small detail" data-testid="pair-link" href={pairLink}>
-            {pairLink}
+        {minted && (
+          <span class="mono code-out" data-testid="pair-kind-code" data-kind={minted.kind}>
+            {minted.code}
+          </span>
+        )}
+        {minted?.link && (
+          <a class="mono small detail" data-testid="pair-link" href={minted.link}>
+            {minted.link}
           </a>
+        )}
+        {error && (
+          <p class="form-error" role="alert">
+            {error}
+          </p>
         )}
       </div>
     </section>
@@ -154,7 +236,7 @@ function Links({ nav }: { nav: Navigate }) {
 
 export function Settings({ nav }: { nav: Navigate }) {
   const { nodes } = useDirectory();
-  const viewOnly = useViewOnly();
+  const can = useCan();
   return (
     <main class="list" data-testid="settings">
       <header class="topbar">
@@ -170,7 +252,9 @@ export function Settings({ nav }: { nav: Navigate }) {
       ) : (
         nodes.map((n) => <NodeSection key={n.node} n={n} />)
       )}
-      {!viewOnly && <Links nav={nav} />}
+      <Approvals />
+      {can("act") && <Links nav={nav} />}
+      {can("grant") && <PairAnother />}
     </main>
   );
 }

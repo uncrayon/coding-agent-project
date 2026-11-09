@@ -1,5 +1,5 @@
 {
-  "note": "Pinned tools for M5 (docs/M5-PLAN.md \u00a75 U0). Actions are pinned by commit SHA, each the newest tag whose commit is at least 14 days old on 2026-11-06; scripts/check-workflow.mjs refuses any `uses:` not listed here.",
+  "note": "Pinned tools for M5 (docs/M5-PLAN.md §5 U0). Actions are pinned by commit SHA, each the newest tag whose commit is at least 14 days old on 2026-11-06; scripts/check-workflow.mjs refuses any `uses:` not listed here. M5.1 moved the tool root to .tools/ (git-ignored) and added the Secret Service packages (docs/M5.1-PLAN.md §5 Dependencies).",
   "actions": [
     {
       "uses": "actions/checkout",
@@ -42,17 +42,20 @@
     {
       "id": "tauri-driver",
       "version": "2.1.0",
-      "install": "cargo install --locked --root .probe/m5/tools tauri-driver@2.1.0"
+      "install": "cargo install tauri-driver --version =2.1.0 --locked --root .tools",
+      "crate_sha256": "2f2e29bd6900fb718dfdc06f2e7a371d6087c085daaf83709847ef3e6b0c1953",
+      "published": "2026-09-26",
+      "installed_by": "scripts/e2e/desktop-preflight.sh"
     },
     {
       "id": "cargo-zigbuild",
       "version": "0.24.0",
-      "install": "cargo install --locked --root .probe/m5/tools cargo-zigbuild@0.24.0"
+      "install": "cargo install --locked --root .tools cargo-zigbuild@0.24.0"
     },
     {
       "id": "ziglang",
       "version": "0.17.0",
-      "install": "python3 -m venv .probe/m5/tools/zigvenv && .probe/m5/tools/zigvenv/bin/pip install ziglang==0.17.0",
+      "install": "python3 -m venv .tools/zigvenv && .tools/zigvenv/bin/pip install ziglang==0.17.0 && printf '#!/bin/sh\\nexec \"$(dirname \"$0\")/../zigvenv/bin/python\" -m ziglang \"$@\"\\n' > .tools/bin/zig && chmod 755 .tools/bin/zig",
       "note": "PyPI marks 0.17.0 yanked (partial upload of some wheels); the manylinux x86_64 wheel installs and `zig version` answers 0.17.0"
     },
     {
@@ -86,6 +89,16 @@
     {
       "package": "libssl-dev",
       "version": "3.0.13-0ubuntu3.16"
+    },
+    {
+      "package": "gnome-keyring",
+      "version": "46.1-2ubuntu0.2",
+      "needed_by": "e2e-m5.1"
+    },
+    {
+      "package": "libsecret-tools",
+      "version": "0.21.4-1build3",
+      "needed_by": "e2e-m5.1"
     }
   ],
   "ci": {
@@ -98,10 +111,10 @@
     "gates": [
       "node scripts/check-workflow.mjs .github/workflows/desktop.yml",
       "node scripts/check-bundle.mjs --self-test",
-      "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked --release -p alethio-node --features test-auto-allow --tests --target aarch64-apple-darwin --target-dir .probe/m5/target-mac",
-      "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked --release -p alethio-node --target x86_64-apple-darwin --target-dir .probe/m5/target-mac",
-      "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked -p alethio-desktop --target aarch64-apple-darwin --target-dir .probe/m5/target-mac",
-      "PATH=$PWD/.probe/m5/tools/bin:$PATH cargo-zigbuild check --locked -p alethio-desktop --target x86_64-apple-darwin --target-dir .probe/m5/target-mac",
+      "PATH=$PWD/.tools/bin:$PATH cargo-zigbuild check --locked --release -p alethio-node --features test-auto-allow --tests --target aarch64-apple-darwin --target-dir .tools/target-mac",
+      "PATH=$PWD/.tools/bin:$PATH cargo-zigbuild check --locked --release -p alethio-node --target x86_64-apple-darwin --target-dir .tools/target-mac",
+      "PATH=$PWD/.tools/bin:$PATH cargo-zigbuild check --locked -p alethio-desktop --target aarch64-apple-darwin --target-dir .tools/target-mac",
+      "PATH=$PWD/.tools/bin:$PATH cargo-zigbuild check --locked -p alethio-desktop --target x86_64-apple-darwin --target-dir .tools/target-mac",
       "scripts/ci-mac-dry-run.sh"
     ]
   }

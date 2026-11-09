@@ -481,8 +481,61 @@ const toolResultStatus = oneOf<P.ToolResultStatus>(["completed", "failed"]);
 const permissionKind = oneOf<P.PermissionKind>(["allow_once", "allow_always", "reject_once", "reject_always"]);
 const statusState = oneOf<P.StatusState>(["queued", "starting", "running", "idle", "done", "failed", "cancelled"]);
 const sessionState = oneOf<P.SessionState>(["queued", "starting", "running", "awaiting_approval", "idle", "done", "failed", "cancelled"]);
-const pairKind = oneOf<P.PairKind>(["device", "node", "viewer"]);
+const pairKind = oneOf<P.PairKind>(["device", "node", "viewer", "desktop"]);
 const deviceScope = oneOf<P.DeviceScope>(["full", "view"]);
+const permission = oneOf<P.Permission>(["read", "act", "approve", "grant", "settings"]);
+const busyWhy = oneOf<P.BusyWhy>(["turn", "descendants"]);
+
+function u32(v: unknown, path: string): number {
+  const n = uint(v, path);
+  if (n > 0xffff_ffff) fail(path, "expected a u32");
+  return n;
+}
+
+/** M5.1: a device credential's permissions, sorted by name with no duplicates. */
+function permissionSet(v: unknown, path: string): P.Permission[] {
+  const ps = arr(v, path, permission);
+  for (let i = 1; i < ps.length; i++) if (ps[i - 1]! >= ps[i]!) fail(path, "permissions must be sorted by name with no duplicates");
+  return ps;
+}
+
+const PAIRING_CODE = /^\d{4}-\d{12}$/;
+export const MAX_MESSAGE_BYTES = 32_768;
+
+function conversationInfo(v: unknown, p: string): P.ConversationInfo {
+  const o = obj(v, p);
+  return { turn: u32(o.turn, `${p}.turn`), max_turns: u32(o.max_turns, `${p}.max_turns`), ends_at: timestamp(o.ends_at, `${p}.ends_at`) };
+}
+
+const secretStoreKind = oneOf<P.SecretStoreKind>(["keychain", "secret_service"]);
+const approvalsAt = oneOf<P.ApprovalsAt>(["here", "phone_only"]);
+
+function viewReason(v: unknown, p: string): P.ViewReason {
+  const o = obj(v, p);
+  const t = str(o.t, `${p}.t`);
+  if (t === "no_secret_store") return { t, detail: str(o.detail, `${p}.detail`) };
+  if (t === "store_refused") return { t, store: secretStoreKind(o.store, `${p}.store`), detail: str(o.detail, `${p}.detail`) };
+  if (t === "chosen") return { t };
+  return fail(`${p}.t`, `unknown view reason ${JSON.stringify(t)}`);
+}
+
+function credentialView(v: unknown): P.CredentialView {
+  const o = obj(v, "$");
+  const t = str(o.t, "$.t");
+  switch (t) {
+    case "checking":
+      return { t };
+    case "full":
+      return { t, device: deviceId(o.device, "$.device"), store: secretStoreKind(o.store, "$.store"), approvals: approvalsAt(o.approvals, "$.approvals") };
+    case "view":
+      return { t, device: deviceId(o.device, "$.device"), reason: viewReason(o.reason, "$.reason") };
+    case "needs_code":
+    case "failed":
+      return { t, reason: str(o.reason, "$.reason") };
+    default:
+      return fail("$.t", `unknown credential view ${JSON.stringify(t)}`);
+  }
+}
 const phoneState = oneOf<P.PhoneState>(["unpaired", "paired", "locked"]);
 
 function approvalDecision(v: unknown, path: string): P.ApprovalDecision {
@@ -1205,7 +1258,8 @@ function sessionSummary(v: unknown, p: string): P.SessionSummary {
         origin: str(x.origin, `${tp}.origin`),
       };
     }),
-  }, ["tree"]);
+    conversation: nullable(o.conversation, `${p}.conversation`, conversationInfo),
+  }, ["tree", "conversation"]);
 }
 
 function apiError(v: unknown): P.ApiError {
@@ -1225,8 +1279,14 @@ function apiError(v: unknown): P.ApiError {
     case "unsupported_verdict":
     case "too_large":
     case "floor_unenforceable":
-    case "busy":
+    case "not_conversation":
       return { error };
+    case "busy":
+      return { error, why: nullable(o.why, "$.why", busyWhy) };
+    case "permission_denied":
+      return { error, needs: permission(o.needs, "$.needs") };
+    case "turn_limit":
+      return { error, max_turns: u32(o.max_turns, "$.max_turns") };
     case "unknown_outcome":
     case "no_route":
     case "already_member":
@@ -1544,7 +1604,9 @@ const API = {
   },
   me_response: (v: unknown): P.MeResponse => {
     const o = obj(v, "$");
-    return { device: deviceId(o.device, "$.device"), name: str(o.name, "$.name"), scope: deviceScope(o.scope, "$.scope") };
+    const kind = pairKind(o.kind, "$.kind");
+    if (kind === "node") fail("$.kind", "kind node is not a device");
+    return { device: deviceId(o.device, "$.device"), name: str(o.name, "$.name"), scope: deviceScope(o.scope, "$.scope"), kind, permissions: permissionSet(o.permissions, "$.permissions") };
   },
   pair_state_response: (v: unknown): P.PairStateResponse => {
     const o = obj(v, "$");
@@ -1571,6 +1633,7 @@ const API = {
         if (n < 10_000 || n > 3_600_000) fail(p, `move_after_ms ${n} is not 10000 to 3600000`);
         return n;
       }),
+      conversation: nullable(o.conversation, "$.conversation", bool),
     }, ["limits", "approval_floor"]);
   },
   create_session_response: (v: unknown): P.CreateSessionResponse => ({ session: sessionId(obj(v, "$").session, "$.session") }),
@@ -1758,6 +1821,30 @@ const API = {
     return { client_request_id: str(o.client_request_id, "$.client_request_id"), acknowledge_lag: uint(o.acknowledge_lag, "$.acknowledge_lag") };
   },
   sync_request: (v: unknown): P.SyncRequest => ({ cp: cpId(obj(v, "$").cp, "$.cp") }),
+  user_settings: (v: unknown): P.UserSettings => ({ approvals_from_phone_only: bool(obj(v, "$").approvals_from_phone_only, "$.approvals_from_phone_only") }),
+  send_message_request: (v: unknown): P.SendMessageRequest => {
+    const o = obj(v, "$");
+    const client_request_id = str(o.client_request_id, "$.client_request_id");
+    const text = str(o.text, "$.text");
+    const trimmed = text.trim();
+    if (!trimmed) fail("$.text", "text is empty");
+    const n = utf8Bytes(trimmed);
+    if (n > MAX_MESSAGE_BYTES) throw new ParseError("too_large", `text is ${n} bytes`);
+    return { client_request_id, text };
+  },
+  credential_view: credentialView,
+  claim_code_request: (v: unknown): P.ClaimCodeRequest => {
+    const code = str(obj(v, "$").code, "$.code");
+    if (!PAIRING_CODE.test(code)) fail("$.code", "a code is 4 digits, a dash and 12 digits");
+    return { code };
+  },
+  claim_code_reply: (v: unknown): P.ClaimCodeReply => {
+    const o = obj(v, "$");
+    const t = str(o.t, "$.t");
+    if (t === "claimed") return { t, device: deviceId(o.device, "$.device") };
+    if (t === "rejected") return { t, reason: str(o.reason, "$.reason") };
+    return fail("$.t", `unknown claim reply ${JSON.stringify(t)}`);
+  },
 };
 
 export type ApiBody = keyof typeof API;

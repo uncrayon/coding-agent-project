@@ -1,13 +1,13 @@
 // The one bootstrap code generator: tests, dev-local and the desktop shell use it. The shell runs
 // it bundled as `codes.mjs` (`esbuild dev/codes.ts --bundle --platform=node --format=esm`):
-//   node codes.mjs node device viewer
+//   node codes.mjs node device desktop
 // prints one line, {"codes":[{"kind":"node","code":"…","entry":"…"},…]}, with distinct ids.
 import { pbkdf2Sync, randomBytes, randomInt } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-type Kind = "node" | "device" | "viewer";
-const KINDS: readonly string[] = ["node", "device", "viewer"];
+type Kind = "node" | "device" | "viewer" | "desktop";
+const KINDS: readonly string[] = ["node", "device", "viewer", "desktop"];
 
 export interface MintedCode {
   /** What a person types or pipes to `enroll`: `<4-digit id>-<12-digit secret>`. */
@@ -57,7 +57,7 @@ if (isMain()) {
   const kinds = process.argv.slice(2);
   const bad = kinds.filter((k) => !KINDS.includes(k));
   if (!kinds.length || bad.length) {
-    process.stderr.write(`usage: codes.mjs <node|device|viewer>...${bad.length ? ` (unknown: ${bad.join(" ")})` : ""}\n`);
+    process.stderr.write(`usage: codes.mjs <node|device|viewer|desktop>...${bad.length ? ` (unknown: ${bad.join(" ")})` : ""}\n`);
     process.exit(2);
   }
   process.stdout.write(`${JSON.stringify(mintCodes(kinds as Kind[]))}\n`);

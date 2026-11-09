@@ -2,14 +2,17 @@
 // from this tree is installed with apt and launched by tauri-driver as the non-root user
 // alethio-e2e under Xvfb; the phone is a phone-sized Chromium on the LAN address. Every check reads
 // an independent source: workerd's SQLite, node.sqlite, /proc, ss, the WebDriver DOM and
-// screenshots, jsQR, the webview's cookie file and find.
-import { execFileSync, spawn } from "node:child_process";
+// screenshots, jsQR, the shell's run/viewer.cred and find. Since M5.1 this is the headless path: no
+// session bus, so the app holds a viewer, and its main window is at cp://localhost.
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync, appendFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { chromium } from "playwright";
+import {
+  alive, cmdline, decodeQr, descendants, desktopApp, environ, exe, expect, fail, http, Inconclusive, launchPhoneBrowser, LIB, listening, names, observer, pageCookie, phonePage, pids, pshot, RES,
+  runScenarios, scanFor, sh, statOf, until, USER,
+} from "./desktop.mjs";
 import { lanAddress, root, sleep, sqlite } from "./lib.mjs";
 
 const { values: opt } = parseArgs({ options: { run: { type: "string" }, deb: { type: "string" }, port: { type: "string", default: "8860" }, only: { type: "string" } } });
@@ -17,314 +20,44 @@ const RUN = opt.run;
 const PORT = Number(opt.port);
 const ONLY = opt.only ? new Set(opt.only.split(",")) : null;
 const want = (s) => !ONLY || ONLY.has(s);
-const product = JSON.parse(readFileSync(join(root, "product.json"), "utf8"));
-const LIB = `/usr/lib/${product.name}`;
-const RES = `${LIB}/resources`;
-const BIN = "/usr/bin/alethio-desktop";
-const USER = "alethio-e2e";
 const MODEL = "deepseek-flash";
 const LAN = lanAddress();
-const HOME = join(RUN, "home");
-const XDG_DATA = join(HOME, "Application Data");
-const DATA = join(XDG_DATA, product.identifier);
-const dirs = { logs: join(RUN, "logs"), screens: join(RUN, "screens"), phone: join(RUN, "phone"), n2: join(RUN, "n2") };
-const req = createRequire(join(root, "apps/desktop/package.json"));
-const jsQR = req("jsqr");
-const { PNG } = req("pngjs");
 const SPEND_CEILING = 30_000_000;
+/** The main window's origin: the shell's custom scheme (M5.1 §1.5). */
+const MAIN = "cp://localhost";
 const RUN_START = new Date();
 
-const results = [];
-const observe = (k, v) => {
-  console.log(`OBSERVE ${k}: ${v}`);
-  results.push([k, v]);
-};
-class Fail extends Error {}
-class Inconclusive extends Error {}
-const fail = (why) => {
-  throw new Fail(why);
-};
-const expect = (what, ok, detail = "") => {
-  if (!ok) fail(`${what}${detail ? `: ${detail}` : ""}`);
-};
-async function until(what, ms, f, every = 250) {
-  const end = Date.now() + ms;
-  let last;
-  for (;;) {
-    try {
-      last = await f();
-    } catch (e) {
-      last = undefined;
-      if (e instanceof Fail) throw e;
-    }
-    if (last) return last;
-    if (Date.now() > end) fail(`timed out after ${ms} ms waiting for ${what}`);
-    await sleep(every);
-  }
-}
-const sh = (cmd, args, o = {}) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 1 << 28, ...o });
-const uid = Number(sh("id", ["-u", USER]).trim());
+const app = desktopApp({
+  run: RUN,
+  port: PORT,
+  display: ":86",
+  screen: "1280x900x24",
+  nativePort: PORT + 2,
+  lan: LAN,
+  env: { HTTPS_PROXY: process.env.HTTPS_PROXY ?? "", NO_PROXY: `127.0.0.1,localhost,${LAN}`, ALETHIO_DESKTOP_GATEWAY_TEST_LIMITS: "max_calls=60,max_output_tokens=2048" },
+});
+const { wd, dirs, DATA, HOME, CA, state, healthy, guarded, userDb, devices, live, nodeRow, harnessStates, identity, cpUrl, lanUrl, productProcs } = app;
+const obs = observer();
+const { observe } = obs;
 const ulidOf = (s) => s.slice(s.indexOf(":") + 1);
 const rid = () => `e2e-${randomBytes(6).toString("hex")}`;
 
-// ---------- processes ----------
-
-const spawned = [];
-const proc = (pid, f) => {
-  try {
-    return readFileSync(`/proc/${pid}/${f}`, "utf8");
-  } catch {
-    return null;
-  }
-};
-const exe = (pid) => {
-  try {
-    return readlinkSync(`/proc/${pid}/exe`);
-  } catch {
-    return null;
-  }
-};
-const cmdline = (pid) => (proc(pid, "cmdline") ?? "").split("\0").filter(Boolean);
-const environ = (pid) => (proc(pid, "environ") ?? "").split("\0").filter(Boolean);
-const names = (env) => env.map((e) => e.slice(0, e.indexOf("="))).sort();
-const statOf = (pid) => {
-  const s = proc(pid, "stat");
-  if (!s) return null;
-  const f = s.slice(s.lastIndexOf(")") + 2).split(" ");
-  return { state: f[0], ppid: Number(f[1]), pgid: Number(f[2]) };
-};
-const alive = (pid) => {
-  const s = statOf(pid);
-  return !!s && s.state !== "Z";
-};
-const pids = () => readdirSync("/proc").filter((d) => /^\d+$/.test(d)).map(Number);
-const children = (pid) => pids().filter((p) => statOf(p)?.ppid === pid);
-function descendants(pid) {
-  const out = [];
-  const walk = (p) => children(p).forEach((c) => (out.push(c), walk(c)));
-  walk(pid);
-  return out;
-}
-/** Every live process that belongs to the product: run from the installed bundle or holding this run's home. */
-function productProcs() {
-  return pids().filter((p) => {
-    if (p === process.pid || !alive(p)) return false;
-    const e = exe(p) ?? "";
-    if (e.startsWith(LIB) || e === BIN) return true;
-    const c = cmdline(p).join(" ");
-    return c.includes(HOME) && !/Xvfb|tauri-driver|WebKitWebDriver/.test(c);
-  });
-}
-
-function asUser(cmd, args, env, log) {
-  const pairs = Object.entries(env).map(([k, v]) => `${k}=${v}`);
-  const p = spawn("runuser", ["-u", USER, "--", "env", "-i", ...pairs, cmd, ...args], { stdio: ["pipe", "pipe", "pipe"] });
-  if (log) {
-    p.stdout.on("data", (d) => appendFileSync(log, d));
-    p.stderr.on("data", (d) => appendFileSync(log, d));
-  }
-  p.exited = new Promise((r) => p.on("exit", (code, signal) => r({ code, signal })));
-  spawned.push(p);
-  return p;
-}
-
-// ---------- the app, its files and its control plane ----------
-
-const state = () => JSON.parse(readFileSync(join(DATA, "run/state.json"), "utf8"));
-const sidecar = (n) => state().sidecars.find((s) => s.name === n);
-const healthy = (n) => sidecar(n)?.state.t === "healthy" && sidecar(n);
-const guarded = (guardPid) => children(guardPid).find(alive);
-const userDb = () => {
-  const dir = join(DATA, "cp/control-plane-UserDO");
-  const f = readdirSync(dir).find((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite" && sqlite(join(dir, f), "SELECT count(*) AS n FROM sqlite_master WHERE name = 'devices'")[0].n);
-  if (!f) throw new Error("no UserDO database yet");
-  return join(dir, f);
-};
-const devices = (kind) => sqlite(userDb(), "SELECT device_id, kind, name, last_seen, revoked_at FROM devices WHERE kind = ? ORDER BY created_at", [kind]);
-const live = (kind) => devices(kind).filter((d) => !d.revoked_at);
-const nodeRow = (node) => {
-  const r = sqlite(userDb(), "SELECT node, caps, online, last_seen FROM nodes WHERE node = ?", [node])[0];
-  return r && { ...r, caps: JSON.parse(r.caps) };
-};
-const harnessStates = (node) => Object.fromEntries((nodeRow(node)?.caps.harnesses ?? []).map((h) => [h.id, h]));
-const identity = (data) => sh(`${RES}/bin/alethio-node`, ["identity", "--data", data]).trim();
-const cpUrl = () => `http://127.0.0.1:${state().port}`;
-const lanUrl = () => `http://${LAN}:${state().port}`;
-
-async function http(base, path, { method, body, cookie, origin, raw } = {}) {
-  const headers = { ...(cookie ? { cookie } : {}), ...(origin ? { origin } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}) };
-  try {
-    const r = await fetch(`${base}${path}`, { method: method ?? (body !== undefined ? "POST" : "GET"), headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
-    const text = await r.text();
-    let b = text;
-    try {
-      b = JSON.parse(text);
-    } catch {}
-    return { status: r.status, body: raw ? text : b };
-  } catch (e) {
-    return { status: 0, body: String(e.cause?.code ?? e.message) };
-  }
-}
-
-/** Listening TCP sockets of `pid` as `addr:port`, from /proc/net/tcp{,6} and the pid's socket fds. */
-function listening(pid) {
-  const inodes = new Set();
-  try {
-    for (const fd of readdirSync(`/proc/${pid}/fd`)) {
-      const m = /^socket:\[(\d+)\]$/.exec(readlinkSync(`/proc/${pid}/fd/${fd}`));
-      if (m) inodes.add(m[1]);
-    }
-  } catch {}
-  const out = [];
-  for (const f of ["tcp", "tcp6"]) {
-    for (const l of (proc("net", f) ?? "").split("\n").slice(1)) {
-      const c = l.trim().split(/\s+/);
-      if (c[3] !== "0A" || !inodes.has(c[9])) continue;
-      const [hex, port] = c[1].split(":");
-      const ip = hex.length === 8 ? hex.match(/../g).reverse().map((h) => parseInt(h, 16)).join(".") : `[${hex}]`;
-      out.push(`${ip}:${parseInt(port, 16)}`);
-    }
-  }
-  return out;
-}
-
-/** The desktop's device cookie, read from the webview's cookie file the way an agent could (P0 row 3). */
+/** The desktop's viewer cookie, read from the shell's `run/viewer.cred` the way an agent could (M5.1 §1.4). */
 function desktopCookie() {
-  const file = join(DATA, "webview/cookies");
-  const line = readFileSync(file, "utf8").split("\n").find((l) => l.startsWith("#HttpOnly_127.0.0.1\t") && l.split("\t")[5] === "alethio_device");
-  if (!line) throw new Error(`no alethio_device cookie for 127.0.0.1 in ${file}`);
-  return `alethio_device=${line.split("\t")[6]}`;
-}
-
-// ---------- WebDriver against tauri-driver ----------
-
-const ELEMENT = "element-6066-11e4-a52e-4f735466cecf";
-class WebDriver {
-  constructor(base) {
-    this.base = base;
-  }
-  async req(method, path, body) {
-    const r = await fetch(`${this.base}${path}`, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(90_000) });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${j.value?.error ?? ""} ${j.value?.message ?? ""}`);
-    return j.value;
-  }
-  s(p) {
-    return `/session/${this.id}${p}`;
-  }
-  async start() {
-    this.id = (await this.req("POST", "/session", { capabilities: { alwaysMatch: { "tauri:options": { application: BIN } } } })).sessionId;
-  }
-  async end() {
-    if (this.id) await this.req("DELETE", `/session/${this.id}`).catch(() => {});
-    this.id = null;
-  }
-  exec(script, args = []) {
-    return this.req("POST", this.s("/execute/sync"), { script, args });
-  }
-  execAsync(script, args = []) {
-    return this.req("POST", this.s("/execute/async"), { script, args });
-  }
-  async find(css) {
-    return (await this.req("POST", this.s("/element"), { using: "css selector", value: css }))[ELEMENT];
-  }
-  click(el) {
-    return this.req("POST", this.s(`/element/${el}/click`), {});
-  }
-  type(el, text) {
-    return this.req("POST", this.s(`/element/${el}/value`), { text });
-  }
-  has(css) {
-    return this.exec("return !!document.querySelector(arguments[0])", [css]);
-  }
-  text(css) {
-    return this.exec("const e = document.querySelector(arguments[0]); return e ? e.textContent : null", [css]);
-  }
-  async window(test) {
-    for (const h of await this.req("GET", this.s("/window/handles"))) {
-      await this.req("POST", this.s("/window"), { handle: h });
-      if (test(await this.exec("return location.href"))) return h;
-    }
-    return null;
-  }
-  setup() {
-    return this.window((u) => u.startsWith("tauri://") || u.includes("tauri.localhost"));
-  }
-  main() {
-    return this.window((u) => u.startsWith("http://127.0.0.1:"));
-  }
-  async shot(name) {
-    const png = await this.req("GET", this.s("/screenshot")).catch(() => null);
-    if (png) writeFileSync(join(dirs.screens, `${name}.png`), Buffer.from(png, "base64"));
-    writeFileSync(join(dirs.screens, `${name}.html`), (await this.exec("return document.documentElement.outerHTML").catch(() => "")) ?? "");
-  }
-}
-
-let wd = null;
-let driver = null;
-let xvfb = null;
-const TD_PORT = PORT + 1;
-const CA = join(RUN, "ca.crt");
-function appEnv(path) {
-  return {
-    HOME,
-    PATH: path,
-    LANG: "C.UTF-8",
-    DISPLAY: ":86",
-    XDG_DATA_HOME: XDG_DATA,
-    XDG_CACHE_HOME: join(HOME, ".cache"),
-    XDG_CONFIG_HOME: join(HOME, ".config"),
-    XDG_RUNTIME_DIR: join(RUN, "xdg-run"),
-    HTTPS_PROXY: process.env.HTTPS_PROXY ?? "",
-    NO_PROXY: `127.0.0.1,localhost,${LAN}`,
-    SSL_CERT_FILE: CA,
-    ALETHIO_DESKTOP_GATEWAY_TEST_LIMITS: "max_calls=60,max_output_tokens=2048",
-    ALETHIO_DESKTOP_SHOW_SETUP: "1",
-  };
-}
-async function launchApp(path) {
-  if (driver) {
-    driver.kill("SIGTERM");
-    await driver.exited;
-  }
-  driver = asUser(join(RUN, "tauri-driver"), ["--port", String(TD_PORT), "--native-port", String(PORT + 2), "--native-driver", "/usr/bin/WebKitWebDriver"], appEnv(path), join(dirs.logs, "tauri-driver.log"));
-  await until("tauri-driver listening", 20_000, () => fetch(`http://127.0.0.1:${TD_PORT}/status`).then((r) => r.ok));
-  wd = new WebDriver(`http://127.0.0.1:${TD_PORT}`);
-  await wd.start();
-  await until("run/state.json from a live shell", 60_000, () => alive(state().pid) && exe(state().pid) === BIN);
-  await until("both sidecars healthy", 90_000, () => healthy("workerd") && healthy("node"));
-  return state().pid;
+  const value = readFileSync(join(DATA, "run/viewer.cred"), "utf8").trim();
+  if (!value) throw new Error("run/viewer.cred is empty");
+  return `alethio_device=${value}`;
 }
 
 // ---------- the phone ----------
 
 let browser = null;
 let phone = null;
-async function phonePage() {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_proxy$/i.test(k)));
-  browser ??= await chromium.launch({ args: ["--no-proxy-server"], env });
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  const pg = await ctx.newPage();
-  const log = join(dirs.logs, "phone.log");
-  pg.on("console", (m) => appendFileSync(log, `console ${m.type()} ${m.text()}\n`));
-  pg.on("websocket", (ws) => {
-    appendFileSync(log, `ws open ${ws.url()}\n`);
-    ws.on("socketerror", (e) => appendFileSync(log, `ws error ${e}\n`));
-    ws.on("close", () => appendFileSync(log, `ws close ${ws.url()}\n`));
-  });
-  pg.on("requestfailed", (r) => appendFileSync(log, `failed ${r.url()} ${r.failure()?.errorText}\n`));
-  return pg;
+async function newPhonePage() {
+  browser ??= await launchPhoneBrowser();
+  return phonePage(browser, join(dirs.logs, "phone.log"));
 }
-async function phoneCookie() {
-  const c = (await phone.context().cookies()).find((c) => c.name === "alethio_device");
-  if (!c) throw new Error("the phone holds no device cookie");
-  return `alethio_device=${c.value}`;
-}
-const asPhone = async (path, init = {}) => http(lanUrl(), path, { ...init, cookie: await phoneCookie(), origin: lanUrl() });
-async function pshot(pg, name) {
-  await pg.screenshot({ path: join(dirs.screens, `${name}.png`), fullPage: true }).catch(() => {});
-  writeFileSync(join(dirs.screens, `${name}.html`), await pg.content().catch(() => ""));
-}
+const asPhone = async (path, init = {}) => http(lanUrl(), path, { ...init, cookie: await pageCookie(phone), origin: lanUrl() });
 
 // ---------- scenarios ----------
 
@@ -351,7 +84,7 @@ async function scenarioF() {
       }
     } catch {}
   }, 300);
-  const shell = await launchApp("/usr/bin:/bin");
+  const shell = await app.launch("/usr/bin:/bin");
   observe("f.started_ms", Date.now() - t0);
   const w = guarded(healthy("workerd").pid);
   const n = guarded(healthy("node").pid);
@@ -385,7 +118,8 @@ async function scenarioF() {
   observe("f.claude", "missing");
   await wd.shot("f-setup");
   const WORKERD_ENV = ["ALETHIO_BOOTSTRAP_CODES", "ALETHIO_ORIGINS", "ALETHIO_PAIRING_EPOCH", "HOME", "LANG", "PATH", "TMPDIR"];
-  const NODE_ENV = ["HOME", "HTTPS_PROXY", "LANG", "NO_PROXY", "PATH", "SSL_CERT_FILE", "TMPDIR"];
+  // The proxy variables pass through only when the app has them set (stack.rs NODE_ENV_PASSED).
+  const NODE_ENV = ["HOME", ...(process.env.HTTPS_PROXY ? ["HTTPS_PROXY"] : []), "LANG", "NO_PROXY", "PATH", "SSL_CERT_FILE", "TMPDIR"];
   expect("workerd's environment is exactly the closed list", names(environ(w)).join() === WORKERD_ENV.join(), names(environ(w)).join());
   expect("the node's environment is exactly the closed list", names(environ(n)).join() === NODE_ENV.join(), names(environ(n)).join());
   for (const pid of [w, n]) expect("no signing material in an environment", !environ(pid).some((e) => /^ALETHIO_(SEAL_KEY|REPL_SECRET|CP_)/.test(e)));
@@ -419,37 +153,12 @@ async function saveKey(provider, key) {
   expect("the key field is empty after Save", (await wd.exec("return document.querySelector('[data-testid=key-input]').value")) === "");
   return seen.length;
 }
-function scanFor(needles, paths) {
-  const hits = [];
-  const walk = (p) => {
-    let st;
-    try {
-      st = statSync(p);
-    } catch {
-      return;
-    }
-    if (st.isDirectory()) {
-      for (const n of readdirSync(p)) walk(join(p, n));
-      return;
-    }
-    if (!st.isFile() || st.size > 400e6) return;
-    let data;
-    try {
-      data = readFileSync(p);
-    } catch {
-      return;
-    }
-    if (needles.some((n) => data.includes(n))) hits.push(p);
-  };
-  for (const p of paths) walk(p);
-  return hits;
-}
 async function scenarioK() {
   if (!OR_KEY) {
     OR_KEY = `sk-or-sentinel-${randomBytes(20).toString("hex")}`;
     observe("k.openrouter_key", "absent, sentinel typed");
   }
-  const childSeen = (await saveKey("deepseek", "proxy-injected")) + (await saveKey("openrouter", OR_KEY));
+  const childSeen = (await saveKey("deepseek", process.env.DEEPSEEK_API_KEY || "proxy-injected")) + (await saveKey("openrouter", OR_KEY));
   observe("k.child_seen", childSeen);
   const names = sqlite(join(DATA, "node/node.sqlite"), "SELECT name FROM secrets ORDER BY name").map((r) => r.name);
   expect("node.sqlite holds both provider keys", names.includes("provider/deepseek") && names.includes("provider/openrouter"), names.join());
@@ -485,10 +194,6 @@ async function scenarioK() {
   expect("the OpenRouter key appears only in node.sqlite's secrets", outside.length === 0, outside.join(", "));
 }
 
-function decodeQr(pngB64) {
-  const png = PNG.sync.read(Buffer.from(pngB64, "base64"));
-  return jsQR(new Uint8ClampedArray(png.data), png.width, png.height)?.data ?? null;
-}
 async function pairPhone(label) {
   await wd.setup();
   const before = healthy("workerd").pid;
@@ -515,7 +220,7 @@ async function scenarioP() {
   const lanState = await http(lanUrl(), "/api/pair/state");
   observe("p.pair_state_on_lan", lanState.status);
   expect("/api/pair/state on the LAN socket is 404", lanState.status === 404);
-  phone = await phonePage();
+  phone = await newPhonePage();
   await phone.goto(url);
   await phone.getByTestId("pair-submit").waitFor({ timeout: 30_000 });
   const filled = await phone.getByTestId("pair-code").inputValue();
@@ -532,7 +237,7 @@ async function scenarioP() {
   await until("phone-paired in the setup window", 8_000, async () => (await wd.setup()) && wd.has("[data-testid=phone-paired]"));
   await until("the main window is in view mode", 15_000, async () => (await wd.main()) && wd.has("[data-scope=view]"));
   await wd.shot("p-main-view");
-  await pshot(phone, "p-phone");
+  await pshot(phone, dirs.screens, "p-phone");
 }
 
 const FAKE = "01JC2G7Q8M3X9K4T5V6W7Y8Z9B";
@@ -626,9 +331,9 @@ async function settle(session, ms) {
 let tries = { s: 0 };
 async function scenarioS() {
   const viewers = live("viewer").length;
-  await wd.end();
-  await until("the app quit", 20_000, () => productProcs().length === 0);
-  await launchApp("/opt/node22/bin:/usr/bin:/bin");
+  const left = await app.quit();
+  expect("the app quit", left.length === 0, left.join("; "));
+  await app.launch("/opt/node22/bin:/usr/bin:/bin");
   expect("the same node identity", identity(join(DATA, "node")).split(" ")[1] === ids.node);
   expect("no new node device", live("node").length === 1);
   await until("the same viewer (its cookie survived)", 30_000, () => live("viewer").length === viewers && wd.main().then(() => wd.has("[data-scope=view]")));
@@ -688,13 +393,13 @@ async function claudeSession() {
   await sleep(5000);
   expect("no approval event after the desktop's attempt", !(await eventsOf(s)).some((e) => e.type === "approval"));
   await wd.main();
-  await wd.req("POST", wd.s("/url"), { url: `${cpUrl()}/s/${ulidOf(s)}` });
+  await wd.req("POST", wd.s("/url"), { url: `${MAIN}/s/${ulidOf(s)}` });
   await until("approve-on-phone in the desktop's window, no approval option", 20_000, async () => (await wd.has("[data-testid=approve-on-phone]")) && !(await wd.has("[data-testid=approval-option]")));
   await wd.shot("s-desktop-approval");
   await phone.goto(`${lanUrl()}/s/${ulidOf(s)}`);
   const option = phone.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
   await option.waitFor({ timeout: 20_000 });
-  await pshot(phone, "s-phone-approval");
+  await pshot(phone, dirs.screens, "s-phone-approval");
   await option.click();
   for (let i = 0; i < 6; i++) {
     const sm = await summary(s);
@@ -720,7 +425,7 @@ async function scenarioH() {
   mkdirSync(dirs.n2, { recursive: true });
   sh("chown", [`${USER}:${USER}`, dirs.n2]);
   const env = { HOME: dirs.n2, PATH: `${RES}/node/bin:/usr/bin:/bin`, LANG: "C.UTF-8", SSL_CERT_FILE: CA, NO_PROXY: "127.0.0.1,localhost" };
-  const enroll = asUser(`${RES}/bin/alethio-node`, ["enroll", "--cp", cpUrl(), "--data", join(dirs.n2, "data"), "--work-root", join(dirs.n2, "work"), "--code-stdin", "--name", "h2", "--node-bin", `${RES}/node/bin/node`, "--harness-dir", `${RES}/harness`, "--claude-bin", "none"], env, join(dirs.logs, "h2-enroll.log"));
+  const enroll = app.asUser(`${RES}/bin/alethio-node`, ["enroll", "--cp", cpUrl(), "--data", join(dirs.n2, "data"), "--work-root", join(dirs.n2, "work"), "--code-stdin", "--name", "h2", "--node-bin", `${RES}/node/bin/node`, "--harness-dir", `${RES}/harness`, "--claude-bin", "none"], env, join(dirs.logs, "h2-enroll.log"));
   enroll.stdin.end(`${code.body.code}\n`);
   const e = await enroll.exited;
   expect("h2 enrolls", e.code === 0, readFileSync(join(dirs.logs, "h2-enroll.log"), "utf8").slice(-400));
@@ -733,7 +438,7 @@ async function scenarioH() {
   observe("h.mode", mode === "cold" ? "cold (page cache dropped, not a cold boot)" : "stand-in");
   const t0 = Date.now();
   const args = ["serve", "--data", join(dirs.n2, "data"), "--harness-proxy-env", "drop", "--claude-bin", "none", ...(mode === "stand-in" ? ["--probe-timeouts", "1,30000"] : [])];
-  const serve = asUser(`${RES}/bin/alethio-node`, args, env, join(dirs.logs, "h2-serve.log"));
+  const serve = app.asUser(`${RES}/bin/alethio-node`, args, env, join(dirs.logs, "h2-serve.log"));
   const servePid = await until("h2's serve process", 10_000, () => pids().find((p) => exe(p) === `${RES}/bin/alethio-node` && cmdline(p).join(" ").includes(join(dirs.n2, "data"))));
   let first = null;
   const ready = await until("h2's codex, pi and dsh ready in UserDO", 90_000, () => {
@@ -771,7 +476,7 @@ async function scenarioC() {
   expect("/healthz after the restart", (await http(cpUrl(), "/healthz", { raw: true })).status === 200);
   await until("the node's link back (last_seen moves)", 30_000, () => nodeRow(ids.node).last_seen !== seen);
   await wd.main();
-  await wd.req("POST", wd.s("/url"), { url: `${cpUrl()}/` });
+  await wd.req("POST", wd.s("/url"), { url: `${MAIN}/` });
   await until("the desktop shows the session list again", 30_000, () => wd.has("[data-testid=session-row]"));
   await phone.goto(`${lanUrl()}/`);
   await phone.getByTestId("session-row").first().waitFor({ timeout: 30_000 });
@@ -806,7 +511,11 @@ async function scenarioR() {
   expect("sessions kept", sqlite(userDb(), "SELECT count(*) AS n FROM sessions")[0].n === sessions0);
   expect("the node kept", live("node").some((d) => d.device_id === ids.node));
   observe("r.sessions_kept", true);
-  const me = await asPhone("/api/me");
+  // The LAN socket is workerd's own, not held by the shell: it refuses until the restarted workerd binds it.
+  const me = await until("the control plane answering on the LAN after the reset", 30_000, async () => {
+    const r = await asPhone("/api/me");
+    return r.status > 0 && r;
+  });
   expect("the phone's next /api/me is 401", me.status === 401, `${me.status}`);
   await until("the main window claims a new viewer", 30_000, () => live("viewer").some((d) => !viewers0.includes(d.device_id)));
   await until("the main window shows the session list", 30_000, async () => (await wd.main()) && wd.has("[data-testid=session-row]"));
@@ -822,44 +531,38 @@ async function scenarioR() {
   const list = (await asPhone("/api/sessions")).body ?? [];
   expect("the re-paired phone sees S's sessions", list.some((s) => s.session === ids.claude), `${list.length} sessions`);
   observe("r.repaired", true);
-  await pshot(phone, "r-phone");
+  await pshot(phone, dirs.screens, "r-phone");
 }
 
-function filesOutsideAppData() {
-  const allowed = [DATA, join(HOME, ".cache", product.identifier), join(HOME, ".cache/mesa_shader_cache"), join(HOME, ".cache/dconf"), join(HOME, ".local/share/mime")];
-  const all = sh("find", [HOME, "-type", "f"]).split("\n").filter(Boolean);
-  return all.filter((f) => !allowed.some((a) => f.startsWith(`${a}/`)));
-}
 async function scenarioQ() {
   const groups = sqlite(join(DATA, "node/node.sqlite"), "SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
   const pgids = groups.includes("processes") ? sqlite(join(DATA, "node/node.sqlite"), "SELECT pgid FROM processes").map((r) => Number(r.pgid)) : [];
-  await wd.end();
-  const q1 = await until("nothing left 10 s after the quit", 10_000, () => productProcs().length === 0 && pids().every((p) => !pgids.includes(statOf(p)?.pgid) || !alive(p))).catch(() => false);
-  observe("q.after_quit", q1 ? 0 : productProcs().length);
-  expect("the quit left no process", q1, productProcs().map((p) => `${p}:${cmdline(p).join(" ")}`).join("; "));
-  const shell = await launchApp("/usr/bin:/bin");
+  const left = await app.quit(10_000);
+  const q1 = left.length === 0 && pids().every((p) => !pgids.includes(statOf(p)?.pgid) || !alive(p));
+  observe("q.after_quit", q1 ? 0 : left.length);
+  expect("the quit left no process", q1, left.join("; "));
+  const shell = await app.launch("/usr/bin:/bin");
   process.kill(shell, "SIGKILL");
   const q2 = await until("nothing left 10 s after the shell's SIGKILL", 10_000, () => productProcs().length === 0).catch(() => false);
   observe("q.after_crash", q2 ? 0 : productProcs().length);
   expect("the crash left no process", q2, productProcs().map((p) => `${p}:${cmdline(p).join(" ")}`).join("; "));
   await wd.end();
-  const outside = filesOutsideAppData();
-  // The user's own Claude Code CLI keeps its IPC sockets in /tmp/cc-socks-<uid> whatever TMPDIR
-  // says (a socket path has a length limit); only those sockets are let through.
-  const ccSocks = `/tmp/cc-socks-${uid}`;
-  const tmp = sh("find", ["/tmp", "-xdev", "-user", USER, "-newermt", RUN_START.toISOString()])
-    .split("\n")
-    .filter((f) => f && !/^\/tmp\/\.X11-unix|^\/tmp\/\.X\d+-lock/.test(f))
-    .filter((f) => !(f === ccSocks || (f.startsWith(`${ccSocks}/`) && statSync(f, { throwIfNoEntry: false })?.isSocket())));
+  const outside = app.filesOutsideAppData();
+  const tmp = app.tmpFilesSince(RUN_START);
+  const ccSocks = `/tmp/cc-socks-${sh("id", ["-u", "alethio-e2e"]).trim()}`;
   observe("q.claude_cli_sockets_in_tmp", existsSync(ccSocks) ? readdirSync(ccSocks).length : 0);
+  const stray = app.strayBus();
+  observe("q.stray_bus_files", stray.files.join(",") || "none");
+  observe("q.bus_daemons", stray.daemons.join(",") || "none");
+  expect("no session bus started", stray.files.length + stray.daemons.length === 0, JSON.stringify(stray));
   observe("q.files_outside_app_data", outside.length + tmp.length);
   expect("no file outside the app's directories or in /tmp", outside.length + tmp.length === 0, [...outside, ...tmp].slice(0, 8).join(", "));
 }
 
 async function scenarioW() {
-  await launchApp("/usr/bin:/bin");
+  await app.launch("/usr/bin:/bin");
   await wd.main();
-  await wd.req("POST", wd.s("/url"), { url: `${cpUrl()}/s/${ulidOf(ids.claude ?? `session:${FAKE}`)}` });
+  await wd.req("POST", wd.s("/url"), { url: `${MAIN}/s/${ulidOf(ids.claude ?? `session:${FAKE}`)}` });
   await sleep(3000);
   const cut = await wd.exec(
     "return [...document.querySelectorAll('*')].filter(e => { const s = getComputedStyle(e); return s.overflowY === 'hidden' && s.maxHeight !== 'none' && e.scrollHeight > e.clientHeight + 2 && !(e.parentElement && e.parentElement.querySelector('[data-testid=expand]')); }).length",
@@ -892,59 +595,25 @@ async function scenarioZ() {
 
 // ---------- main ----------
 
-async function setup() {
-  try {
-    sh("pkill", ["-KILL", "-u", USER]);
-  } catch {}
-  for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
-  mkdirSync(XDG_DATA, { recursive: true });
-  mkdirSync(join(RUN, "xdg-run"), { recursive: true, mode: 0o700 });
-  copyFileSync(process.env.SSL_CERT_FILE ?? "/etc/ssl/certs/ca-certificates.crt", CA);
-  copyFileSync(join(root, ".probe/m5/tools/bin/tauri-driver"), join(RUN, "tauri-driver"));
-  sh("chmod", ["0755", join(RUN, "tauri-driver")]);
-  sh("chmod", ["0644", CA]);
-  sh("chown", ["-R", `${USER}:${USER}`, HOME, join(RUN, "xdg-run"), dirs.logs]);
-  sh("chmod", ["0777", dirs.logs]);
-  xvfb = spawn("Xvfb", [":86", "-screen", "0", "1280x900x24", "-nolisten", "tcp"], { stdio: "ignore" });
-  spawned.push(xvfb);
-  await until("Xvfb", 10_000, () => existsSync("/tmp/.X11-unix/X86"));
-}
-
-const SCENARIOS = [["i", scenarioI], ["f", scenarioF], ["k", scenarioK], ["p", scenarioP], ["v", scenarioV], ["s", scenarioS], ["h", scenarioH], ["c", scenarioC], ["r", scenarioR], ["q", scenarioQ], ["w", scenarioW], ["z", scenarioZ]];
-let verdict = "PASS";
-let reason = "every scenario passed";
-try {
-  await setup();
-  for (const [name, f] of SCENARIOS) {
-    if (!want(name)) continue;
-    const t = Date.now();
-    console.log(`--- scenario ${name.toUpperCase()}`);
-    await f();
-    observe(`${name}.tries`, name === "s" ? tries.s : 1);
-    observe(`${name}.ms`, Date.now() - t);
-  }
-  observe("total_nanousd", nanousd);
-  observe("openrouter_calls", openrouterCalls);
-  if (nanousd > SPEND_CEILING) fail(`spend ceiling: ${nanousd} nano-USD`);
-  if (openrouterCalls) fail(`${openrouterCalls} model calls went to openrouter`);
-} catch (e) {
-  verdict = e instanceof Inconclusive ? "INCONCLUSIVE" : "FAIL";
-  reason = e instanceof Fail || e instanceof Inconclusive ? e.message : e.stack.split("\n").slice(0, 3).join(" | ");
-  await wd?.shot("failure").catch(() => {});
-  if (phone) await pshot(phone, "failure-phone");
-} finally {
-  await wd?.end().catch(() => {});
-  await browser?.close().catch(() => {});
-  for (const p of productProcs()) {
-    try {
-      process.kill(p, "SIGKILL");
-    } catch {}
-  }
-  for (const p of spawned) if (p.exitCode === null && p.signalCode === null) p.kill("SIGKILL");
-  try {
-    sh("pkill", ["-KILL", "-u", USER]);
-  } catch {}
-  writeFileSync(join(RUN, "observations.json"), JSON.stringify(results, null, 1));
-}
-console.log(`VERDICT: ${verdict} ${reason}`);
-process.exit(verdict === "PASS" ? 0 : 1);
+await runScenarios({
+  scenarios: [["i", scenarioI], ["f", scenarioF], ["k", scenarioK], ["p", scenarioP], ["v", scenarioV], ["s", scenarioS], ["h", scenarioH], ["c", scenarioC], ["r", scenarioR], ["q", scenarioQ], ["w", scenarioW], ["z", scenarioZ]],
+  want,
+  tries: (name) => (name === "s" ? tries.s : 1),
+  obs,
+  out: join(RUN, "observations.json"),
+  setup: () => app.setup(),
+  finish() {
+    observe("total_nanousd", nanousd);
+    observe("openrouter_calls", openrouterCalls);
+    if (nanousd > SPEND_CEILING) fail(`spend ceiling: ${nanousd} nano-USD`);
+    if (openrouterCalls) fail(`${openrouterCalls} model calls went to openrouter`);
+  },
+  async onFailure() {
+    await wd.shot("failure").catch(() => {});
+    if (phone) await pshot(phone, dirs.screens, "failure-phone");
+  },
+  async cleanup() {
+    await browser?.close().catch(() => {});
+    await app.cleanup();
+  },
+});

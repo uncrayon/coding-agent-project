@@ -45,7 +45,7 @@ pub fn assemble(base: &Path, dest: &Path, tmp: &Path, sdk: &Sdk, fetch: &dyn Fn(
     std::fs::write(&tgz, &bytes).map_err(|e| io("writing the SDK tarball", e))?;
     let into = staging.join(&sdk.dir);
     std::fs::create_dir_all(&into).map_err(|e| io("creating the SDK directory", e))?;
-    let out = std::process::Command::new("tar").arg("-xzf").arg(&tgz).arg("-C").arg(&into).arg("--strip-components=1").output();
+    let out = crate::session_bus::as_launched(std::process::Command::new("tar").arg("-xzf").arg(&tgz).arg("-C").arg(&into).arg("--strip-components=1")).output();
     let _ = std::fs::remove_file(&tgz);
     match out {
         Ok(o) if o.status.success() => {}

@@ -49,7 +49,7 @@ const FORWARD_RES: [&str; 4] = ["content-type", "cache-control", "expires", "pra
 
 fn upstream_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("http client"))
+    CLIENT.get_or_init(|| crate::connector::proxy::http_client(crate::connector::proxy::process_env()).redirect(reqwest::redirect::Policy::none()).build().expect("http client"))
 }
 
 /// `/git/<repo>/<op>` on the loopback server for a session already authenticated and peer-bound:
@@ -85,10 +85,17 @@ pub async fn serve_git(req: Request<Incoming>, session: &SessionId, up: &GitUpst
 
 /// Proxy and CA variables a git process that leaves the machine needs; nothing else of the
 /// node's environment reaches it.
-const NET_VARS: [&str; 8] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"];
+const NET_VARS: [&str; 6] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"];
 
 pub fn net_env() -> Vec<(String, String)> {
-    NET_VARS.iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect()
+    net_env_from(|k| std::env::var(k).ok())
+}
+
+/// [`net_env`] from `get`; `NO_PROXY` always names loopback, where the node's bearer goes.
+pub fn net_env_from(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = NET_VARS.iter().filter_map(|k| get(k).map(|v| (k.to_string(), v))).collect();
+    env.extend(["NO_PROXY", "no_proxy"].map(|k| (k.to_string(), crate::connector::proxy::no_proxy_with_loopback(get(k)))));
+    env
 }
 
 /// `GIT_CONFIG_COUNT` / `KEY_n` / `VALUE_n`: config a git process reads from its environment.

@@ -70,4 +70,6 @@ declare module "cloudflare:workers" {
 declare module "alethio:web-assets" {
   /** Published path to `[content type, base64 body]`, built from `apps/web/dist`. */
   export const ASSETS: Record<string, [string, string]>;
+  /** `apps/web/csp.txt`, sent on every asset reply; empty in a bundle built without the PWA. */
+  export const CSP: string;
 }

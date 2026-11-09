@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{HarnessInfo, NodeId, ProviderId};
+use crate::{DeviceId, HarnessInfo, NodeId, ProviderId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -126,7 +126,82 @@ pub struct DesktopStatus {
     pub keys: Vec<ProviderKeyView>,
     pub lan: LanView,
     pub data_dir: String,
+    /// M5.1: which credential the shell holds for the main window.
+    pub credential: CredentialView,
 }
+
+/// M5.1 (docs/M5.1-PLAN.md §1.4): where the desktop credential is kept at rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SecretStoreKind {
+    Keychain,
+    SecretService,
+}
+
+/// Where this desktop's approvals can be given, from its live permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApprovalsAt {
+    Here,
+    PhoneOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ViewReason {
+    NoSecretStore { detail: String },
+    /// The store is there but would not keep a desktop credential this run claimed; the claim is revoked.
+    StoreRefused { store: SecretStoreKind, detail: String },
+    Chosen,
+}
+
+/// What the setup window and `run/state.json` show about the credential; no variant holds a value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export)]
+pub enum CredentialView {
+    Checking,
+    Full { device: DeviceId, store: SecretStoreKind, approvals: ApprovalsAt },
+    View { device: DeviceId, reason: ViewReason },
+    /// No usable credential and the desktop bootstrap is dead: a phone code or Reset pairing.
+    NeedsCode { reason: String },
+    Failed { reason: String },
+}
+
+/// `claim_code`: a `desktop` code typed into the setup window, `<4 digits>-<12 digits>`.
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct ClaimCodeRequest {
+    #[serde(deserialize_with = "pairing_code")]
+    pub code: String,
+}
+
+impl std::fmt::Debug for ClaimCodeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimCodeRequest").field("code", &"<redacted>").finish()
+    }
+}
+
+fn pairing_code<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    let b = s.as_bytes();
+    let ok = b.len() == 17 && b[4] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit());
+    if ok { Ok(s) } else { Err(serde::de::Error::custom("a code is 4 digits, a dash and 12 digits")) }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ClaimCodeReply {
+    Claimed { device: DeviceId },
+    Rejected { reason: String },
+}
+
+crate::object_only!(ClaimCodeRequest);
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -162,6 +237,7 @@ pub struct RunState {
     pub harnesses: Vec<HarnessInfo>,
     pub phone: crate::PhoneState,
     pub claude: ClaudeCli,
+    pub credential: CredentialView,
 }
 
 /// One `STATUS <json>` line on `alethio-node serve --status-lines` stdout.

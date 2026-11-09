@@ -74,14 +74,16 @@ export function check(text) {
 }
 
 function selfTest() {
-  const good = readFileSync(join(root, "scripts/probe/m5/desktop-probe.yml"), "utf8");
+  const good = readFileSync(join(root, ".github/workflows/desktop.yml"), "utf8");
+  const firstJobTimeout = /^ {4}timeout-minutes: (\d+)$/m;
+  const t = Number(firstJobTimeout.exec(good)?.[1]);
   const bad = {
     unpinned: good.replace(/actions\/checkout@[0-9a-f]{40}/, "actions/checkout@v7"),
     unlisted: good.replace(/actions\/checkout@[0-9a-f]{40}/, `actions/checkout@${"a".repeat(40)}`),
-    no_timeout: good.replace(/^ {4}timeout-minutes: 30\n/m, ""),
-    long_timeout: good.replace(/^ {4}timeout-minutes: 30$/m, "    timeout-minutes: 45"),
+    no_timeout: good.replace(/^ {4}timeout-minutes: \d+\n/m, ""),
+    long_timeout: good.replace(firstJobTimeout, `    timeout-minutes: ${tools.ci.timeout_minutes_max + 7}`),
     no_cancel: good.replace("cancel-in-progress: true", "cancel-in-progress: false"),
-    step_over_job: good.replace(/^ {4}timeout-minutes: 30$/m, "    timeout-minutes: 30\n    steps:\n      - run: true\n        timeout-minutes: 31"),
+    step_over_job: good.replace(firstJobTimeout, `    timeout-minutes: ${t}\n    steps:\n      - run: true\n        timeout-minutes: ${t + 1}`),
     no_x64: good.replace(/^ {2}x64:$/m, "  intel:"),
     dispatch: good.replace("on:\n  push:", "on:\n  workflow_dispatch:\n  push:"),
     other_branch: good.replace("branches: [wip/m5]", "branches: [main]"),

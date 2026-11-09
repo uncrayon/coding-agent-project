@@ -132,7 +132,7 @@ export async function buildBundle(entry: { file: string } | { source: string }, 
         name: "web-assets",
         setup(b) {
           b.onResolve({ filter: /^alethio:web-assets$/ }, (a) => ({ path: a.path, namespace: "web-assets" }));
-          b.onLoad({ filter: /.*/, namespace: "web-assets" }, () => ({ contents: "export const ASSETS = {};", loader: "js" }));
+          b.onLoad({ filter: /.*/, namespace: "web-assets" }, () => ({ contents: 'export const ASSETS = {}; export const CSP = "";', loader: "js" }));
         },
       },
     ],

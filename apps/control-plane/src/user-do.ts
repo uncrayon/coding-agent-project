@@ -33,12 +33,12 @@ import { config, node, registry, session, swarm, type Env } from "./env.ts";
 import { needOf, place, refusal, type Need, type NodeRow } from "./placement.ts";
 import { githubSignatureOk, hex, seal, unseal } from "./seal.ts";
 import { evaluate, type GithubSource } from "./sources.ts";
-import { DEFAULT_LIMITS, enforces, limitsProblem } from "./limits.ts";
+import { DEFAULT_LIMITS, enforces, LIMITS_MAX, limitsProblem } from "./limits.ts";
 import { SwarmDO, type TreeInit } from "./swarm-do.ts";
 import type { InitArgs } from "./session-do.ts";
-import { DIES_AT_FIRST_CLAIM, formatCode, Gate, GateRefused, HASH_GAP_MS, ID_DIGITS, isLive, MAX_LIVE_PER_KIND, newSalt, parseCode, pbkdf2, randomDigits, sameHex, SECRET_DIGITS, verify, type CodeRow, type Source } from "./pairing.ts";
+import { bootstrapTtl, DIES_AT_FIRST_CLAIM, formatCode, Gate, GateRefused, HASH_GAP_MS, ID_DIGITS, isLive, MAX_LIVE_PER_KIND, newSalt, parseCode, pbkdf2, randomDigits, sameHex, SECRET_DIGITS, verify, type CodeRow, type Source } from "./pairing.ts";
 import { Alarms, ReadOnlyError, Repl, migrateReplicated, resend, sealed } from "./repl/hooks.ts";
-import { scopeOf, type DeviceScope, type Kind } from "./scope.ts";
+import { DEFAULT_SETTINGS, permissionsOf, scopeOf, type DeviceKind, type Kind, type Permission, type UserSettings } from "./scope.ts";
 import { fail, iso, Meta, randomToken, sha256Hex, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
@@ -93,6 +93,24 @@ const SCHEMA = [
     "INSERT INTO pairing_codes_m5(id, kind, salt, hash, created_by, expires_at, closed_by, ticket_sha256) SELECT id, kind, salt, hash, created_by, expires_at, closed_by, ticket_sha256 FROM pairing_codes",
     "DROP TABLE pairing_codes",
     "ALTER TABLE pairing_codes_m5 RENAME TO pairing_codes",
+  ],
+  // M5.1: the desktop's full credential, the user's settings, and each bootstrap code's first sight
+  // (docs/M5.1-PLAN.md §1.2). An unclaimed M5 viewer bootstrap code dies here instead of living out its hour.
+  [
+    `CREATE TABLE devices_m51(device_id TEXT PRIMARY KEY, kind TEXT CHECK (kind IN ('node','device','viewer','desktop')), name TEXT,
+       credential_kind TEXT CHECK (credential_kind IN ('token_sha256','ed25519')), credential TEXT UNIQUE,
+       created_at TEXT, last_seen TEXT, revoked_at TEXT)`,
+    "INSERT INTO devices_m51 SELECT * FROM devices",
+    "DROP TABLE devices",
+    "ALTER TABLE devices_m51 RENAME TO devices",
+    `CREATE TABLE pairing_codes_m51(id TEXT PRIMARY KEY, kind TEXT CHECK (kind IN ('node','device','viewer','desktop')), salt TEXT, hash TEXT,
+       created_by TEXT, expires_at INTEGER, closed_by TEXT, ticket_sha256 TEXT, first_seen_at INTEGER)`,
+    "INSERT INTO pairing_codes_m51(id, kind, salt, hash, created_by, expires_at, closed_by, ticket_sha256) SELECT id, kind, salt, hash, created_by, expires_at, closed_by, ticket_sha256 FROM pairing_codes",
+    "UPDATE pairing_codes_m51 SET expires_at = 0 WHERE created_by = 'bootstrap' AND kind = 'viewer' AND closed_by IS NULL",
+    "DROP TABLE pairing_codes",
+    "ALTER TABLE pairing_codes_m51 RENAME TO pairing_codes",
+    "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "ALTER TABLE sessions ADD COLUMN conversation TEXT",
   ],
 ];
 
@@ -195,24 +213,25 @@ export class UserDO extends DurableObject<Env> {
     return this.sql.exec(query, ...b).toArray()[0];
   }
 
-  /** Records each bootstrap code the first time this object sees it; the hour runs from then. */
+  /** Records each bootstrap code the first time this object sees it; its `BOOTSTRAP_TTL_MS` runs from then. */
   private seeBootstrap(now: number): void {
     const cfg = config(this.env);
     for (const b of cfg.bootstrap) {
       this.sql.exec(
-        "INSERT OR IGNORE INTO pairing_codes(id, kind, salt, hash, created_by, expires_at) VALUES (?, ?, ?, ?, 'bootstrap', ?)",
+        "INSERT OR IGNORE INTO pairing_codes(id, kind, salt, hash, created_by, expires_at, first_seen_at) VALUES (?, ?, ?, ?, 'bootstrap', ?, ?)",
         b.id,
         b.kind,
         b.salt,
         b.hash,
-        now + cfg.bootstrapTtlMs,
+        now + bootstrapTtl(b.kind, cfg.bootstrapTtlMs),
+        now,
       );
     }
   }
 
   /**
-   * A pairing reset (§1.3): workerd's epoch above the stored one revokes every phone and viewer
-   * and revives the device bootstrap, keeping sessions, nodes and trees. The environment is fixed
+   * A pairing reset (M5 §1.3): workerd's epoch above the stored one revokes every phone, desktop and
+   * viewer and revives the phone and desktop bootstraps, keeping sessions, nodes and trees. The environment is fixed
    * for a workerd process, so applying it once per object start is applying it before any call.
    */
   private applyPairingEpoch(): void {
@@ -221,8 +240,8 @@ export class UserDO extends DurableObject<Env> {
     if (!raw || !Number.isSafeInteger(epoch) || epoch <= this.meta.num("pairing_epoch") || this.repl.writable()) return;
     try {
       this.ctx.storage.transactionSync(() => {
-        this.sql.exec("UPDATE devices SET revoked_at = ? WHERE kind IN ('device', 'viewer') AND revoked_at IS NULL", iso());
-        this.sql.exec("DELETE FROM meta WHERE key = 'bootstrap_dead_device'");
+        this.sql.exec("UPDATE devices SET revoked_at = ? WHERE kind IN ('device', 'viewer', 'desktop') AND revoked_at IS NULL", iso());
+        this.sql.exec("DELETE FROM meta WHERE key IN ('bootstrap_dead_device', 'bootstrap_dead_desktop')");
         this.meta.set("pairing_epoch", epoch);
       });
     } finally {
@@ -342,14 +361,15 @@ export class UserDO extends DurableObject<Env> {
   }
 
   /**
-   * The credential's owner and kind when it is an unrevoked token a `holder` may present: a node
-   * token for `node`, a phone's or a viewer's cookie for `device`. Else null.
+   * The credential's owner, kind and permissions when it is an unrevoked token a `holder` may
+   * present: a node token for `node`, a phone's, desktop's or viewer's cookie for `device`. Else
+   * null. The settings row is read in the same call, so a change applies to the next request.
    */
-  authenticate(credentialSha256: string, holder: "node" | "device"): { id: string; kind: Kind } | null {
+  authenticate(credentialSha256: string, holder: "node" | "device"): { id: string; kind: Kind; permissions: Permission[] } | null {
     try {
       const row = this.one(
         `SELECT device_id, kind, last_seen FROM devices WHERE credential = ? AND credential_kind = 'token_sha256' AND revoked_at IS NULL
-           AND kind IN ${holder === "node" ? "('node')" : "('device', 'viewer')"}`,
+           AND kind IN ${holder === "node" ? "('node')" : "('device', 'viewer', 'desktop')"}`,
         credentialSha256,
       );
       if (!row) return null;
@@ -357,9 +377,43 @@ export class UserDO extends DurableObject<Env> {
       if (now - Date.parse(String(row.last_seen)) > LAST_SEEN_EVERY_MS && this.repl.role() === "primary") {
         this.sql.exec("UPDATE devices SET last_seen = ? WHERE device_id = ?", iso(now), String(row.device_id));
       }
-      return { id: String(row.device_id), kind: row.kind as Kind };
+      const kind = row.kind as Kind;
+      return { id: String(row.device_id), kind, permissions: kind === "node" ? [] : permissionsOf(kind, this.settings()) };
     } finally {
       this.repl.commit(null);
+    }
+  }
+
+  /** `GET /api/me/settings`: the effective settings, an absent row being its default. */
+  settings(): UserSettings {
+    const v = this.one("SELECT value FROM settings WHERE key = 'approvals_from_phone_only'")?.value;
+    return { approvals_from_phone_only: v === undefined ? DEFAULT_SETTINGS.approvals_from_phone_only : v === "true" };
+  }
+
+  /** `PUT /api/me/settings`. Idempotent. */
+  putSettings(s: UserSettings, writeId = ulid()): UserSettings | Failure {
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    try {
+      this.sql.exec(
+        "INSERT INTO settings(key, value) VALUES ('approvals_from_phone_only', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        String(s.approvals_from_phone_only),
+      );
+      return this.settings();
+    } finally {
+      this.repl.commit(resend("putSettings", { s, writeId }, writeId));
+    }
+  }
+
+  /** `POST /api/me/revoke`: the caller ends its own credential, so a forgotten one is also dead here. Idempotent. */
+  revokeSelf(device: DeviceId): { revoked: boolean } | Failure {
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    try {
+      this.sql.exec("UPDATE devices SET revoked_at = ? WHERE device_id = ? AND kind != 'node' AND revoked_at IS NULL", iso(), device);
+      return { revoked: true };
+    } finally {
+      this.repl.commit(resend("revokeSelf", { device }, `revoke-self/${device}`));
     }
   }
 
@@ -510,9 +564,10 @@ export class UserDO extends DurableObject<Env> {
     return this.sql.exec<{ name: string }>("SELECT name FROM objects WHERE class = ? ORDER BY name", cls).toArray().map((r) => r.name);
   }
 
-  me(device: DeviceId): MeResponse & { scope: DeviceScope } {
+  me(device: DeviceId): MeResponse {
     const row = this.one("SELECT name, kind FROM devices WHERE device_id = ?", device);
-    return { device, name: String(row?.name ?? ""), scope: scopeOf((row?.kind ?? "device") as Kind) };
+    const kind = (row?.kind ?? "device") as DeviceKind;
+    return { device, name: String(row?.name ?? ""), scope: scopeOf(kind), kind, permissions: permissionsOf(kind, this.settings()) };
   }
 
   listNodes(): { node: NodeId; name: string; last_seen: string }[] {
@@ -633,12 +688,14 @@ export class UserDO extends DurableObject<Env> {
     if (req.node !== null && bound !== null && req.node !== bound) return fail(400, { error: "bad_request" });
     const pinned = req.node ?? bound;
     if (pinned !== null && !this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", pinned)) return fail(400, { error: "bad_request" });
-    const limits = req.limits ?? DEFAULT_LIMITS;
+    const conversation = req.conversation === true;
+    // A person paces a conversation's turns, so it may take the ceiling; its wall time still bounds a forgotten one.
+    const limits = req.limits ?? (conversation ? { ...DEFAULT_LIMITS, max_turns: LIMITS_MAX.max_turns } : DEFAULT_LIMITS);
     const problem = limitsProblem(limits);
     if (problem) return fail(400, { error: "bad_limits", message: problem });
     const floor = req.approval_floor ?? "escalation";
     if (!enforces(req.harness, floor)) return fail(409, { error: "floor_unenforceable" });
-    const need: Need = { harness: req.harness, model: req.model, provider: PROVIDER_OF[req.repo.provider], pinned, spawner: null, allowed: req.nodes ?? "any", exclude: [] };
+    const need: Need = { harness: req.harness, model: req.model, provider: PROVIDER_OF[req.repo.provider], pinned, spawner: null, allowed: req.nodes ?? "any", exclude: [], agents: conversation };
     const placed = place(need, await this.placementNodes());
     if (!placed.ok) return placed.error === "not_allowed" ? fail(409, { error: "not_allowed", message: refusal(placed) }) : fail(409, { error: "no_capable_node" });
     const at = placed.node;
@@ -663,6 +720,7 @@ export class UserDO extends DurableObject<Env> {
       nodes: req.nodes ?? [at],
       on_offline: req.on_offline ?? "wait",
       move_after_ms: req.move_after_ms ?? DEFAULT_MOVE_AFTER_MS,
+      conversation,
     };
     const args: InitArgs = {
       session: id,
@@ -682,6 +740,7 @@ export class UserDO extends DurableObject<Env> {
       on_offline: req.on_offline ?? "wait",
       move_after_ms: req.move_after_ms ?? DEFAULT_MOVE_AFTER_MS,
       allowed: req.nodes ?? [at],
+      ...(conversation ? { conversation: { max_turns: limits.max_turns, wall_ms: limits.budget.wall_ms! } } : {}),
     };
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("INSERT INTO create_requests(client_request_id, session, init_done, request, tree) VALUES (?, ?, 0, ?, ?)", req.client_request_id, args.session, JSON.stringify(args), JSON.stringify(tree));
@@ -713,7 +772,7 @@ export class UserDO extends DurableObject<Env> {
     }
   }
 
-  revokeA2aTokens(endpoint: string): { revoked: number } {
+  revokeA2aTokens(endpoint: string, writeId = ulid()): { revoked: number } {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
@@ -721,7 +780,7 @@ export class UserDO extends DurableObject<Env> {
       this.sql.exec("UPDATE a2a_tokens SET revoked_at = ? WHERE endpoint = ? AND revoked_at IS NULL", iso(), endpoint);
       return { revoked: n };
     } finally {
-      this.repl.commit(resend("revokeA2aTokens", { endpoint }, `revoke/${endpoint}`));
+      this.repl.commit(resend("revokeA2aTokens", { endpoint, writeId }, writeId));
     }
   }
 
@@ -797,7 +856,7 @@ export class UserDO extends DurableObject<Env> {
       }
       const created = await this.createSession(
         NO_DEVICE,
-        { client_request_id: o.message_id, prompt: o.prompt, node: e.node, harness: o.profile.harness!, model: o.profile.model!, repo, effort: o.profile.effort, limits: o.limits, approval_floor: e.approval_floor ?? "per_tool", nodes: null, on_offline: null, move_after_ms: null },
+        { client_request_id: o.message_id, prompt: o.prompt, node: e.node, harness: o.profile.harness!, model: o.profile.model!, repo, effort: o.profile.effort, limits: o.limits, approval_floor: e.approval_floor ?? "per_tool", nodes: null, on_offline: null, move_after_ms: null, conversation: null },
         {
           origin: "a2a",
           endpoint: e.name,
@@ -860,11 +919,11 @@ export class UserDO extends DurableObject<Env> {
     if (cur && Number(cur.last_seq) > s.last_seq) return;
     this.sql.exec(
       `INSERT INTO sessions(session, title, state, node, harness, model, created_at, updated_at, last_seq, pending_approvals,
-         effort, registry_version, spend_nanousd, tree) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         effort, registry_version, spend_nanousd, tree, conversation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(session) DO UPDATE SET title = excluded.title, state = excluded.state, node = excluded.node, harness = excluded.harness,
          model = excluded.model, created_at = excluded.created_at, updated_at = excluded.updated_at, last_seq = excluded.last_seq,
          pending_approvals = excluded.pending_approvals, effort = excluded.effort, registry_version = excluded.registry_version,
-         spend_nanousd = excluded.spend_nanousd, tree = excluded.tree`,
+         spend_nanousd = excluded.spend_nanousd, tree = excluded.tree, conversation = excluded.conversation`,
       s.session,
       s.title,
       s.state,
@@ -879,6 +938,7 @@ export class UserDO extends DurableObject<Env> {
       s.registry_version,
       s.spend_nanousd,
       s.tree ? JSON.stringify(s.tree) : null,
+      s.conversation ? JSON.stringify(s.conversation) : null,
     );
   }
 
@@ -887,7 +947,7 @@ export class UserDO extends DurableObject<Env> {
       .exec("SELECT * FROM sessions ORDER BY created_at DESC, session DESC")
       .toArray()
       .map((r) => {
-        const { tree, ...rest } = r;
+        const { tree, conversation, ...rest } = r;
         return {
           ...rest,
           last_seq: Number(r.last_seq),
@@ -895,6 +955,7 @@ export class UserDO extends DurableObject<Env> {
           registry_version: Number(r.registry_version),
           spend_nanousd: Number(r.spend_nanousd),
           ...(tree ? { tree: JSON.parse(String(tree)) } : {}),
+          ...(conversation ? { conversation: JSON.parse(String(conversation)) } : {}),
         } as unknown as SessionSummary;
       });
   }

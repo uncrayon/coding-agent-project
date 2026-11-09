@@ -27,6 +27,7 @@ import type {
   Job,
   RegistrySnapshot,
   RegistryVersion,
+  SendMessageRequest,
   SessionSummary,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
@@ -89,6 +90,8 @@ export interface InitArgs {
   move_after_ms?: number;
   /** M4: the tree's machine allow-list, where a move may go; absent is this node only. */
   allowed?: NodeAllow;
+  /** M5.1: a conversation root's limits, for its summary and its messages; absent for any other session. */
+  conversation?: { max_turns: number; wall_ms: number };
 }
 
 type Info = Omit<InitArgs, "prompt" | "device" | "registry" | "prompt_actor" | "prompt_origin" | "placement" | "rejected"> & { registry_version: number };
@@ -318,7 +321,65 @@ export class SessionDO extends DurableObject<Env> {
       registry_version: (info.registry_version ?? 0) as RegistryVersion,
       spend_nanousd: f.spend_nanousd,
       ...(info.tree ? { tree: info.tree } : {}),
+      ...(info.conversation
+        ? { conversation: { turn: this.turns(), max_turns: info.conversation.max_turns, ends_at: iso(Date.parse(info.created_at) + info.conversation.wall_ms) } }
+        : {}),
     };
+  }
+
+  /** Turns started so far: every prompt is one, the node numbers them the same way (`nextCommand`). */
+  private turns(): number {
+    return this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt'").one().n;
+  }
+
+  /** A prompt the node has not yet answered with `idle`: the turn it starts is under way. */
+  private promptPending(): boolean {
+    const r = this.sql
+      .exec<{ p: number | null; i: number | null }>(
+        "SELECT (SELECT max(seq) FROM events WHERE type = 'prompt') AS p, (SELECT max(seq) FROM events WHERE type = 'status' AND json_extract(payload, '$.state') = 'idle') AS i",
+      )
+      .one();
+    return (r.p ?? 0) > (r.i ?? 0);
+  }
+
+  private closeRequested(): boolean {
+    return this.sql.exec("SELECT 1 FROM events WHERE type = 'close_request' LIMIT 1").toArray().length > 0;
+  }
+
+  /**
+   * `POST …/messages` (docs/M5.1-PLAN.md §1.3): the person's next turn of a conversation, accepted
+   * only while the root is idle with no live descendants, so at most one is stored per turn. The
+   * client_request_id is the event's id: a repeat answers the stored seq, whatever its text.
+   */
+  async message(device: DeviceId, req: SendMessageRequest): Promise<{ seq: Seq } | Failure> {
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    try {
+      const info = this.info();
+      if (!info) return fail(404, { error: "not_found" });
+      const event = await cpEvent(info.session, `user/msg/${req.client_request_id}`, { kind: "user", device }, { type: "prompt", payload: { text: req.text, origin: { kind: "human" } } } as Pick<Event, "type" | "payload">);
+      const stored = this.seqOf(event.eid);
+      if (stored) return { seq: stored.seq };
+      if (!info.conversation || !info.tree || info.tree.parent !== null) return fail(409, { error: "not_conversation" });
+      const tree = await swarm(this.env, info.tree.root).conversationOf(info.session);
+      if (!tree.conversation) return fail(409, { error: "not_conversation" });
+      const result = this.ctx.storage.transactionSync((): { seq: Seq; fresh: Event[] } | Failure => {
+        const prior = this.seqOf(event.eid);
+        if (prior) return { seq: prior.seq, fresh: [] };
+        const state = this.fold().state;
+        if (isTerminal(state) || this.closeRequested()) return fail(409, { error: "session_ended" });
+        if (state !== "idle" || this.promptPending()) return fail(409, { error: "busy", why: "turn" });
+        if (tree.live_descendants > 0) return fail(409, { error: "busy", why: "descendants" });
+        if (this.turns() >= info.conversation!.max_turns) return fail(409, { error: "turn_limit", max_turns: info.conversation!.max_turns });
+        const { seqs, fresh } = this.write(info.session, [event]);
+        return { seq: seqs[0]!, fresh };
+      });
+      if ("error" in result) return result;
+      await this.published(result.fresh);
+      return { seq: result.seq };
+    } finally {
+      this.repl.commit(resend("message", { device, req }, req.client_request_id));
+    }
   }
 
   tree(): { tree: TreeRef; node: NodeId } | null {
@@ -518,6 +579,7 @@ export class SessionDO extends DurableObject<Env> {
     try {
       const info = this.info();
       if (!info) return fail(404, { error: "not_found" });
+      if (info.conversation && info.tree?.parent === null) return await this.stop(info, device, clientRequestId);
       const event = await cpEvent(info.session, `cancel/${clientRequestId}`, { kind: "user", device }, { type: "cancel_request", payload: {} });
       const result = this.ctx.storage.transactionSync((): { seq: Seq; fresh: Event[] } | Failure => {
         const prior = this.seqOf(event.eid);
@@ -533,6 +595,33 @@ export class SessionDO extends DurableObject<Env> {
     } finally {
       this.repl.commit(resend("cancel", { device, clientRequestId }, clientRequestId));
     }
+  }
+
+  /**
+   * Stop of a conversation (docs/M5.1-PLAN.md §1.3): an idle root is closed `done`; a turn under
+   * way is cancelled and closed `cancelled` in one transaction. Either way the person's device is
+   * the closer, and the tree kills what still runs below it. A repeated client_request_id answers
+   * the first stop's seq.
+   */
+  private async stop(info: Info, device: DeviceId, clientRequestId: string): Promise<{ seq: Seq } | Failure> {
+    const by = { kind: "user", device } as const;
+    const cancel = await cpEvent(info.session, `cancel/${clientRequestId}`, by, { type: "cancel_request", payload: {} });
+    const close = (reason: "done" | "cancelled") => cpEvent(info.session, `stop/${clientRequestId}`, by, { type: "close_request", payload: { reason, by } } as Pick<Event, "type" | "payload">);
+    const [done, cancelled] = await Promise.all([close("done"), close("cancelled")]);
+    const result = this.ctx.storage.transactionSync((): { seq: Seq; fresh: Event[]; running: boolean } | Failure => {
+      const prior = this.seqOf(cancel.eid) ?? this.seqOf(done.eid);
+      if (prior) return { seq: prior.seq, fresh: [], running: this.seqOf(cancel.eid) !== null };
+      const state = this.fold().state;
+      if (isTerminal(state)) return fail(409, { error: "session_ended" });
+      const running = state !== "idle" || this.promptPending();
+      const { seqs, fresh } = this.write(info.session, running ? [cancel, cancelled] : [done]);
+      return { seq: seqs[0]!, fresh, running };
+    });
+    if ("error" in result) return result;
+    await this.published(result.fresh);
+    // Also on a repeat: a stop whose tree call was lost is finished by its retry.
+    await swarm(this.env, info.tree!.root).stopConversation(by, result.running);
+    return { seq: result.seq };
   }
 
   /** The stream: the backlog after `after`, then every new event. */
@@ -643,7 +732,7 @@ export class SessionDO extends DurableObject<Env> {
     if (Date.now() < due) return this.armMove(due);
     const again = Date.now() + (info.move_after_ms ?? 60_000);
     if ((await node(this.env, info.node).status()).online) return this.armMove(again);
-    const need: Need = { harness: info.harness, model: info.model, provider: "repo", pinned: null, spawner: null, allowed: info.allowed ?? [info.node], exclude: [info.node] };
+    const need: Need = { harness: info.harness, model: info.model, provider: "repo", pinned: null, spawner: null, allowed: info.allowed ?? [info.node], exclude: [info.node], agents: info.conversation !== undefined };
     const placed = place(need, await user(this.env).placementNodes());
     if (!placed.ok || !(await node(this.env, info.node).release(info.session))) return this.armMove(again);
     const moves = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'placement'").one().n;

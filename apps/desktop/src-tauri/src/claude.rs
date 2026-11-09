@@ -57,6 +57,7 @@ fn executable(p: &Path) -> bool {
 
 /// Runs `program args…` and returns its stdout, or None after `timeout` (the child is killed).
 fn output_within(mut cmd: Command, timeout: Duration) -> Option<String> {
+    crate::session_bus::as_launched(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     // ETXTBSY: a file just written (an installer finishing, or a test stub) can be briefly held open
     // for writing by a process another thread forked; it clears once that child execs.

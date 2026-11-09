@@ -1,7 +1,7 @@
 // Durable Object rows written on Cloudflare, measured from the GraphQL Analytics API
 // (`durableObjectsPeriodicGroups`, one group per minute and namespace). It only reads: no Durable
-// Object is touched. The API token is the session proxy's (CLAUDE.md); the account id comes from
-// CLOUDFLARE_ACCOUNT_ID or `GET /accounts`.
+// Object is touched. The API token is CLOUDFLARE_API_TOKEN, or with none set the cloud session
+// proxy's (CLAUDE.md); the account id comes from CLOUDFLARE_ACCOUNT_ID or `GET /accounts`.
 //
 //   node scripts/e2e/cf-rows.mjs --since <ISO> --until <ISO> [--last-write <ISO>] [--script alethio-dev] [--settle-s 0]
 //   node scripts/e2e/cf-rows.mjs --today
@@ -14,10 +14,21 @@ export const FREE_ROWS_PER_DAY = 100_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const minute = (t) => `${new Date(t).toISOString().slice(0, 16)}:00Z`;
 
+/** A curl config line: a double-quoted value with `\\` and `"` escaped. */
+const curlOpt = (name, value) => `${name} = "${value.replace(/[\\"]/g, "\\$&")}"\n`;
+
+/**
+ * curl's config for one call, read from stdin so the token is never in argv: the Authorization
+ * header when CLOUDFLARE_API_TOKEN holds a real token, and the body.
+ */
+export function curlConfig(body, token = process.env.CLOUDFLARE_API_TOKEN) {
+  return (token && token !== "proxy-injected" ? curlOpt("header", `Authorization: Bearer ${token}`) : "") + (body ? curlOpt("data-binary", JSON.stringify(body)) : "");
+}
+
 /** One API call; Cloudflare's "please wait" (code 971), counted over 5 minutes, is retried for up to 6. */
 async function cf(path, body) {
   for (let i = 0; ; i++) {
-    const r = spawnSync("curl", ["-sS", "--max-time", "60", "-X", body ? "POST" : "GET", `${API}${path}`, "-H", "content-type: application/json", ...(body ? ["--data-binary", "@-"] : [])], { input: body ? JSON.stringify(body) : undefined, encoding: "utf8" });
+    const r = spawnSync("curl", ["-sS", "--max-time", "60", "-X", body ? "POST" : "GET", `${API}${path}`, "-H", "content-type: application/json", "-K", "-"], { input: curlConfig(body), encoding: "utf8" });
     let v;
     try {
       v = JSON.parse(r.stdout);
