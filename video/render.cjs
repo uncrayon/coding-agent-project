@@ -1,5 +1,6 @@
 // Renders video/index.html frame by frame (t = i/30 s) with Playwright and encodes with ffmpeg.
-// Usage: node render.js [--frames a-b] [--out file.mp4] [--stills t1,t2,...]
+// Usage: node render.cjs [--frames a-b] [--out file.mp4] [--stills t1,t2,...] [--no-audio]
+// A full render writes out/alethio-preview-silent.mp4, then muxes assets/clear-intent.mp3 into the --out file.
 const { chromium } = require('playwright');
 const { spawn } = require('child_process');
 const path = require('path');
@@ -9,6 +10,8 @@ const args = process.argv.slice(2);
 const opt = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
 const OUT_DIR = path.join(__dirname, 'out');
 const OUT = opt('--out', path.join(OUT_DIR, 'alethio-preview.mp4'));
+const AUDIO = path.join(__dirname, 'assets', 'clear-intent.mp3');
+const SILENT = OUT.replace(/\.mp4$/, '-silent.mp4');
 const POSTER_T = 12.4; // title scene, fully revealed
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
@@ -36,7 +39,7 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
   const total = Math.round(meta.dur * meta.fps);
   const [f0, f1] = opt('--frames', `0-${total - 1}`).split('-').map(Number);
   const ff = spawn('/usr/bin/ffmpeg', ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(meta.fps), '-c:v', 'png', '-i', '-',
-    '-an', '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p', '-c:v', 'libx264', '-preset', 'slow', '-crf', '14', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-r', String(meta.fps), '-movflags', '+faststart', OUT], { stdio: ['pipe', 'inherit', 'inherit'] });
+    '-an', '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p', '-c:v', 'libx264', '-preset', 'slow', '-crf', '14', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-r', String(meta.fps), '-movflags', '+faststart', SILENT], { stdio: ['pipe', 'inherit', 'inherit'] });
   const done = new Promise(r => ff.on('close', r));
   for (let i = f0; i <= f1; i++) {
     await page.evaluate(t => window.render(t), i / meta.fps);
@@ -47,5 +50,13 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
   ff.stdin.end(); await done;
   if (f0 === 0) { await page.evaluate(t => window.render(t), POSTER_T); await page.screenshot({ path: path.join(OUT_DIR, 'poster.png') }); }
   await browser.close();
-  console.log('wrote', OUT);
+  const full = f0 === 0 && f1 === total - 1;
+  if (full && !args.includes('--no-audio') && fs.existsSync(AUDIO)) {
+    const fadeAt = (meta.dur - 0.4).toFixed(3);
+    const mux = spawn('/usr/bin/ffmpeg', ['-y', '-loglevel', 'error', '-i', SILENT, '-i', AUDIO, '-map', '0:v', '-map', '1:a',
+      '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-af', `afade=t=out:st=${fadeAt}:d=0.4`, '-t', meta.dur.toFixed(3), '-movflags', '+faststart', OUT],
+      { stdio: 'inherit' });
+    await new Promise(r => mux.on('close', r));
+    console.log('wrote', OUT, '(with music)');
+  } else console.log('wrote', SILENT);
 })();

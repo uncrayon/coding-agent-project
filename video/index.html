@@ -373,8 +373,18 @@ body { background: var(--bg); color: var(--ink); }
    Scene starts and ends are whole bars. Times inside a scene are written A(bar, beat),
    counted from the scene start (bar and beat are 0-based).
    ============================================================================ */
-const FPS = 30, BPM = 96, BEAT = 60 / BPM, BAR = BEAT * 4;
-const TOTAL_BARS = 31, DURATION = TOTAL_BARS * BAR;       // 77.5 s
+const FPS = 30, BPM = 96, BEAT = 60 / BPM, BAR = BEAT * 4;   // the authoring grid: A(bar, beat) inside scenes
+const TOTAL_BARS = 31;
+/* Music sync: "Clear Intent" (video/assets/clear-intent.mp3) is 150 BPM; its bars start at
+   MUSIC_T0 + n * MUSIC_BAR. Each scene starts on one of those bars (CUTS, in seconds), and its
+   internal timeline, authored on the 96 BPM grid above, is scaled to the scene's real length.
+   Section map: intro hit 6.524, full groove 12.924, one-bar break 24.124, return 25.724,
+   breakdown 44.924, big return 57.724, last hit 77.32, silent by 78.92. */
+const MUSIC_T0 = 1.724, MUSIC_BAR = 1.6;
+const mb = n => +(MUSIC_T0 + n * MUSIC_BAR).toFixed(3);
+const CUTS = [0, mb(3), mb(7), mb(11), mb(15), mb(18), mb(23), mb(27), mb(31), mb(35), mb(38), mb(43), 78.924];
+const DURATION = CUTS[CUTS.length - 1];                   // 78.924 s, the end of the music's tail
+const MUSIC_BARS = Math.ceil((DURATION - MUSIC_T0) / MUSIC_BAR);   // ticks along the bottom pulse on the music's bars
 const ALPHA_LINE = 'Alpha opening soon';                  // end card date line: change this one constant to set a date
 const END_URL = 'alethio.pages.dev', END_HANDLE = '@uarayon on X';
 const A = (b, e = 0) => b * BAR + e * BEAT;
@@ -732,8 +742,8 @@ S.push({ id: 's11', bar: 29, n: 3, energy: 'resolve', html: `
 const parseAt = s => { const [b, e] = s.split(',').map(Number); return A(b, e || 0); };
 function init() {
   const host = $('#scenes');
-  S.forEach(s => {
-    s.start = (s.bar - 1) * BAR; s.end = s.start + s.n * BAR;
+  S.forEach((s, i) => {
+    s.start = CUTS[i]; s.end = CUTS[i + 1]; s.scale = (s.n * BAR) / (s.end - s.start);
     const d = document.createElement('div'); d.className = 'scene'; d.id = s.id; d.innerHTML = s.html; host.appendChild(d);
     s.el = d; s.items = [...d.querySelectorAll('[data-at]')].map(e => {
       let u = e.dataset.until ? parseAt(e.dataset.until) : Infinity;
@@ -742,13 +752,13 @@ function init() {
     });
     s.untilOnly = [...d.querySelectorAll('[data-until]:not([data-at])')].map(e => ({ e, u: parseAt(e.dataset.until) }));
   });
-  const tk = $('#ticks'); for (let i = 0; i < TOTAL_BARS; i++) tk.appendChild(document.createElement('i'));
+  const tk = $('#ticks'); for (let i = 0; i < MUSIC_BARS; i++) tk.appendChild(document.createElement('i'));
 }
 window.render = function (t) {
   t = clamp(t, 0, DURATION - 1e-6);
   const s = S.find(x => t >= x.start - 1e-9 && t < x.end - 1e-9) || S[S.length - 1];
   S.forEach(x => { x.el.style.display = x === s ? 'block' : 'none'; });
-  const lt = t - s.start;
+  const lt = (t - s.start) * s.scale;
   s.items.forEach(it => {
     const on = lt >= it.a - 1e-6 && lt < it.u - 1e-6;
     if (it.fade) { it.e.style.visibility = 'visible'; it.e.style.opacity = on ? clamp((lt - it.a) / 0.2) : 0; }
@@ -760,11 +770,11 @@ window.render = function (t) {
   if (!['s6', 's8a', 's10'].includes(s.id)) cursor(0, null);
   const deg = (t * 360 / 1.1) % 360;
   document.querySelectorAll('#' + s.id + ' .spin').forEach(e => { e.style.transform = `rotate(${deg}deg)`; });
-  const bi = Math.floor(t / BAR + 1e-9);
+  const bi = t < MUSIC_T0 ? -1 : Math.floor((t - MUSIC_T0) / MUSIC_BAR + 1e-9);
   [...$('#ticks').children].forEach((e, i) => e.className = i === bi ? 'now' : '');
 };
 document.addEventListener('DOMContentLoaded', () => { init(); window.render(0); });
-window.__meta = { FPS, BPM, BAR, DURATION, TOTAL_BARS, scenes: () => S.map(s => ({ id: s.id, bar: s.bar, n: s.n, start: s.start, end: s.end, energy: s.energy })) };
+window.__meta = { FPS, BPM, BAR, DURATION, TOTAL_BARS, CUTS, scenes: () => S.map(s => ({ id: s.id, start: s.start, end: s.end, scale: +s.scale.toFixed(3), energy: s.energy })) };
 </script>
 </body>
 </html>
