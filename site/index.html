@@ -291,8 +291,16 @@ section { border-top: 1px solid var(--line); padding: 72px 0; }
 .opt input:checked + span { color: var(--ink); background: var(--surface-hover); border-color: var(--ink-faint); box-shadow: inset 0 0 0 1px var(--ink-faint); }
 .opt input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
 .saved { font: 500 12px/16px var(--font-mono); color: var(--ink-faint); min-height: 16px; margin: 0; }
-.or-x { margin-top: var(--space-16); font-size: 13.5px; color: var(--ink-faint); }
-.or-x a { color: var(--ink-muted); }
+.defs { margin: calc(-1 * var(--space-16)) 0 var(--space-24); max-width: 560px; font-size: 12.5px; line-height: 18px; color: var(--ink-faint); }
+.defs code { font: 400 12px/1 var(--font-mono); color: var(--ink-muted); }
+.after-x { margin: var(--space-8) 0 0; font-size: 13px; color: var(--ink-faint); }
+.after-x a { color: var(--ink-muted); }
+.trust { display: grid; gap: var(--space-16); margin: 0; padding: 0; list-style: none; }
+@media (min-width: 860px) { .trust { grid-template-columns: repeat(2, 1fr); } }
+.trust li { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); padding: var(--space-24); }
+.trust p { margin: 0; color: var(--ink-muted); font-size: 14.5px; line-height: 22px; }
+.trust code { font: 400 13px/1 var(--font-mono); color: var(--ink); }
+.trust .next { margin-top: var(--space-8); font: 500 12px/16px var(--font-mono); color: var(--ink-faint); }
 .privacy { flex-basis: 100%; max-width: 760px; margin: 0; line-height: 19px; }
 
 footer { border-top: 1px solid var(--line); padding: var(--space-32) 0 var(--space-48); color: var(--ink-faint); font-size: 13px; }
@@ -314,7 +322,7 @@ footer a { color: var(--ink-muted); }
     <a class="word" href="#">Alethio</a>
     <div class="top-right">
       <span class="soon"><i></i>Alpha opening soon</span>
-      <a class="btn" href="https://x.com/uarayon" rel="noopener"><svg aria-hidden="true"><use href="#g-x"/></svg>Follow @uarayon</a>
+      <a class="btn" href="#join">Request alpha access</a>
     </div>
   </div>
 </header>
@@ -323,7 +331,7 @@ footer a { color: var(--ink-muted); }
   <div class="wrap">
     <div class="hero">
       <div>
-        <p class="lbl">For vibe coders and software engineers</p>
+        <p class="lbl">One runtime for all your coding agents</p>
         <h1>One setup, one record, one budget for every coding agent.</h1>
         <p class="lede">
           Alethio runs your coding agents on <b>every machine you own</b> (Mac, Windows, Linux or a cloud server) as one system.
@@ -333,17 +341,18 @@ footer a { color: var(--ink-muted); }
         <ul class="harnesses" aria-label="Harnesses Alethio runs">
           <li class="chip"><b>CC</b>Claude Code</li>
           <li class="chip"><b>CX</b>Codex</li>
-          <li class="chip"><b>PI</b>Pi</li>
-          <li class="chip"><b>DS</b>DeepSeek Harness</li>
+          <li class="chip" title="Pi: the open-source pi coding agent"><b>PI</b>Pi</li>
+          <li class="chip" title="DeepSeek Harness (dsh): DeepSeek's open-source agent harness"><b>DS</b>DeepSeek Harness</li>
         </ul>
-        <form class="join" action="/api/signup" method="post">
+        <p class="defs">Pi is the open-source pi coding agent. DeepSeek Harness (<code>dsh</code>) is DeepSeek's open-source agent harness. Each keeps its own sign-in.</p>
+        <form class="join" id="join" action="/api/signup" method="post">
           <input type="hidden" name="source" value="hero">
           <div class="hp" aria-hidden="true"><label>Company <input name="company" tabindex="-1" autocomplete="off"></label></div>
           <div class="join-step1">
             <div class="join-row">
               <label class="sr" for="email-hero">Email</label>
               <input id="email-hero" type="email" name="email" required maxlength="254" autocomplete="email" placeholder="you@example.com">
-              <button type="submit" class="btn primary">Join the alpha list</button>
+              <button type="submit" class="btn primary">Request alpha access</button>
             </div>
             <p class="join-note">Only to tell you about the alpha. Unsubscribe any time. <a href="#privacy">Privacy</a></p>
           </div>
@@ -351,10 +360,11 @@ footer a { color: var(--ink-muted); }
             <p class="join-ok"><svg aria-hidden="true"><use href="#g-done"/></svg>You're on the list. We'll email you when the alpha opens.</p>
             <p class="ask">Two optional questions help us pick the first testers.</p>
             <fieldset>
-              <legend>I'm a</legend>
+              <legend>I work</legend>
               <div class="opts">
-                <label class="opt"><input type="radio" name="role" value="vibe-coder"><span>Vibe coder</span></label>
-                <label class="opt"><input type="radio" name="role" value="software-engineer"><span>Software engineer</span></label>
+                <label class="opt"><input type="radio" name="role" value="solo"><span>On my own</span></label>
+                <label class="opt"><input type="radio" name="role" value="team"><span>On a product team</span></label>
+                <label class="opt"><input type="radio" name="role" value="platform"><span>On a platform or infra team</span></label>
               </div>
             </fieldset>
             <fieldset>
@@ -367,10 +377,10 @@ footer a { color: var(--ink-muted); }
               </div>
             </fieldset>
             <p class="saved" aria-live="polite"></p>
+              <p class="after-x">For updates in the meantime, follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a>.</p>
           </div>
           <p class="join-err" role="alert" hidden></p>
         </form>
-        <p class="or-x">Or follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a> for the date.</p>
       </div>
 
       <div class="panel" role="img" aria-label="Example session in Alethio: a Claude Code lead with a Codex agent on a cloud server and a Pi reviewer, and Codex asking for approval to run the tests">
@@ -489,8 +499,8 @@ footer a { color: var(--ink-muted); }
 
       <div class="feature">
         <div class="copy">
-          <h3>Your keys never reach the agents.</h3>
-          <p>A gateway on your machine holds your provider keys and prices every model call. Each harness gets a short-lived token that works only on that machine, only while its session runs.</p>
+          <h3>Your keys stay on your machine.</h3>
+          <p>A gateway on your machine holds your provider keys and prices every model call. Harnesses are never given a key: each gets a short-lived token that works only on that machine, only while its session runs.</p>
           <p>Every MCP tool call goes through one hub that enforces your rules, the same for every harness.</p>
         </div>
         <div class="art" role="img" aria-label="Harnesses call the model gateway with a session token; the gateway holds the key, calls the provider and records the cost of each call">
@@ -555,10 +565,10 @@ footer a { color: var(--ink-muted); }
     <div class="wrap">
       <p class="lbl">Two ways to work</p>
       <h2>Say what you want, or choose every detail.</h2>
-      <p class="sub">Whether you want to describe the result and get on with your day or tune every run, it's the same product, the same agents and the same record.</p>
+      <p class="sub">Describe the result when you want speed, or set every parameter when you want control. Same agents, same record.</p>
       <div class="modes">
         <div class="mode">
-          <span class="for">for vibe coders</span>
+          <span class="for">when you want speed</span>
           <h3>Say what you want</h3>
           <p>Describe the result in your own words. A recipe picks the agents, harnesses and models. You hear from them only when a decision is yours or the result is ready, and they stop and ask before spending more than your limit.</p>
           <div class="intent" aria-hidden="true">
@@ -567,7 +577,7 @@ footer a { color: var(--ink-muted); }
           </div>
         </div>
         <div class="mode">
-          <span class="for">for software engineers</span>
+          <span class="for">when you want control</span>
           <h3>Choose every detail</h3>
           <p>Pick the harness, model, effort, machine and workspace for each run. Read the raw events, set the tool rules, and shape the team: who spawns whom, with what budget.</p>
           <div class="intent" aria-hidden="true">
@@ -599,12 +609,39 @@ footer a { color: var(--ink-muted); }
     </div>
   </section>
 
+  <section id="trust">
+    <div class="wrap">
+      <p class="lbl">Security and architecture</p>
+      <h2>Where your code, prompts and keys go.</h2>
+      <p class="sub">The short version: to machines and accounts you control, and to the model provider you chose. Nowhere else.</p>
+      <ul class="trust">
+        <li>
+          <h3>There is no Alethio server</h3>
+          <p>The control plane runs on your own machine or in your own Cloudflare account. The record it keeps (prompts, agent messages, tool calls and results) stays there. Known secrets are redacted on your machine before an event leaves it, and Alethio itself sends no telemetry.</p>
+        </li>
+        <li>
+          <h3>Model calls go straight to your provider</h3>
+          <p>Harnesses call a gateway on the same machine, which adds your key and forwards the request to the provider. The control plane sees the model, tokens and cost of each call, not its contents. Keys stay on the machine that holds them.</p>
+        </li>
+        <li>
+          <h3>Your checkout stays clean</h3>
+          <p>Each session runs in its own git worktree with its own home directory. Skills, <code>CLAUDE.md</code> and <code>AGENTS.md</code> are generated there, your real <code>~/.claude</code> and <code>~/.codex</code> are never touched, and generated files are kept out of commits unless an agent edits them.</p>
+        </li>
+        <li>
+          <h3>Your providers</h3>
+          <p>Bring your own keys for DeepSeek or OpenRouter, and through OpenRouter any model it serves. Harnesses that sign in with their own account keep doing so.</p>
+          <p class="next">next: local OpenAI-compatible endpoints (Ollama, llama.cpp)</p>
+        </li>
+      </ul>
+    </div>
+  </section>
+
   <section id="alpha">
     <div class="wrap">
       <div class="alpha">
         <p class="lbl">Alpha</p>
         <h2>Alpha opening soon.</h2>
-        <p class="sub">We're opening Alethio to a small group of vibe coders and software engineers who already work with coding agents. Leave your email and we'll write when your spot is ready.</p>
+        <p class="sub">We're opening Alethio to a small group of engineers and platform teams who already run coding agents every day. Leave your email and we'll write when your spot is ready.</p>
         <form class="join" action="/api/signup" method="post">
           <input type="hidden" name="source" value="alpha">
           <div class="hp" aria-hidden="true"><label>Company <input name="company" tabindex="-1" autocomplete="off"></label></div>
@@ -612,7 +649,7 @@ footer a { color: var(--ink-muted); }
             <div class="join-row">
               <label class="sr" for="email-alpha">Email</label>
               <input id="email-alpha" type="email" name="email" required maxlength="254" autocomplete="email" placeholder="you@example.com">
-              <button type="submit" class="btn primary">Join the alpha list</button>
+              <button type="submit" class="btn primary">Request alpha access</button>
             </div>
             <p class="join-note">Only to tell you about the alpha. Unsubscribe any time. <a href="#privacy">Privacy</a></p>
           </div>
@@ -620,10 +657,11 @@ footer a { color: var(--ink-muted); }
             <p class="join-ok"><svg aria-hidden="true"><use href="#g-done"/></svg>You're on the list. We'll email you when the alpha opens.</p>
             <p class="ask">Two optional questions help us pick the first testers.</p>
             <fieldset>
-              <legend>I'm a</legend>
+              <legend>I work</legend>
               <div class="opts">
-                <label class="opt"><input type="radio" name="role" value="vibe-coder"><span>Vibe coder</span></label>
-                <label class="opt"><input type="radio" name="role" value="software-engineer"><span>Software engineer</span></label>
+                <label class="opt"><input type="radio" name="role" value="solo"><span>On my own</span></label>
+                <label class="opt"><input type="radio" name="role" value="team"><span>On a product team</span></label>
+                <label class="opt"><input type="radio" name="role" value="platform"><span>On a platform or infra team</span></label>
               </div>
             </fieldset>
             <fieldset>
@@ -636,10 +674,10 @@ footer a { color: var(--ink-muted); }
               </div>
             </fieldset>
             <p class="saved" aria-live="polite"></p>
+              <p class="after-x">For updates in the meantime, follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a>.</p>
           </div>
           <p class="join-err" role="alert" hidden></p>
         </form>
-        <p class="or-x">Or follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a> for the date.</p>
       </div>
     </div>
   </section>

@@ -11,7 +11,7 @@
 //   SHEETS_WEBHOOK_SECRET  optional: shared secret sent with each post, checked by the script
 //   IP_SALT                optional: salt for the hashed IP used only for rate limiting
 
-const ROLES = new Set(['vibe-coder', 'software-engineer']);
+const ROLES = new Set(['solo', 'team', 'platform']);
 const HARNESSES = new Set(['claude-code', 'codex', 'pi', 'deepseek-harness']);
 const SOURCES = new Set(['hero', 'alpha']);
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
