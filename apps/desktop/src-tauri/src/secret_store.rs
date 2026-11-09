@@ -222,7 +222,7 @@ mod secret_service {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let r = SecretService::connect(EncryptionType::Plain).and_then(|ss| ss.get_default_collection().map(|_| ())).map_err(|e| match e {
+            let r = SecretService::connect(EncryptionType::Dh).and_then(|ss| ss.get_default_collection().map(|_| ())).map_err(|e| match e {
                 Error::NoResult => "the Secret Service has no default collection".to_string(),
                 e => format!("Secret Service: {e}"),
             });
@@ -247,7 +247,7 @@ mod secret_service {
     }
 
     fn connect() -> Result<SecretService, StoreError> {
-        SecretService::connect_with_max_prompt_timeout(EncryptionType::Plain, PROMPT_S).map_err(err)
+        SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, PROMPT_S).map_err(err)
     }
 
     impl SecretStore for Service {
