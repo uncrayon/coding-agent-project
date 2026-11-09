@@ -1,6 +1,6 @@
 # Alethio alpha preview video
 
-A silent 1920x1080, 30 fps, 77.5 s product preview. Music is added later, so every scene change lands on a bar line of a fixed 96 BPM pulse (see `SCENES.md`).
+A 1920x1080, 30 fps, 78.9 s product preview with music ("Clear Intent", `assets/clear-intent.mp3`, 150 BPM). Every scene change lands on one of the track's bar lines at its section changes (see `SCENES.md`). The render writes `out/alethio-preview.mp4` (with music) and `out/alethio-preview-silent.mp4`.
 
 ## How it works
 
@@ -23,5 +23,5 @@ Requires Node with `playwright` resolvable (`require('playwright')`), an install
 ## Things you may want to change
 
 - End-card date line: the constant `ALPHA_LINE` at the top of the script in `index.html` (currently "Alpha opening soon"). `END_URL` and `END_HANDLE` sit next to it.
-- Tempo: `BPM` (96 gives exactly 75 frames per bar). Scene lengths are `bar` and `n` in each scene entry.
+- Timing: scene cuts are `CUTS` (seconds, on the music's bars `MUSIC_T0 + n * MUSIC_BAR`). Inside a scene, times are authored as `A(bar, beat)` on a 96 BPM grid and scaled to the scene's length. A new track needs new `CUTS`, `MUSIC_T0` and `MUSIC_BAR`.
 - Output is git-ignored (`video/out/`).
