@@ -14,7 +14,8 @@ local session on the user's Mac Pro. Read this first, then `CLAUDE.md`,
 | M3 agent graph, A2A | Done, verified. | `main` |
 | M4 run anywhere | Done, verified (five fix rounds; see §5). | `main` at `49c9b90` |
 | M5 desktop app (DMG) | Done, verified on Linux, macOS CI green on arm64 and x64. | `main` at `b9a464a` |
-| **M5.1 every device a full client** | **Accepted on Linux, not pushed.** Waiting for the user's go to push (§2). | branch `wip/m5.1` |
+| M5.1 every device a full client | Done, verified (§2). | `main` at `d03b2be` |
+| **M5.2 your own logins** | **Plan written (revision 2), not built.** P0 needs the user's consent first (plan §5, §8). | `docs/M5.2-PLAN.md` |
 | M5.2 light and ARM | Planned (§4). | |
 | M6 computer use | Plan written. | `docs/M6-PLAN.md` |
 | M7 high-level mode | Not planned yet. | ARCHITECTURE §9 |
