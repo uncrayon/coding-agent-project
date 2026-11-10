@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alethio · one setup for every coding agent</title>
+<meta name="description" content="Alethio runs Claude Code, Codex, Pi and DeepSeek Harness on every machine you own, as one system. Set up skills, MCP servers and knowledge once. See every step. Stay in budget. Alpha opening soon.">
+<meta property="og:title" content="Alethio · one setup for every coding agent">
+<meta property="og:description" content="One setup, one record, one budget for every coding agent, on every machine you own. Alpha opening soon.">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:creator" content="@uarayon">
+<meta name="theme-color" content="#091010">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23091010'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23e2b25c' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='%23e2b25c'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Tokens: copied from the Alethio design system (tokens.json). Dark is the primary theme.
+   To rename the product, replace the text "Alethio" in this file. */
+:root {
+  --bg: #091010; --surface: #0f1616; --surface-raised: #161e1f; --surface-sunken: #060b0b; --surface-hover: #1a2424;
+  --line: #262e2f; --line-strong: #677373;
+  --ink: #e4ebeb; --ink-muted: #a6b2b3; --ink-faint: #879394;
+  --accent: #e2b25c; --accent-ink: #e6ba65; --on-accent: #201504; --accent-wash: #2b2110; --focus: #62c9f0;
+  --status-waiting: #f8d264; --status-running: #6accfd; --status-done: #5fc995; --status-blocked: #e78748; --status-failed: #ef635d; --status-cancelled: #868e8e;
+  --chip-bg: #1d2627; --chip-line: #303a3b; --chip-ink: #c0cbcc;
+  --shadow-pop: 0 8px 24px rgba(0,0,0,0.55), 0 0 0 1px rgba(255,255,255,0.04);
+  --space-2: 2px; --space-4: 4px; --space-6: 6px; --space-8: 8px; --space-12: 12px; --space-16: 16px; --space-24: 24px; --space-32: 32px; --space-48: 48px;
+  --radius-xs: 4px; --radius-sm: 8px; --radius-md: 12px; --radius-full: 999px;
+  --size-row: 28px; --size-control: 32px;
+  --font-sans: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg: #f1f5f6; --surface: #f9fcfc; --surface-raised: #ffffff; --surface-sunken: #e9eff0; --surface-hover: #e1e9e9;
+    --line: #d5dedf; --line-strong: #828f90;
+    --ink: #111c1c; --ink-muted: #495758; --ink-faint: #5d6a6b;
+    --accent: #95651c; --accent-ink: #865817; --on-accent: #ffffff; --accent-wash: #fcf1db; --focus: #0068b2;
+    --status-waiting: #8a580c; --status-running: #004f97; --status-done: #0e6c43; --status-blocked: #742b00; --status-failed: #6c010c; --status-cancelled: #525858;
+    --chip-bg: #e9eff0; --chip-line: #c8d3d4; --chip-ink: #364445;
+    --shadow-pop: 0 8px 24px rgba(17,28,28,0.14), 0 0 0 1px rgba(17,28,28,0.04);
+    color-scheme: light;
+  }
+}
+:root[data-theme="light"] {
+  --bg: #f1f5f6; --surface: #f9fcfc; --surface-raised: #ffffff; --surface-sunken: #e9eff0; --surface-hover: #e1e9e9;
+  --line: #d5dedf; --line-strong: #828f90;
+  --ink: #111c1c; --ink-muted: #495758; --ink-faint: #5d6a6b;
+  --accent: #95651c; --accent-ink: #865817; --on-accent: #ffffff; --accent-wash: #fcf1db; --focus: #0068b2;
+  --status-waiting: #8a580c; --status-running: #004f97; --status-done: #0e6c43; --status-blocked: #742b00; --status-failed: #6c010c; --status-cancelled: #525858;
+  --chip-bg: #e9eff0; --chip-line: #c8d3d4; --chip-ink: #364445;
+  --shadow-pop: 0 8px 24px rgba(17,28,28,0.14), 0 0 0 1px rgba(17,28,28,0.04);
+  color-scheme: light;
+}
+
+/* Page */
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 15px/1.6 var(--font-sans); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+a { color: var(--accent-ink); }
+:where(a, button):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
+@media (min-width: 760px) { .wrap { padding: 0 32px; } }
+.lbl { margin: 0 0 var(--space-16); font: 600 11px/14px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-faint); }
+h1, h2, h3 { margin: 0; text-wrap: balance; }
+h2 { font: 600 clamp(26px, 3.6vw, 36px)/1.15 var(--font-sans); letter-spacing: -0.02em; margin-bottom: var(--space-16); }
+h3 { font: 600 17px/24px var(--font-sans); letter-spacing: -0.01em; margin-bottom: var(--space-8); }
+.sub { margin: 0 0 var(--space-48); max-width: 640px; color: var(--ink-muted); font-size: 16px; line-height: 25px; text-wrap: pretty; }
+p { text-wrap: pretty; }
+.fig { font: 500 12px/16px var(--font-mono); font-variant-numeric: tabular-nums; }
+.btn { display: inline-flex; align-items: center; gap: var(--space-8); height: 40px; padding: 0 var(--space-16); border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong); background: var(--surface-raised); color: var(--ink); font: 500 14px/1 var(--font-sans); text-decoration: none; white-space: nowrap; }
+.btn:hover { background: var(--surface-hover); }
+.btn svg { width: 14px; height: 14px; }
+
+/* Top bar */
+.top { border-bottom: 1px solid var(--line); background: var(--bg); }
+.top .wrap { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); height: 60px; }
+.word { font: 600 17px/1 var(--font-sans); letter-spacing: -0.01em; color: var(--ink); text-decoration: none; }
+.top-right { display: flex; align-items: center; gap: var(--space-16); }
+.soon { display: inline-flex; align-items: center; gap: var(--space-6); font: 500 12px/1 var(--font-mono); color: var(--ink-muted); white-space: nowrap; }
+.soon i { width: 7px; height: 7px; border-radius: var(--radius-full); background: var(--status-running); }
+.top .btn { height: 32px; font-size: 13px; padding: 0 var(--space-12); }
+@media (max-width: 520px) { .soon { display: none; } }
+
+/* Hero */
+.hero { display: grid; gap: var(--space-48); align-items: center; padding: 64px 0 72px; }
+@media (min-width: 980px) { .hero { grid-template-columns: minmax(0, 1fr) minmax(0, 520px); padding: 96px 0 104px; } }
+.hero h1 { font: 600 clamp(36px, 5.6vw, 58px)/1.04 var(--font-sans); letter-spacing: -0.03em; margin-bottom: var(--space-24); }
+.hero .lede { margin: 0 0 var(--space-24); max-width: 580px; color: var(--ink-muted); font-size: 17px; line-height: 27px; }
+.hero .lede b { color: var(--ink); font-weight: 600; }
+.harnesses { display: flex; flex-wrap: wrap; gap: var(--space-8); margin: 0 0 var(--space-32); padding: 0; list-style: none; }
+.follow { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-12) var(--space-16); }
+.follow span { color: var(--ink-faint); font-size: 13.5px; }
+
+/* Harness plate (HarnessChip) */
+.chip { display: inline-flex; align-items: center; gap: var(--space-6); height: 24px; padding: 0 var(--space-8) 0 3px; border-radius: var(--radius-xs);
+  background: var(--chip-bg); border: 1px solid var(--chip-line); color: var(--chip-ink); font: 500 12.5px/1 var(--font-sans); white-space: nowrap; }
+.chip b { display: inline-grid; place-items: center; width: 17px; height: 17px; border-radius: var(--radius-xs); border: 1px solid var(--line-strong);
+  font: 600 10.5px/1 var(--font-mono); letter-spacing: .02em; }
+.chip.sm { height: 20px; font-size: 12px; padding-right: var(--space-6); }
+.chip.sm b { width: 14px; height: 14px; font-size: 9.5px; }
+
+/* Product panel (the hero illustration) */
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); box-shadow: var(--shadow-pop); overflow: hidden; min-width: 0; }
+.panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); padding: var(--space-12) var(--space-16); border-bottom: 1px solid var(--line); }
+.panel-head strong { font: 600 14px/20px var(--font-sans); }
+.panel-head .fig { margin-left: auto; color: var(--ink-muted); }
+.panel-body { padding: var(--space-12) var(--space-12) var(--space-16); display: flex; flex-direction: column; gap: var(--space-12); }
+
+/* Agent tree */
+.tree { margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.tree ul { margin: 0 0 0 13px; padding: 0 0 0 var(--space-12); list-style: none; border-left: 1px solid var(--line-strong); }
+.node { display: flex; align-items: center; gap: var(--space-8); min-height: var(--size-row); padding: 2px var(--space-8); border-radius: var(--radius-sm); min-width: 0; }
+.node .name { font-weight: 600; white-space: nowrap; }
+.node .kind { font: 400 11.5px/1 var(--font-mono); color: var(--ink-faint); white-space: nowrap; }
+.node .meta { margin-left: auto; display: inline-flex; gap: var(--space-12); color: var(--ink-muted); white-space: nowrap; }
+.glyph { width: 12px; height: 12px; flex: none; }
+.s-running { color: var(--status-running); } .s-waiting { color: var(--status-waiting); } .s-done { color: var(--status-done); } .s-blocked { color: var(--status-blocked); }
+.spin { transform-origin: 6px 6px; animation: spin 1.1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+@media (max-width: 460px) { .node .kind { display: none; } }
+
+/* Approval card */
+.approval { border: 1px solid var(--status-waiting); border-radius: var(--radius-md); background: var(--surface-raised); overflow: hidden; }
+.approval-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-8); padding: var(--space-8) var(--space-12); background: var(--accent-wash);
+  border-bottom: 1px solid var(--line); font: 600 13px/18px var(--font-sans); }
+.approval-head .who { font-weight: 400; color: var(--ink-muted); }
+.approval-head .fig { margin-left: auto; color: var(--ink-muted); }
+.approval-body { padding: var(--space-12); display: flex; flex-direction: column; gap: var(--space-8); }
+.approval-body p { margin: 0; font-size: 13.5px; line-height: 20px; }
+.well { margin: 0; padding: var(--space-8) var(--space-12); background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--radius-xs);
+  font: 400 12.5px/19px var(--font-mono); white-space: pre-wrap; word-break: break-word; }
+.well .p { color: var(--ink-faint); }
+.where { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-16); font: 400 12px/16px var(--font-mono); color: var(--ink-muted); }
+.where b { font: 500 11px/16px var(--font-sans); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-faint); margin-right: var(--space-4); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); padding: 0 var(--space-12) var(--space-12); }
+.abtn { display: inline-flex; align-items: center; height: var(--size-control); padding: 0 var(--space-12); border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+  background: var(--surface-raised); color: var(--ink); font: 500 13px/1 var(--font-sans); white-space: nowrap; }
+.abtn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.abtn.ghost { border-color: transparent; background: transparent; color: var(--ink-muted); }
+.depth { font: 500 12px/16px var(--font-mono); color: var(--accent-ink); white-space: nowrap; }
+.depth::after { content: " \203A"; font-size: 14px; }
+.actions .depth { margin-left: auto; }
+
+/* Sections */
+section { border-top: 1px solid var(--line); padding: 72px 0; }
+@media (min-width: 980px) { section { padding: 104px 0; } }
+
+.problems { display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
+@media (min-width: 860px) { .problems { grid-template-columns: repeat(3, 1fr); } }
+.problems > div { background: var(--surface); padding: var(--space-24); }
+.problems p { margin: 0; color: var(--ink-muted); font-size: 14.5px; line-height: 22px; }
+.n { display: block; margin-bottom: var(--space-16); font: 500 12px/1 var(--font-mono); color: var(--ink-faint); }
+
+/* Feature rows: text beside an illustration */
+.feature { display: grid; gap: var(--space-24); align-items: center; padding: var(--space-32) 0; border-top: 1px solid var(--line); }
+.feature:first-of-type { border-top: 0; padding-top: 0; }
+@media (min-width: 900px) { .feature { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: var(--space-48); padding: var(--space-48) 0; } }
+.feature .copy p { margin: 0 0 var(--space-12); color: var(--ink-muted); font-size: 15px; line-height: 24px; }
+.feature .copy p:last-child { margin-bottom: 0; }
+.feature .copy code { font: 400 13px/1 var(--font-mono); color: var(--ink); }
+.art { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); padding: var(--space-16); min-width: 0; overflow: hidden; }
+
+/* Config compiler illustration */
+.compile { display: grid; gap: var(--space-12); align-items: center; }
+@media (min-width: 560px) { .compile { grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1.25fr); } }
+.registry { border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface-raised); padding: var(--space-8) var(--space-12); }
+.registry .lbl { margin-bottom: var(--space-8); }
+.registry ul { margin: 0; padding: 0; list-style: none; font: 400 12.5px/24px var(--font-mono); }
+.registry li span { color: var(--ink-faint); }
+.arrow { color: var(--ink-faint); justify-self: center; transform: rotate(90deg); }
+@media (min-width: 560px) { .arrow { transform: none; } }
+.targets { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--space-6); }
+.targets li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-8); padding: var(--space-6) var(--space-8); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-raised); }
+.targets code { font: 400 11.5px/16px var(--font-mono); color: var(--ink-muted); }
+
+/* Event log illustration */
+.log { font: 400 12px/18px var(--font-mono); font-variant-numeric: tabular-nums; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+.ev { display: grid; grid-template-columns: 4ch 18ch 16ch minmax(0, 1fr); column-gap: var(--space-12); align-items: center; min-height: var(--size-row); padding: 0 var(--space-12); border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ev:last-child { border-bottom: 0; }
+.ev .seq { color: var(--ink-faint); text-align: right; }
+.ev .actor { color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+.ev .type { color: var(--ink-muted); }
+.ev .type.t-approval { color: var(--status-waiting); } .ev .type.t-spawn { color: var(--status-running); } .ev .type.t-done { color: var(--status-done); }
+.ev .pl { color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; }
+.ev.head { min-height: 26px; background: var(--surface-sunken); border-bottom-color: var(--line-strong); color: var(--ink-faint); font-size: 11px; letter-spacing: .04em; }
+.ev-open { margin: 0; padding: var(--space-8) var(--space-12) var(--space-12); background: var(--surface-sunken); border-bottom: 1px solid var(--line); color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+@media (max-width: 620px) {
+  .log:not(.ledger) .ev { grid-template-columns: 4ch minmax(0, 1fr) 16ch; }
+  .log:not(.ledger) .ev .pl { display: none; }
+  .ledger .ev { grid-template-columns: minmax(0, 1fr) 8ch; }
+  .ledger .ev .pl { display: none; }
+}
+.levels { display: flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; margin-bottom: var(--space-12); font: 500 12px/16px var(--font-mono); color: var(--ink-muted); }
+.levels span:not(.sep) { padding: 3px var(--space-8); border: 1px solid var(--line); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.levels span.on { border-color: var(--line-strong); color: var(--ink); }
+.levels .sep { color: var(--ink-faint); }
+
+/* Gateway illustration */
+.flow { display: grid; gap: var(--space-8); font-size: 13px; }
+.flow-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: var(--space-8); }
+.box { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-raised); padding: var(--space-8) var(--space-12); min-width: 0; }
+.box.strong { border-color: var(--line-strong); }
+.box small { display: block; font: 400 11.5px/16px var(--font-mono); color: var(--ink-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.box strong { display: block; font-weight: 600; font-size: 13px; line-height: 18px; }
+.flow .to { color: var(--ink-faint); font: 400 13px/1 var(--font-mono); }
+.ledger { margin-top: var(--space-8); }
+.ledger .ev { grid-template-columns: 16ch minmax(0, 1fr) 9ch; }
+.ledger .ev .usd { text-align: right; color: var(--ink); }
+@media (max-width: 560px) { .flow-row { grid-template-columns: 1fr; } .flow .to { transform: rotate(90deg); justify-self: center; } }
+
+/* Machines illustration */
+.machines { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--space-6); }
+.machine { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 2px var(--space-12); align-items: center; padding: var(--space-8) var(--space-12); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-raised); }
+.machine strong { font-weight: 600; font-size: 13.5px; }
+.machine small { grid-column: 2 / 4; font-size: 12.5px; line-height: 18px; color: var(--ink-muted); }
+.dot { width: 7px; height: 7px; border-radius: var(--radius-full); background: var(--status-done); }
+.dot.off { background: transparent; border: 1.5px solid var(--status-cancelled); }
+.machine .fig { color: var(--ink-faint); }
+.cp { margin-top: var(--space-12); padding-top: var(--space-12); border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-16); font: 500 12px/16px var(--font-mono); color: var(--ink-muted); }
+
+/* Two modes */
+.modes { display: grid; gap: var(--space-16); }
+@media (min-width: 900px) { .modes { grid-template-columns: 1fr 1fr; } }
+.mode { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); padding: var(--space-24); display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; }
+.mode .for { font: 500 12px/1 var(--font-mono); color: var(--ink-faint); }
+.mode p { margin: 0; color: var(--ink-muted); font-size: 15px; line-height: 24px; }
+.mode ul { margin: 0; padding: 0 0 0 18px; color: var(--ink-muted); font-size: 14.5px; line-height: 24px; }
+.intent { border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: var(--surface-raised); margin-top: auto; }
+.intent p { padding: var(--space-12) var(--space-16) var(--space-8); color: var(--ink); font-size: 15px; line-height: 23px; }
+.intent .bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8) var(--space-12); padding: var(--space-8) var(--space-12); border-top: 1px solid var(--line); }
+.recipe { display: inline-flex; align-items: center; height: 26px; padding: 0 var(--space-12); border: 1px solid var(--line-strong); border-radius: var(--radius-full); font: 500 12.5px/1 var(--font-sans); color: var(--ink); }
+.intent .bar .fig { margin-left: auto; color: var(--ink-muted); }
+.pickers { display: flex; flex-wrap: wrap; gap: var(--space-4); padding: var(--space-8) var(--space-12); border-top: 1px solid var(--line); }
+.picker { display: inline-flex; flex-direction: column; gap: 2px; padding: 3px var(--space-8) 4px; border-radius: var(--radius-sm); }
+.picker small { font: 600 10px/12px var(--font-sans); letter-spacing: .07em; text-transform: uppercase; color: var(--ink-faint); }
+.picker span { display: inline-flex; align-items: center; gap: var(--space-6); font: 500 12.5px/18px var(--font-sans); white-space: nowrap; }
+.picker span.m { font: 400 12px/18px var(--font-mono); }
+.meter { display: inline-flex; align-items: flex-end; gap: 2px; height: 10px; }
+.meter i { width: 3px; background: var(--line-strong); } .meter i.on { background: var(--ink); }
+.meter i:nth-child(1) { height: 4px; } .meter i:nth-child(2) { height: 6px; } .meter i:nth-child(3) { height: 8px; } .meter i:nth-child(4) { height: 10px; }
+.same { margin: var(--space-24) 0 0; color: var(--ink-muted); font-size: 15px; }
+
+/* Few clicks */
+.steps { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--space-16); counter-reset: s; }
+@media (min-width: 860px) { .steps { grid-template-columns: repeat(3, 1fr); } }
+.steps li { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); padding: var(--space-24); }
+.steps li::before { counter-increment: s; content: "0" counter(s); display: block; margin-bottom: var(--space-16); font: 500 12px/1 var(--font-mono); color: var(--ink-faint); }
+.steps p { margin: 0; color: var(--ink-muted); font-size: 14.5px; line-height: 22px; }
+.platforms { margin-top: var(--space-24); display: flex; flex-wrap: wrap; gap: var(--space-8); font: 500 12.5px/1 var(--font-mono); color: var(--ink-muted); }
+.platforms span { padding: 7px var(--space-12); border: 1px solid var(--line); border-radius: var(--radius-xs); background: var(--surface); }
+
+/* Alpha */
+.alpha { border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: var(--surface); padding: var(--space-32) var(--space-24); }
+@media (min-width: 900px) { .alpha { padding: var(--space-48); } }
+.alpha h2 { font-size: clamp(28px, 4vw, 40px); }
+.alpha .sub { margin-bottom: var(--space-32); }
+
+/* Alpha list form */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+.join { max-width: 560px; }
+.join-row { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.join input[type="email"] { flex: 1 1 240px; min-width: 0; height: 44px; padding: 0 var(--space-12); border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+  background: var(--surface-sunken); color: var(--ink); font: 400 15px/1 var(--font-sans); }
+.join input[type="email"]::placeholder { color: var(--ink-faint); }
+.join input[type="email"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.btn.primary { height: 44px; background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; }
+.btn.primary:hover { background: var(--accent); filter: brightness(1.06); }
+.btn.primary[disabled] { opacity: .6; cursor: progress; }
+.join-note { margin: var(--space-8) 0 0; font-size: 12.5px; line-height: 18px; color: var(--ink-faint); }
+.join-note a { color: var(--ink-muted); }
+.join-err { margin: var(--space-8) 0 0; font-size: 13.5px; color: var(--status-failed); }
+.join-ok { display: flex; align-items: center; gap: var(--space-8); margin: 0 0 var(--space-12); font-weight: 600; }
+.join-ok svg { width: 14px; height: 14px; color: var(--status-done); }
+.join-more { border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); padding: var(--space-16); }
+.join-more p.ask { margin: 0 0 var(--space-12); color: var(--ink-muted); font-size: 13.5px; }
+.join fieldset { border: 0; margin: 0 0 var(--space-12); padding: 0; }
+.join legend { padding: 0; margin-bottom: var(--space-8); font: 600 11px/14px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-faint); }
+.opts { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.opt { position: relative; }
+.opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.opt span { display: inline-flex; align-items: center; gap: var(--space-6); height: 32px; padding: 0 var(--space-12); border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+  background: var(--surface-raised); color: var(--ink-muted); font: 500 13px/1 var(--font-sans); }
+.opt span b { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: var(--radius-xs); border: 1px solid var(--line-strong); font: 600 9.5px/1 var(--font-mono); }
+.opt input:checked + span { color: var(--ink); background: var(--surface-hover); border-color: var(--ink-faint); box-shadow: inset 0 0 0 1px var(--ink-faint); }
+.opt input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+.saved { font: 500 12px/16px var(--font-mono); color: var(--ink-faint); min-height: 16px; margin: 0; }
+.or-x { margin-top: var(--space-16); font-size: 13.5px; color: var(--ink-faint); }
+.or-x a { color: var(--ink-muted); }
+.privacy { flex-basis: 100%; max-width: 760px; margin: 0; line-height: 19px; }
+
+footer { border-top: 1px solid var(--line); padding: var(--space-32) 0 var(--space-48); color: var(--ink-faint); font-size: 13px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: var(--space-12) var(--space-32); justify-content: space-between; }
+footer a { color: var(--ink-muted); }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="g-running" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.4" fill="none" stroke="currentColor" stroke-opacity=".3" stroke-width="1.6"/><path class="spin" d="M6 1.6a4.4 4.4 0 0 1 4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+  <symbol id="g-waiting" viewBox="0 0 12 12"><path d="M6 1.2 10.8 6 6 10.8 1.2 6Z" fill="currentColor"/></symbol>
+  <symbol id="g-done" viewBox="0 0 12 12"><path d="m2 6.4 2.6 2.6L10 3.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="g-x" viewBox="0 0 24 24"><path d="M17.8 3h3.1l-6.8 7.8L22 21h-6.2l-4.9-6.4L5.3 21H2.2l7.3-8.3L2 3h6.4l4.4 5.8L17.8 3Zm-1.1 16.2h1.7L7.4 4.7H5.6l11.1 14.5Z" fill="currentColor"/></symbol>
+</svg>
+
+<header class="top">
+  <div class="wrap">
+    <a class="word" href="#">Alethio</a>
+    <div class="top-right">
+      <span class="soon"><i></i>Alpha opening soon</span>
+      <a class="btn" href="https://x.com/uarayon" rel="noopener"><svg aria-hidden="true"><use href="#g-x"/></svg>Follow @uarayon</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <div class="hero">
+      <div>
+        <p class="lbl">For vibe coders and software engineers</p>
+        <h1>One setup, one record, one budget for every coding agent.</h1>
+        <p class="lede">
+          Alethio runs your coding agents on <b>every machine you own</b> (Mac, Windows, Linux or a cloud server) as one system.
+          Add your skills, MCP servers and knowledge <b>once</b>, and every agent gets them.
+          See every step they take and what it cost, from your desk or your phone.
+        </p>
+        <ul class="harnesses" aria-label="Harnesses Alethio runs">
+          <li class="chip"><b>CC</b>Claude Code</li>
+          <li class="chip"><b>CX</b>Codex</li>
+          <li class="chip"><b>PI</b>Pi</li>
+          <li class="chip"><b>DS</b>DeepSeek Harness</li>
+        </ul>
+        <form class="join" action="/api/signup" method="post">
+          <input type="hidden" name="source" value="hero">
+          <div class="hp" aria-hidden="true"><label>Company <input name="company" tabindex="-1" autocomplete="off"></label></div>
+          <div class="join-step1">
+            <div class="join-row">
+              <label class="sr" for="email-hero">Email</label>
+              <input id="email-hero" type="email" name="email" required maxlength="254" autocomplete="email" placeholder="you@example.com">
+              <button type="submit" class="btn primary">Join the alpha list</button>
+            </div>
+            <p class="join-note">Only to tell you about the alpha. Unsubscribe any time. <a href="#privacy">Privacy</a></p>
+          </div>
+          <div class="join-more" hidden>
+            <p class="join-ok"><svg aria-hidden="true"><use href="#g-done"/></svg>You're on the list. We'll email you when the alpha opens.</p>
+            <p class="ask">Two optional questions help us pick the first testers.</p>
+            <fieldset>
+              <legend>I'm a</legend>
+              <div class="opts">
+                <label class="opt"><input type="radio" name="role" value="vibe-coder"><span>Vibe coder</span></label>
+                <label class="opt"><input type="radio" name="role" value="software-engineer"><span>Software engineer</span></label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>I use</legend>
+              <div class="opts">
+                <label class="opt"><input type="checkbox" name="harnesses" value="claude-code"><span><b>CC</b>Claude Code</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="codex"><span><b>CX</b>Codex</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="pi"><span><b>PI</b>Pi</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="deepseek-harness"><span><b>DS</b>DeepSeek Harness</span></label>
+              </div>
+            </fieldset>
+            <p class="saved" aria-live="polite"></p>
+          </div>
+          <p class="join-err" role="alert" hidden></p>
+        </form>
+        <p class="or-x">Or follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a> for the date.</p>
+      </div>
+
+      <div class="panel" role="img" aria-label="Example session in Alethio: a Claude Code lead with a Codex agent on a cloud server and a Pi reviewer, and Codex asking for approval to run the tests">
+        <div class="panel-head">
+          <strong>Fix race in payments retry</strong>
+          <span class="fig">$0.84 of $5.00</span>
+        </div>
+        <div class="panel-body">
+          <ul class="tree">
+            <li>
+              <div class="node"><svg class="glyph s-running"><use href="#g-running"/></svg><span class="name">main</span><span class="chip sm"><b>CC</b>Claude Code</span><span class="meta fig">laptop · $0.52</span></div>
+              <ul>
+                <li><div class="node"><svg class="glyph s-waiting"><use href="#g-waiting"/></svg><span class="name">tests</span><span class="chip sm"><b>CX</b>Codex</span><span class="kind">cross-harness</span><span class="meta fig">cloud · $0.14</span></div></li>
+                <li><div class="node"><svg class="glyph s-done"><use href="#g-done"/></svg><span class="name">review</span><span class="chip sm"><b>PI</b>Pi</span><span class="kind">cross-harness</span><span class="meta fig">desktop · $0.04</span></div></li>
+              </ul>
+            </li>
+          </ul>
+          <div class="approval">
+            <div class="approval-head"><svg class="glyph s-waiting"><use href="#g-waiting"/></svg>Codex wants to run a command <span class="who">tests, on cloud</span><span class="fig">#1042</span></div>
+            <div class="approval-body">
+              <p>To check the regression test, run the payments suite. It makes no network calls.</p>
+              <pre class="well"><span class="p">$ </span>pnpm vitest run packages/payments</pre>
+              <div class="where"><span><b>Rule</b>ask: shell</span><span><b>Spent</b>$0.14 of $1.50</span></div>
+            </div>
+            <div class="actions">
+              <span class="abtn primary">Approve once</span>
+              <span class="abtn">Allow for this session</span>
+              <span class="abtn ghost">Deny</span>
+              <span class="depth">Raw event #1042</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section id="problem">
+    <div class="wrap">
+      <p class="lbl">The problem</p>
+      <h2>Every new agent adds another setup to maintain.</h2>
+      <p class="sub">Each harness is good at something, and each new model works best in a different one. So you run several, and you pay for it in upkeep, attention and lost work.</p>
+      <div class="problems">
+        <div>
+          <span class="n">01</span>
+          <h3>Each harness keeps its own copy</h3>
+          <p>Skills, MCP servers, instructions and project knowledge are written again for every tool, in every tool's format. Then they drift apart.</p>
+        </div>
+        <div>
+          <span class="n">02</span>
+          <h3>Each machine is an island</h3>
+          <p>Your laptop, your desktop and a cloud server each need their own install, keys and setup. An agent on one can't hand work to an agent on another.</p>
+        </div>
+        <div>
+          <span class="n">03</span>
+          <h3>Nobody can say what happened</h3>
+          <p>Prompts, tool calls, spend and file changes are spread across terminals. When a run goes wrong or costs too much, there is no single record to read.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="different">
+    <div class="wrap">
+      <p class="lbl">What makes Alethio different</p>
+      <h2>Not another window for your agents. One system under all of them.</h2>
+      <p class="sub">Alethio doesn't replace the harnesses you use. It runs them, on your machines, behind one setup, one record and one set of rules.</p>
+
+      <div class="feature">
+        <div class="copy">
+          <h3>Set it up once. Every harness gets it.</h3>
+          <p>Your skills, MCP servers, instructions and knowledge live in one place. For every session, Alethio writes them into the harness's own format, so an update to one skill reaches every agent.</p>
+          <p>Less to maintain with each harness you add, not more.</p>
+        </div>
+        <div class="art compile" role="img" aria-label="One registry of skills, MCP servers and instructions, written into each harness's own folder">
+          <div class="registry">
+            <p class="lbl">Your setup</p>
+            <ul>
+              <li>skills/<span> · 12</span></li>
+              <li>mcp/<span> · 4 servers</span></li>
+              <li>instructions.md</li>
+              <li>knowledge/<span> · 38 docs</span></li>
+              <li>policy<span> · ask: shell</span></li>
+            </ul>
+          </div>
+          <svg class="arrow" width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10h13m-4-4 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <ul class="targets">
+            <li><span class="chip sm"><b>CC</b>Claude Code</span><code>.claude/skills · CLAUDE.md</code></li>
+            <li><span class="chip sm"><b>CX</b>Codex</span><code>.codex/skills · AGENTS.md</code></li>
+            <li><span class="chip sm"><b>PI</b>Pi</span><code>.pi/agent/skills · AGENTS.md</code></li>
+            <li><span class="chip sm"><b>DS</b>DeepSeek Harness</span><code>.dsh/skills · AGENTS.md</code></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="copy">
+          <h3>Every event, one level deeper.</h3>
+          <p>Every prompt, model call, tool call, approval and message between agents goes into one append-only record. Every screen is built from it, and any summary opens down to the raw event.</p>
+          <p>Every version of your code is a git commit that names the agent, harness and model that made it.</p>
+        </div>
+        <div class="art" role="img" aria-label="The event record of a session, with the approval request open">
+          <div class="levels"><span>Summary</span><span class="sep">›</span><span>Session</span><span class="sep">›</span><span class="on">Raw events</span></div>
+          <div class="log">
+            <div class="ev head"><span class="seq">SEQ</span><span class="actor">ACTOR</span><span class="type">TYPE</span><span class="pl">PAYLOAD</span></div>
+            <div class="ev"><span class="seq">1034</span><span class="actor">main (claude-code)</span><span class="type">tool_call</span><span class="pl">agents.spawn codex node=cloud</span></div>
+            <div class="ev"><span class="seq">1036</span><span class="actor">main (claude-code)</span><span class="type t-spawn">spawn</span><span class="pl">child=tests budget_usd=1.50</span></div>
+            <div class="ev"><span class="seq">1040</span><span class="actor">tests (codex)</span><span class="type">model_call</span><span class="pl">in 9,120 · out 1,406 · $0.041</span></div>
+            <div class="ev"><span class="seq">1042</span><span class="actor">tests (codex)</span><span class="type t-approval">approval_request</span><span class="pl">shell · ask: shell</span></div>
+            <pre class="ev-open">{ "tool": "shell", "cmd": "pnpm vitest run packages/payments",
+  "node": "cloud", "policy": "ask: shell", "notify": ["desktop", "phone"] }</pre>
+            <div class="ev"><span class="seq">1046</span><span class="actor">review (pi)</span><span class="type">agent_message</span><span class="pl">to main: lock.acquire defaults to 5000 ms</span></div>
+            <div class="ev"><span class="seq">1051</span><span class="actor">you (phone)</span><span class="type t-done">approval</span><span class="pl">approve once · #1042</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="copy">
+          <h3>Your keys never reach the agents.</h3>
+          <p>A gateway on your machine holds your provider keys and prices every model call. Each harness gets a short-lived token that works only on that machine, only while its session runs.</p>
+          <p>Every MCP tool call goes through one hub that enforces your rules, the same for every harness.</p>
+        </div>
+        <div class="art" role="img" aria-label="Harnesses call the model gateway with a session token; the gateway holds the key, calls the provider and records the cost of each call">
+          <div class="flow">
+            <div class="flow-row">
+              <div class="box"><small>harness</small><strong>Codex</strong></div>
+              <span class="to">→</span>
+              <div class="box strong"><small>session token</small><strong>Gateway</strong></div>
+              <span class="to">→</span>
+              <div class="box"><small>your key</small><strong>Provider</strong></div>
+            </div>
+          </div>
+          <div class="log ledger">
+            <div class="ev head"><span>AGENT</span><span>MODEL CALL</span><span class="usd">USD</span></div>
+            <div class="ev"><span class="actor">main (claude-code)</span><span class="pl">in 17,204 · out 842</span><span class="usd">$0.093</span></div>
+            <div class="ev"><span class="actor">tests (codex)</span><span class="pl">in 9,120 · out 1,406</span><span class="usd">$0.041</span></div>
+            <div class="ev"><span class="actor">review (pi)</span><span class="pl">in 6,630 · out 512</span><span class="usd">$0.004</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="copy">
+          <h3>Teams of agents, with a budget.</h3>
+          <p>Any agent can hand part of the work to another harness, on another machine: Claude Code leads, Codex writes the tests on a cloud server, Pi reviews.</p>
+          <p>Budgets and limits apply to the whole team. Alethio spots deadlocks and stuck agents, checks every result before it is accepted, and lets you stop any branch of the team.</p>
+        </div>
+        <div class="art" role="img" aria-label="An agent team with budgets: a Claude Code lead with three children on different harnesses and machines">
+          <ul class="tree">
+            <li>
+              <div class="node"><svg class="glyph s-running"><use href="#g-running"/></svg><span class="name">main</span><span class="chip sm"><b>CC</b>Claude Code</span><span class="meta fig">laptop · $0.52 / $5.00</span></div>
+              <ul>
+                <li><div class="node"><svg class="glyph s-running"><use href="#g-running"/></svg><span class="name">tests</span><span class="chip sm"><b>CX</b>Codex</span><span class="meta fig">cloud · $0.31 / $1.50</span></div></li>
+                <li><div class="node"><svg class="glyph s-done"><use href="#g-done"/></svg><span class="name">review</span><span class="chip sm"><b>PI</b>Pi</span><span class="meta fig">desktop · $0.04 / $0.50</span></div></li>
+                <li><div class="node"><svg class="glyph s-blocked"><use href="#g-waiting"/></svg><span class="name">docs</span><span class="chip sm"><b>DS</b>DeepSeek Harness</span><span class="meta fig">home-server · queued</span></div></li>
+              </ul>
+            </li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="copy">
+          <h3>Every machine you own, one system.</h3>
+          <p>Your laptop, the desktop in the other room, a home server and cloud machines on AWS or Google Cloud join as equals, whatever their OS. Each session goes to a machine that has the harness and the project it needs.</p>
+          <p>The control plane runs on your own machine or on Cloudflare, keeps a copy of its state on the other, and moves between them without losing a session. Close the laptop and the work goes on.</p>
+        </div>
+        <div class="art" role="img" aria-label="Four machines in one Alethio system: a Mac laptop, a Windows desktop, a Linux home server and a cloud server">
+          <ul class="machines">
+            <li class="machine"><span class="dot"></span><strong>laptop</strong><span class="fig">this computer</span><small>macOS · Claude Code, Codex, Pi</small></li>
+            <li class="machine"><span class="dot"></span><strong>desktop</strong><span class="fig">1 running</span><small>Windows · Claude Code, Codex</small></li>
+            <li class="machine"><span class="dot off"></span><strong>home-server</strong><span class="fig">offline 3h</span><small>Linux · work queues until it is back</small></li>
+            <li class="machine"><span class="dot"></span><strong>cloud</strong><span class="fig">2 running</span><small>Linux on AWS · Codex, DeepSeek Harness</small></li>
+          </ul>
+          <div class="cp"><span>control plane: laptop</span><span>copy: Cloudflare</span><span>lag 0.3 s</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="modes">
+    <div class="wrap">
+      <p class="lbl">Two ways to work</p>
+      <h2>Say what you want, or choose every detail.</h2>
+      <p class="sub">Whether you want to describe the result and get on with your day or tune every run, it's the same product, the same agents and the same record.</p>
+      <div class="modes">
+        <div class="mode">
+          <span class="for">for vibe coders</span>
+          <h3>Say what you want</h3>
+          <p>Describe the result in your own words. A recipe picks the agents, harnesses and models. You hear from them only when a decision is yours or the result is ready, and they stop and ask before spending more than your limit.</p>
+          <div class="intent" aria-hidden="true">
+            <p>The payments test fails on CI now and then. Find out why and fix it, and add a test so it can't come back.</p>
+            <div class="bar"><span class="recipe">Recipe: fix a failing test</span><span class="fig">about $0.40–1.20 · 15 min</span></div>
+          </div>
+        </div>
+        <div class="mode">
+          <span class="for">for software engineers</span>
+          <h3>Choose every detail</h3>
+          <p>Pick the harness, model, effort, machine and workspace for each run. Read the raw events, set the tool rules, and shape the team: who spawns whom, with what budget.</p>
+          <div class="intent" aria-hidden="true">
+            <p>Payments retry test is flaky on CI. Find the race in <code style="font: 400 13px/1 var(--font-mono)">retry.ts</code>, fix it, add a regression test.</p>
+            <div class="pickers">
+              <span class="picker"><small>Harness</small><span><span class="chip sm"><b>CC</b>Claude Code</span></span></span>
+              <span class="picker"><small>Effort</small><span><span class="meter"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>high</span></span>
+              <span class="picker"><small>Workspace</small><span class="m">ledger-api · worktree</span></span>
+              <span class="picker"><small>Machine</small><span><span class="dot"></span>laptop</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="same">Switch at any time. Every high-level view opens into its detail in one click.</p>
+    </div>
+  </section>
+
+  <section id="clicks">
+    <div class="wrap">
+      <p class="lbl">A few clicks</p>
+      <h2>Wherever you are, on whatever you have.</h2>
+      <p class="sub">No config files to write. Install the app, pair your devices with a code, and your agents follow you from the desk to the phone.</p>
+      <ol class="steps">
+        <li><h3>Install the app</h3><p>One install runs everything a machine needs. The harnesses you already use keep their own sign-in.</p></li>
+        <li><h3>Add your machines</h3><p>Each machine joins with a one-time code: the desktop, the home server, a cloud server.</p></li>
+        <li><h3>Pair your phone</h3><p>Scan a code. Start tasks, follow them live and answer approvals from anywhere.</p></li>
+      </ol>
+      <div class="platforms" aria-label="Where Alethio runs"><span>macOS</span><span>Windows</span><span>Linux</span><span>iPhone and Android</span><span>browser</span><span>AWS · Google Cloud · Cloudflare</span></div>
+    </div>
+  </section>
+
+  <section id="alpha">
+    <div class="wrap">
+      <div class="alpha">
+        <p class="lbl">Alpha</p>
+        <h2>Alpha opening soon.</h2>
+        <p class="sub">We're opening Alethio to a small group of vibe coders and software engineers who already work with coding agents. Leave your email and we'll write when your spot is ready.</p>
+        <form class="join" action="/api/signup" method="post">
+          <input type="hidden" name="source" value="alpha">
+          <div class="hp" aria-hidden="true"><label>Company <input name="company" tabindex="-1" autocomplete="off"></label></div>
+          <div class="join-step1">
+            <div class="join-row">
+              <label class="sr" for="email-alpha">Email</label>
+              <input id="email-alpha" type="email" name="email" required maxlength="254" autocomplete="email" placeholder="you@example.com">
+              <button type="submit" class="btn primary">Join the alpha list</button>
+            </div>
+            <p class="join-note">Only to tell you about the alpha. Unsubscribe any time. <a href="#privacy">Privacy</a></p>
+          </div>
+          <div class="join-more" hidden>
+            <p class="join-ok"><svg aria-hidden="true"><use href="#g-done"/></svg>You're on the list. We'll email you when the alpha opens.</p>
+            <p class="ask">Two optional questions help us pick the first testers.</p>
+            <fieldset>
+              <legend>I'm a</legend>
+              <div class="opts">
+                <label class="opt"><input type="radio" name="role" value="vibe-coder"><span>Vibe coder</span></label>
+                <label class="opt"><input type="radio" name="role" value="software-engineer"><span>Software engineer</span></label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>I use</legend>
+              <div class="opts">
+                <label class="opt"><input type="checkbox" name="harnesses" value="claude-code"><span><b>CC</b>Claude Code</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="codex"><span><b>CX</b>Codex</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="pi"><span><b>PI</b>Pi</span></label>
+                <label class="opt"><input type="checkbox" name="harnesses" value="deepseek-harness"><span><b>DS</b>DeepSeek Harness</span></label>
+              </div>
+            </fieldset>
+            <p class="saved" aria-live="polite"></p>
+          </div>
+          <p class="join-err" role="alert" hidden></p>
+        </form>
+        <p class="or-x">Or follow <a href="https://x.com/uarayon" rel="noopener">@uarayon on X</a> for the date.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© 2026 Alethio · <a href="https://x.com/uarayon" rel="noopener">@uarayon</a></span>
+    <span>Claude Code, Codex, Pi and DeepSeek Harness are trademarks of their owners. Alethio is not affiliated with them.</span>
+    <p class="privacy" id="privacy"><b>Privacy.</b> If you join the alpha list we keep your email, your optional answers, the country your request came from and when you joined. We use them only to invite you to the alpha and tell you about Alethio. We don't sell or share them. To be removed, reply to any email from us or message <a href="https://x.com/uarayon" rel="noopener">@uarayon</a>, and we'll delete your entry.</p>
+  </div>
+</footer>
+
+
+<script>
+(function () {
+  var ERRORS = {
+    email: "That email doesn't look right.",
+    rate: 'Too many tries from this connection. Try again in an hour.'
+  };
+  [].forEach.call(document.querySelectorAll('form.join'), wire);
+
+  function send(body) {
+    return fetch('/api/signup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json().catch(function () { return { ok: false }; }); })
+      .catch(function () { return { ok: false }; });
+  }
+
+  function wire(form) {
+    var err = form.querySelector('.join-err'), saved = form.querySelector('.saved'), btn = form.querySelector('button[type=submit]');
+    var email = null, timer = null;
+    function showErr(code) { err.textContent = ERRORS[code] || "Couldn't save that. Try again in a minute."; err.hidden = false; }
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.hidden = true;
+      btn.disabled = true;
+      var value = form.email.value.trim();
+      send({ email: value, source: form.source.value, company: form.company.value }).then(function (res) {
+        btn.disabled = false;
+        if (!res.ok) return showErr(res.error);
+        email = value;
+        form.querySelector('.join-step1').hidden = true;
+        form.querySelector('.join-more').hidden = false;
+      });
+    });
+
+    // Optional answers save as soon as they change.
+    form.querySelector('.join-more').addEventListener('change', function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        var role = form.querySelector('[name=role]:checked');
+        var hs = [].map.call(form.querySelectorAll('[name=harnesses]:checked'), function (i) { return i.value; });
+        saved.textContent = 'Saving…';
+        send({ email: email, source: form.source.value, role: role ? role.value : undefined, harnesses: hs }).then(function (res) {
+          saved.textContent = res.ok ? 'Saved' : '';
+          if (!res.ok) showErr(res.error);
+        });
+      }, 400);
+    });
+  }
+
+  // After a form post without JavaScript, the worker redirects back with ?joined=1 or ?error=…
+  var q = new URLSearchParams(location.search);
+  if (q.has('joined') || q.has('error')) {
+    var f = document.querySelector('#alpha form');
+    if (f && q.has('joined')) { f.querySelector('.join-step1').hidden = true; f.querySelector('.join-more').hidden = false; f.querySelector('.ask').hidden = true; f.querySelector('fieldset').parentNode.querySelectorAll('fieldset').forEach(function (x) { x.hidden = true; }); }
+    if (f && q.has('error')) { var e2 = f.querySelector('.join-err'); e2.textContent = ERRORS[q.get('error')] || "Couldn't save that. Try again in a minute."; e2.hidden = false; }
+  }
+})();
+</script>
+</body>
+</html>
