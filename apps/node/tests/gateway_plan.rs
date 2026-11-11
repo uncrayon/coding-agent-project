@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use alethio_node::gateway::plan::{PlanConfig, PlanRefusal, PlanRules, Shaped, UnlistedFields, WebSearch, shape};
 use alethio_node::gateway::{Gateway, GatewayProfile, HelperRule, KeyHeader, ModelRoute, PlanDeps, ProviderAuth, ProviderRoute, TurnSink, pricing::PriceTable};
-use alethio_node::logins::{Consent, SignInStep};
+use alethio_node::logins::{Consent, SignInStep, SignOutOpts};
 use alethio_node::outbox::Store;
 use alethio_node::tokens::{Grant, TokenRoute, Tokens};
 use alethio_node::{local_http, secrets};
 use alethio_protocol::*;
-use common::fake_oauth::Seen;
+use common::fake_oauth::{ApiAnswer, RefreshAnswer, Seen};
 use common::logins::{Host, LoginsRig};
 use common::seams::RecordingAdmission;
 use futures::StreamExt;
@@ -234,10 +234,13 @@ mod shape {
 
 const CODEX: &str = "codex";
 
-struct NoTurns;
+/// The supervisor as the plan route sees it: every `fail_turn`, recorded.
+#[derive(Default)]
+struct Turns(std::sync::Mutex<Vec<(SessionId, LoginFailure)>>);
 
-impl TurnSink for NoTurns {
-    fn fail_turn(&self, _session: &SessionId, _why: LoginFailure) -> BoxFuture<'_, ()> {
+impl TurnSink for Turns {
+    fn fail_turn(&self, session: &SessionId, why: LoginFailure) -> BoxFuture<'_, ()> {
+        self.0.lock().unwrap().push((session.clone(), why));
         Box::pin(async {})
     }
 }
@@ -277,25 +280,34 @@ struct Rig {
     tokens: Arc<Tokens>,
     gateway: Arc<Gateway>,
     keyed_hits: Arc<AtomicUsize>,
-    _turns: Arc<dyn TurnSink>,
+    turns: Arc<Turns>,
 }
 
 /// A node signed in to the fake OpenAI whose account lists `listed`, with a keyed provider
 /// that serves `deepseek-flash` and, under the same name as a plan slug, `gpt-5.5`. Codex's
 /// helper rule is `gpt-5.6-*`. `plan` says whether `set_plan` runs.
 async fn rig(name: &str, listed: &[&str], plan: bool) -> Rig {
-    rig_keyed(name, listed, plan, 200, vec![]).await
+    rig_keyed(name, listed, plan, 200, vec![], common::logins::config(|_| {})).await
 }
 
-async fn rig_keyed(name: &str, listed: &[&str], plan: bool, keyed_status: u16, keyed_headers: Vec<(&'static str, String)>) -> Rig {
-    let login = LoginsRig::new(name, Host::NoSandbox).await;
-    let models = listed.iter().map(|slug| json!({"slug": slug, "display_name": slug, "visibility": "list", "context_window": 272000, "max_output_tokens": 128000})).collect();
-    login.fake.script(|s| s.models = Value::Array(models));
+/// A rig on the bundled plan data as `f` changes it, listing `gpt-5.5`.
+async fn rig_with(name: &str, f: impl FnOnce(&mut PlanConfig)) -> Rig {
+    rig_keyed(name, &["gpt-5.5"], true, 200, vec![], common::logins::config(f)).await
+}
+
+/// Signs the rig's broker in to the fake, as the rig does at its start.
+async fn sign_in(login: &LoginsRig) {
     let mut steps = Box::pin(login.broker.sign_in(Consent { background_use: true }, RecordingAdmission::new()).await.expect("the sign-in starts"));
     let Some(SignInStep::OpenBrowser { url }) = steps.next().await else { panic!("the sign-in opens a browser") };
     login.fake.approve(&url).await;
     assert!(matches!(steps.next().await, Some(SignInStep::Done)), "the rig signs in");
-    drop(steps);
+}
+
+async fn rig_keyed(name: &str, listed: &[&str], plan: bool, keyed_status: u16, keyed_headers: Vec<(&'static str, String)>, cfg: &'static PlanConfig) -> Rig {
+    let login = LoginsRig::with(name, Host::NoSandbox, cfg).await;
+    let models = listed.iter().map(|slug| json!({"slug": slug, "display_name": slug, "visibility": "list", "context_window": 272000, "max_output_tokens": 128000})).collect();
+    login.fake.script(|s| s.models = Value::Array(models));
+    sign_in(&login).await;
     assert_eq!(login.broker.models().iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(), listed, "the broker's cache lists the account's models");
     let (keyed, keyed_hits) = keyed_upstream(keyed_status, keyed_headers).await;
     let db = login.node_db();
@@ -314,13 +326,13 @@ async fn rig_keyed(name: &str, listed: &[&str], plan: bool, keyed_status: u16, k
     };
     let tokens = Arc::new(Tokens::default());
     let gateway = Gateway::new(store.clone(), profile, PriceTable::bundled(), providers, None, tokens.clone());
-    let turns: Arc<dyn TurnSink> = Arc::new(NoTurns);
+    let turns = Arc::<Turns>::default();
     if plan {
         gateway.set_plan(PlanDeps { broker: login.broker.clone(), plan: login.cfg, turns: turns.clone() });
     }
     let hub = alethio_node::hub::Hub::new(store.clone(), mcp, alethio_node::hub::trust::TrustTable::new(&db));
     let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub, None).await.unwrap();
-    Rig { login, url: format!("http://{}", server.addr), store, tokens, gateway, keyed_hits, _turns: turns }
+    Rig { login, url: format!("http://{}", server.addr), store, tokens, gateway, keyed_hits, turns }
 }
 
 fn new_session() -> SessionId {
@@ -385,6 +397,81 @@ impl Rig {
         }
         panic!("fewer than {n} model_call events");
     }
+
+    /// The upstream answers the fake gives next, in order.
+    fn script(&self, answers: impl IntoIterator<Item = ApiAnswer>) {
+        self.login.fake.script(|s| s.api.extend(answers));
+    }
+
+    /// Every `fail_turn` for `session` once `n` have come, and a settle after for any extra.
+    async fn failed(&self, session: &SessionId, n: usize) -> Vec<LoginFailure> {
+        let of = || self.turns.0.lock().unwrap().iter().filter(|(s, _)| s == session).map(|(_, w)| w.clone()).collect::<Vec<_>>();
+        for _ in 0..250 {
+            if of().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        of()
+    }
+}
+
+fn plan_body(code: &str, message: &str) -> Value {
+    json!({"error": {"type": "alethio_plan", "code": code, "message": message}})
+}
+
+fn upstream_error(code: &str) -> Value {
+    json!({"error": {"message": "upstream words", "type": "invalid_request_error", "code": code}})
+}
+
+const USAGE_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+
+fn created() -> Value {
+    json!({"type": "response.created", "response": {"id": "resp_1", "object": "response", "status": "in_progress"}})
+}
+
+fn delta(text: &str) -> Value {
+    json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": text})
+}
+
+fn completed() -> Value {
+    json!({"type": "response.completed", "response": {"id": "resp_1", "object": "response", "status": "completed", "usage": {"input_tokens": 9, "output_tokens": 2}}})
+}
+
+fn failed_upstream(code: &str, message: &str) -> Value {
+    json!({"type": "response.failed", "response": {"id": "resp_1", "object": "response", "status": "failed", "error": {"code": code, "message": message}}})
+}
+
+/// The bytes the fake sends for a `Stream` of these events.
+fn sse_text(events: &[Value]) -> String {
+    events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect()
+}
+
+/// The fixed event the harness gets in place of upstream's `response.failed`.
+fn fixed_failed(code: &str, message: &str) -> String {
+    let data = json!({"type": "response.failed", "response": {"object": "response", "status": "failed", "error": plan_body(code, message)["error"]}});
+    format!("event: response.failed\ndata: {data}\n\n")
+}
+
+/// In the parent, runs `test` again in a child of this binary whose stderr, the node log, is a
+/// file, and returns `None` once the child passed. In the child, returns that file.
+fn node_log_in_child(test: &str) -> Option<std::path::PathBuf> {
+    const NODE_LOG: &str = "GATEWAY_PLAN_NODE_LOG";
+    if let Some(log) = std::env::var_os(NODE_LOG) {
+        return Some(log.into());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+        .env(NODE_LOG, &log)
+        .stderr(std::fs::File::create(&log).unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("1 passed"), "child: {stdout}");
+    None
 }
 
 /// No test sends the fake a header the plan route may not send, unless it clears the record.
@@ -499,7 +586,7 @@ mod routes {
     #[tokio::test]
     async fn a_keyed_upstream_redirect_is_not_followed() {
         let (elsewhere, elsewhere_hits) = keyed_upstream(200, vec![]).await;
-        let r = rig_keyed("keyed-redirect", &["gpt-5.5"], true, 307, vec![("location", format!("{elsewhere}/responses"))]).await;
+        let r = rig_keyed("keyed-redirect", &["gpt-5.5"], true, 307, vec![("location", format!("{elsewhere}/responses"))], common::logins::config(|_| {})).await;
         let (session, keyed) = r.gateway_token("deepseek-flash");
         let resp = r.post(&keyed, &plan_req("deepseek-flash")).await;
         assert_eq!(resp.status(), 307);
@@ -702,5 +789,395 @@ mod headers {
         assert_eq!(r.responses().len(), 0);
         assert_eq!(send("identity").await.unwrap().status(), 200);
         assert_eq!(r.calls(&session, 4).await.iter().map(|c| c.outcome).collect::<Vec<_>>(), [ModelCallOutcome::GatewayError, ModelCallOutcome::GatewayError, ModelCallOutcome::GatewayError, ModelCallOutcome::Ok]);
+    }
+}
+
+/// Signs the broker out as `Logins` does: the flip under the launch gate, then the revocation.
+async fn sign_out(login: &LoginsRig) {
+    let ticket = login.broker.begin_sign_out(SignOutOpts::default(), &login.logins.launch_gate().await).await.expect("the sign-out starts");
+    assert!(login.broker.finish_sign_out(ticket).await.is_ok(), "the sign-out revokes");
+}
+
+fn until_in(until: &str, secs: i64) -> bool {
+    let at = time::OffsetDateTime::parse(until, &time::format_description::well_known::Rfc3339).unwrap();
+    (at - time::OffsetDateTime::now_utc() - time::Duration::seconds(secs)).abs() < time::Duration::seconds(5)
+}
+
+mod outcomes {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_upstream_request_carries_the_brokers_bearer_and_not_the_session_token() {
+        let r = rig("plan-bearer", &["gpt-5.5"], true).await;
+        let (_, plan) = r.plan_token(&["gpt-5.5"]);
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 200);
+        let seen = &r.responses()[0];
+        assert_eq!(seen.authorization, r.login.fake.access_tokens().last().map(|t| format!("Bearer {t}")));
+        assert!(seen.headers.iter().all(|(_, v)| !v.contains(&plan)) && !seen.body.contains(&plan), "the session token never goes upstream");
+    }
+
+    #[tokio::test]
+    async fn a_401_refreshes_once_and_retries_once() {
+        let r = rig("plan-401-refresh", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script([ApiAnswer::Status(401, upstream_error("token_expired"))]);
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 200);
+        assert_eq!(r.login.fake.refreshes().len(), 1);
+        let bearers: Vec<_> = r.responses().iter().map(|s| s.authorization.clone().unwrap()).collect();
+        let tokens = r.login.fake.access_tokens();
+        assert_eq!(bearers, [format!("Bearer {}", tokens[tokens.len() - 2]), format!("Bearer {}", tokens[tokens.len() - 1])], "the old token, then the refreshed one");
+        assert_eq!(r.calls(&session, 1).await[0].outcome, ModelCallOutcome::Ok);
+        assert_eq!(r.failed(&session, 0).await, []);
+    }
+
+    #[tokio::test]
+    async fn a_429_with_the_workplace_code_or_an_unlisted_code_is_a_usage_limit() {
+        let bodies = [
+            upstream_error(USAGE_LIMIT),
+            upstream_error("subscription_sharing_workplace_individual_usage_limit_exceeded"),
+            upstream_error("subscription_sharing_user_unavailable"),
+            upstream_error("a_code_nobody_listed"),
+            json!({"detail": "slow down"}),
+        ];
+        for (i, body) in bodies.into_iter().enumerate() {
+            let r = rig(&format!("plan-429-{i}"), &["gpt-5.5"], true).await;
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            r.script([ApiAnswer::Status(429, body.clone())]);
+            let (status, got) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+            assert_eq!((status, got), (429, plan_body("chatgpt_usage_limit", "Your ChatGPT plan's usage limit is reached.")), "{body}");
+            let c = &r.calls(&session, 1).await[0];
+            assert_eq!((c.status, c.outcome, c.error.as_deref()), (429, ModelCallOutcome::UpstreamError, Some("chatgpt_usage_limit")));
+            assert_eq!(r.failed(&session, 1).await, [LoginFailure::RateLimited { until: None }]);
+        }
+    }
+
+    #[test]
+    fn unauthorized_maps_to_chatgpt_unavailable() {
+        use alethio_node::gateway::plan::{Ending, PlanOutcome, failure};
+        assert_eq!(failure(&PlanOutcome::Unauthorized), Some(LoginFailure::Unavailable));
+        let row = Ending::Upstream(PlanOutcome::Unauthorized).row();
+        assert_eq!((row.status, row.code.as_str(), row.outcome, row.transient), (503, "chatgpt_unavailable", ModelCallOutcome::UpstreamError, true));
+        assert_eq!(row, Ending::Upstream(PlanOutcome::Unavailable).row());
+    }
+
+    #[tokio::test]
+    async fn a_failed_calls_model_call_carries_the_upstream_request_id_and_the_harness_never_gets_it() {
+        let r = rig("plan-request-id", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let id = |v: &str| vec![("x-request-id", v.to_string())];
+        r.script([
+            ApiAnswer::With(503, upstream_error("server_is_overloaded"), id("req_7f3a91")),
+            ApiAnswer::With(200, json!({"id": "resp_fake", "object": "response", "status": "completed"}), id("req_ok")),
+            ApiAnswer::With(400, upstream_error("subscription_sharing_unsupported_capability"), id("req with spaces")),
+        ]);
+        for _ in 0..3 {
+            let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+            assert!(!resp.headers().contains_key("x-request-id"));
+            assert!(!resp.text().await.unwrap().contains("req_"), "the harness never gets the id");
+        }
+        r.login.fake.script(|s| s.api_headers = id("req_in_stream"));
+        r.script([ApiAnswer::Stream(vec![created(), failed_upstream("server_error", "boom")])]);
+        assert!(!r.post(&plan, &plan_req("gpt-5.5")).await.text().await.unwrap().contains("req_"));
+        let ids: Vec<_> = r.calls(&session, 4).await.iter().map(|c| (c.outcome, c.upstream_request_id.clone())).collect();
+        assert_eq!(ids, [
+            (ModelCallOutcome::UpstreamError, Some("req_7f3a91".to_string())),
+            (ModelCallOutcome::Ok, None),
+            (ModelCallOutcome::UpstreamError, None),
+            (ModelCallOutcome::UpstreamError, Some("req_in_stream".to_string())),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn each_outcome_gives_the_code_and_login_failure_of_the_1_8_table_and_calls_fail_turn_once() {
+        let r = rig_with("plan-table", |c| c.unavailable_fail_after = 1).await;
+        let refused = |status: u16| (403, "chatgpt_refused".to_string(), ModelCallOutcome::UpstreamError, LoginFailure::UnsupportedRequest { param: format!("upstream_{status}") });
+        let unavailable = (503, "chatgpt_unavailable".to_string(), ModelCallOutcome::UpstreamError, LoginFailure::Unavailable);
+        let unsupported = |param: &str| (400, format!("unsupported:{param}"), ModelCallOutcome::UpstreamError, LoginFailure::UnsupportedRequest { param: param.into() });
+        let cases = [
+            (400, json!({"error": {"code": "subscription_sharing_unsupported_capability", "param": "reasoning.summary"}}), unsupported("reasoning.summary")),
+            (403, upstream_error("subscription_sharing_route_not_supported"), unsupported("subscription_sharing_route_not_supported")),
+            (413, upstream_error("request_too_large"), unsupported("body_too_large")),
+            (503, upstream_error("server_is_overloaded"), unavailable.clone()),
+            (503, upstream_error("subscription_sharing_usage_unavailable"), unavailable.clone()),
+            (503, upstream_error("subscription_sharing_user_unavailable"), unavailable.clone()),
+            (401, upstream_error("subscription_sharing_invalid_user"), unavailable.clone()),
+            (500, json!({"detail": "boom"}), unavailable.clone()),
+            (418, upstream_error("teapot"), refused(418)),
+            (401, upstream_error("account_deactivated"), refused(401)),
+            (403, upstream_error("chatpass_v2_blocked"), refused(403)),
+            (429, upstream_error(USAGE_LIMIT), (429, "chatgpt_usage_limit".into(), ModelCallOutcome::UpstreamError, LoginFailure::RateLimited { until: None })),
+        ];
+        for (upstream, body, (status, code, outcome, why)) in cases {
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            r.script([ApiAnswer::Status(upstream, body.clone()), ApiAnswer::Status(upstream, body.clone())]);
+            for _ in 0..2 {
+                let (got, answer) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+                assert_eq!((got, answer["error"]["type"].clone(), answer["error"]["code"].clone()), (status, json!("alethio_plan"), json!(code)), "{upstream} {body}");
+            }
+            let calls = r.calls(&session, 2).await;
+            assert_eq!((calls[0].status, calls[0].outcome), (upstream as u64, outcome), "{body}");
+            assert_eq!(calls.iter().map(|c| c.error.clone()).collect::<Vec<_>>(), [Some(code.clone()), Some(code.clone())]);
+            assert_eq!(r.failed(&session, 1).await, [why], "once, for {upstream} {body}");
+        }
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let (got, answer) = status_and_body(r.post(&plan, &with(json!({"stream": false}))).await).await;
+        assert_eq!((got, answer), (400, plan_body("unsupported:stream", "Your ChatGPT plan does not support this request.")));
+        assert_eq!(r.calls(&session, 1).await[0].outcome, ModelCallOutcome::GatewayError);
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::UnsupportedRequest { param: "stream".into() }]);
+    }
+
+    #[tokio::test]
+    async fn an_unmapped_418_or_422_or_a_detail_body_gets_the_fixed_chatgpt_refused_body_and_no_byte_of_a_token_shaped_upstream_body_reaches_the_harness_or_the_log() {
+        let Some(log) = node_log_in_child("outcomes::an_unmapped_418_or_422_or_a_detail_body_gets_the_fixed_chatgpt_refused_body_and_no_byte_of_a_token_shaped_upstream_body_reaches_the_harness_or_the_log") else { return };
+        let r = rig("plan-unmapped", &["gpt-5.5"], true).await;
+        let token = r.login.fake.access_tokens().last().unwrap().clone();
+        let refresh = r.login.fake.refresh_tokens().last().unwrap().clone();
+        let answers = [
+            (418, json!({"error": {"code": token, "message": format!("your token {token}"), "param": refresh}})),
+            (422, json!({"error": {"code": "unprocessable", "message": token, "param": token}, "token": refresh})),
+            (403, json!({"detail": format!("Bearer {token}")})),
+        ];
+        let mut seen = vec![];
+        for (status, body) in answers {
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            r.script([ApiAnswer::Status(status, body)]);
+            let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+            seen.push(format!("{:?}", resp.headers()));
+            let (got, answer) = status_and_body(resp).await;
+            assert_eq!((got, answer.clone()), (403, plan_body("chatgpt_refused", "Your ChatGPT plan refused this request.")), "{status}");
+            seen.push(answer.to_string());
+            assert_eq!(r.failed(&session, 1).await, [LoginFailure::UnsupportedRequest { param: format!("upstream_{status}") }]);
+            seen.push(serde_json::to_string(&r.store.events(&session).unwrap().into_iter().map(|e| e.body).collect::<Vec<_>>()).unwrap());
+        }
+        let printed = std::fs::read_to_string(log).unwrap();
+        assert!(printed.contains("plan_upstream status=418 code=- request_id=-") && printed.contains("plan_upstream status=422 code=unprocessable"), "the log was captured: {printed}");
+        for t in r.login.fake.tokens() {
+            assert!(!printed.contains(t.as_str()), "the node log holds a token");
+            assert!(seen.iter().all(|s| !s.contains(t.as_str())), "the harness or an event holds a token");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_that_persists_after_the_refresh_answers_chatgpt_unavailable_with_the_grant_kept_and_leaks_no_byte_of_its_body() {
+        let r = rig("plan-401-persists", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let body = json!({"error": {"code": "token_expired", "message": "MARK-401-BODY"}});
+        r.script([ApiAnswer::Status(401, body.clone()), ApiAnswer::Status(401, body)]);
+        let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+        let headers = format!("{:?}", resp.headers());
+        let (status, answer) = status_and_body(resp).await;
+        assert_eq!((status, answer), (503, plan_body("chatgpt_unavailable", "Your ChatGPT plan is unavailable right now.")));
+        assert_eq!((r.login.fake.refreshes().len(), r.responses().len(), r.login.broker.login_state()), (1, 2, LoginState::SignedIn), "one refresh, one retry, the grant kept");
+        let events = serde_json::to_string(&r.store.events(&session).unwrap().into_iter().map(|e| e.body).collect::<Vec<_>>()).unwrap();
+        assert!(!events.contains("MARK-401-BODY") && !headers.contains("MARK-401-BODY"));
+        let c = &r.calls(&session, 1).await[0];
+        assert_eq!((c.outcome, c.error.as_deref()), (ModelCallOutcome::GatewayError, Some("chatgpt_unavailable")));
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 200, "the grant still serves");
+    }
+
+    #[tokio::test]
+    async fn usage_unavailable_inside_the_stream_is_unavailable_and_keeps_the_grant() {
+        let r = rig("plan-stream-unavailable", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script([ApiAnswer::Stream(vec![created(), delta("hel"), failed_upstream("subscription_sharing_usage_unavailable", "MARK-UPSTREAM-TEXT"), completed()])]);
+        let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+        assert_eq!(resp.status(), 200);
+        let text = resp.text().await.unwrap();
+        assert_eq!(text, sse_text(&[created(), delta("hel")]) + &fixed_failed("chatgpt_unavailable", "Your ChatGPT plan is unavailable right now."));
+        let c = &r.calls(&session, 1).await[0];
+        assert_eq!((c.status, c.outcome, c.error.as_deref()), (200, ModelCallOutcome::UpstreamError, Some("chatgpt_unavailable")));
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::Unavailable], "an in-stream failure fails the turn at once");
+        assert_eq!((r.login.broker.login_state(), r.login.fake.refreshes().len()), (LoginState::SignedIn, 0));
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn invalid_user_answers_chatgpt_unavailable_without_a_refresh_and_keeps_the_grant() {
+        let r = rig("plan-invalid-user", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script([ApiAnswer::Status(401, upstream_error("subscription_sharing_invalid_user"))]);
+        let (status, answer) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+        assert_eq!((status, answer), (503, plan_body("chatgpt_unavailable", "Your ChatGPT plan is unavailable right now.")));
+        assert_eq!((r.login.fake.refreshes().len(), r.responses().len(), r.login.broker.login_state()), (0, 1, LoginState::SignedIn));
+        let c = &r.calls(&session, 1).await[0];
+        assert_eq!((c.status, c.outcome, c.error.as_deref()), (401, ModelCallOutcome::UpstreamError, Some("chatgpt_unavailable")));
+        assert_eq!(r.failed(&session, 0).await, [], "one transient answer does not fail the turn");
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_mid_stream_response_failed_is_recorded_as_a_usage_limit_and_replaced_by_the_fixed_event() {
+        let r = rig("plan-stream-limit", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script([ApiAnswer::Stream(vec![created(), delta("x"), failed_upstream(USAGE_LIMIT, "MARK-LIMIT-WORDS resets in 3 days"), delta("after")])]);
+        let text = r.post(&plan, &plan_req("gpt-5.5")).await.text().await.unwrap();
+        assert_eq!(text, sse_text(&[created(), delta("x")]) + &fixed_failed("chatgpt_usage_limit", "Your ChatGPT plan's usage limit is reached."));
+        let c = &r.calls(&session, 1).await[0];
+        assert_eq!((c.status, c.outcome, c.partial, c.error.as_deref()), (200, ModelCallOutcome::UpstreamError, true, Some("chatgpt_usage_limit")));
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::RateLimited { until: None }]);
+    }
+
+    #[tokio::test]
+    async fn unavailable_fails_the_turn_only_at_the_unavailable_fail_after_th_answer() {
+        let r = rig("plan-fail-after", &["gpt-5.5"], true).await;
+        assert_eq!(r.login.cfg.unavailable_fail_after, 4, "P0-A row 12");
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script((0..5).map(|_| ApiAnswer::Status(503, upstream_error("server_is_overloaded"))));
+        for n in 1..=5 {
+            assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 503);
+            let failed = r.failed(&session, if n >= 4 { 1 } else { 0 }).await;
+            assert_eq!(failed, if n >= 4 { vec![LoginFailure::Unavailable] } else { vec![] }, "after answer {n}");
+        }
+        r.tokens.set_turn_active(&session, 2, true);
+        r.script((0..3).map(|_| ApiAnswer::Status(503, upstream_error("server_is_overloaded"))));
+        for _ in 0..3 {
+            assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 503);
+        }
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::Unavailable], "a new turn counts from zero");
+    }
+
+    #[tokio::test]
+    async fn rate_limited_carries_until_only_when_openai_sent_retry_after() {
+        let r = rig("plan-until-sent", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script([ApiAnswer::With(429, upstream_error(USAGE_LIMIT), vec![("retry-after", "120".into())])]);
+        let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+        assert_eq!((resp.status().as_u16(), resp.headers()["retry-after"].to_str().unwrap()), (429, "120"));
+        let failed = r.failed(&session, 1).await;
+        let [LoginFailure::RateLimited { until: Some(until) }] = &failed[..] else { panic!("{failed:?}") };
+        assert!(until_in(until, 120), "{until}");
+
+        let r = rig("plan-until-unsent", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script([ApiAnswer::Status(429, upstream_error(USAGE_LIMIT))]);
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 429);
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::RateLimited { until: None }], "never inferred");
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_a_terminal_event_is_truncated_and_fails_unavailable() {
+        let r = rig("plan-truncated", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let whole = vec![created(), delta("all"), completed()];
+        r.script([ApiAnswer::Stream(whole.clone())]);
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.text().await.unwrap(), sse_text(&whole), "a whole stream passes as sent");
+        let cut = vec![created(), delta("half")];
+        r.script([ApiAnswer::Stream(cut.clone())]);
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.text().await.unwrap(), sse_text(&cut), "the harness's stream ends as upstream's did");
+        let calls = r.calls(&session, 2).await;
+        assert_eq!((calls[0].outcome, calls[0].error.clone(), calls[0].tokens.as_ref().map(|t| t.output)), (ModelCallOutcome::Ok, None, Some(2)));
+        assert_eq!((calls[1].status, calls[1].outcome, calls[1].partial, calls[1].error.as_deref()), (200, ModelCallOutcome::UpstreamError, true, Some("truncated")));
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::Unavailable], "at once");
+    }
+
+    #[tokio::test]
+    async fn unsupported_capability_records_error_param() {
+        let r = rig("plan-unsupported-param", &["gpt-5.5"], true).await;
+        let capability = |param: Value| ApiAnswer::Status(400, json!({"error": {"code": "subscription_sharing_unsupported_capability", "param": param, "message": "no"}}));
+        for (param, recorded) in [(json!("reasoning.summary"), "reasoning.summary"), (json!("Not A Name!"), "subscription_sharing_unsupported_capability"), (Value::Null, "subscription_sharing_unsupported_capability")] {
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            r.script([capability(param)]);
+            let (status, answer) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+            assert_eq!((status, answer["error"]["code"].clone()), (400, json!(format!("unsupported:{recorded}"))));
+            assert_eq!(r.calls(&session, 1).await[0].error, Some(format!("unsupported:{recorded}")));
+            assert_eq!(r.failed(&session, 1).await, [LoginFailure::UnsupportedRequest { param: recorded.into() }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_broker_state_answers_its_status_and_code_with_no_token_or_upstream_body() {
+        let r = rig("plan-broker-states", &["gpt-5.5"], true).await;
+        let mut seen = vec![];
+        async fn ask(r: &Rig, seen: &mut Vec<String>, want: (u16, &str, &str)) -> usize {
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            let before = r.responses().len();
+            let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+            seen.push(format!("{:?}", resp.headers()));
+            let (status, answer) = status_and_body(resp).await;
+            seen.push(answer.to_string());
+            assert_eq!((status, answer), (want.0, plan_body(want.1, want.2)));
+            let c = &r.calls(&session, 1).await[0];
+            assert_eq!((c.outcome, c.error.as_deref()), (ModelCallOutcome::GatewayError, Some(want.1)));
+            r.responses().len() - before
+        }
+        r.login.fake.pause();
+        ask(&r, &mut seen, (503, "chatgpt_unavailable", "Your ChatGPT plan is unavailable right now.")).await;
+        r.login.fake.resume().await;
+
+        r.script([ApiAnswer::Status(401, upstream_error("token_expired"))]);
+        r.login.fake.script(|s| s.refresh.push_back(RefreshAnswer::Status(400, json!({"error": "invalid_grant", "error_description": "MARK-REFRESH-BODY"}))));
+        assert_eq!(ask(&r, &mut seen, (403, "chatgpt_expired", "Your ChatGPT sign-in has expired. Sign in again.")).await, 1, "the 401 that started the refresh");
+        assert_eq!(r.login.broker.login_state(), LoginState::Expired);
+
+        sign_in(&r.login).await;
+        r.script([ApiAnswer::Status(403, upstream_error("subscription_sharing_user_not_eligible"))]);
+        assert_eq!(r.post(&r.plan_token(&["gpt-5.5"]).1, &plan_req("gpt-5.5")).await.status(), 403);
+        assert_eq!(ask(&r, &mut seen, (403, "chatgpt_not_eligible", "This ChatGPT account cannot use its plan here.")).await, 0, "nothing goes upstream");
+
+        sign_out(&r.login).await;
+        assert_eq!(ask(&r, &mut seen, (403, "chatgpt_signed_out", "You are signed out of your ChatGPT plan.")).await, 0);
+        for t in r.login.fake.tokens() {
+            assert!(seen.iter().all(|s| !s.contains(t.as_str())), "an answer holds a token");
+        }
+        assert!(seen.iter().all(|s| !s.contains("MARK-REFRESH-BODY") && !s.contains("upstream words")));
+    }
+
+    #[tokio::test]
+    async fn no_answer_is_a_bare_401() {
+        let r = rig("plan-no-401", &["gpt-5.5"], true).await;
+        let answers = [
+            vec![ApiAnswer::Stream(vec![created(), json!({"type": "response.failed", "response": {"status": "failed", "error": {"code": "invalid_token"}}})])],
+            vec![ApiAnswer::Status(401, upstream_error("token_expired")), ApiAnswer::Status(401, upstream_error("token_expired"))],
+            vec![ApiAnswer::Status(401, upstream_error("subscription_sharing_invalid_user"))],
+            vec![ApiAnswer::Status(401, upstream_error("some_other_code"))],
+            vec![ApiAnswer::Status(401, json!({"detail": "Unauthorized"})), ApiAnswer::Status(401, json!({"detail": "Unauthorized"}))],
+            vec![ApiAnswer::Always(401, upstream_error("invalid_token")), ApiAnswer::Always(401, upstream_error("invalid_token"))],
+        ];
+        let mut statuses = vec![];
+        for script in answers {
+            let (_, plan) = r.plan_token(&["gpt-5.5"]);
+            r.login.fake.script(|s| s.api.clear());
+            r.script(script);
+            let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+            statuses.push(resp.status().as_u16());
+            assert!(resp.text().await.unwrap().contains("alethio_plan"));
+        }
+        assert_eq!(statuses, [200, 503, 503, 403, 503, 503], "a refresh the backoff holds back leaves no token: 503, not 401");
+        sign_out(&r.login).await;
+        let (_, plan) = r.plan_token(&["gpt-5.5"]);
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_403_user_not_eligible_sets_the_broker_not_eligible_and_the_offers_follow() {
+        let r = rig("plan-not-eligible", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let mut changes = r.login.broker.changes();
+        changes.mark_unchanged();
+        r.script([ApiAnswer::Status(403, upstream_error("subscription_sharing_user_not_eligible"))]);
+        let (status, answer) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+        assert_eq!((status, answer), (403, plan_body("chatgpt_not_eligible", "This ChatGPT account cannot use its plan here.")));
+        assert!(changes.has_changed().unwrap());
+        assert_eq!((r.login.broker.login_state(), r.login.broker.models()), (LoginState::NotEligible, vec![]), "the offers read not_eligible with no models");
+        let (_, listed) = status_and_body(r.get(Some(&plan), "/openai/v1/models").await).await;
+        assert_eq!(listed["data"], json!([]));
+        assert_eq!(status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await.0, 403);
+        assert_eq!(r.responses().len(), 1, "the second call never went upstream");
+        let calls = r.calls(&session, 2).await;
+        assert_eq!(calls.iter().map(|c| (c.outcome, c.error.clone())).collect::<Vec<_>>(), [(ModelCallOutcome::UpstreamError, Some("chatgpt_not_eligible".into())), (ModelCallOutcome::GatewayError, Some("chatgpt_not_eligible".into()))]);
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::NotEligible]);
+        assert_eq!(r.login.fake.seen("/oauth/revoke").len(), 0, "the grant is kept to revoke at sign-out");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_403_route_not_supported_is_unsupported_with_that_code() {
+        let r = rig("plan-route-unsupported", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        r.script([ApiAnswer::Status(403, upstream_error("subscription_sharing_route_not_supported"))]);
+        let (status, answer) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+        assert_eq!((status, answer), (400, plan_body("unsupported:subscription_sharing_route_not_supported", "Your ChatGPT plan does not support this request.")));
+        assert_eq!(r.calls(&session, 1).await[0].status, 403);
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::UnsupportedRequest { param: "subscription_sharing_route_not_supported".into() }]);
+        assert_eq!(r.login.broker.login_state(), LoginState::SignedIn);
     }
 }

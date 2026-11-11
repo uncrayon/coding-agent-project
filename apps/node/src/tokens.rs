@@ -116,7 +116,12 @@ impl Tokens {
     }
 
     pub fn turn_active(&self, session: &SessionId) -> bool {
-        lock_recover(&self.turns).get(session).is_some_and(|(_, running)| *running)
+        self.running_turn(session).is_some()
+    }
+
+    /// The number of the session's turn while one is running.
+    pub fn running_turn(&self, session: &SessionId) -> Option<u64> {
+        lock_recover(&self.turns).get(session).and_then(|(turn, running)| running.then_some(*turn))
     }
 
     /// Marks every token of `session` revoked. Idempotent.

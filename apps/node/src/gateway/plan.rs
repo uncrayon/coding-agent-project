@@ -1,9 +1,11 @@
 //! The gateway's plan route (M5.2 §1.8): `PlanConfig`, the pure `shape`, and the outcome
 //! table B2b adds.
 
-use alethio_protocol::LoginFailure;
+use std::collections::BTreeMap;
 
-use crate::logins::chatgpt::StorageKind;
+use alethio_protocol::{CapScope, LoginFailure, ModelCallOutcome};
+
+use crate::logins::chatgpt::{BrokerError, StorageKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -61,8 +63,34 @@ pub struct PlanConfig {
     pub response_headers: Vec<String>,
     /// P0-A row L4.
     pub body_rule: BodyRule,
+    /// P0-A row 12: the transient answers in one turn before it fails `unavailable`.
+    pub unavailable_fail_after: u32,
+    /// An upstream answer's status, then its `error.code`, then the default arm (§1.8).
+    pub status_outcomes: BTreeMap<u16, Mapped>,
+    pub error_codes: BTreeMap<String, Mapped>,
+    pub default_arm: DefaultArm,
     #[serde(flatten)]
     pub rules: PlanRules,
+}
+
+/// What `chatgpt-plan.json` maps an upstream status or code to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mapped {
+    UsageLimit,
+    NotEligible,
+    Unsupported,
+    Unavailable,
+    Refused,
+}
+
+/// An upstream answer neither its status nor its code names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultArm {
+    #[serde(rename = "4xx")]
+    pub client: Mapped,
+    #[serde(rename = "5xx")]
+    pub server: Mapped,
 }
 
 /// The application headers of a plan request (§1.8): `pass` copies these from the harness's
@@ -362,7 +390,8 @@ impl PlanRefusal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanOutcome {
     Ok,
-    UsageLimit,
+    /// `until` (RFC 3339) only when OpenAI sent `Retry-After`.
+    UsageLimit { until: Option<String> },
     NotEligible,
     Unsupported { param: String },
     Unauthorized,
@@ -374,8 +403,181 @@ pub enum PlanOutcome {
 
 /// Pure: the one mapping of §1.8's outcome table.
 pub fn failure(o: &PlanOutcome) -> Option<LoginFailure> {
-    let _ = o;
-    unimplemented!("B2b: the outcome table (M5.2 §1.8)")
+    Some(match o {
+        PlanOutcome::Ok => return None,
+        PlanOutcome::UsageLimit { until } => LoginFailure::RateLimited { until: until.clone() },
+        PlanOutcome::NotEligible => LoginFailure::NotEligible,
+        PlanOutcome::Unsupported { param } => LoginFailure::UnsupportedRequest { param: param.clone() },
+        PlanOutcome::Unauthorized | PlanOutcome::Unavailable | PlanOutcome::Truncated => LoginFailure::Unavailable,
+        PlanOutcome::Refused { status } => LoginFailure::UnsupportedRequest { param: format!("upstream_{status}") },
+    })
+}
+
+/// The `code` the harness's body and `model_call.error` carry.
+fn code(o: &PlanOutcome) -> String {
+    match o {
+        PlanOutcome::Ok => "ok".into(),
+        PlanOutcome::UsageLimit { .. } => "chatgpt_usage_limit".into(),
+        PlanOutcome::NotEligible => "chatgpt_not_eligible".into(),
+        PlanOutcome::Unsupported { param } => format!("unsupported:{param}"),
+        PlanOutcome::Unauthorized | PlanOutcome::Unavailable => "chatgpt_unavailable".into(),
+        PlanOutcome::Truncated => "truncated".into(),
+        PlanOutcome::Refused { .. } => "chatgpt_refused".into(),
+    }
+}
+
+/// An `error.code` or `error.param` as a name the node may repeat: lowercase, short, and with
+/// none of the characters a token or a sentence holds.
+pub fn name(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| s.len() <= 64 && s.starts_with(|c: char| c.is_ascii_lowercase()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.[]-".contains(&b)))
+}
+
+impl PlanConfig {
+    /// Pure: an upstream answer before the stream, by its status, then its `error.code`, then
+    /// the default arm. A 413 is a size refusal under either body rule.
+    pub fn upstream(&self, status: u16, body: &Value) -> PlanOutcome {
+        if status == 413 {
+            return PlanOutcome::Unsupported { param: "body_too_large".into() };
+        }
+        let code = name(body["error"]["code"].as_str());
+        let mapped = self.status_outcomes.get(&status).or_else(|| code.and_then(|c| self.error_codes.get(c))).copied();
+        let arm = if status >= 500 { self.default_arm.server } else { self.default_arm.client };
+        self.mapped(mapped.unwrap_or(arm), status, code, name(body["error"]["param"].as_str()))
+    }
+
+    /// Pure: a `response.failed` event inside the stream, by its `response.error.code`. A code
+    /// the map does not name is `Unavailable`, as no status says more.
+    pub fn in_stream(&self, event: &Value) -> PlanOutcome {
+        let error = &event["response"]["error"];
+        let code = name(error["code"].as_str());
+        let mapped = code.and_then(|c| self.error_codes.get(c)).copied().unwrap_or(Mapped::Unavailable);
+        self.mapped(mapped, 200, code, name(error["param"].as_str()))
+    }
+
+    fn mapped(&self, m: Mapped, status: u16, code: Option<&str>, param: Option<&str>) -> PlanOutcome {
+        match m {
+            Mapped::UsageLimit => PlanOutcome::UsageLimit { until: None },
+            Mapped::NotEligible => PlanOutcome::NotEligible,
+            Mapped::Unsupported => PlanOutcome::Unsupported { param: param.or(code).map_or_else(|| format!("upstream_{status}"), str::to_string) },
+            Mapped::Unavailable => PlanOutcome::Unavailable,
+            Mapped::Refused => PlanOutcome::Refused { status },
+        }
+    }
+}
+
+/// Every way a plan call ends but a relayed answer: one row of §1.8's table each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// The broker sent nothing, or the call failed inside it.
+    Broker(BrokerError),
+    /// An upstream answer before the stream.
+    Upstream(PlanOutcome),
+    /// A `response.failed` event, or a stream that closed without a terminal event.
+    InStream(PlanOutcome),
+    Shaping(PlanRefusal),
+    /// The usage-limit pause; `until` only when OpenAI sent `Retry-After`.
+    Paused { until: Option<String> },
+    TurnCap,
+    HourlyCap { until: String },
+    Busy,
+    OutsideTurn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// What the harness gets, when the stream has not started.
+    pub status: u16,
+    pub code: String,
+    pub outcome: ModelCallOutcome,
+    pub failure: Option<LoginFailure>,
+    /// Fails the turn only at the `unavailable_fail_after`-th such answer in the turn.
+    pub transient: bool,
+}
+
+impl Ending {
+    pub fn row(&self) -> Row {
+        let row = |status: u16, code: &str, outcome, failure| Row { status, code: code.into(), outcome, failure, transient: false };
+        match self {
+            Ending::Broker(e) => {
+                let (status, code, failure) = match e {
+                    BrokerError::SignedOut | BrokerError::SigningOut => (403, "chatgpt_signed_out", LoginFailure::SignedOut),
+                    BrokerError::Expired => (403, "chatgpt_expired", LoginFailure::Expired),
+                    BrokerError::NotEligible => (403, "chatgpt_not_eligible", LoginFailure::NotEligible),
+                    BrokerError::Unavailable => (503, "chatgpt_unavailable", LoginFailure::Unavailable),
+                };
+                Row { transient: *e == BrokerError::Unavailable, ..row(status, code, ModelCallOutcome::GatewayError, Some(failure)) }
+            }
+            Ending::Upstream(o) | Ending::InStream(o) => {
+                let status = match o {
+                    PlanOutcome::Ok | PlanOutcome::Truncated => 200,
+                    PlanOutcome::UsageLimit { .. } => 429,
+                    PlanOutcome::NotEligible | PlanOutcome::Refused { .. } => 403,
+                    PlanOutcome::Unsupported { .. } => 400,
+                    PlanOutcome::Unauthorized | PlanOutcome::Unavailable => 503,
+                };
+                let outcome = if *o == PlanOutcome::Ok { ModelCallOutcome::Ok } else { ModelCallOutcome::UpstreamError };
+                let transient = matches!(self, Ending::Upstream(PlanOutcome::Unauthorized | PlanOutcome::Unavailable));
+                Row { transient, ..row(status, &code(o), outcome, failure(o)) }
+            }
+            Ending::Shaping(r) => row(400, &format!("unsupported:{}", r.param()), ModelCallOutcome::GatewayError, Some(LoginFailure::UnsupportedRequest { param: r.param().into() })),
+            Ending::Paused { until } => row(429, "chatgpt_usage_limit", ModelCallOutcome::RejectedLimit, Some(LoginFailure::RateLimited { until: until.clone() })),
+            Ending::TurnCap => row(429, "plan_turn_cap", ModelCallOutcome::RejectedLimit, Some(LoginFailure::CallCap { scope: CapScope::Turn, until: None })),
+            Ending::HourlyCap { until } => row(429, "plan_hourly_cap", ModelCallOutcome::RejectedLimit, Some(LoginFailure::CallCap { scope: CapScope::Hour, until: Some(until.clone()) })),
+            Ending::Busy => row(429, "plan_busy", ModelCallOutcome::RejectedLimit, None),
+            Ending::OutsideTurn => row(403, "plan_outside_turn", ModelCallOutcome::RejectedLimit, None),
+        }
+    }
+}
+
+/// The fixed words of each `code` the harness can get.
+pub fn message(code: &str) -> &'static str {
+    match code {
+        "chatgpt_signed_out" => "You are signed out of your ChatGPT plan.",
+        "chatgpt_expired" => "Your ChatGPT sign-in has expired. Sign in again.",
+        "chatgpt_not_eligible" => "This ChatGPT account cannot use its plan here.",
+        "chatgpt_unavailable" => "Your ChatGPT plan is unavailable right now.",
+        "chatgpt_usage_limit" => "Your ChatGPT plan's usage limit is reached.",
+        "chatgpt_refused" => "Your ChatGPT plan refused this request.",
+        "plan_turn_cap" => "This turn reached its cap on plan calls.",
+        "plan_hourly_cap" => "This node reached its hourly cap on plan calls.",
+        "plan_busy" => "Too many plan calls are in flight in this session.",
+        "plan_outside_turn" => "Your ChatGPT plan answers only during a turn.",
+        "encoded_body_unsupported" => "An encoded request body is not supported.",
+        _ => "Your ChatGPT plan does not support this request.",
+    }
+}
+
+/// A session's plan calls in its running turn.
+#[derive(Debug, Default)]
+pub struct TurnCalls {
+    turn: u64,
+    transient: u32,
+    failed: bool,
+}
+
+impl TurnCalls {
+    fn at(&mut self, turn: u64) {
+        if self.turn != turn {
+            *self = TurnCalls { turn, ..Default::default() };
+        }
+    }
+
+    /// Whether this answer fails the turn now: once a turn, and a transient answer only at the
+    /// `after`-th.
+    pub fn fails(&mut self, turn: u64, row: &Row, after: u32) -> bool {
+        self.at(turn);
+        if self.failed || row.failure.is_none() {
+            return false;
+        }
+        if row.transient {
+            self.transient += 1;
+            if self.transient < after {
+                return false;
+            }
+        }
+        self.failed = true;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +597,8 @@ mod tests {
         assert_eq!((p.request_headers.pass, p.request_headers.set["user-agent"].as_str()), (vec!["content-type".to_string(), "accept".into()], "Alethio/{version}"));
         assert_eq!((p.response_headers, p.body_rule), (vec!["content-type".to_string(), "cache-control".into()], BodyRule::Plain));
         assert_eq!((p.rules.unlisted_fields, p.rules.web_search, p.rules.tool_shape), (UnlistedFields::Allow, WebSearch::Keep, ToolShape::AsSent));
+        assert_eq!((p.unavailable_fail_after, p.status_outcomes.clone(), p.default_arm), (4, BTreeMap::from([(429, Mapped::UsageLimit), (503, Mapped::Unavailable)]), DefaultArm { client: Mapped::Refused, server: Mapped::Unavailable }));
+        assert_eq!((p.error_codes.len(), p.error_codes["subscription_sharing_invalid_user"]), (8, Mapped::Unavailable));
     }
 
     #[test]

@@ -117,18 +117,36 @@ pub fn invariant(t: &TokenCounts) -> Result<(), String> {
     }
 }
 
-/// An incremental SSE reader: feed bytes, get complete events as `(type, data)`. The type is
-/// the data's `type` field, else the `event:` line.
-#[derive(Default)]
+/// An incremental SSE reader: feed bytes, get complete events. An event's type is its data's
+/// `type` field, else its `event:` line; data that is not JSON reads as null.
 pub struct SseReader {
     buf: Vec<u8>,
+    limit: usize,
     pub abandoned: bool,
+}
+
+pub struct SseEvent {
+    /// The event as it came, its blank line included.
+    pub raw: Vec<u8>,
+    pub ty: String,
+    pub data: Value,
 }
 
 pub const MAX_SSE_EVENT: usize = 1 << 20;
 
+impl Default for SseReader {
+    fn default() -> Self {
+        Self::new(MAX_SSE_EVENT)
+    }
+}
+
 impl SseReader {
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<(String, Value)> {
+    /// A reader that gives up on an event longer than `limit`.
+    pub fn new(limit: usize) -> Self {
+        Self { buf: Vec::new(), limit, abandoned: false }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         if self.abandoned {
             return vec![];
         }
@@ -148,15 +166,19 @@ impl SseReader {
                     data.push_str(v.strip_prefix(' ').unwrap_or(v));
                 }
             }
-            if let Ok(d) = serde_json::from_str::<Value>(&data) {
-                let ty = d["type"].as_str().map(str::to_string).or(event).unwrap_or_default();
-                out.push((ty, d));
-            }
+            let data = serde_json::from_str::<Value>(&data).unwrap_or(Value::Null);
+            let ty = data["type"].as_str().map(str::to_string).or(event).unwrap_or_default();
+            out.push(SseEvent { raw, ty, data });
         }
-        if self.buf.len() > MAX_SSE_EVENT {
+        if self.buf.len() > self.limit {
             self.abandoned = true;
             self.buf.clear();
         }
         out
+    }
+
+    /// The bytes of an event the stream never finished.
+    pub fn rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
     }
 }

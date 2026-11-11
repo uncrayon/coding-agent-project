@@ -75,6 +75,12 @@ pub enum ApiAnswer {
     Status(u16, Value),
     /// This status and JSON body whatever the bearer.
     Always(u16, Value),
+    /// This status, JSON body and extra headers (a `Retry-After`, an `x-request-id`), after
+    /// the bearer check passed.
+    With(u16, Value, Vec<(&'static str, String)>),
+    /// A 200 event stream of these events, each `event: <type>` and its JSON, then the close.
+    /// A list with no `response.completed`, `.failed` or `.incomplete` is a truncated stream.
+    Stream(Vec<Value>),
     /// Waits for a permit on the gate, then answers as usual.
     Hold(Arc<Semaphore>),
     /// A 200 whose body never ends: a chunk every 20 ms until the reader goes away.
@@ -530,6 +536,15 @@ fn api(s: &mut FakeState, req: &Request, answer: Option<ApiAnswer>) -> Answer {
     }
     let (status, mut headers, body) = match answer {
         Some(ApiAnswer::Status(status, body)) => json(status, body),
+        Some(ApiAnswer::With(status, body, extra)) => {
+            let (status, mut headers, body) = json(status, body);
+            headers.extend(extra);
+            (status, headers, body)
+        }
+        Some(ApiAnswer::Stream(events)) => {
+            let body: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or("message"))).collect();
+            (200, vec![("content-type", "text/event-stream".to_string())], body)
+        }
         _ if req.target.starts_with("/v1/models") => json(200, json!({"models": s.script.models})),
         _ => json(200, json!({"id": "resp_fake", "object": "response", "status": "completed"})),
     };

@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use super::pinned::{ApiRequest, TOKEN_TIMEOUT};
 use super::refresh::{Refreshing, Trigger};
 use super::{BrokerError, BrokerState, Inner, PlanCall, PlanModel, TokenFamily};
-use crate::gateway::plan::PlanConfig;
+use crate::gateway::plan::{Mapped, PlanConfig};
 
 /// One call's access token, and the generation it belongs to.
 struct Bearer {
@@ -120,7 +120,16 @@ impl Inner {
                 let res = self.pinned.api(call.request(bearer.value.clone())).await.map_err(|_| BrokerError::Unavailable)?;
                 if res.status() != StatusCode::UNAUTHORIZED {
                     self.core.lock().await.limiter.reset(self.cfg);
-                    return Ok(res);
+                    if res.status() != StatusCode::FORBIDDEN {
+                        return Ok(res);
+                    }
+                    let (version, headers) = (res.version(), res.headers().clone());
+                    let body = res.bytes().await.map_err(|_| BrokerError::Unavailable)?;
+                    let code = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["error"]["code"].as_str().map(String::from));
+                    if code.is_some_and(|c| self.cfg.error_codes.get(&c) == Some(&Mapped::NotEligible)) {
+                        self.not_eligible(bearer.generation).await;
+                    }
+                    return Ok(rebuild(StatusCode::FORBIDDEN, version, headers, body.into()));
                 }
                 let (version, headers) = (res.version(), res.headers().clone());
                 let body = res.bytes().await.map_err(|_| BrokerError::Unavailable)?;
@@ -141,6 +150,22 @@ impl Inner {
             _ = cut.changed() => return Err(BrokerError::SigningOut),
         };
         Ok(cut_body(res, cut))
+    }
+
+    /// The plan API answered 403 `user_not_eligible` (§1.8) to the grant of `generation`: the
+    /// grant is kept only to revoke it at sign-out, as after a sign-in without the plan scope.
+    async fn not_eligible(&self, generation: u64) {
+        let mut core = self.core.lock().await;
+        if !matches!(&core.state, BrokerState::SignedIn { family, .. } if family.generation == generation) {
+            return;
+        }
+        if self.store(|db| super::store::save_status(db, super::store::Status::NotEligible)).is_err() {
+            eprintln!("chatgpt: the login row could not record not_eligible");
+        }
+        let BrokerState::SignedIn { registration, family } = std::mem::replace(&mut core.state, BrokerState::Loading) else { unreachable!("matched SignedIn above") };
+        core.state = BrokerState::NotEligible { registration, refresh: family.refresh };
+        eprintln!("chatgpt: the plan answered user_not_eligible");
+        self.publish(&core);
     }
 
     /// One `GET /v1/models` that replaces the cache: the entries whose `visibility` is `list`,

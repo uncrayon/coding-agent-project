@@ -136,18 +136,21 @@ struct PlanRoute {
     broker: Arc<ChatgptBroker>,
     plan: &'static plan::PlanConfig,
     /// Weak: the supervisor owns the gateway.
-    #[expect(dead_code, reason = "B2b's outcomes call fail_turn")]
     turns: Weak<dyn TurnSink>,
+    /// Per session, its calls in the running turn.
+    sessions: Mutex<HashMap<SessionId, plan::TurnCalls>>,
 }
 
 impl PlanRoute {
     /// A plan model by the broker's cache, in §1.5's order: an exact slug the grant names; else
     /// a helper name of this harness (a profile glob, or a configured helper slug the account
     /// does not list) as the session's model; else the listed slug, which the scope check
-    /// then refuses.
+    /// then refuses. With the cache empty (the broker is not signed in, or its models fetch
+    /// failed) a granted slug still resolves, so the call gets the broker's own answer.
     fn resolve(&self, provider: &ProviderId, profile: &GatewayProfile, requested: &str, grant: &Grant) -> Option<ModelRoute> {
         let listed = self.broker.models();
-        let route = |slug: &str| listed.iter().find(|m| m.slug == slug).map(|m| plan_route(provider, m));
+        let unlisted = |slug: &str| PlanModel { slug: slug.into(), display_name: slug.into(), context_window: 0, max_output: 0 };
+        let route = |slug: &str| listed.iter().find(|m| m.slug == slug).cloned().or_else(|| (listed.is_empty() && grant.models.iter().any(|m| m == slug)).then(|| unlisted(slug))).map(|m| plan_route(provider, &m));
         if grant.models.iter().any(|m| m == requested)
             && let Some(r) = route(requested)
         {
@@ -162,6 +165,35 @@ impl PlanRoute {
         }
         route(requested)
     }
+
+    /// Calls `fail_turn` when this answer fails the session's running turn: once a turn, and a
+    /// transient answer only at the `unavailable_fail_after`-th.
+    fn fail(&self, session: &SessionId, turn: Option<u64>, row: &plan::Row) {
+        let Some(turn) = turn else { return };
+        let fails = lock_recover(&self.sessions).entry(session.clone()).or_default().fails(turn, row, self.plan.unavailable_fail_after);
+        if let (true, Some(why), Some(sink)) = (fails, row.failure.clone(), self.turns.upgrade()) {
+            let session = session.clone();
+            tokio::spawn(async move { sink.fail_turn(&session, why).await });
+        }
+    }
+}
+
+/// What a plan call's stream needs to end it by §1.8's table.
+struct PlanTail {
+    turn: u64,
+    request_id: Option<String>,
+}
+
+/// `Retry-After` in whole seconds, at least 1, as OpenAI sent it.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let s: f64 = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
+    (s.is_finite() && s >= 0.0).then(|| (s.ceil() as u64).max(1))
+}
+
+/// RFC 3339, whole seconds, `secs` from now.
+fn rfc3339_in(secs: u64) -> String {
+    let at = time::OffsetDateTime::now_utc().replace_nanosecond(0).expect("0 is a valid nanosecond") + time::Duration::seconds(secs.min(i64::MAX as u64) as i64);
+    at.format(&time::format_description::well_known::Rfc3339).unwrap_or_else(|_| now_rfc3339())
 }
 
 fn plan_route(provider: &ProviderId, m: &PlanModel) -> ModelRoute {
@@ -178,13 +210,31 @@ fn log_once(line: String) {
 
 /// The plan route's answer body: a code and fixed words, never a token or an upstream body.
 fn plan_error(code: &str) -> Value {
-    let message = match code {
-        "chatgpt_unavailable" => "Your ChatGPT plan is unavailable right now.",
-        "encoded_body_unsupported" => "An encoded request body is not supported.",
-        "plan_outside_turn" => "Your ChatGPT plan answers only during a turn.",
-        _ => "Your ChatGPT plan does not support this request.",
-    };
-    json!({"error": {"type": "alethio_plan", "code": code, "message": message}})
+    json!({"error": {"type": "alethio_plan", "code": code, "message": plan::message(code)}})
+}
+
+/// The one `response.failed` event the harness gets in place of upstream's.
+fn failed_event(code: &str) -> Bytes {
+    let data = json!({"type": "response.failed", "response": {"object": "response", "status": "failed", "error": plan_error(code)["error"]}});
+    Bytes::from(format!("event: response.failed\ndata: {data}\n\n"))
+}
+
+/// OpenAI's request id, when it reads as one: the person quotes it to OpenAI.
+fn request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let id = headers.get("x-request-id")?.to_str().ok()?;
+    (!id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')).then(|| id.to_string())
+}
+
+/// At most `limit` bytes of an upstream error body; the rest is never read.
+async fn head(resp: reqwest::Response, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut body = resp.bytes_stream();
+    while out.len() < limit
+        && let Some(Ok(chunk)) = body.next().await
+    {
+        out.extend_from_slice(&chunk[..chunk.len().min(limit - out.len())]);
+    }
+    out
 }
 
 /// A plan request's headers (§1.8): the allowlisted application headers, and the
@@ -313,6 +363,8 @@ struct Record {
     sse: bool,
     error: Option<String>,
     reservation: Option<limits::Reservation>,
+    /// A failed plan call's OpenAI request id.
+    upstream_request_id: Option<String>,
 }
 
 fn reqwest_client() -> reqwest::Client {
@@ -346,7 +398,7 @@ impl Gateway {
 
     /// Gives the gateway its plan route; a second call changes nothing.
     pub fn set_plan(&self, deps: PlanDeps) {
-        let _ = self.plan.set(PlanRoute { broker: deps.broker, plan: deps.plan, turns: Arc::downgrade(&deps.turns) });
+        let _ = self.plan.set(PlanRoute { broker: deps.broker, plan: deps.plan, turns: Arc::downgrade(&deps.turns), sessions: Mutex::default() });
     }
 
     /// The route `requested` takes for this grant: a `Plan` token only plan routes, a `Gateway`
@@ -420,6 +472,7 @@ impl Gateway {
             sse: false,
             error: None,
             reservation: None,
+            upstream_request_id: None,
         }
     }
 
@@ -498,6 +551,9 @@ impl Gateway {
             }
         }
         self.tokens.revoke(session);
+        if let Some(plan) = self.plan.get() {
+            lock_recover(&plan.sessions).remove(session);
+        }
         DrainReport { waited: t0.elapsed(), cut }
     }
 
@@ -553,7 +609,7 @@ impl Gateway {
             request_bytes: r.request_bytes,
             response_bytes: r.response_bytes,
             error,
-            upstream_request_id: None,
+            upstream_request_id: r.upstream_request_id,
         };
         self.log(grant, call);
     }
@@ -566,6 +622,19 @@ impl Gateway {
         r.error = Some(error.into());
         self.finish(grant, r, outcome, false);
         json_response(status, &body)
+    }
+
+    /// Logs a plan call that ended on a row of §1.8's table, fails its turn where the row says,
+    /// and answers the row's status and fixed body.
+    fn plan_end(&self, plan: &PlanRoute, grant: &Grant, turn: Option<u64>, r: Record, ending: plan::Ending, retry_after: Option<u64>) -> Response<Body> {
+        let row = ending.row();
+        plan.fail(&grant.session, turn, &row);
+        let status = StatusCode::from_u16(row.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+        let mut resp = self.refused(grant, r, status, row.outcome, &row.code, plan_error(&row.code));
+        if let Some(s) = retry_after {
+            resp.headers_mut().insert(http::header::RETRY_AFTER, s.into());
+        }
+        resp
     }
 
     /// One request on a gateway route. `revoked` requests are logged and refused before
@@ -674,7 +743,7 @@ impl Gateway {
             _ = cut.wait_for(|c| *c) => None,
         };
         match sent {
-            Some(Ok(resp)) => self.relay(grant, r, resp, done, cut, |name| !matches!(name, "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding")),
+            Some(Ok(resp)) => self.relay(grant, r, resp, done, cut, |name| !matches!(name, "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding"), None),
             Some(Err(e)) => refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::UpstreamError, &format!("upstream: {e}")),
             None => refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling"),
         }
@@ -707,12 +776,13 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     async fn plan_call(self: &Arc<Self>, plan: &PlanRoute, grant: &Grant, route: ModelRoute, mut r: Record, req: Value, headers: &HeaderMap, body_bytes: usize) -> Response<Body> {
         let refuse = |me: &Self, r: Record, status: StatusCode, outcome, code: &str| me.refused(grant, r, status, outcome, code, plan_error(code));
-        if !self.tokens.turn_active(&grant.session) {
-            return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedLimit, "plan_outside_turn");
-        }
+        let Some(turn) = self.tokens.running_turn(&grant.session) else {
+            return self.plan_end(plan, grant, None, r, plan::Ending::OutsideTurn, None);
+        };
+        let end = |me: &Self, r: Record, ending: plan::Ending, retry_after: Option<u64>| me.plan_end(plan, grant, Some(turn), r, ending, retry_after);
         let shaped = match plan::shape(req, &plan.plan.rules) {
             Ok(s) => s,
-            Err(refusal) => return refuse(self, r, StatusCode::BAD_REQUEST, ModelCallOutcome::GatewayError, &format!("unsupported:{}", refusal.param())),
+            Err(refusal) => return end(self, r, plan::Ending::Shaping(refusal), None),
         };
         for line in shaped.log_lines() {
             log_once(line);
@@ -733,23 +803,34 @@ impl Gateway {
         };
         let resp = match sent {
             Some(Ok(resp)) => resp,
-            Some(Err(_)) => return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "chatgpt_unavailable"),
+            Some(Err(e)) => return end(self, r, plan::Ending::Broker(e), None),
             None => return refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling"),
         };
+        let request_id = request_id(resp.headers());
         if resp.status().is_success() {
             let pass = &plan.plan.response_headers;
-            return self.relay(grant, r, resp, done, cut, |name| pass.iter().any(|p| p.eq_ignore_ascii_case(name)));
+            return self.relay(grant, r, resp, done, cut, |name| pass.iter().any(|p| p.eq_ignore_ascii_case(name)), Some(PlanTail { turn, request_id }));
         }
-        r.status = resp.status().as_u16() as u64;
-        match resp.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => refuse(self, r, StatusCode::BAD_REQUEST, ModelCallOutcome::UpstreamError, "unsupported:body_too_large"),
-            _ => refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::UpstreamError, "chatgpt_unavailable"),
+        let status = resp.status().as_u16();
+        let retry_after = retry_after(resp.headers());
+        let body: Value = serde_json::from_slice(&head(resp, 64 << 10).await).unwrap_or(Value::Null);
+        let mut outcome = plan.plan.upstream(status, &body);
+        let mut answer_after = None;
+        if let plan::PlanOutcome::UsageLimit { until } = &mut outcome {
+            *until = retry_after.map(rfc3339_in);
+            answer_after = retry_after;
         }
+        eprintln!("plan_upstream status={status} code={} request_id={}", plan::name(body["error"]["code"].as_str()).unwrap_or("-"), request_id.as_deref().unwrap_or("-"));
+        r.status = status as u64;
+        r.upstream_request_id = request_id;
+        end(self, r, plan::Ending::Upstream(outcome), answer_after)
     }
 
     /// Streams an upstream answer to the harness with the headers `pass` lets through, reading
-    /// usage on the way, and logs the call when it ends.
-    fn relay(self: &Arc<Self>, grant: &Grant, mut r: Record, resp: reqwest::Response, done: Done, mut cut: watch::Receiver<bool>, pass: impl Fn(&str) -> bool) -> Response<Body> {
+    /// usage on the way, and logs the call when it ends. A plan call's stream (`tail`) also
+    /// ends by §1.8's table.
+    #[allow(clippy::too_many_arguments)]
+    fn relay(self: &Arc<Self>, grant: &Grant, mut r: Record, resp: reqwest::Response, done: Done, mut cut: watch::Receiver<bool>, pass: impl Fn(&str) -> bool, tail: Option<PlanTail>) -> Response<Body> {
         r.ttfb_ms = Some(r.started.elapsed().as_millis() as u64);
         r.status = resp.status().as_u16() as u64;
         r.sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
@@ -765,8 +846,10 @@ impl Gateway {
         let ok_status = resp.status().is_success();
         tokio::spawn(async move {
             let _done = done;
+            let plan = tail.as_ref().and(me.plan.get());
+            let mut stream = tail.map(|tail| PlanStream { tail, terminal: false, ended: None });
             let mut upstream = resp.bytes_stream();
-            let mut sse = SseReader::default();
+            let mut sse = if stream.is_some() { SseReader::new(MAX_BODY_TEE) } else { SseReader::default() };
             let mut buffered = Vec::new();
             let (outcome, partial) = loop {
                 let chunk = tokio::select! {
@@ -774,23 +857,41 @@ impl Gateway {
                     _ = cut.wait_for(|c| *c) => break (ModelCallOutcome::ClientAborted, true),
                 };
                 match chunk {
-                    None => break (if ok_status { ModelCallOutcome::Ok } else { ModelCallOutcome::UpstreamError }, r.sse && !r.usage_complete),
+                    None => match &mut stream {
+                        Some(s) if r.sse && !s.terminal => {
+                            let rest = sse.rest();
+                            if !rest.is_empty() {
+                                let _ = tx.send(Ok(rest.into())).await;
+                            }
+                            s.ended = Some(plan::PlanOutcome::Truncated);
+                            break (ModelCallOutcome::UpstreamError, true);
+                        }
+                        _ => break (if ok_status { ModelCallOutcome::Ok } else { ModelCallOutcome::UpstreamError }, r.sse && !r.usage_complete),
+                    },
                     Some(Err(e)) => {
                         r.error = Some(format!("upstream stream: {e}"));
+                        if let Some(s) = &mut stream {
+                            s.ended = Some(plan::PlanOutcome::Truncated);
+                        }
                         let _ = tx.send(Err(std::io::Error::other("upstream failed"))).await;
                         break (ModelCallOutcome::UpstreamError, true);
                     }
                     Some(Ok(bytes)) => {
                         r.response_bytes += bytes.len() as u64;
+                        let mut out = bytes.clone();
                         if r.sse {
-                            for (ty, data) in sse.push(&bytes) {
-                                if let Some(o) = (spec(r.wire).sse_usage)(&ty, &data) {
+                            let events = sse.push(&bytes);
+                            for ev in &events {
+                                if let Some(o) = (spec(r.wire).sse_usage)(&ev.ty, &ev.data) {
                                     r.usage.push(o);
-                                    r.usage_complete = matches!(ty.as_str(), "message_delta" | "response.completed");
+                                    r.usage_complete = matches!(ev.ty.as_str(), "message_delta" | "response.completed");
                                 }
-                                if let Some(m) = (spec(r.wire).served_sse)(&ty, &data) {
+                                if let Some(m) = (spec(r.wire).served_sse)(&ev.ty, &ev.data) {
                                     r.served_model = Some(m);
                                 }
+                            }
+                            if let (Some(s), Some(plan)) = (&mut stream, plan) {
+                                out = s.pass(events, sse.abandoned, plan.plan).into();
                             }
                             r.usage_unparsed |= sse.abandoned;
                         } else if buffered.len() + bytes.len() <= MAX_BODY_TEE {
@@ -798,8 +899,11 @@ impl Gateway {
                         } else {
                             r.usage_unparsed = true;
                         }
-                        if tx.send(Ok(bytes)).await.is_err() {
+                        if !out.is_empty() && tx.send(Ok(out)).await.is_err() {
                             break (ModelCallOutcome::ClientAborted, true);
+                        }
+                        if stream.as_ref().is_some_and(|s| s.ended.is_some()) {
+                            break (ModelCallOutcome::UpstreamError, !r.usage_complete);
                         }
                     }
                 }
@@ -808,13 +912,56 @@ impl Gateway {
                 r.usage = (spec(r.wire).body_usage)(&b);
                 r.served_model = (spec(r.wire).served_body)(&b);
             }
-            if outcome != ModelCallOutcome::Ok && r.status < 400 {
+            let ended = stream.as_ref().and_then(|s| s.ended.clone());
+            if outcome != ModelCallOutcome::Ok && r.status < 400 && ended.is_none() {
                 r.status = 0;
+            }
+            if let (Some(o), Some(s), Some(plan)) = (ended, &stream, plan) {
+                let row = plan::Ending::InStream(o).row();
+                eprintln!("plan_stream_failed code={} request_id={}", row.code, s.tail.request_id.as_deref().unwrap_or("-"));
+                r.error = Some(row.code.clone());
+                r.upstream_request_id = s.tail.request_id.clone();
+                plan.fail(&grant.session, Some(s.tail.turn), &row);
             }
             me.finish(&grant, r, outcome, partial);
             drop(_done);
         });
         builder.body(streaming(rx)).unwrap_or_else(|_| full(StatusCode::BAD_GATEWAY, Bytes::new()))
+    }
+}
+
+/// A plan call's stream (§1.8): upstream's events pass until a `response.failed`, which the
+/// fixed event replaces and which ends the stream; one that closes with no terminal event is
+/// truncated.
+struct PlanStream {
+    tail: PlanTail,
+    terminal: bool,
+    ended: Option<plan::PlanOutcome>,
+}
+
+impl PlanStream {
+    /// The bytes the harness gets for these events. An event longer than the reader's limit
+    /// ends the stream unavailable, as it cannot be checked.
+    fn pass(&mut self, events: Vec<wire::SseEvent>, abandoned: bool, cfg: &plan::PlanConfig) -> Vec<u8> {
+        let mut out = Vec::new();
+        for ev in events {
+            match ev.ty.as_str() {
+                "response.failed" => {
+                    let o = cfg.in_stream(&ev.data);
+                    out.extend_from_slice(&failed_event(&plan::Ending::InStream(o.clone()).row().code));
+                    self.ended = Some(o);
+                    return out;
+                }
+                "response.completed" | "response.incomplete" => self.terminal = true,
+                _ => {}
+            }
+            out.extend(ev.raw);
+        }
+        if abandoned {
+            out.extend_from_slice(&failed_event("chatgpt_unavailable"));
+            self.ended = Some(plan::PlanOutcome::Unavailable);
+        }
+        out
     }
 }
 
