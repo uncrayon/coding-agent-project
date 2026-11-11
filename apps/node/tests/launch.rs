@@ -1198,9 +1198,9 @@ mod plan {
             ("codex", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
             ("pi", "gpt-5.5", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
             ("pi", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
-            ("dsh", "deepseek-flash", Resolved::Gateway, &["DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
-            ("dsh", "openrouter/deepseek-v4.1-flash", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
-            ("dsh", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
+            ("dsh", "deepseek-flash", Resolved::Gateway, &["DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_PERMISSION_MODE", "DSH_TELEMETRY_DISABLED"]),
+            ("dsh", "openrouter/deepseek-v4.1-flash", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_PERMISSION_MODE", "DSH_TELEMETRY_DISABLED"]),
+            ("dsh", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_PERMISSION_MODE", "DSH_TELEMETRY_DISABLED"]),
         ];
         for (h, model, source, profile) in expected {
             let l = plan_launch(h, model, None, &ACCOUNT, source, &here()).launch.unwrap();

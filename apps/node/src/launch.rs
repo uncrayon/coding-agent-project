@@ -467,16 +467,12 @@ fn dsh(i: &LaunchInput, effort: Option<&str>) -> Built {
     if let Some(e) = effort {
         config.push(("reasoning_effort".into(), json!(e)));
     }
+    let mut env = dsh_env(i);
+    env.extend([("DEEPSEEK_BASE_URL", format!("{}/anthropic", i.local)), ("DEEPSEEK_API_KEY", i.token.expose().into())]);
     Built {
         program: i.paths.node_bin.clone(),
         args: dsh_args(i),
-        env: vec![
-            ("DSH_HOME", s(&i.home.join(".dsh"))),
-            ("DSH_AGENTS_HOME", s(&i.home.join(".agents"))),
-            ("DSH_TELEMETRY_DISABLED", "1".into()),
-            ("DEEPSEEK_BASE_URL", format!("{}/anthropic", i.local)),
-            ("DEEPSEEK_API_KEY", i.token.expose().into()),
-        ],
+        env,
         home_files: vec![],
         acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config, rename: false },
     }
@@ -484,6 +480,17 @@ fn dsh(i: &LaunchInput, effort: Option<&str>) -> Built {
 
 fn dsh_args(i: &LaunchInput) -> Vec<String> {
     vec![s(&nm(i.paths, "dsh", "@deepseek-ai/dsh").join("lib/bin.js")), "--profile".into(), "acp".into()]
+}
+
+/// dsh's own variables. Under the profile dsh's own Seatbelt confinement of each shell call cannot
+/// nest, and dsh then refuses the call, so it runs `danger-full-access` and the profile confines it,
+/// as Codex does (P0-A row 6a). dsh's modes govern files only, so no network limit is lost.
+fn dsh_env(i: &LaunchInput) -> Vec<(&'static str, String)> {
+    let mut env = vec![("DSH_HOME", s(&i.home.join(".dsh"))), ("DSH_AGENTS_HOME", s(&i.home.join(".agents"))), ("DSH_TELEMETRY_DISABLED", "1".into())];
+    if i.sandboxed {
+        env.push(("DSH_PERMISSION_MODE", "danger-full-access".into()));
+    }
+    env
 }
 
 /// dsh's `alethio-chatgpt` route to the gateway's plan route (§1.5). Each slug's efforts come
@@ -513,15 +520,12 @@ fn dsh_routed(i: &LaunchInput, route: &str, models: Vec<Value>, effort: Option<&
         config.push(("reasoning_effort".into(), json!(e)));
     }
     let patch_path = PLAN_DATA.dsh_patch_path.strip_prefix("<home>/").expect("dsh_patch_path is under <home>");
+    let mut env = dsh_env(i);
+    env.push(("ALETHIO_GATEWAY_TOKEN", i.token.expose().into()));
     Built {
         program: i.paths.node_bin.clone(),
         args: dsh_args(i),
-        env: vec![
-            ("DSH_HOME", s(&i.home.join(".dsh"))),
-            ("DSH_AGENTS_HOME", s(&i.home.join(".agents"))),
-            ("DSH_TELEMETRY_DISABLED", "1".into()),
-            ("ALETHIO_GATEWAY_TOKEN", i.token.expose().into()),
-        ],
+        env,
         // JSON is YAML, and dsh reads it as such.
         home_files: vec![HomeFile { path: patch_path.into(), content: format!("{}\n", serde_json::to_string_pretty(&patch).expect("json")) }],
         acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config, rename: false },
