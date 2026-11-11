@@ -2,8 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use alethio_node::auth::{self, Resolved};
 use alethio_node::launch::{HarnessPaths, Launch, LaunchInput, LaunchRefusal, McpEntry, ProxyEnv, launch};
-use alethio_node::tokens::SessionToken;
+use alethio_node::logins::chatgpt::PlanModel;
+use alethio_node::tokens::{SessionToken, TokenRoute};
 use alethio_protocol::*;
 
 fn paths() -> HarnessPaths {
@@ -21,14 +23,17 @@ fn node_env(k: &str) -> Option<String> {
 }
 
 fn run(harness: &str, effort: Option<Effort>, cwd: &Path, proxy_env: ProxyEnv) -> (Result<Launch, LaunchRefusal>, SessionToken) {
+    run_from(harness, effort, cwd, proxy_env, Resolved::Gateway)
+}
+
+fn run_from(harness: &str, effort: Option<Effort>, cwd: &Path, proxy_env: ProxyEnv, source: Resolved) -> (Result<Launch, LaunchRefusal>, SessionToken) {
     let token = SessionToken::mint();
     let h = HarnessId::parse(harness).unwrap();
     let input = LaunchInput {
         harness: &h,
         model: "deepseek-flash",
         effort,
-        auth: AuthMode::GatewayApiKey,
-        login_provider: None,
+        source,
         paths: &paths(),
         home: Path::new("/home/s"),
         cwd,
@@ -141,8 +146,7 @@ fn with_floor(harness: &str, floor: ApprovalFloor, context_window: Option<u64>) 
         harness: &h,
         model: "deepseek-flash",
         effort: None,
-        auth: AuthMode::GatewayApiKey,
-        login_provider: None,
+        source: Resolved::Gateway,
         paths: &paths(),
         home: Path::new("/home/s"),
         cwd: Path::new("/nonexistent-cwd"),
@@ -186,5 +190,53 @@ fn every_profile_path_puts_the_node_runtimes_directory_first() {
     for h in ["claude-code", "codex", "dsh", "pi"] {
         let l = run(h, None, wt.path(), ProxyEnv::Keep).0.unwrap();
         assert_eq!(env(&l, "PATH").as_deref(), Some("/usr/bin:/bin"), "{h}");
+    }
+}
+
+mod policy {
+    use super::*;
+
+    const OPENAI: Resolved = Resolved::Login(LoginProvider::Openai);
+
+    fn listed(slugs: &[&str]) -> Vec<PlanModel> {
+        slugs.iter().map(|s| PlanModel { slug: s.to_string(), display_name: s.to_string(), context_window: 1, max_output: 1 }).collect()
+    }
+
+    fn session() -> SessionId {
+        SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap()
+    }
+
+    #[test]
+    fn a_login_never_falls_back_to_the_gateway() {
+        let wt = tempfile::tempdir().unwrap();
+        for h in ["claude-code", "codex", "dsh", "pi"] {
+            let (l, _) = run_from(h, None, wt.path(), ProxyEnv::Keep, OPENAI);
+            assert_eq!(l.unwrap_err(), LaunchRefusal::NoLoginProfile(LoginProvider::Openai), "{h}");
+            assert_eq!(LaunchRefusal::NoLoginProfile(LoginProvider::Openai).to_string(), "no_login_profile openai");
+        }
+        let (gateway, _) = run_from("codex", None, wt.path(), ProxyEnv::Keep, Resolved::Gateway);
+        assert!(gateway.is_ok());
+    }
+
+    #[test]
+    fn the_token_route_is_plan_for_a_plan_session_and_gateway_otherwise() {
+        let harness = HarnessId::parse("codex").unwrap();
+        let plan = auth::grant(session(), harness.clone(), OPENAI, "gpt-5.5", &listed(&["gpt-5.5"]));
+        let gateway = auth::grant(session(), harness, Resolved::Gateway, "deepseek-flash", &listed(&["gpt-5.5"]));
+        assert_eq!((plan.route, gateway.route), (TokenRoute::Plan, TokenRoute::Gateway));
+        assert_eq!(gateway.models, ["deepseek-flash"]);
+    }
+
+    #[test]
+    fn a_plan_grant_names_the_plan_model_and_the_helper_models() {
+        let codex = HarnessId::parse("codex").unwrap();
+        let g = auth::grant(session(), codex.clone(), OPENAI, "gpt-5.5", &listed(&["gpt-5.5", "gpt-5.6-luna"]));
+        assert_eq!(g.models, ["gpt-5.5", "gpt-5.6-luna"]);
+        let unlisted = auth::grant(session(), codex.clone(), OPENAI, "gpt-5.5", &listed(&["gpt-5.5"]));
+        assert_eq!(unlisted.models, ["gpt-5.5"], "a helper the account does not list never reaches the grant");
+        let own_helper = auth::grant(session(), codex, OPENAI, "gpt-5.6-luna", &listed(&["gpt-5.6-luna"]));
+        assert_eq!(own_helper.models, ["gpt-5.6-luna"]);
+        let pi = auth::grant(session(), HarnessId::parse("pi").unwrap(), OPENAI, "gpt-5.5", &listed(&["gpt-5.5", "gpt-5.6-luna"]));
+        assert_eq!(pi.models, ["gpt-5.5"]);
     }
 }

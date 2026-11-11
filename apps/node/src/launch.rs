@@ -4,12 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
-use alethio_protocol::{ApprovalFloor, ApprovalModel, AuthMode, Effort, HarnessId, HarnessInfo, HarnessState, ProviderId};
+use alethio_protocol::{ApprovalFloor, ApprovalModel, AuthMode, Effort, HarnessId, HarnessInfo, HarnessState, LoginProvider};
 use serde_json::{Value, json};
 
 pub mod probe;
 
-use crate::auth::{self, BrokerRefusal};
+use crate::auth::Resolved;
 use crate::process::LaunchSpec;
 use crate::tokens::SessionToken;
 
@@ -74,7 +74,8 @@ pub enum LaunchRefusal {
     Unsupported(String),
     /// The tree's approval floor is stricter than this harness can enforce (M3 §1.3).
     FloorUnenforced(ApprovalFloor),
-    Broker(BrokerRefusal),
+    /// A login source has no launch profile yet (S2d); it is never launched as the gateway.
+    NoLoginProfile(LoginProvider),
     UnmappedEffort(Effort),
     RepoMcpConfig(String),
 }
@@ -84,7 +85,7 @@ impl std::fmt::Display for LaunchRefusal {
         match self {
             Self::Unsupported(m) => write!(f, "unsupported harness {m}"),
             Self::FloorUnenforced(fl) => write!(f, "floor_unenforceable {}", serde_json::to_value(fl).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()),
-            Self::Broker(r) => write!(f, "{r}"),
+            Self::NoLoginProfile(p) => write!(f, "no_login_profile {}", serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()),
             Self::UnmappedEffort(e) => write!(f, "unmapped_effort {}", e.as_str()),
             Self::RepoMcpConfig(p) => write!(f, "repo_mcp_config {p}"),
         }
@@ -95,8 +96,8 @@ pub struct LaunchInput<'a> {
     pub harness: &'a HarnessId,
     pub model: &'a str,
     pub effort: Option<Effort>,
-    pub auth: AuthMode,
-    pub login_provider: Option<&'a ProviderId>,
+    /// Settled by `auth::check` before the launch; a login never builds the gateway profile.
+    pub source: Resolved,
     pub paths: &'a HarnessPaths,
     pub home: &'a Path,
     pub cwd: &'a Path,
@@ -396,9 +397,8 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     if !enforces(i.harness, i.floor) {
         return Err(LaunchRefusal::FloorUnenforced(i.floor));
     }
-    auth::check(i.harness, i.auth, i.login_provider).map_err(LaunchRefusal::Broker)?;
-    if i.auth != AuthMode::GatewayApiKey {
-        return Err(LaunchRefusal::Broker(BrokerRefusal::Unsupported("harness_login not built (M2)".into())));
+    if let Resolved::Login(provider) = i.source {
+        return Err(LaunchRefusal::NoLoginProfile(provider));
     }
     let effort = match i.effort {
         None => None,

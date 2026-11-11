@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use alethio_protocol::{ApprovalFloor, AuthMode, HarnessInfo, HarnessProbe, HarnessState};
+use alethio_protocol::{ApprovalFloor, HarnessInfo, HarnessProbe, HarnessState};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -302,8 +302,7 @@ async fn in_home(p: &Profile, paths: &HarnessPaths, home: &Path, timeout: Durati
         harness: &id,
         model: "probe",
         effort: None,
-        auth: AuthMode::GatewayApiKey,
-        login_provider: None,
+        source: crate::auth::Resolved::Gateway,
         paths,
         home,
         cwd: home,

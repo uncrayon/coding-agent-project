@@ -27,7 +27,8 @@ use crate::gateway::Gateway;
 use crate::hub::Hub;
 use crate::hub::trust::sha256_hex;
 use crate::launch::{AcpSetup, HarnessPaths, LaunchInput, McpEntry, ProxyEnv, launch};
-use crate::tokens::{Grant, SessionToken, Tokens};
+use crate::auth::{self, Resolved};
+use crate::tokens::{SessionToken, Tokens};
 use crate::mapping::{Inbound, Mapped, Mapper, fit, truncate};
 use crate::outbox::{Draft, SessionRow, Store};
 use crate::process::sandbox::{LaunchGate, Network, Sandbox, SessionRef, SessionWorkspace};
@@ -481,14 +482,14 @@ impl Supervisor {
             return self.finish_failed(&session, report, &format!("launch: {e}"));
         }
         let local = self.cfg.local.clone();
-        let token = local.tokens.mint(Grant::gateway(session.clone(), start.harness.clone(), start.model.clone()));
+        let resolved = Resolved::from(&start.source);
+        let token = local.tokens.mint(auth::grant(session.clone(), start.harness.clone(), resolved, &start.model, &[]));
         let node_env = |k: &str| std::env::var(k).ok();
         let input = LaunchInput {
             harness: &start.harness,
             model: &start.model,
             effort: start.effort,
-            auth: AuthMode::GatewayApiKey,
-            login_provider: None,
+            source: resolved,
             paths: &self.cfg.paths,
             home: &home,
             cwd: &report.worktree,
