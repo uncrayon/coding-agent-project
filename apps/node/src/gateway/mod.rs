@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::local_http::{Body, full, json_response, streaming};
-use crate::logins::chatgpt::{ChatgptBroker, PlanCall, PlanHeaders, PlanModel};
+use crate::logins::chatgpt::{BrokerError, ChatgptBroker, PlanCall, PlanHeaders, PlanModel};
 use crate::mapping::fit;
 use crate::outbox::{Draft, Store, now_rfc3339};
 use crate::secrets::ProviderSecrets;
@@ -137,8 +137,14 @@ struct PlanRoute {
     plan: &'static plan::PlanConfig,
     /// Weak: the supervisor owns the gateway.
     turns: Weak<dyn TurnSink>,
-    /// Per session, its calls in the running turn.
-    sessions: Mutex<HashMap<SessionId, plan::TurnCalls>>,
+    sessions: Mutex<HashMap<SessionId, PlanSession>>,
+    hourly: Mutex<plan::Hourly>,
+}
+
+/// A session's calls in its running turn, and its in-flight slots.
+struct PlanSession {
+    turn: plan::TurnCalls,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl PlanRoute {
@@ -170,11 +176,38 @@ impl PlanRoute {
     /// transient answer only at the `unavailable_fail_after`-th.
     fn fail(&self, session: &SessionId, turn: Option<u64>, row: &plan::Row) {
         let Some(turn) = turn else { return };
-        let fails = lock_recover(&self.sessions).entry(session.clone()).or_default().fails(turn, row, self.plan.unavailable_fail_after);
+        let fails = self.session(session, |s| s.turn.fails(turn, row, self.plan.unavailable_fail_after));
         if let (true, Some(why), Some(sink)) = (fails, row.failure.clone(), self.turns.upgrade()) {
             let session = session.clone();
             tokio::spawn(async move { sink.fail_turn(&session, why).await });
         }
+    }
+
+    fn session<T>(&self, session: &SessionId, f: impl FnOnce(&mut PlanSession) -> T) -> T {
+        let mut sessions = lock_recover(&self.sessions);
+        let caps = &self.plan.caps;
+        f(sessions.entry(session.clone()).or_insert_with(|| PlanSession { turn: Default::default(), slots: Arc::new(tokio::sync::Semaphore::new(caps.max_inflight_per_session as usize)) }))
+    }
+
+    /// Counts a call going upstream toward the per-turn cap and the node's hourly window, or
+    /// answers the cap it is over. Only a call that goes upstream counts.
+    fn take(&self, session: &SessionId, turn: u64) -> Result<(), (plan::Ending, Option<u64>)> {
+        let caps = &self.plan.caps;
+        if !self.session(session, |s| s.turn.take(turn, caps.max_calls_per_turn)) {
+            return Err((plan::Ending::TurnCap, None));
+        }
+        if let Err(free) = lock_recover(&self.hourly).take(Instant::now(), caps.max_calls_per_hour_node) {
+            self.session(session, |s| s.turn.give_back(turn));
+            let secs = free.as_secs_f64().ceil().max(1.0) as u64;
+            return Err((plan::Ending::HourlyCap { until: rfc3339_in(secs) }, Some(secs)));
+        }
+        Ok(())
+    }
+
+    /// A counted call the broker never sent.
+    fn give_back(&self, session: &SessionId, turn: u64) {
+        self.session(session, |s| s.turn.give_back(turn));
+        lock_recover(&self.hourly).give_back();
     }
 }
 
@@ -182,6 +215,8 @@ impl PlanRoute {
 struct PlanTail {
     turn: u64,
     request_id: Option<String>,
+    /// The session's in-flight slot, held until the stream ends.
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// `Retry-After` in whole seconds, at least 1, as OpenAI sent it.
@@ -398,7 +433,7 @@ impl Gateway {
 
     /// Gives the gateway its plan route; a second call changes nothing.
     pub fn set_plan(&self, deps: PlanDeps) {
-        let _ = self.plan.set(PlanRoute { broker: deps.broker, plan: deps.plan, turns: Arc::downgrade(&deps.turns), sessions: Mutex::default() });
+        let _ = self.plan.set(PlanRoute { broker: deps.broker, plan: deps.plan, turns: Arc::downgrade(&deps.turns), sessions: Mutex::default(), hourly: Mutex::default() });
     }
 
     /// The route `requested` takes for this grant: a `Plan` token only plan routes, a `Gateway`
@@ -789,10 +824,17 @@ impl Gateway {
         }
         let mut out = shaped.body;
         out["model"] = json!(route.upstream_model);
+        let slots = plan.session(&grant.session, |s| s.slots.clone());
+        let Ok(Ok(slot)) = tokio::time::timeout(Duration::from_secs(plan.plan.inflight_wait_s), slots.acquire_owned()).await else {
+            return end(self, r, plan::Ending::Busy, None);
+        };
         let root = lock_recover(&self.roots).get(&grant.session).cloned();
         match self.reserve_call(&grant.session, root, body_bytes, 0, 0).await {
             Ok(res) => r.reservation = Some(res),
             Err(error) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error),
+        }
+        if let Err((cap, retry_after)) = plan.take(&grant.session, turn) {
+            return end(self, r, cap, retry_after);
         }
         let call = PlanCall::Responses { body: Bytes::from(serde_json::to_vec(&out).expect("json")), headers: plan_headers(headers, &plan.plan.request_headers) };
         let calls = self.calls(&grant.session);
@@ -803,13 +845,18 @@ impl Gateway {
         };
         let resp = match sent {
             Some(Ok(resp)) => resp,
-            Some(Err(e)) => return end(self, r, plan::Ending::Broker(e), None),
+            Some(Err(e)) => {
+                if matches!(e, BrokerError::SignedOut | BrokerError::Expired | BrokerError::NotEligible) {
+                    plan.give_back(&grant.session, turn);
+                }
+                return end(self, r, plan::Ending::Broker(e), None);
+            }
             None => return refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling"),
         };
         let request_id = request_id(resp.headers());
         if resp.status().is_success() {
             let pass = &plan.plan.response_headers;
-            return self.relay(grant, r, resp, done, cut, |name| pass.iter().any(|p| p.eq_ignore_ascii_case(name)), Some(PlanTail { turn, request_id }));
+            return self.relay(grant, r, resp, done, cut, |name| pass.iter().any(|p| p.eq_ignore_ascii_case(name)), Some(PlanTail { turn, request_id, _slot: slot }));
         }
         let status = resp.status().as_u16();
         let retry_after = retry_after(resp.headers());

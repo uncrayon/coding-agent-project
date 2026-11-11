@@ -1,7 +1,8 @@
 //! The gateway's plan route (M5.2 §1.8): `PlanConfig`, the pure `shape`, and the outcome
 //! table B2b adds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use alethio_protocol::{CapScope, LoginFailure, ModelCallOutcome};
 
@@ -65,6 +66,8 @@ pub struct PlanConfig {
     pub body_rule: BodyRule,
     /// P0-A row 12: the transient answers in one turn before it fails `unavailable`.
     pub unavailable_fail_after: u32,
+    /// How long a call over `max_inflight_per_session` waits for a slot before `plan_busy`.
+    pub inflight_wait_s: u64,
     /// An upstream answer's status, then its `error.code`, then the default arm (§1.8).
     pub status_outcomes: BTreeMap<u16, Mapped>,
     pub error_codes: BTreeMap<String, Mapped>,
@@ -551,6 +554,8 @@ pub fn message(code: &str) -> &'static str {
 #[derive(Debug, Default)]
 pub struct TurnCalls {
     turn: u64,
+    /// Calls that went upstream, toward `max_calls_per_turn`.
+    upstream: u32,
     transient: u32,
     failed: bool,
 }
@@ -559,6 +564,21 @@ impl TurnCalls {
     fn at(&mut self, turn: u64) {
         if self.turn != turn {
             *self = TurnCalls { turn, ..Default::default() };
+        }
+    }
+
+    /// Counts a call going upstream in `turn`, unless the turn has had `max`.
+    pub fn take(&mut self, turn: u64, max: u32) -> bool {
+        self.at(turn);
+        let room = self.upstream < max;
+        self.upstream += room as u32;
+        room
+    }
+
+    /// A counted call that never went upstream after all.
+    pub fn give_back(&mut self, turn: u64) {
+        if self.turn == turn {
+            self.upstream = self.upstream.saturating_sub(1);
         }
     }
 
@@ -577,6 +597,31 @@ impl TurnCalls {
         }
         self.failed = true;
         true
+    }
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The node's upstream plan calls in the last hour: a sliding window, not a pause.
+#[derive(Debug, Default)]
+pub struct Hourly(VecDeque<Instant>);
+
+impl Hourly {
+    /// Counts a call going upstream at `now`, or answers how long until the window frees a slot.
+    pub fn take(&mut self, now: Instant, max: u32) -> Result<(), Duration> {
+        while self.0.front().is_some_and(|t| now.duration_since(*t) >= HOUR) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= max as usize {
+            return Err(self.0.front().map_or(HOUR, |t| HOUR - now.duration_since(*t)));
+        }
+        self.0.push_back(now);
+        Ok(())
+    }
+
+    /// The newest counted call never went upstream after all.
+    pub fn give_back(&mut self) {
+        self.0.pop_back();
     }
 }
 

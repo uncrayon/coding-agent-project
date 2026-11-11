@@ -13,7 +13,7 @@ use alethio_node::gateway::plan::{PlanConfig, PlanRefusal, PlanRules, Shaped, Un
 use alethio_node::gateway::{Gateway, GatewayProfile, HelperRule, KeyHeader, ModelRoute, PlanDeps, ProviderAuth, ProviderRoute, TurnSink, pricing::PriceTable};
 use alethio_node::logins::{Consent, SignInStep, SignOutOpts};
 use alethio_node::outbox::Store;
-use alethio_node::tokens::{Grant, TokenRoute, Tokens};
+use alethio_node::tokens::{Grant, TokenRoute, TokenState, Tokens};
 use alethio_node::{local_http, secrets};
 use alethio_protocol::*;
 use common::fake_oauth::{ApiAnswer, RefreshAnswer, Seen};
@@ -1179,5 +1179,181 @@ mod outcomes {
         assert_eq!(r.calls(&session, 1).await[0].status, 403);
         assert_eq!(r.failed(&session, 1).await, [LoginFailure::UnsupportedRequest { param: "subscription_sharing_route_not_supported".into() }]);
         assert_eq!(r.login.broker.login_state(), LoginState::SignedIn);
+    }
+}
+
+/// Holds the next `n` upstream answers until the returned gate gets permits.
+fn hold(r: &Rig, n: usize) -> Arc<tokio::sync::Semaphore> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    r.script((0..n).map(|_| ApiAnswer::Hold(gate.clone())));
+    gate
+}
+
+async fn until_upstream(r: &Rig, n: usize) {
+    for _ in 0..250 {
+        if r.responses().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("fewer than {n} upstream requests");
+}
+
+mod caps {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_upstream_calls_count_toward_the_turn_cap_and_the_hourly_window() {
+        let req = plan_req("gpt-5.5");
+        let r = rig_with("plan-caps-count", |c| {
+            c.caps.max_calls_per_turn = 2;
+            c.caps.max_calls_per_hour_node = 3;
+            c.caps.max_inflight_per_session = 1;
+            c.inflight_wait_s = 1;
+        })
+        .await;
+        let (a, plan_a) = r.plan_token(&["gpt-5.5"]);
+        r.tokens.set_turn_active(&a, 1, false);
+        assert_eq!(r.post(&plan_a, &req).await.status(), 403, "outside the turn");
+        r.tokens.set_turn_active(&a, 1, true);
+        let gate = hold(&r, 1);
+        let (held, busy) = tokio::join!(r.post(&plan_a, &req), async {
+            until_upstream(&r, 1).await;
+            let busy = r.post(&plan_a, &req).await.status().as_u16();
+            gate.add_permits(1);
+            busy
+        });
+        assert_eq!((held.status().as_u16(), busy), (200, 429));
+        assert_eq!(r.post(&plan_a, &req).await.status(), 200, "the turn's second upstream call");
+        let (status, body) = status_and_body(r.post(&plan_a, &req).await).await;
+        assert_eq!((status, body["error"]["code"].clone()), (429, json!("plan_turn_cap")));
+
+        let (b, plan_b) = r.plan_token(&["gpt-5.5"]);
+        assert_eq!(r.post(&plan_b, &req).await.status(), 200, "the hour's third upstream call: the turn cap's answer did not count");
+        let (status, body) = status_and_body(r.post(&plan_b, &req).await).await;
+        assert_eq!((status, body["error"]["code"].clone()), (429, json!("plan_hourly_cap")));
+        assert_eq!(r.responses().len(), 3);
+        let outcomes = |calls: Vec<ModelCall>| calls.into_iter().map(|c| (c.outcome, c.error)).collect::<Vec<_>>();
+        let limit = |code: &str| (ModelCallOutcome::RejectedLimit, Some(code.to_string()));
+        assert_eq!(outcomes(r.calls(&a, 5).await), [limit("plan_outside_turn"), limit("plan_busy"), (ModelCallOutcome::Ok, None), (ModelCallOutcome::Ok, None), limit("plan_turn_cap")]);
+        assert_eq!(outcomes(r.calls(&b, 2).await), [(ModelCallOutcome::Ok, None), limit("plan_hourly_cap")]);
+    }
+
+    #[tokio::test]
+    async fn the_per_turn_cap_fails_the_turn_and_not_the_session() {
+        let req = plan_req("gpt-5.5");
+        let r = rig_with("plan-turn-cap", |c| c.caps.max_calls_per_turn = 2).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        for _ in 0..2 {
+            assert_eq!(r.post(&plan, &req).await.status(), 200);
+        }
+        for _ in 0..2 {
+            let (status, body) = status_and_body(r.post(&plan, &req).await).await;
+            assert_eq!((status, body), (429, plan_body("plan_turn_cap", "This turn reached its cap on plan calls.")));
+        }
+        assert_eq!(r.failed(&session, 1).await, [LoginFailure::CallCap { scope: CapScope::Turn, until: None }], "once");
+        assert!(matches!(r.tokens.lookup(&plan), Some(TokenState::Live(_))), "the session keeps its token");
+        r.tokens.set_turn_active(&session, 2, true);
+        assert_eq!(r.post(&plan, &req).await.status(), 200, "the next turn calls again");
+        assert_eq!(r.responses().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_in_flight_cap_queues_then_answers_plan_busy() {
+        let req = plan_req("gpt-5.5");
+        let r = rig_with("plan-inflight", |c| c.inflight_wait_s = 2).await;
+        assert_eq!(r.login.cfg.caps.max_inflight_per_session, 2, "P0-A row 18");
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let gate = hold(&r, 2);
+        let (first, second, queued) = tokio::join!(r.post(&plan, &req), r.post(&plan, &req), async {
+            until_upstream(&r, 2).await;
+            let third = r.post(&plan, &req);
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(r.responses().len(), 2, "the third call waits for a slot");
+                gate.add_permits(1);
+            };
+            let (third, ()) = tokio::join!(third, release);
+            gate.add_permits(1);
+            third.status().as_u16()
+        });
+        assert_eq!((first.status().as_u16(), second.status().as_u16(), queued), (200, 200, 200));
+        assert_eq!(r.responses().len(), 3);
+
+        let gate = hold(&r, 2);
+        let (_, _, busy) = tokio::join!(r.post(&plan, &req), r.post(&plan, &req), async {
+            until_upstream(&r, 5).await;
+            let asked = std::time::Instant::now();
+            let busy = status_and_body(r.post(&plan, &req).await).await;
+            let waited = asked.elapsed();
+            gate.add_permits(2);
+            assert!(waited >= Duration::from_secs(2) && waited < Duration::from_secs(3), "{waited:?}");
+            busy
+        });
+        assert_eq!(busy, (429, plan_body("plan_busy", "Too many plan calls are in flight in this session.")));
+        assert_eq!(r.responses().len(), 5);
+        assert_eq!(r.failed(&session, 0).await, []);
+    }
+
+    #[tokio::test]
+    async fn the_hourly_cap_answers_retry_after() {
+        let req = plan_req("gpt-5.5");
+        let r = rig_with("plan-hourly", |c| c.caps.max_calls_per_hour_node = 2).await;
+        for _ in 0..2 {
+            assert_eq!(r.post(&r.plan_token(&["gpt-5.5"]).1, &req).await.status(), 200);
+        }
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let resp = r.post(&plan, &req).await;
+        let retry: u64 = resp.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((3590..=3600).contains(&retry), "the window's next free slot: {retry}");
+        assert_eq!(status_and_body(resp).await, (429, plan_body("plan_hourly_cap", "This node reached its hourly cap on plan calls.")));
+        let failed = r.failed(&session, 1).await;
+        let [LoginFailure::CallCap { scope: CapScope::Hour, until: Some(until) }] = &failed[..] else { panic!("{failed:?}") };
+        assert!(until_in(until, 3600), "{until}");
+        assert_eq!(r.responses().len(), 2);
+    }
+}
+
+mod turn {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_plan_token_outside_a_turn_is_plan_outside_turn() {
+        let req = plan_req("gpt-5.5");
+        let r = rig("plan-outside-turn", &["gpt-5.5"], true).await;
+        let session = new_session();
+        let token = r.tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse(CODEX).unwrap(), route: TokenRoute::Plan, models: vec!["gpt-5.5".into()] }).expose().to_string();
+        let outside = (403, plan_body("plan_outside_turn", "Your ChatGPT plan answers only during a turn."));
+        assert_eq!(status_and_body(r.post(&token, &req).await).await, outside, "before the first turn");
+        r.tokens.set_turn_active(&session, 1, true);
+        assert_eq!(r.post(&token, &req).await.status(), 200);
+        r.tokens.set_turn_active(&session, 1, false);
+        assert_eq!(status_and_body(r.post(&token, &req).await).await, outside, "after the turn ended");
+        assert_eq!(r.responses().len(), 1);
+        let calls = r.calls(&session, 3).await;
+        assert_eq!(calls.iter().map(|c| (c.status, c.outcome)).collect::<Vec<_>>(), [(403, ModelCallOutcome::RejectedLimit), (200, ModelCallOutcome::Ok), (403, ModelCallOutcome::RejectedLimit)]);
+    }
+
+    #[tokio::test]
+    async fn plan_busy_and_plan_outside_turn_fail_no_turn() {
+        let req = plan_req("gpt-5.5");
+        let r = rig_with("plan-no-fail", |c| {
+            c.caps.max_inflight_per_session = 1;
+            c.inflight_wait_s = 1;
+        })
+        .await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let gate = hold(&r, 1);
+        let (held, busy) = tokio::join!(r.post(&plan, &req), async {
+            until_upstream(&r, 1).await;
+            let busy = r.post(&plan, &req).await.status().as_u16();
+            gate.add_permits(1);
+            busy
+        });
+        assert_eq!((held.status().as_u16(), busy), (200, 429));
+        r.tokens.set_turn_active(&session, 1, false);
+        assert_eq!(r.post(&plan, &req).await.status(), 403);
+        assert_eq!(r.calls(&session, 3).await.iter().map(|c| c.error.clone()).collect::<Vec<_>>(), [Some("plan_busy".to_string()), None, Some("plan_outside_turn".into())]);
+        assert_eq!(r.failed(&session, 0).await, []);
     }
 }
