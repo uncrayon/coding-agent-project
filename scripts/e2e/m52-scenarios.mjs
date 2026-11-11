@@ -9,7 +9,10 @@ import { PLAN_FULL, PLAN_RUN } from "./m52-observe.mjs";
 import { api, restartNode } from "./m52-stack.mjs";
 import { randomBytes } from "node:crypto";
 import { B } from "./m52-broker.mjs";
+import { O } from "./m52-revoke.mjs";
 import { H, Q } from "./m52-plan.mjs";
+import { S } from "./m52-sandbox.mjs";
+import { W } from "./m52-window.mjs";
 import { adminRoutes, cli, cliAsync, eventsText, identity, labels, nodeHttp, offers, openaiHarnesses, scriptedSession, secretNames, signInThroughFake, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
 
 const text = (root, rel) => (existsSync(join(root, rel)) ? readFileSync(join(root, rel), "utf8") : "");
@@ -368,4 +371,4 @@ const X = {
   },
 };
 
-export const SCENARIOS = { l: L, p: P, b: B, h: H, q: Q, r: R, a: A, x: X };
+export const SCENARIOS = { l: L, p: P, b: B, h: H, q: Q, r: R, s: S, a: A, x: X, o: O, w: W };
