@@ -239,17 +239,16 @@ export const B = {
     await step(ctx, "b.calls_during_wait", { needs: PLAN_RUN, macOnly: true }, async () => {
       // The steps before spent max_refresh_per_hour's refreshes, so this one starts on an empty login store.
       await resetLoginStore(ctx);
-      const arm = await armRefresh(ctx);
-      const armedAt = Date.now();
-      report.expect("the arming sign-in exits 0", arm.signIn.result === 0);
+      const signIn = await freshSignIn(ctx);
+      report.expect("the sign-in before the wait exits 0", signIn.result === 0);
       const s = await scriptedSession(ctx, { harness: "pi", plan: true, script: "sleep 40" });
       await until("the plan session runs its tool", 60_000, () => descendants(ctx).some((r) => /^sleep 40/.test(r.command)));
-      await sleep(Math.max(0, armedAt + arm.waitMs - Date.now()));
+      // A 401 voids the access token and starts a refresh, which the fake then holds: the call has no token to use
+      // and waits refresh_wait_s for one.
       stack.oauth.once({ token_timeout: true });
-      const held = cliAsync(ctx, ["logins", "check"]);
-      await sleep(1500);
+      stack.openai.script({ kind: "status", status: 401, code: null });
       const r = await asSession(ctx, s.session, "/openai/v1/responses", { body: planBody() });
-      await held;
+      stack.openai.clearScript();
       stack.oauth.once({ token_timeout: false });
       report.expect("plan calls during the refresh wait get 503 chatgpt_unavailable", r.status === 503 && /chatgpt_unavailable/.test(r.body), `${r.status} ${r.body.slice(0, 80)}`);
       await untilSessionEnds(ctx, s.session).catch(() => {});

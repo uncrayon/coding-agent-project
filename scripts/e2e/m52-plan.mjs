@@ -2,6 +2,7 @@
 // the shaper's logic against our reading of the plan, not the real plan's limits. Q drives the fake through
 // §1.8's outcome table on a Pi plan session. Both need plan calls, so they wait on B2b, the plan profiles and
 // the harness trees and print PENDING until those are in the tree.
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { DOCUMENTED_DROP_TOOL_TYPES, DOCUMENTED_STRIP, FAKE_MODELS, TRANSPORT_HEADERS } from "./fake-openai.mjs";
 import { searchTrees } from "./canaries.mjs";
@@ -72,7 +73,10 @@ export const H = {
         const home = join(stack.dirs.work, "homes", ulidOf(s.session));
         const hits = searchTrees([home], mintedValues(stack).map((value, i) => ({ id: `m${i}`, value })));
         report.expect(`no file in ${harness}'s session home holds a fake token`, hits.length === 0);
-        report.expect(`${harness}'s session home has no auth.json`, !Object.keys(homeHashes(ctx, s.session, null)).some((p) => p.endsWith("auth.json")));
+        // Pi 1.5.0 creates its own empty store (`{}`, 2 bytes) at start; one larger than that would hold a login.
+        const authFiles = Object.keys(homeHashes(ctx, s.session, null)).filter((p) => p.endsWith("auth.json"));
+        const loginStores = authFiles.filter((p) => lstatSync(join(home, p)).size > 2);
+        report.expect(`${harness}'s session home has no auth.json holding a login`, loginStores.length === 0, authFiles.join());
       }
       report.observe("h.completed", `${totals.completed}/${k.length}`);
       report.observe("h.rejected_upstream", totals.rejected);
@@ -143,6 +147,7 @@ export const Q = {
         return report.expect(name, ok, detail);
       };
       await restartNode(stack, { plan: {} });
+      await resetLoginStore(ctx);
       const sign = await freshSignIn(ctx);
       ex("the sign-in before Q exits 0", sign.result === 0);
       s = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: "Say hello." });
