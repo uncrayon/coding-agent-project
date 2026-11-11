@@ -1,0 +1,353 @@
+//! The ChatGPT broker's sign-in (M5.2 §1.7, unit B1a) against the in-process fake OAuth server.
+#![cfg(feature = "test-fake-upstream")]
+
+mod common;
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alethio_node::gateway::plan::PlanConfig;
+use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
+use alethio_node::logins::{Consent, LaunchGuard, SignInError, SignInStep, SignOutError, SignOutOpts};
+use alethio_node::redact::Redactor;
+use alethio_node::test_hooks::TestOpenai;
+use alethio_protocol::{LoginRefusal, LoginState};
+use common::fake_oauth::*;
+use common::seams::RecordingAdmission;
+use serde_json::{Value, json};
+use futures::{Stream, StreamExt};
+
+fn config(f: impl FnOnce(&mut PlanConfig)) -> &'static PlanConfig {
+    let mut c = PlanConfig::bundled();
+    f(&mut c);
+    Box::leak(Box::new(c))
+}
+
+type Steps<'a> = Pin<Box<dyn Stream<Item = SignInStep> + 'a>>;
+
+struct Rig {
+    fake: FakeOauth,
+    broker: ChatgptBroker,
+    adm: Arc<RecordingAdmission>,
+    _dir: tempfile::TempDir,
+}
+
+async fn rig() -> Rig {
+    rig_with(config(|_| {})).await
+}
+
+async fn rig_with(cfg: &'static PlanConfig) -> Rig {
+    let fake = FakeOauth::start().await;
+    let broker = broker_for(&fake.url, cfg);
+    Rig { broker: broker.0, fake, adm: RecordingAdmission::new(), _dir: broker.1 }
+}
+
+fn broker_for(openai: &str, cfg: &'static PlanConfig) -> (ChatgptBroker, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let test = TestOpenai { openai: Some(openai.to_string()), registration: None };
+    (ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain), cfg, Arc::new(Redactor::default()), Some(test)), dir)
+}
+
+async fn sign_out(broker: &ChatgptBroker, o: SignOutOpts) -> Result<(), SignOutError> {
+    let gate = tokio::sync::Mutex::new(());
+    let ticket = broker.begin_sign_out(o, &LaunchGuard(gate.lock().await)).await?;
+    broker.finish_sign_out(ticket).await
+}
+
+fn exchange(code: &str) -> SignInError {
+    SignInError::Exchange { code: code.to_string() }
+}
+
+fn discovery(base: &str) -> Value {
+    json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "revocation_endpoint": format!("{base}/oauth/revoke"),
+        "jwks_uri": format!("{base}/jwks"),
+    })
+}
+
+async fn next(steps: &mut Steps<'_>) -> SignInStep {
+    tokio::time::timeout(Duration::from_secs(10), steps.next()).await.expect("a step in time").expect("the attempt ends with a step")
+}
+
+fn outcome(step: SignInStep) -> Result<(), (SignInError, bool)> {
+    match step {
+        SignInStep::Done => Ok(()),
+        SignInStep::Failed { why, revoke_failed } => Err((why, revoke_failed)),
+        SignInStep::OpenBrowser { .. } => panic!("a second OpenBrowser"),
+    }
+}
+
+impl Rig {
+    async fn steps(&self) -> Result<Steps<'_>, LoginRefusal> {
+        let steps = self.broker.sign_in(Consent { background_use: true }, self.adm.clone()).await?;
+        Ok(Box::pin(steps))
+    }
+
+    /// Starts an attempt and returns its stream and authorize URL.
+    async fn begin(&self) -> (Steps<'_>, String) {
+        let mut steps = self.steps().await.expect("the sign-in starts");
+        match next(&mut steps).await {
+            SignInStep::OpenBrowser { url } => (steps, url),
+            other => panic!("first step {:?}", outcome(other)),
+        }
+    }
+
+    async fn sign_in(&self) -> Result<(), (SignInError, bool)> {
+        let (mut steps, url) = self.begin().await;
+        self.fake.approve(&url).await;
+        outcome(next(&mut steps).await)
+    }
+
+    async fn refused(&self) -> LoginRefusal {
+        self.steps().await.err().expect("the sign-in is refused")
+    }
+
+    fn authorizes(&self) -> Vec<Seen> {
+        self.fake.seen("/oauth/authorize")
+    }
+
+    /// The newest refresh token handed out was revoked as a refresh token, under `client_id`.
+    fn assert_revoked_last(&self, client_id: &str) {
+        let revoked = self.fake.seen("/oauth/revoke");
+        let last = revoked.last().expect("a revocation");
+        assert_eq!(last.params.get("token"), self.fake.refresh_tokens().last());
+        assert_eq!(last.params["token_type_hint"], "refresh_token");
+        assert_eq!(last.params["client_id"], client_id);
+    }
+}
+
+mod signin {
+    use super::*;
+
+    mod pinned {
+        use super::*;
+
+        const CHILD: &str = "BROKER_PINNED_CHILD";
+
+        /// Runs in a child process of this test binary with the proxy variables and
+        /// `SSL_CERT_FILE` set, so no other test sees them.
+        #[tokio::test]
+        async fn pinned_client_ignores_https_proxy_and_ssl_cert_file() {
+            if std::env::var_os(CHILD).is_some() {
+                return pinned_child().await;
+            }
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            proxy.set_nonblocking(true).unwrap();
+            let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let cert = self_signed(dir.path());
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "signin::pinned::pinned_client_ignores_https_proxy_and_ssl_cert_file", "--nocapture"])
+                .env(CHILD, "1")
+                .env("HTTPS_PROXY", &proxy_url)
+                .env("HTTP_PROXY", &proxy_url)
+                .env("ALL_PROXY", &proxy_url)
+                .env("https_proxy", &proxy_url)
+                .env("http_proxy", &proxy_url)
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .env("SSL_CERT_FILE", &cert)
+                .env("BROKER_TLS_DIR", dir.path())
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && log.contains("1 passed"), "child: {log}");
+            let mut through_proxy = 0;
+            while proxy.accept().is_ok() {
+                through_proxy += 1;
+            }
+            assert_eq!(through_proxy, 1, "only the control client went through the proxy");
+        }
+
+        /// A certificate and key for 127.0.0.1 in `dir`; the certificate's path.
+        fn self_signed(dir: &std::path::Path) -> std::path::PathBuf {
+            let out = std::process::Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"])
+                .args(["-addext", "extendedKeyUsage=serverAuth", "-keyout"])
+                .arg(dir.join("key.pem"))
+                .arg("-out")
+                .arg(dir.join("cert.pem"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "openssl req: {}", String::from_utf8_lossy(&out.stderr));
+            dir.join("cert.pem")
+        }
+
+        async fn pinned_child() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()), "every broker request skipped the proxy");
+            let control = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+            let _ = control.get(format!("{}/jwks", r.fake.url)).send().await;
+
+            let dir = std::path::PathBuf::from(std::env::var("BROKER_TLS_DIR").unwrap());
+            let www = dir.join("www/.well-known");
+            std::fs::create_dir_all(&www).unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let base = format!("https://127.0.0.1:{port}");
+            std::fs::write(www.join("openid-configuration"), format!(r#"{{"issuer":"{base}","authorization_endpoint":"{base}/a","token_endpoint":"{base}/t","revocation_endpoint":"{base}/r","jwks_uri":"{base}/j"}}"#)).unwrap();
+            let mut server = std::process::Command::new("openssl")
+                .args(["s_server", "-quiet", "-WWW", "-accept", &format!("127.0.0.1:{port}"), "-cert"])
+                .arg(dir.join("cert.pem"))
+                .arg("-key")
+                .arg(dir.join("key.pem"))
+                .current_dir(dir.join("www"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            for _ in 0..100 {
+                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let trusting = reqwest::Client::builder()
+                .no_proxy()
+                .tls_certs_merge(reqwest::Certificate::from_pem_bundle(&std::fs::read(dir.join("cert.pem")).unwrap()).unwrap())
+                .build()
+                .unwrap();
+            let control = trusting.get(format!("{base}/.well-known/openid-configuration")).send().await.map(|r| r.status().as_u16());
+            let (broker, _data) = broker_for(&base, config(|_| {}));
+            let refused = broker.sign_in(Consent { background_use: true }, RecordingAdmission::new()).await.err();
+            let _ = server.kill();
+            assert_eq!(control.ok(), Some(200), "a client given SSL_CERT_FILE's certificate trusts the server");
+            assert_eq!(refused, Some(LoginRefusal::Unavailable), "the pinned client does not");
+        }
+
+        #[tokio::test]
+        async fn the_openid_configuration_and_jwks_are_fetched_only_through_pinned_client() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.fake.seen("/.well-known/openid-configuration").len(), 1);
+            assert_eq!(r.fake.seen("/jwks").len(), 1);
+            let decoy = FakeOauth::start().await;
+            r.fake.script(|s| {
+                s.redirects.insert("/jwks".into(), format!("{}/jwks", decoy.url));
+            });
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.sign_in().await, Err((SignInError::IdTokenInvalid, false)), "a JWKS behind a redirect is not followed");
+            r.fake.script(|s| {
+                s.redirects.clear();
+                s.redirects.insert("/.well-known/openid-configuration".into(), format!("{}/.well-known/openid-configuration", decoy.url));
+            });
+            assert_eq!(r.refused().await, LoginRefusal::Unavailable);
+            assert!(decoy.all_seen().is_empty(), "the decoy got {:?}", decoy.all_seen());
+        }
+
+        #[tokio::test]
+        async fn with_alethio_test_openai_the_broker_sends_only_to_the_fakes_hosts() {
+            let r = rig().await;
+            let (mut steps, url) = r.begin().await;
+            assert!(url.starts_with(&format!("{}/oauth/authorize?", r.fake.url)), "{url}");
+            r.fake.approve(&url).await;
+            assert_eq!(outcome(next(&mut steps).await), Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            let seen: Vec<String> = r.fake.all_seen().into_iter().map(|s| format!("{} {}", s.method, s.path)).collect();
+            assert_eq!(
+                seen,
+                [
+                    "GET /.well-known/openid-configuration",
+                    "GET /oauth/authorize",
+                    "POST /oauth/token",
+                    "GET /jwks",
+                    "GET /.well-known/openid-configuration",
+                    "POST /oauth/revoke"
+                ]
+            );
+            let mut doc = discovery(&r.fake.url);
+            doc["token_endpoint"] = "https://auth.openai.com/oauth/token".into();
+            r.fake.script(|s| s.discovery = Some(doc));
+            assert_eq!(r.refused().await, LoginRefusal::Unavailable, "OpenAI's own host is not pinned while the fake stands in");
+        }
+
+        #[tokio::test]
+        async fn a_redirect_is_never_followed_and_its_target_gets_no_request() {
+            let r = rig().await;
+            let decoy = FakeOauth::start().await;
+            r.fake.script(|s| {
+                s.redirects.insert("/oauth/token".into(), format!("{}/oauth/token", decoy.url));
+            });
+            assert_eq!(r.sign_in().await, Err((exchange("other"), false)));
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            r.fake.script(|s| {
+                s.redirects.insert("/.well-known/openid-configuration".into(), format!("{}/.well-known/openid-configuration", decoy.url));
+            });
+            assert_eq!(r.refused().await, LoginRefusal::Unavailable);
+            assert!(decoy.all_seen().is_empty(), "the decoy got {:?}", decoy.all_seen());
+        }
+
+        #[tokio::test]
+        async fn an_endpoint_on_another_host_fails_closed() {
+            let r = rig().await;
+            let decoy = FakeOauth::start().await;
+            for key in ["authorization_endpoint", "token_endpoint", "revocation_endpoint", "jwks_uri"] {
+                let mut doc = discovery(&r.fake.url);
+                doc[key] = format!("{}/elsewhere", decoy.url).into();
+                r.fake.script(|s| s.discovery = Some(doc));
+                assert_eq!(r.refused().await, LoginRefusal::Unavailable, "{key} on another host");
+                assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+                assert!(!r.broker.on());
+            }
+            assert!(decoy.all_seen().is_empty());
+        }
+    }
+
+    mod idtoken {
+        use super::*;
+
+        async fn each_fault_stores_nothing_and_revokes(faults: &[Fault]) {
+            let r = rig().await;
+            for (n, fault) in faults.iter().enumerate() {
+                r.fake.script(|s| s.fault = fault.clone());
+                assert_eq!(r.sign_in().await, Err((SignInError::IdTokenInvalid, false)), "{fault:?}");
+                r.assert_revoked_last(&format!("oaiapp_fake{}", n + 1));
+                assert_eq!(r.broker.login_state(), LoginState::SignedOut, "{fault:?}");
+                assert!(!r.broker.on());
+            }
+            let asked: Vec<String> = r.authorizes().iter().map(|a| a.params["client_id"].clone()).collect();
+            assert_eq!(asked, vec![PLACEHOLDER.to_string(); faults.len()], "no issued id was saved");
+        }
+
+        #[tokio::test]
+        async fn an_id_token_with_a_bad_signature_issuer_audience_expiry_or_nonce_stores_nothing_and_revokes_the_refresh_token_it_got() {
+            each_fault_stores_nothing_and_revokes(&[Fault::BadSignature, Fault::Issuer, Fault::Audience, Fault::Expired, Fault::Nonce]).await;
+        }
+
+        #[tokio::test]
+        async fn an_id_token_signed_with_none_an_hmac_algorithm_or_another_algorithm_than_the_pinned_one_stores_nothing_and_revokes_the_refresh_token_it_got() {
+            each_fault_stores_nothing_and_revokes(&[Fault::AlgNone, Fault::Hs256, Fault::Rs512]).await;
+        }
+
+        #[tokio::test]
+        async fn an_aud_array_containing_the_issued_client_id_is_accepted() {
+            let r = rig().await;
+            r.fake.script(|s| s.fault = Fault::AudArray);
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+            assert!(r.fake.seen("/oauth/revoke").is_empty());
+        }
+
+        #[tokio::test]
+        async fn where_l1_saw_azp_an_azp_other_than_the_issued_client_id_stores_nothing() {
+            let r = rig_with(config(|c| c.id_token_azp = true)).await;
+            r.fake.script(|s| s.fault = Fault::Azp("oaiapp_other".into()));
+            assert_eq!(r.sign_in().await, Err((SignInError::IdTokenInvalid, false)));
+            r.assert_revoked_last("oaiapp_fake1");
+            r.fake.script(|s| s.fault = Fault::None);
+            assert_eq!(r.sign_in().await, Err((SignInError::IdTokenInvalid, false)), "row L1 saw azp, so it must be there");
+            r.assert_revoked_last("oaiapp_fake2");
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            r.fake.script(|s| s.fault = Fault::Azp("oaiapp_fake3".into()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+
+            let r = rig().await;
+            r.fake.script(|s| s.fault = Fault::Azp("oaiapp_other".into()));
+            assert_eq!(r.sign_in().await, Err((SignInError::IdTokenInvalid, false)), "an azp that is there is checked before L1 has run");
+        }
+    }
+}

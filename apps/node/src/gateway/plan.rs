@@ -17,6 +17,41 @@ pub struct PlanConfig {
     pub unavailable_recheck_s: u64,
     pub unknown_retry_after_s: u64,
     pub pause_after_usage_limit_s: u64,
+    /// The OpenAI issuer whose OpenID configuration names the sign-in endpoints (B1a).
+    pub issuer: String,
+    /// The plan API's base, the second pinned host.
+    pub api_base: String,
+    pub resource: String,
+    pub scopes: Vec<String>,
+    /// The scope without which a grant is `not_eligible`.
+    pub plan_scope: String,
+    pub callback_path: String,
+    /// The placeholder a registering authorize sends; never saved.
+    pub registration_client_id: String,
+    /// The closed set a sign-in's `Exchange { code }` names; anything else is `other`.
+    pub exchange_codes: Vec<String>,
+    /// P0-A row L1. 0 is `ephemeral`.
+    pub first_callback_port: u16,
+    pub id_token_alg: String,
+    pub id_token_azp: bool,
+    pub same_host_reregistration: Reregistration,
+    pub account_binding: AccountBinding,
+}
+
+/// P0-A row L6: whether a second registration from one host id is accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reregistration {
+    Accepted,
+    Refused,
+}
+
+/// P0-A row L6: `per_client` when `sub` differs across registrations of one user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountBinding {
+    Account,
+    PerClient,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +74,19 @@ impl PlanConfig {
             unavailable_recheck_s: 60,
             unknown_retry_after_s: 10,
             pause_after_usage_limit_s: 300,
+            issuer: "https://auth.openai.com".into(),
+            api_base: "https://api.openai.com".into(),
+            resource: "https://api.openai.com/v1".into(),
+            scopes: ["openid", "profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"].map(String::from).to_vec(),
+            plan_scope: "chatgpt.tokens.use.direct".into(),
+            callback_path: "/auth/callback".into(),
+            registration_client_id: "dynamic_agent_client".into(),
+            exchange_codes: ["no_issued_id", "invalid_client", "invalid_grant", "invalid_request", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "access_denied", "server_error", "temporarily_unavailable", "unavailable"].map(String::from).to_vec(),
+            first_callback_port: 0,
+            id_token_alg: "RS256".into(),
+            id_token_azp: false,
+            same_host_reregistration: Reregistration::Accepted,
+            account_binding: AccountBinding::Account,
         }
     }
 }

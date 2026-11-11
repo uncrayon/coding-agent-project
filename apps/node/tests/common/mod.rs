@@ -4,6 +4,7 @@
 //! the SessionDO's disk; `kill` drops the listener and every socket at once.
 #![allow(dead_code, clippy::result_large_err)]
 
+pub mod fake_oauth;
 pub mod seams;
 pub mod upstream;
 

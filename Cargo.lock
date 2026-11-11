@@ -117,6 +117,7 @@ dependencies = [
  "libc",
  "nix",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -127,6 +128,8 @@ dependencies = [
  "tokio-tungstenite",
  "toml 1.2.0+spec-1.1.0",
  "ulid",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
