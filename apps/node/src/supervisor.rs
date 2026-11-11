@@ -292,6 +292,11 @@ impl Supervisor {
         std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(format!("{ulid}.env")), out.stdout)).map_err(|e| format!("env capture: {e}"))
     }
 
+    /// A sandboxed session's hub servers' dirs (§1.9).
+    fn hub_dir(&self, session: &SessionId) -> PathBuf {
+        self.cfg.work_root.join("hub").join(ulid_of(session))
+    }
+
     fn live(&self) -> MutexGuard<'_, HashMap<SessionId, mpsc::UnboundedSender<Command>>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -393,6 +398,7 @@ impl Supervisor {
         self.cfg.local.gateway.drain(session, DRAIN_WITHIN).await;
         self.cfg.local.tokens.revoke(session);
         self.cfg.local.hub.close(session).await;
+        let _ = std::fs::remove_dir_all(self.hub_dir(session));
         if let Some(root) = self.cfg.local.gateway.forget_tree(session) {
             self.cfg.local.gateway.leases().session_ended(&root);
         }
@@ -526,7 +532,18 @@ impl Supervisor {
                 self.error(&session, "compiler", format!("instructions_not_delivered {}", skipped.path));
             }
         }
-        let opened = local.hub.open(&session, &start.harness, &start.registry, &home, agent.as_ref()).await;
+        let hub_sandbox = match &confined {
+            Some(c) => {
+                let dir = self.hub_dir(&session);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    local.tokens.revoke(&session);
+                    return self.finish_failed(&session, report, &format!("launch: hub dir: {e}"));
+                }
+                Some(crate::hub::HubSandbox { sandbox: c.sandbox.clone(), session: c.session.clone(), dir })
+            }
+            None => None,
+        };
+        let opened = local.hub.open_with(&session, &start.harness, &start.registry, &home, agent.as_ref(), hub_sandbox.as_ref()).await;
         if let Some(a) = &agent {
             local.gateway.set_limits(&session, a.limits);
             local.gateway.set_tree(&session, &a.root);
@@ -1114,6 +1131,7 @@ impl Turn {
 /// session that was mid-turn (resuming a turn is not in M1).
 pub fn recover(store: &Store, work_root: &Path) -> Result<(), String> {
     let ws = Workspace::new(work_root, store.node().clone());
+    let _ = std::fs::remove_dir_all(work_root.join("hub"));
     for row in store.sessions_in_states(&["starting", "running", "idle"]).map_err(|e| e.to_string())? {
         if let (Some(pgid), Some(start)) = (row.adapter_pgid, row.adapter_start_time.as_deref()) {
             process::reap_orphan(pgid as i32, start);

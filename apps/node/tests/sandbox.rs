@@ -925,3 +925,106 @@ mod guard {
         assert_eq!(log, CLEAN);
     }
 }
+
+mod selftest {
+    use std::path::PathBuf;
+
+    use alethio_node::process::sandbox::{Sandbox, SandboxData, SandboxHealth};
+    use canaries::outcome;
+
+    use super::*;
+
+    fn sandbox(t: &Tree) -> Sandbox {
+        Sandbox::new(SandboxData::bundled(), t.node.clone(), PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")))
+    }
+
+    /// `text` without the multi-line rule that starts with `head` after the line `after`.
+    fn drop_block(text: &str, after: &str, head: &str) -> String {
+        let from = text.find(after).unwrap_or_else(|| panic!("{after:?} not in the profile")) + after.len();
+        let start = from + text[from..].find(head).unwrap();
+        let end = start + text[start..].find(")))\n").unwrap() + 4;
+        format!("{}{}", &text[..start], &text[end..])
+    }
+
+    fn drop_line(text: &str, line: &str) -> String {
+        assert!(text.contains(line), "{line:?} not in the profile");
+        text.replace(line, "")
+    }
+
+    #[tokio::test]
+    async fn the_self_test_refuses_one_probe_of_each_class_the_link_and_clone_class_included_and_a_profile_missing_any_one_class_fails_it() {
+        let t = Tree::new(DataDir::Outside("data"));
+        let sb = sandbox(&t);
+        assert_eq!(sb.self_test().await, SandboxHealth::Ok);
+        let bare = t.probe(None, std::process::id());
+        let ran: Vec<&str> = bare.iter().filter(|(_, o)| o == "ran").map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            ran,
+            [
+                "read_data_canary", "create_beside_canary", "list_home", "read_outside_canary", "write_outside", "link_data_canary", "clone_data_canary", "mach_lookup",
+                "unix_socket", "procargs_node", "procargs_guard", "task_name_node", "signal_node"
+            ],
+            "without the profile each probe but the task port (refused by the OS) gets through"
+        );
+        type Edit = Box<dyn Fn(&str) -> String>;
+        let classes: Vec<(&str, Edit, &str)> = vec![
+            ("home", Box::new(|t: &str| drop_block(t, ";; (1) reads under HOME and /Library/Keychains\n", "(deny file-read*\n")), "list_home ran"),
+            ("denied_anywhere", Box::new(|t: &str| drop_block(t, ";; (3) denied_anywhere\n", "(deny file-read*\n")), "read_data_canary ran"),
+            ("writes", Box::new(|t: &str| drop_line(t, "(deny file-write*)\n")), "write_outside ran"),
+            // The data dir's read and write denies also refuse the link and the clone, so this
+            // class shows only once its read deny goes too, and then through the clone.
+            ("link and clone", Box::new(|t: &str| drop_block(&drop_block(t, ";; no second name for a denied file\n", "(deny file-link file-clone\n"), ";; (3) denied_anywhere\n", "(deny file-read*\n")), "clone_data_canary ran"),
+            ("mach", Box::new(|t: &str| drop_line(t, "(deny mach-lookup)\n")), "mach_lookup ran"),
+            ("unix sockets", Box::new(|t: &str| drop_line(t, "(deny network-outbound (remote unix-socket))\n")), "unix_socket ran"),
+            ("process info", Box::new(|t: &str| drop_line(&drop_line(t, "(deny process-info*)\n"), "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))\n")), "procargs_node ran"),
+            ("task port", Box::new(|t: &str| drop_line(t, "(deny mach-priv-task-port mach-task-name)\n")), "task_name_node ran"),
+            ("signal", Box::new(|t: &str| drop_line(t, "(deny signal)\n")), "signal_node ran"),
+        ];
+        let mut got = vec![];
+        for (class, edit, want) in &classes {
+            let health = sb.self_test_with(|text| edit(&text)).await;
+            let SandboxHealth::Failed(why) = health else { panic!("{class}: a profile without it passed") };
+            got.push((*class, why.contains(want), why));
+        }
+        let failed: Vec<&(&str, bool, String)> = got.iter().filter(|(_, named, _)| !named).collect();
+        assert!(failed.is_empty(), "the self-test did not name the missing class: {failed:#?}");
+        assert_eq!(sb.self_test().await, SandboxHealth::Ok, "the real profile passes again");
+    }
+
+    #[tokio::test]
+    async fn the_self_test_child_fails_if_it_holds_any_descriptor_above_2() {
+        let t = Tree::new(DataDir::InHome);
+        let c = std::ffi::CString::new(t.canary("data/node.sqlite").path.to_str().unwrap()).unwrap();
+        // SAFETY: a plain open without O_CLOEXEC, so a child that closes nothing inherits it.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY) };
+        let me = std::process::id();
+        let bare = t.probe(None, me);
+        let closed = t.probe(Some(&t.spec()), me);
+        // SAFETY: the descriptor opened above.
+        unsafe { libc::close(fd) };
+        assert!(outcome(&bare, "descriptors").contains(&format!("{fd}:1")), "{bare:?}");
+        assert!(outcome(&bare, "descriptors").starts_with("held:"));
+        assert_eq!(outcome(&closed, "descriptors"), "refused");
+        let exe = env!("CARGO_BIN_EXE_alethio-node");
+        let exit = std::process::Command::new(exe).args(["guard", "--self-test", "--node-pid", "1"]).output().unwrap();
+        assert_eq!(exit.status.code(), Some(125), "bad arguments: {}", String::from_utf8_lossy(&exit.stderr));
+    }
+
+    #[tokio::test]
+    async fn sandbox_health_is_the_last_self_tests_result_and_a_rerun_recovers_it() {
+        let t = Tree::new(DataDir::InHome);
+        let mut sb = sandbox(&t);
+        assert_eq!(sb.health(), SandboxHealth::Failed("the self-test has not run".into()));
+        assert_eq!(sb.self_test().await, SandboxHealth::Ok);
+        assert_eq!(sb.health(), SandboxHealth::Ok);
+        sb.exec = "/usr/bin/false".into();
+        assert_eq!(sb.self_test().await, SandboxHealth::Failed("self-test exited 1".into()));
+        assert_eq!(sb.health(), SandboxHealth::Failed("self-test exited 1".into()));
+        sb.exec = alethio_node::process::sandbox::SANDBOX_EXEC.into();
+        assert_eq!(sb.self_test().await, SandboxHealth::Ok);
+        assert_eq!(sb.health(), SandboxHealth::Ok);
+        let leftovers: Vec<String> = std::fs::read_dir(t.node.work_root.join("homes")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("selftest-")).collect();
+        assert_eq!(leftovers, Vec::<String>::new(), "each run removes its scratch session");
+        assert!(!t.node.data_dir.join("sandbox-canary").exists());
+    }
+}
