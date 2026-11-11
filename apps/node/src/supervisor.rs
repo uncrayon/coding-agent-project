@@ -160,13 +160,26 @@ enum Command {
     Cancel(oneshot::Sender<JobResult>),
     Prompt(String, u64, oneshot::Sender<JobResult>),
     Close(CloseReason, oneshot::Sender<JobResult>),
+    /// `fail_turn`: the running turn ends with this failure; the session stays.
+    FailTurn(LoginFailure, oneshot::Sender<JobResult>),
+    /// `stop_login_sessions`: the session ends failed with this failure.
+    Stop(LoginFailure, oneshot::Sender<JobResult>),
 }
 
 impl Command {
     fn reply(self, r: JobResult) {
-        let (Self::Decide(_, tx) | Self::Cancel(tx) | Self::Prompt(_, _, tx) | Self::Close(_, tx)) = self;
+        let (Self::Decide(_, tx) | Self::Cancel(tx) | Self::Prompt(_, _, tx) | Self::Close(_, tx) | Self::FailTurn(_, tx) | Self::Stop(_, tx)) = self;
         let _ = tx.send(r);
     }
+}
+
+/// How the ACP side of a session ended.
+struct Ended {
+    stop: String,
+    mode: Option<String>,
+    close: Option<CloseReason>,
+    /// The session fails with this login failure.
+    login: Option<LoginFailure>,
 }
 
 /// What a multi-turn session checks at each turn end.
@@ -202,6 +215,8 @@ pub struct Supervisor {
     sandboxed: Mutex<HashSet<SessionId>>,
     /// Live sessions on a login, registered under `launch_gate`.
     login_live: LiveLogins,
+    /// `after_turn_grace_s`: how long a plan token still buys calls after its turn ends.
+    turn_grace: std::time::Duration,
 }
 
 fn ulid_of(session: &SessionId) -> &str {
@@ -214,6 +229,7 @@ impl Supervisor {
         let providers = Mutex::new(Arc::new(Providers::new([Arc::new(git) as Arc<dyn WorkspaceProvider>])));
         let hub = cfg.local.hub.clone();
         let max_live = std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS);
+        let turn_grace = std::time::Duration::from_secs(crate::gateway::plan::PlanConfig::bundled().after_turn_grace_s);
         let sup = Arc::new(Self {
             store,
             cfg,
@@ -224,6 +240,7 @@ impl Supervisor {
             confine: Mutex::default(),
             sandboxed: Mutex::default(),
             login_live: LiveLogins::default(),
+            turn_grace,
         });
         let weak = Arc::downgrade(&sup);
         hub.set_fork_hook(Arc::new(move |session: &SessionId, call: &HubCallId| match weak.upgrade() {
@@ -263,16 +280,19 @@ impl Supervisor {
         &self.store
     }
 
-    /// A U0-S stub. No session launches on a login before S2b, so none stops.
+    /// Fails every live session on `p` with `why`, and answers how many took it. A session still
+    /// launching takes it when its turn starts.
     pub async fn stop_login_sessions(&self, p: LoginProvider, why: LoginFailure) -> u32 {
-        let _ = (p, why);
-        0
+        let sessions = self.login_live.sessions(p);
+        let stops = sessions.iter().map(|s| self.command(s, |tx| Command::Stop(why.clone(), tx)));
+        futures::future::join_all(stops).await.into_iter().filter(|r| *r == JobResult::Ok).count() as u32
     }
 
     /// Ends the session's running turn with `why`, once per turn; the session stays open
-    /// (M5.2 §1.5). U0-S stub, which S2b builds.
+    /// (M5.2 §1.5). The harness gets ACP `session/cancel`, and the turn ends at once without
+    /// waiting for its answer, so the turn flag clears after the grace even if it keeps calling.
     pub async fn fail_turn(&self, session: &SessionId, why: LoginFailure) {
-        let _ = (session, why);
+        let _ = self.command(session, |tx| Command::FailTurn(why, tx)).await;
     }
 
     /// Live sessions on `p`.
@@ -705,7 +725,12 @@ impl Supervisor {
         self.bypass_check(&session);
         let unchanged = self.generated_check(&session, &report.worktree, &generated);
         match result {
-            Ok((stop, mode, close)) => {
+            Ok(Ended { login: Some(why), mode, .. }) => {
+                report.mode = mode;
+                let detail = format!("login {}", serde_json::to_value(&why).ok().and_then(|v| v["kind"].as_str().map(str::to_string)).unwrap_or_default());
+                self.finish_failed_login(&session, report, &detail, Some(why))
+            }
+            Ok(Ended { stop, mode, close, login: None }) => {
                 report.mode = mode;
                 let state = match close {
                     Some(r) if r.is_cancel() => StatusState::Cancelled,
@@ -815,7 +840,7 @@ impl Supervisor {
         wire_path: &Path,
         commands: &mut mpsc::UnboundedReceiver<Command>,
         ctx: Option<TurnCtx>,
-    ) -> Result<(String, Option<String>, Option<CloseReason>), String> {
+    ) -> Result<Ended, String> {
         let stderr = std::fs::File::create(wire_path.with_extension("stderr")).map_err(|e| e.to_string())?;
         let mut spawned = process::spawn(&spec, Stdio::piped()).map_err(|e| format!("spawn {}: {e}", spec.program.display()))?;
         process::copy_stderr(&mut spawned.child, stderr);
@@ -1090,7 +1115,7 @@ impl Turn {
         mut inbound: mpsc::UnboundedReceiver<FromAgent>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
         ctx: Option<TurnCtx>,
-    ) -> Result<(String, Option<String>, Option<CloseReason>), agent_client_protocol::Error> {
+    ) -> Result<Ended, agent_client_protocol::Error> {
         cx.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
         let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/new", "params": redacted(&new_session)});
         let _ = writeln!(self.wire, "{line}");
@@ -1119,6 +1144,7 @@ impl Turn {
         }
         let mut turn: u64 = 1;
         let mut text = prompt.to_string();
+        let tokens = self.sup.cfg.local.tokens.clone();
         loop {
             let _ = self.sup.store.set_session_state(&self.session, "running");
             let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None, turn: ctx.as_ref().map(|_| turn), login: None });
@@ -1126,15 +1152,18 @@ impl Turn {
             self.answer.clear();
             self.last_answer.clear();
             self.cancelled = false;
+            tokens.set_turn_active(&self.session, turn, true);
             let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/prompt", "params": {"turn": turn, "text": text}});
             let _ = writeln!(self.wire, "{line}");
             let blocks = vec![ContentBlock::Text(TextContent::new(text.clone()))];
             let mut prompt_turn = cx.send_request(PromptRequest::new(sid.clone(), blocks)).block_task().boxed();
             let mut close_after: Option<CloseReason> = None;
-            let response = loop {
+            let mut failed: Option<LoginFailure> = None;
+            let mut stopped: Option<LoginFailure> = None;
+            let stop = loop {
                 let deadline = self.mapper.deadline();
                 tokio::select! {
-                    r = &mut prompt_turn => break r?,
+                    r = &mut prompt_turn => break serde_json::to_value(r?.stop_reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into()),
                     Some(msg) = inbound.recv() => self.on_agent(msg),
                     Some(cmd) = commands.recv() => match cmd {
                         Command::Decide(d, reply) => { let _ = reply.send(self.decide(d)); }
@@ -1147,6 +1176,18 @@ impl Turn {
                             self.cancel_turn(&cx, &sid)?;
                             let _ = reply.send(JobResult::Ok);
                         }
+                        Command::FailTurn(why, reply) => {
+                            self.cancel_turn(&cx, &sid)?;
+                            let _ = reply.send(JobResult::Ok);
+                            failed = Some(why);
+                            break "cancelled".into();
+                        }
+                        Command::Stop(why, reply) => {
+                            self.cancel_turn(&cx, &sid)?;
+                            let _ = reply.send(JobResult::Ok);
+                            stopped = Some(why);
+                            break "cancelled".into();
+                        }
                         Command::Prompt(_, _, reply) => { let _ = reply.send(JobResult::Failed { reason: "turn_mismatch: a turn is running".into() }); }
                     },
                     _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
@@ -1155,23 +1196,31 @@ impl Turn {
                     }
                 }
             };
+            drop(prompt_turn);
             while let Ok(msg) = inbound.try_recv() {
                 self.on_agent(msg);
             }
             let flushed: Vec<Mapped> = self.mapper.flush().into_iter().collect();
             self.log_mapped(flushed);
             self.cancel_pending();
-            let stop = serde_json::to_value(response.stop_reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into());
-            let Some(ctx) = &ctx else { return Ok((stop, mode, None)) };
-            self.end_turn(turn, &stop, ctx);
-            if close_after.is_some() {
-                return Ok((stop, mode, close_after));
+            if stopped.is_some() {
+                return Ok(Ended { stop, mode, close: None, login: stopped });
             }
+            let Some(ctx) = &ctx else { return Ok(Ended { stop, mode, close: None, login: failed }) };
+            self.end_turn(turn, &stop, ctx, failed);
+            if close_after.is_some() {
+                return Ok(Ended { stop, mode, close: close_after, login: None });
+            }
+            let mut clear_at = Some(tokio::time::Instant::now() + self.sup.turn_grace);
             loop {
                 tokio::select! {
                     Some(msg) = inbound.recv() => self.on_agent(msg),
+                    _ = async { tokio::time::sleep_until(clear_at.unwrap()).await }, if clear_at.is_some() => {
+                        tokens.set_turn_active(&self.session, turn, false);
+                        clear_at = None;
+                    }
                     cmd = commands.recv() => match cmd {
-                        None => return Ok((stop, mode, Some(CloseReason::Failed))),
+                        None => return Ok(Ended { stop, mode, close: Some(CloseReason::Failed), login: None }),
                         Some(Command::Prompt(next, n, reply)) if n == turn + 1 => {
                             let _ = reply.send(JobResult::Ok);
                             turn = n;
@@ -1185,9 +1234,13 @@ impl Turn {
                         }
                         Some(Command::Close(reason, reply)) => {
                             let _ = reply.send(JobResult::Ok);
-                            return Ok((stop, mode, Some(reason)));
+                            return Ok(Ended { stop, mode, close: Some(reason), login: None });
                         }
-                        Some(Command::Cancel(reply)) => { let _ = reply.send(JobResult::Ok); }
+                        Some(Command::Stop(why, reply)) => {
+                            let _ = reply.send(JobResult::Ok);
+                            return Ok(Ended { stop, mode, close: None, login: Some(why) });
+                        }
+                        Some(Command::Cancel(reply) | Command::FailTurn(_, reply)) => { let _ = reply.send(JobResult::Ok); }
                         Some(Command::Decide(_, reply)) => { let _ = reply.send(JobResult::Failed { reason: "no pending request with that id".into() }); }
                     },
                 }
@@ -1199,17 +1252,20 @@ impl Turn {
         if !self.cancelled {
             self.cancelled = true;
             cx.send_notification(CancelNotification::new(sid.clone()))?;
+            let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/cancel", "params": {}});
+            let _ = writeln!(self.wire, "{line}");
         }
         self.cancel_pending();
         Ok(())
     }
 
-    /// A turn's end in a tree (M3 §1.12): the result with its file checks, then `status idle`.
-    fn end_turn(&mut self, turn: u64, stop: &str, ctx: &TurnCtx) {
+    /// A turn's end in a tree (M3 §1.12): the result with its file checks, then `status idle`,
+    /// which names the login failure that ended the turn.
+    fn end_turn(&mut self, turn: u64, stop: &str, ctx: &TurnCtx, login: Option<LoginFailure>) {
         let answer = if self.last_answer.trim().is_empty() { &self.answer } else { &self.last_answer };
         let result = TurnResult { turn, text: tail(answer.trim(), RESULT_TEXT_MAX), stop_reason: stop.to_string(), checks: workspace::file_checks(&ctx.worktree, &ctx.checks) };
         let node = self.sup.node_actor();
-        let idle = EventBody::Status(StatusChange { state: StatusState::Idle, stop_reason: Some(stop.to_string()), detail: None, turn: Some(turn), login: None });
+        let idle = EventBody::Status(StatusChange { state: StatusState::Idle, stop_reason: Some(stop.to_string()), detail: None, turn: Some(turn), login });
         let drafts = vec![
             Draft { eid: self.sup.store.mint_eid(), actor: node.clone(), causation_id: None, body: fit(EventBody::Result(result)) },
             Draft { eid: self.sup.store.mint_eid(), actor: node, causation_id: None, body: idle },

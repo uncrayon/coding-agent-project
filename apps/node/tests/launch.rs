@@ -316,6 +316,10 @@ mod lifecycle {
         move |st| st.state == StatusState::Idle && st.turn == Some(turn)
     }
 
+    fn running(turn: u64) -> impl Fn(&StatusChange) -> bool {
+        move |st| st.state == StatusState::Running && st.turn == Some(turn)
+    }
+
     fn terminal(st: &StatusChange) -> bool {
         matches!(st.state, StatusState::Done | StatusState::Failed | StatusState::Cancelled)
     }
@@ -323,6 +327,10 @@ mod lifecycle {
     async fn close(r: &Rig, s: &SessionId) {
         assert_eq!(r.sup.handle_job(s.clone(), Job::Close { reason: CloseReason::Done }).await, JobResult::Ok);
         until_status(r, s, "the session ends", terminal).await;
+    }
+
+    fn wire(r: &Rig, s: &SessionId) -> String {
+        std::fs::read_to_string(r.dir.join("data/wire").join(format!("{}.jsonl", Rig::ulid(s)))).unwrap()
     }
 
     mod launch {
@@ -566,6 +574,102 @@ mod lifecycle {
                 assert!(r.dir.join("work/homes").join(Rig::ulid(&parent)).exists(), "the live parent keeps its home");
                 close(&r, &parent).await;
             }
+        }
+    }
+
+    mod turns {
+        use super::*;
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn stop_login_sessions_fails_each_live_session_with_its_reason() {
+            let r = sandboxed::rig("lifecycle-stop", false).await;
+            let (a, ha) = r.launch(plan("create hello.txt", r.scratch(), None));
+            until("the scratch repo exists before the other starts", || has_event(&r, &a, "approval_request")).await;
+            let (b, hb) = r.launch(plan("create hello.txt", r.scratch(), None));
+            let t = tree(&r, "noperm idle");
+            let (g, hg) = r.launch(sandboxed::start("create hello.txt", r.scratch()));
+            for s in [&b, &g] {
+                until("approval pending", || has_event(&r, s, "approval_request")).await;
+            }
+            until_status(&r, &t, "the tree session idles", idle(1)).await;
+
+            assert_eq!(r.sup.stop_login_sessions(LoginProvider::Openai, LoginFailure::SignedOut).await, 3);
+            ha.await.unwrap();
+            hb.await.unwrap();
+            until_status(&r, &t, "the tree session ends", terminal).await;
+            for s in [&a, &b, &t] {
+                let last = statuses(&r, s).pop().unwrap();
+                assert_eq!((last.state, last.login), (StatusState::Failed, Some(LoginFailure::SignedOut)), "{s}");
+            }
+            assert!(!statuses(&r, &g).iter().any(terminal), "the gateway session runs on");
+            until("the tree session's task ends", || r.sup.login_live(LoginProvider::Openai) == 0).await;
+            assert_eq!(r.sup.stop_login_sessions(LoginProvider::Openai, LoginFailure::Expired).await, 0);
+            r.sup.handle_job(g.clone(), Job::Cancel).await;
+            hg.await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn fail_turn_ends_the_turn_once_sends_acp_cancel_and_leaves_the_session_open() {
+            let r = sandboxed::rig("lifecycle-fail-turn", false).await;
+            let t = tree(&r, "create hello.txt");
+            until("approval pending", || has_event(&r, &t, "approval_request")).await;
+            r.sup.fail_turn(&t, LoginFailure::RateLimited { until: None }).await;
+            r.sup.fail_turn(&t, LoginFailure::Unavailable).await;
+            let ended = until_status(&r, &t, "turn 1 ends", idle(1)).await;
+            assert_eq!((ended.stop_reason.as_deref(), ended.login), (Some("cancelled"), Some(LoginFailure::RateLimited { until: None })));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(statuses(&r, &t).iter().filter(|st| idle(1)(st)).count(), 1, "the turn ended once");
+            assert_eq!(wire(&r, &t).lines().filter(|l| l.contains(r#""method":"session/cancel""#)).count(), 1, "one ACP cancel");
+
+            assert_eq!(r.sup.handle_job(t.clone(), Job::Prompt { text: "noperm next".into(), turn: 2 }).await, JobResult::Ok);
+            let next = until_status(&r, &t, "turn 2 ends", idle(2)).await;
+            assert_eq!((next.stop_reason.as_deref(), next.login), (Some("end_turn"), None));
+            assert!(!statuses(&r, &t).iter().any(terminal), "the session stayed open");
+            close(&r, &t).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_harness_that_keeps_calling_after_fail_turn_gets_plan_outside_turn_after_the_grace() {
+            let r = sandboxed::rig("lifecycle-keeps-calling", false).await;
+            let t = tree(&r, "noperm slow");
+            until_status(&r, &t, "turn 1 runs", running(1)).await;
+            let failed_at = Instant::now();
+            r.sup.fail_turn(&t, LoginFailure::Unavailable).await;
+            until_status(&r, &t, "turn 1 ends", idle(1)).await;
+            assert!(failed_at.elapsed() < Duration::from_millis(1000), "the turn ended without waiting for the harness, which answers after 1.5 s");
+            assert!(r.local.tokens.turn_active(&t), "a call inside the grace is still in the turn");
+            tokio::time::sleep(Duration::from_millis(2300).saturating_sub(failed_at.elapsed())).await;
+            assert!(!r.local.tokens.turn_active(&t), "after the grace the gateway reads no turn, so a plan call is plan_outside_turn");
+            close(&r, &t).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_turn_flag_is_set_at_turn_start_and_cleared_after_the_grace() {
+            let r = sandboxed::rig("lifecycle-flag", false).await;
+            let t = tree(&r, "noperm slow");
+            until_status(&r, &t, "turn 1 runs", running(1)).await;
+            assert!(r.local.tokens.turn_active(&t));
+            until_status(&r, &t, "turn 1 ends", idle(1)).await;
+            let ended_at = Instant::now();
+            assert!(r.local.tokens.turn_active(&t), "set through the grace");
+            until("the flag clears", || !r.local.tokens.turn_active(&t)).await;
+            let cleared = ended_at.elapsed();
+            assert!(cleared >= Duration::from_millis(1800) && cleared < Duration::from_millis(3000), "cleared {cleared:?} after the turn, the grace is 2 s");
+            close(&r, &t).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_late_clear_from_the_last_turn_does_not_end_the_next_one() {
+            let r = sandboxed::rig("lifecycle-late-clear", false).await;
+            let t = tree(&r, "noperm first");
+            until_status(&r, &t, "turn 1 ends", idle(1)).await;
+            assert_eq!(r.sup.handle_job(t.clone(), Job::Prompt { text: "create hello.txt".into(), turn: 2 }).await, JobResult::Ok);
+            until_status(&r, &t, "turn 2 runs", running(2)).await;
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            assert!(r.local.tokens.turn_active(&t), "turn 1's clear came and went; turn 2 is still running");
+            r.sup.handle_job(t.clone(), Job::Cancel).await;
+            until_status(&r, &t, "turn 2 ends", idle(2)).await;
+            close(&r, &t).await;
         }
     }
 }
