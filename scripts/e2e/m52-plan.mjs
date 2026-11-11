@@ -316,7 +316,8 @@ export const Q = {
     });
 
     await step(ctx, "q.caps", { needs: PLAN_RUN, macOnly: true }, async () => {
-      await restartNode(stack, { plan: { caps: Q_CAPS } });
+      // Each cap on its own node start: the turn cap's three turns would spend the hour cap's five calls.
+      await restartNode(stack, { plan: { caps: { max_calls_per_turn: Q_CAPS.max_calls_per_turn } } });
       await freshSignIn(ctx);
       const x = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: "Say hello." });
       await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
@@ -326,7 +327,8 @@ export const Q = {
       report.expect("its next turn works", next.state === "idle" && !next.failure, JSON.stringify(next.failure));
       report.observe("q.turn_cap", over.failure?.kind === "call_cap" && next.state === "idle" ? "yes" : "no");
 
-      await restartNode(stack, { plan: { caps: Q_CAPS } });
+      await restartNode(stack, { plan: { caps: { max_calls_per_hour_node: Q_CAPS.max_calls_per_hour_node } } });
+      await untilOffers(ctx, k, "signed_in");
       const y = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: shellPrompt("true", 2) });
       await until("the hour-cap session's turn 1", 120_000, async () => (await eventsOf(ctx, y.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
       await caseTurn(ctx, y, [], shellPrompt("true", 1));
