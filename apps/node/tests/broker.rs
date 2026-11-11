@@ -1428,7 +1428,7 @@ mod storage").unwrap();
             assert_eq!(naming(concat!("(Keychain", "::default()")), ["src/main.rs"], "the node itself, never a test");
             assert_eq!(naming(concat!("Keychain", "::in_file(")), ["src/logins/chatgpt.rs"], "the Keychain's own test, on a keychain file it made");
             let brokers = naming(concat!("ChatgptBroker", "::new("));
-            assert_eq!(brokers, ["src/logins/chatgpt.rs", "src/main.rs", "tests/broker.rs", "tests/common/logins.rs", "tests/secret_refresh.rs"]);
+            assert_eq!(brokers, ["src/logins/chatgpt.rs", "src/main.rs", "tests/broker.rs", "tests/broker_crash.rs", "tests/common/logins.rs", "tests/secret_refresh.rs"]);
             for f in brokers.iter().filter(|f| *f != "src/main.rs") {
                 let text = std::fs::read_to_string(node.join(f)).unwrap();
                 let calls: Vec<&str> = text.lines().filter(|l| l.contains(concat!("ChatgptBroker", "::new("))).collect();
@@ -2013,6 +2013,109 @@ mod refresh {
         assert_eq!(fetches(&r), (3, 2));
         assert_eq!((r.broker.check().await, r.broker.detail(), column(&r.login_db(), "status")), (LoginState::SignedIn, None, text("ok")));
         assert_eq!(fetches(&r), (4, 3), "one refresh and one models fetch");
+    }
+
+    /// Sign-out while a refresh runs (§1.6 step 3).
+    mod signout {
+        use super::*;
+        use alethio_node::logins::chatgpt::SignOutTicket;
+        use storage::holders;
+        use tokio::sync::Semaphore;
+
+        async fn begin(r: &Rig) -> SignOutTicket {
+            let gate = tokio::sync::Mutex::new(());
+            r.broker.begin_sign_out(SignOutOpts::default(), &LaunchGuard(gate.lock().await)).await.ok().unwrap()
+        }
+
+        /// A rig whose next refresh answer waits for the returned gate.
+        async fn held(cfg: &'static PlanConfig) -> (Rig, Arc<Semaphore>) {
+            let r = without_access(cfg).await;
+            let gate = Arc::new(Semaphore::new(0));
+            r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Hold(gate.clone())));
+            (r, gate)
+        }
+
+        fn revoked(r: &Rig) -> Vec<String> {
+            r.fake.seen("/oauth/revoke").iter().map(|s| s.params["token"].clone()).collect()
+        }
+
+        #[tokio::test]
+        async fn sign_out_during_a_running_refresh_receives_the_new_refresh_token_through_signing_out_inflight_revokes_it_and_stores_none() {
+            let (r, gate) = held(quick(|_| {})).await;
+            let old = r.fake.refresh_tokens()[0].clone();
+            let ((), signed_out) = tokio::join!(async { r.broker.check().await; }, async {
+                until(|| r.fake.refreshes().len() == 1).await;
+                let ticket = begin(&r).await;
+                assert_eq!((r.broker.login_state(), r.broker.on()), (LoginState::SignedOut, true));
+                gate.add_permits(1);
+                r.broker.finish_sign_out(ticket).await
+            });
+            assert_eq!(signed_out, Ok(()), "proven: the answer reached sign-out");
+            let new = r.fake.refresh_tokens()[1].clone();
+            assert_eq!(revoked(&r), [new.clone()], "the new token, not the replaced one");
+            for t in [&old, &new] {
+                assert_eq!(holders(r.dir.path(), t), Vec::<String>::new());
+            }
+            assert_eq!((stored(&r), r.broker.login_state(), r.broker.on()), (Null, LoginState::SignedOut, false));
+        }
+
+        #[tokio::test]
+        async fn an_answered_refresh_after_sign_out_started_stores_nothing() {
+            let (r, gate) = held(quick(|_| {})).await;
+            let old = r.fake.refresh_tokens()[0].clone();
+            let ((), ()) = tokio::join!(async { r.broker.check().await; }, async {
+                until(|| r.fake.refreshes().len() == 1).await;
+                let ticket = begin(&r).await;
+                gate.add_permits(1);
+                until(|| r.fake.refresh_tokens().len() == 2).await;
+                pause(300).await;
+                let new = r.fake.refresh_tokens()[1].clone();
+                assert_eq!(holders(r.dir.path(), &new), Vec::<String>::new(), "the answer is in no file");
+                assert_eq!((stored(&r), column(&r.login_db(), "generation")), (blob(&old), Integer(1)), "nothing replaced the grant");
+                assert_eq!(r.broker.finish_sign_out(ticket).await, Ok(()));
+            });
+            assert_eq!(revoked(&r), [r.fake.refresh_tokens()[1].clone()]);
+            assert_eq!(stored(&r), Null);
+        }
+
+        #[tokio::test]
+        async fn sign_out_during_a_running_refresh_whose_outcome_is_unknown_reports_revoke_failed() {
+            let (r, gate) = held(quick(|_| {})).await;
+            r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Status(503, json!({}))));
+            let old = r.fake.refresh_tokens()[0].clone();
+            let ((), signed_out) = tokio::join!(async { r.broker.check().await; }, async {
+                until(|| r.fake.refreshes().len() == 1).await;
+                let ticket = begin(&r).await;
+                gate.add_permits(1);
+                r.broker.finish_sign_out(ticket).await
+            });
+            assert_eq!(signed_out, Err(SignOutError::RevokeFailed), "a rotated token may be live");
+            assert_eq!(revoked(&r), [old], "it revokes the one it holds");
+            assert_eq!((stored(&r), r.broker.login_state(), r.broker.on()), (Null, LoginState::SignedOut, false), "and deletes");
+        }
+
+        #[tokio::test]
+        async fn sign_out_during_a_pending_retry_cancels_it_and_reports_revoke_failed() {
+            let r = without_access(quick(|c| c.unknown_retry_after_s = 2)).await;
+            r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Drop { rotated: false }));
+            r.broker.check().await;
+            assert!(matches!(in_flight(&r), rusqlite::types::Value::Text(_)), "pending");
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Err(SignOutError::RevokeFailed));
+            assert_eq!(revoked(&r), [r.fake.refresh_tokens()[0].clone()]);
+            pause(3000).await;
+            assert_eq!(r.fake.refreshes().len(), 1, "the retry was cancelled");
+            assert_eq!((stored(&r), r.broker.login_state()), (Null, LoginState::SignedOut));
+        }
+
+        async fn until(mut f: impl FnMut() -> bool) {
+            for _ in 0..500 {
+                if f() {
+                    return;
+                }
+                pause(10).await;
+            }
+            panic!("never happened");
+        }
     }
 }
 

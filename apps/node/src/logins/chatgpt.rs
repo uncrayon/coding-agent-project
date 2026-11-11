@@ -386,7 +386,7 @@ struct Inner {
     agent_name: String,
     /// `--registration`'s client id and host id, seeded into the row at `start`.
     seed: Option<(IssuedClientId, String)>,
-    /// Woken when a refresh settles, for the calls that wait on it.
+    /// Woken on every published change and when a refresh settles, for the calls that wait.
     settled: tokio::sync::Notify,
     /// How long a sign-out waits on a running refresh's result.
     sign_out_wait: Duration,
@@ -439,6 +439,7 @@ impl ChatgptBroker {
     /// `test` is `TestHooks`' parsed `ALETHIO_TEST_OPENAI` and `--registration`, `None` in a
     /// release build. `keys` is the macOS Keychain or a test fake.
     pub fn new(store: BrokerStore, keys: Box<dyn KeyStore>, cfg: &'static PlanConfig, redactor: Arc<Redactor>, test: Option<TestOpenai>) -> Self {
+        assert!(!cfg.store_access_token, "store_access_token true (P0-A row L5) needs the stored access token, which is not built");
         let pinned = PinnedClient::new(&cfg.issuer, &cfg.api_base, test.as_ref().and_then(|t| t.openai.as_deref()));
         let seed = test.as_ref().and_then(|t| t.registration.as_deref()).and_then(read_registration);
         #[derive(serde::Deserialize)]
@@ -835,7 +836,8 @@ impl Inner {
 
     fn publish(&self, core: &Core) {
         *self.view.write().expect("the view lock is never poisoned") = core.view();
-        self.snapshot.send_if_modified(|s| std::mem::replace(s, core.login_state().0) != *s);
+        self.snapshot.send_replace(core.login_state().0);
+        self.settled.notify_waiters();
     }
 
     /// Runs `f` on `login.sqlite`'s connection.
@@ -1509,11 +1511,17 @@ mod rig {
 
     /// A broker that signed in on the fake, scripted first by `f`.
     pub(super) async fn signed_in_as(cfg: &'static PlanConfig, f: impl FnOnce(&mut OauthScript)) -> Rig {
+        signed_in_with(cfg, f, pinned::TOKEN_TIMEOUT).await
+    }
+
+    /// The same, with a sign-out that waits `sign_out_wait` on a running refresh.
+    pub(super) async fn signed_in_with(cfg: &'static PlanConfig, f: impl FnOnce(&mut OauthScript), sign_out_wait: Duration) -> Rig {
         let fake = FakeOauth::start().await;
         fake.script(f);
         let dir = tempfile::tempdir().unwrap();
         let test = TestOpenai { openai: Some(fake.url.clone()), registration: None };
-        let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(storage::NoKey), cfg, Arc::default(), Some(test));
+        let mut broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(storage::NoKey), cfg, Arc::default(), Some(test));
+        Arc::get_mut(&mut broker.inner).expect("nothing else holds a new broker").sign_out_wait = sign_out_wait;
         broker.start().await;
         let r = Rig { fake, broker, dir };
         let mut steps = Box::pin(r.broker.sign_in(Consent { background_use: true }, Arc::new(Admit(Arc::default()))).await.unwrap());

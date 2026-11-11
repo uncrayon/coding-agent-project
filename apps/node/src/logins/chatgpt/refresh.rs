@@ -227,8 +227,8 @@ impl Inner {
         if !due {
             return;
         }
-        if let Start::HeldBack = self.start_refresh(&mut core, Trigger::Retry) {
-            let wait = core.limiter.wait(self.cfg, Instant::now(), now_unix()).unwrap_or_default();
+        if !matches!(self.start_refresh(&mut core, Trigger::Retry), Start::Started) {
+            let wait = core.limiter.wait(self.cfg, Instant::now(), now_unix()).unwrap_or_else(|| self.retry_after());
             if let BrokerState::SignedIn { family, .. } = &mut core.state {
                 family.refreshing = Refreshing::Pending { retry_at: Instant::now() + wait };
             }
@@ -506,5 +506,28 @@ mod tests {
         assert_eq!(r.fake.refresh_tokens().len(), 2, "the refresh was answered");
         assert_eq!((r.column("refresh"), r.column("generation")), (Blob(b"eyJnewer.fake".to_vec()), Integer(5)), "the newer grant stays");
         assert_eq!(r.refreshing().await, "unsaved", "the answer is held in memory, unused");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_answer_that_arrives_after_sign_out_stopped_waiting_is_revoked_by_the_refresh_task_and_stored_nowhere() {
+        let r = signed_in_with(config(|_| {}), |_| {}, std::time::Duration::from_millis(300)).await;
+        let old = r.fake.refresh_tokens()[0].clone();
+        r.drop_access(None).await;
+        let gate = Arc::new(Semaphore::new(0));
+        r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Late(gate.clone())));
+        let revoked = |r: &Rig| r.fake.seen("/oauth/revoke").iter().map(|s| s.params["token"].clone()).collect::<Vec<_>>();
+        let ((), signed_out) = tokio::join!(async { r.broker.check().await; }, async {
+            r.until("the refresh request", |r| r.fake.refreshes().len() == 1).await;
+            r.sign_out().await
+        });
+        assert_eq!(signed_out.err(), Some(crate::logins::SignOutError::RevokeFailed), "it stopped waiting: unproven");
+        assert_eq!((revoked(&r), r.column("refresh")), (vec![old.clone()], rusqlite::types::Value::Null));
+        gate.add_permits(1);
+        r.until("the late answer's revocation", |r| r.fake.seen("/oauth/revoke").len() == 2).await;
+        let new = r.fake.refresh_tokens()[1].clone();
+        assert_eq!(revoked(&r), [old, new.clone()], "the refresh task revoked the late answer");
+        let stored: Vec<std::path::PathBuf> = std::fs::read_dir(r.dir.path()).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(stored.iter().all(|f| !std::fs::read(f).unwrap_or_default().windows(new.len()).any(|w| w == new.as_bytes())), "stored nowhere");
+        assert_eq!(r.broker.login_state(), alethio_protocol::LoginState::SignedOut);
     }
 }

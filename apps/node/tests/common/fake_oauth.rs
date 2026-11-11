@@ -64,6 +64,8 @@ pub enum RefreshAnswer {
     Drop { rotated: bool },
     /// Waits for a permit on the gate, then gives the next scripted answer, `Rotate` when none.
     Hold(Arc<Semaphore>),
+    /// Rotates at once, then holds the answer until a permit on the gate.
+    Late(Arc<Semaphore>),
 }
 
 /// How the plan API answers its next request; the bearer check and a 200 once the queue is empty.
@@ -327,6 +329,10 @@ async fn serve(listener: TcpListener, base: String, state: Arc<Mutex<FakeState>>
                         None => return,
                     }
                 }
+                Action::HoldReply(gate, answer) => {
+                    gate.acquire().await.unwrap().forget();
+                    answer
+                }
                 Action::HoldApi(gate) => {
                     gate.acquire().await.unwrap().forget();
                     api(&mut state.lock().unwrap(), &req, None)
@@ -409,6 +415,7 @@ enum Action {
     Reply(Answer),
     Close,
     HoldRefresh(Arc<Semaphore>, BTreeMap<String, String>),
+    HoldReply(Arc<Semaphore>, Answer),
     HoldApi(Arc<Semaphore>),
     Trickle,
 }
@@ -451,6 +458,7 @@ fn act(base: &str, state: &Mutex<FakeState>, req: &Request) -> Action {
             let next = s.script.refresh.pop_front().unwrap_or(RefreshAnswer::Rotate);
             match next {
                 RefreshAnswer::Hold(gate) => return Action::HoldRefresh(gate, params),
+                RefreshAnswer::Late(gate) => return Action::HoldReply(gate, rotate(&mut s, &params)),
                 next => match refresh_answer(&mut s, &params, next) {
                     Some(answer) => answer,
                     None => return Action::Close,
@@ -551,7 +559,7 @@ fn exchange(base: &str, s: &mut FakeState, params: &BTreeMap<String, String>) ->
 /// One scripted refresh answer, or `None` to close the connection unanswered.
 fn refresh_answer(s: &mut FakeState, params: &BTreeMap<String, String>, next: RefreshAnswer) -> Option<Answer> {
     match next {
-        RefreshAnswer::Rotate | RefreshAnswer::Hold(_) => Some(rotate(s, params)),
+        RefreshAnswer::Rotate | RefreshAnswer::Hold(_) | RefreshAnswer::Late(_) => Some(rotate(s, params)),
         RefreshAnswer::Status(status, body) => Some(json(status, body)),
         RefreshAnswer::Raw(status, body) => Some((status, vec![], body)),
         RefreshAnswer::Drop { rotated } => {
