@@ -88,12 +88,15 @@ test("requests split into turns and the gaps after them", () => {
   assert.equal(after.length, 1);
 });
 
-test("the fake reads the turn's last marked prompt, past dsh's context message and Codex's compacted history", () => {
+test("the fake reads the turn's last marked prompt, past dsh's context message and Codex's compacted history, not a cut turn's", () => {
   const u = (text) => ({ role: "user", content: [{ type: "input_text", text }] });
   assert.deepEqual(markers({ input: [{ role: "system", content: "s" }, u("do [[fake:tool]]"), u("context")] }), { tool: true });
   assert.deepEqual(markers({ input: [{ role: "developer", content: "d" }, u("old [[fake:tool]]"), u("long [[fake:big_usage]]"), u("now [[fake:plain]]")] }), { plain: true });
   assert.deepEqual(markers({ input: [u("a [[fake:tool]]"), { role: "assistant", content: [] }, u("b")] }), {});
   assert.deepEqual(markers({ input: [u("x [[fake:case=usage_limit]] [[fake:cmd=echo a > b]]")] }), { case: "usage_limit", cmd: "echo a > b" });
+  const tools = [{ type: "reasoning" }, { type: "function_call" }, { type: "function_call_output" }];
+  assert.deepEqual(markers({ input: [u("cut [[fake:tool=4]]"), ...tools, u("Say hello again.")] }), {});
+  assert.deepEqual(markers({ input: [u("cut [[fake:tool=4]]"), ...tools] }), { tool: "4" });
 });
 
 test("the fake calls each harness's own shell tool with arguments its schema takes", () => {

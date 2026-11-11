@@ -85,16 +85,21 @@ const MARKER = /\[\[fake:([a-z_]+)(?:=([^\]]*))?\]\]/g;
 
 /**
  * The text of this turn's prompt, read in memory only to pick a reply: the last user message
- * after the last assistant message that carries a marker. dsh adds a context message after the
- * prompt, and Codex's compacted history repeats earlier prompts, so neither the last user
- * message nor all of them would do; every probe prompt carries at least one marker.
+ * that carries a marker, among the messages after the last assistant message and after the last
+ * tool call or output. dsh adds a context message after the prompt, and Codex's compacted history
+ * repeats earlier prompts, so neither the last user message nor all of them would do. A turn cut
+ * short ends in tool items with no assistant message, so the next turn's prompt must not reach
+ * back past them to the cut turn's marker.
  */
 function lastUserText(body) {
   if (typeof body?.input === "string") return body.input;
   const input = Array.isArray(body?.input) ? body.input : [];
-  const from = input.findLastIndex((it) => it?.role === "assistant") + 1;
+  const after = input.findLastIndex((it) => it?.role === "assistant") + 1;
+  const last = input.findLastIndex((it) => it?.role === "user");
+  let from = Math.max(last, after);
+  while (from > after && input[from - 1]?.role && input[from - 1].role !== "assistant") from--;
   const texts = input
-    .slice(from)
+    .slice(from, last + 1)
     .filter((it) => it?.role === "user")
     .map((it) => (typeof it.content === "string" ? it.content : Array.isArray(it.content) ? it.content.map((c) => c?.text ?? "").join("\n") : ""));
   return texts.findLast((t) => t.match(MARKER)) ?? texts.at(-1) ?? "";
