@@ -94,6 +94,17 @@ fn codex_config_points_at_the_gateway_with_wire_responses_and_no_mcp_servers_tab
 }
 
 #[test]
+fn every_codex_launch_turns_off_analytics_and_the_curated_plugin_sync() {
+    let wt = tempfile::tempdir().unwrap();
+    for source in [Resolved::Gateway, Resolved::Login(LoginProvider::Openai)] {
+        let l = run_from("codex", None, wt.path(), ProxyEnv::Keep, source).0.unwrap();
+        let cfg: toml::Table = l.home_files[0].content.parse().unwrap();
+        assert_eq!(cfg["analytics"].as_table().unwrap(), &toml::Table::from_iter([("enabled".to_string(), false.into())]), "{source:?}");
+        assert_eq!(cfg["features"]["plugins"].as_bool(), Some(false), "{source:?}");
+    }
+}
+
+#[test]
 fn claude_session_new_meta_sets_strict_mcp_config_and_pi_takes_its_hub_entry_from_home() {
     let wt = tempfile::tempdir().unwrap();
     let l = run("claude-code", Some(Effort::Low), wt.path(), ProxyEnv::Keep).0.unwrap();
