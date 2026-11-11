@@ -90,14 +90,12 @@ pub trait LoginGate: LaunchGate {
 impl LoginGate for crate::logins::Logins {
     fn check(&self, start: &Start, models: &[PlanModel], live: &LiveLogins) -> Result<Resolved, LoginRefusal> {
         let ModelSource::Login { provider } = start.source else { return Ok(Resolved::Gateway) };
-        let off: Vec<LoginProvider> = [provider].into_iter().filter(|p| self.offer(*p).is_none()).collect();
+        let off: Vec<LoginProvider> = [provider].into_iter().filter(|p| self.is_off(*p)).collect();
         auth::check(&start.harness, &start.source, &start.model, &EffectivePairs::new(&off), self.state(provider), models, live)
     }
 
-    /// `Logins` does not expose the broker's cache yet, and the broker's own `models()` is empty
-    /// until its models fetch lands, so this reads the same.
-    fn models(&self, _: LoginProvider) -> Vec<PlanModel> {
-        Vec::new()
+    fn models(&self, p: LoginProvider) -> Vec<PlanModel> {
+        crate::logins::Logins::models(self, p)
     }
 }
 
@@ -216,7 +214,7 @@ pub struct Supervisor {
     /// Live sessions on a login, registered under `launch_gate`.
     login_live: LiveLogins,
     /// `after_turn_grace_s`: how long a plan token still buys calls after its turn ends.
-    turn_grace: std::time::Duration,
+    turn_grace_s: std::sync::atomic::AtomicU64,
 }
 
 fn ulid_of(session: &SessionId) -> &str {
@@ -229,7 +227,7 @@ impl Supervisor {
         let providers = Mutex::new(Arc::new(Providers::new([Arc::new(git) as Arc<dyn WorkspaceProvider>])));
         let hub = cfg.local.hub.clone();
         let max_live = std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS);
-        let turn_grace = std::time::Duration::from_secs(crate::gateway::plan::PlanConfig::bundled().after_turn_grace_s);
+        let turn_grace_s = std::sync::atomic::AtomicU64::new(crate::gateway::plan::PlanConfig::bundled().after_turn_grace_s);
         let sup = Arc::new(Self {
             store,
             cfg,
@@ -240,7 +238,7 @@ impl Supervisor {
             confine: Mutex::default(),
             sandboxed: Mutex::default(),
             login_live: LiveLogins::default(),
-            turn_grace,
+            turn_grace_s,
         });
         let weak = Arc::downgrade(&sup);
         hub.set_fork_hook(Arc::new(move |session: &SessionId, call: &HubCallId| match weak.upgrade() {
@@ -270,6 +268,14 @@ impl Supervisor {
 
     pub fn providers(&self) -> Arc<Providers> {
         self.providers.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn set_turn_grace_s(&self, s: u64) {
+        self.turn_grace_s.store(s, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn turn_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.turn_grace_s.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     pub fn set_max_live(&self, n: usize) {
@@ -1211,7 +1217,7 @@ impl Turn {
             if close_after.is_some() {
                 return Ok(Ended { stop, mode, close: close_after, login: None });
             }
-            let mut clear_at = Some(tokio::time::Instant::now() + self.sup.turn_grace);
+            let mut clear_at = Some(tokio::time::Instant::now() + self.sup.turn_grace());
             loop {
                 tokio::select! {
                     Some(msg) = inbound.recv() => self.on_agent(msg),

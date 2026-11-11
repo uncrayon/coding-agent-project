@@ -15,7 +15,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, watch};
 
 use crate::process::sandbox::{Sandbox, SandboxHealth};
-use chatgpt::{ChatgptBroker, GrantPresence, StorageKind};
+use chatgpt::{ChatgptBroker, GrantPresence, PlanModel, StorageKind};
 
 /// The `settings` key of the `LoginsOff` list: a JSON array of providers.
 pub const LOGINS_OFF: &str = "logins_off";
@@ -242,7 +242,15 @@ impl Logins {
         (matches!(self.sandbox, Sandboxing::Absent) || !self.is_off(p)).then(|| self.state(p))
     }
 
-    fn is_off(&self, p: LoginProvider) -> bool {
+    /// The broker's cached models for `p`; empty until its models fetch lands.
+    pub fn models(&self, p: LoginProvider) -> Vec<PlanModel> {
+        match p {
+            LoginProvider::Openai => self.chatgpt.models(),
+        }
+    }
+
+    /// Whether `p` is in the off list, whatever the sandbox state.
+    pub fn is_off(&self, p: LoginProvider) -> bool {
         matches!(&*self.off.borrow(), OffList::Read(l) if l.contains(&p))
     }
 

@@ -328,6 +328,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let plan_gateway = local.gateway.clone();
     let sup = Supervisor::new(store.clone(), Config { data_dir: data.clone(), work_root, paths, policy: Policy::AskUser, local });
     sup.set_max_live(max_live);
+    sup.set_turn_grace_s(plan.after_turn_grace_s);
     plan_gateway.set_plan(PlanDeps { broker, plan, turns: sup.clone() });
     let sessions: std::sync::Weak<dyn alethio_node::logins::LoginSessions> = Arc::downgrade(&sup) as _;
     logins.attach(sessions);

@@ -488,10 +488,10 @@ mod lifecycle {
                 real.rig.sign_in().await.expect("signed in on the fake");
                 let seen = real.rig.fake.all_seen().len();
                 let s = new_session();
-                let start = Start { harness: HarnessId::parse("codex").unwrap(), ..plan("hi", RepoRef::NodeLocal { node: real.node.clone(), name: "scratch".into() }, None) };
+                let start = Start { harness: HarnessId::parse("codex").unwrap(), model: "gpt-unlisted".into(), ..plan("hi", RepoRef::NodeLocal { node: real.node.clone(), name: "scratch".into() }, None) };
                 real.sup.start(s.clone(), start).unwrap().unwrap().await.unwrap();
                 let last = real.store.events(&s).unwrap().into_iter().rev().find_map(|e| if let EventBody::Status(st) = e.body { Some(st) } else { None }).unwrap();
-                assert_eq!((last.state, last.detail.as_deref()), (StatusState::Failed, Some("login_unavailable unavailable")), "signed in, but the broker's cache lists no model");
+                assert_eq!((last.state, last.detail.as_deref()), (StatusState::Failed, Some("login_unavailable unavailable")), "signed in, but the broker's cache does not list the model");
                 assert_eq!(real.rig.fake.all_seen().len(), seen, "no request reached the fake OpenAI");
             }
 

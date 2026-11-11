@@ -623,3 +623,80 @@ mod setlogin {
         until("an empty list", Duration::from_secs(10), || !r.logins.status().logins[0].off).await;
     }
 }
+
+mod gate {
+    use super::*;
+    use alethio_node::auth::{LiveLogins, Resolved};
+    use alethio_node::supervisor::{Config, LoginGate, Policy, Start, Supervisor};
+    use alethio_protocol::{HarnessId, ModelSource, RegistrySnapshot, RepoRef};
+    use serde_json::json;
+
+    fn plan_start(harness: &str, model: &str) -> Start {
+        let node = alethio_protocol::NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+        Start {
+            prompt: "hi".into(),
+            harness: HarnessId::parse(harness).unwrap(),
+            model: model.into(),
+            effort: None,
+            repo: RepoRef::NodeLocal { node, name: "scratch".into() },
+            registry: RegistrySnapshot::empty(),
+            agent: None,
+            source: ModelSource::Login { provider: Openai },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_gate_reads_the_brokers_models_for_the_check_and_the_grant() {
+        let r = LoginsRig::new("l-gate-models", Host::Sandboxed).await;
+        r.fake.script(|s| {
+            s.models = json!([
+                {"slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list", "context_window": 272000, "max_output_tokens": 128000},
+                {"slug": "gpt-5.6-luna", "display_name": "Luna", "visibility": "list", "context_window": 272000, "max_output_tokens": 128000},
+            ])
+        });
+        let gate: &dyn LoginGate = &*r.logins;
+        assert!(gate.models(Openai).is_empty(), "nothing is cached before a sign-in");
+        assert_eq!(r.sign_in().await, Ok(()));
+        let listed = gate.models(Openai);
+        assert_eq!(listed.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(), ["gpt-5.5", "gpt-5.6-luna"]);
+
+        let live = LiveLogins::default();
+        let ok = gate.check(&plan_start("codex", "gpt-5.5"), &listed, &live);
+        assert_eq!(ok, Ok(Resolved::Login(Openai)));
+        let unlisted = gate.check(&plan_start("codex", "gpt-9"), &listed, &live);
+        assert_eq!(unlisted, Err(LoginRefusal::Unavailable));
+
+        let session = alethio_protocol::SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+        let grant = alethio_node::auth::grant(session, HarnessId::parse("codex").unwrap(), Resolved::Login(Openai), "gpt-5.5", &listed);
+        assert_eq!(grant.models, ["gpt-5.5", "gpt-5.6-luna"]);
+    }
+
+    #[tokio::test]
+    async fn an_off_provider_reads_forbidden_by_policy_before_no_sandbox() {
+        let r = LoginsRig::new("l-gate-off", Host::NoSandbox).await;
+        let gate: &dyn LoginGate = &*r.logins;
+        let live = LiveLogins::default();
+        let start = plan_start("codex", "gpt-5.5");
+        assert_eq!(gate.check(&start, &[], &live), Err(LoginRefusal::NoSandbox));
+        r.logins.set_off(vec![Openai]);
+        assert!(r.logins.is_off(Openai));
+        assert_eq!(gate.check(&start, &[], &live), Err(LoginRefusal::ForbiddenByPolicy));
+        r.logins.set_off(vec![]);
+        assert_eq!(gate.check(&start, &[], &live), Err(LoginRefusal::NoSandbox));
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_takes_the_turn_grace_it_is_given() {
+        let dir = temp_dir("l-gate-grace");
+        let node = alethio_protocol::NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+        let store = std::sync::Arc::new(alethio_node::outbox::Store::open(&dir.join("node.sqlite"), node).unwrap());
+        let paths = alethio_node::launch::HarnessPaths { node_bin: common::node_bin(), harness_dir: dir.join("h"), claude_bin: "/bin/false".into() };
+        let local = common::local(&dir, &store).await;
+        let sup = Supervisor::new(store, Config { data_dir: dir.join("data"), work_root: dir.join("work"), paths, policy: Policy::AskUser, local });
+        let bundled = alethio_node::gateway::plan::PlanConfig::bundled().after_turn_grace_s;
+        assert_eq!(sup.turn_grace(), Duration::from_secs(bundled));
+        sup.set_turn_grace_s(bundled + 7);
+        assert_eq!(sup.turn_grace(), Duration::from_secs(bundled + 7));
+    }
+}
