@@ -6,6 +6,7 @@
     "~/.nvm/versions/node/*/bin",
     "~/.nvm/versions/node/*/lib",
     "~/.bun/bin",
+    "~/.pyenv/shims",
     "~/.pyenv/versions",
     "~/go/pkg",
     "~/.local/share/claude/versions"
