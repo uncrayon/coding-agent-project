@@ -3,6 +3,8 @@
 //! child's status. When `parent` exits, or the guard gets SIGTERM, it sends SIGTERM to the group
 //! and SIGKILL after the grace. It waits on the parent process itself (pidfd or kqueue) with a
 //! 1 s `getppid` backstop, never PDEATHSIG, so the thread that spawned it does not matter.
+//! The child gets no descriptor above 2 (M5.2 §1.9): a sandboxed launch's program is
+//! `sandbox-exec`, and none of the node's open files may reach its tree.
 
 use std::ffi::OsString;
 use std::time::Duration;
@@ -66,7 +68,10 @@ pub async fn run(a: GuardArgs) -> u8 {
         eprintln!("guard: cannot handle SIGTERM");
         return EXIT_GUARD_FAILED;
     };
-    let mut child = match tokio::process::Command::new(&a.program).args(&a.args).spawn() {
+    let mut cmd = std::process::Command::new(&a.program);
+    cmd.args(&a.args);
+    super::sandbox::close_fds_above_2(&mut cmd);
+    let mut child = match tokio::process::Command::from(cmd).spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("guard: spawn {}: {e}", a.program.to_string_lossy());

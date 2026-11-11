@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use alethio_node::process::{group_members, is_alive};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_alethio-node");
 
 fn guard(parent: u32, grace_ms: u64, program: &[&str]) -> Command {
@@ -161,4 +163,81 @@ fn guard_sends_sigterm_before_sigkill_after_grace_ms() {
     assert_eq!(status.signal(), Some(9), "the guard ends with its group's SIGKILL");
     assert!(took >= Duration::from_millis(1000) && took < Duration::from_secs(3), "SIGKILL came {took:?} after SIGTERM");
     wait_for("the child is gone", Duration::from_secs(1), || !is_alive(child));
+}
+
+/// The guard under the supervisor's launch decision (M5.2 §1.9).
+#[cfg(target_os = "macos")]
+mod launch {
+    use alethio_protocol::*;
+
+    use super::common::sandboxed::{self, Rig, argv, start};
+
+    /// The captured env with this rig's dir, loopback URL and session id, and secret values, made constant.
+    fn normalized(r: &Rig, s: &SessionId) -> Vec<String> {
+        let dir = r.dir.display().to_string();
+        r.captured_env(s)
+            .into_iter()
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap();
+                let v = if k.contains("TOKEN") || k.contains("KEY") { "<secret>".into() } else { v.replace(&dir, "<dir>").replace(Rig::ulid(s), "<ulid>").replace(&r.local.url, "<local>") };
+                format!("{k}={v}")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn no_login_on_the_guard_argv_has_no_sandbox_exec_and_the_env_equals_m5_1s() {
+        let mut got = vec![];
+        for on in [false, true] {
+            let r = sandboxed::rig("guard-argv", on).await;
+            let (s, h) = r.launch(start("noperm slow", r.scratch()));
+            let guard = r.guard_pid(&s).await;
+            let argv = argv(guard);
+            h.await.unwrap();
+            assert_eq!(r.last_status(&s).state, StatusState::Done, "{:?}", r.errors(&s));
+            assert_eq!(r.logins.decisions.load(std::sync::atomic::Ordering::SeqCst), 1);
+            got.push((argv, normalized(&r, &s)));
+        }
+        let (off, on) = (&got[0], &got[1]);
+        assert!(off.0.contains(" guard --parent ") && !off.0.contains("sandbox-exec"), "{}", off.0);
+        assert!(on.0.contains(" -- /usr/bin/sandbox-exec -p (version 1)"), "{}", on.0);
+        assert_eq!(off.1, on.1, "the profile adds and changes no variable");
+        assert!(off.1.iter().any(|kv| kv == "HOME=<dir>/work/homes/<ulid>"), "{:?}", off.1);
+    }
+
+    #[tokio::test]
+    async fn the_no_sandbox_control_launches_without_sandbox_exec_while_a_login_is_on_and_counts_as_unsandboxed() {
+        let r = sandboxed::rig("guard-control", true).await;
+        r.sup.set_confine(alethio_node::supervisor::Confine { logins: r.logins.clone(), sandbox: Ok(r.sandbox.clone()), no_sandbox: true, env_capture: None });
+        let (s, h) = r.launch(start("noperm slow", r.scratch()));
+        let argv = argv(r.guard_pid(&s).await);
+        let live = r.sup.unsandboxed_live();
+        h.await.unwrap();
+        assert_eq!(r.last_status(&s).state, StatusState::Done, "{:?}", r.errors(&s));
+        assert!(argv.contains(" guard --parent ") && !argv.contains("sandbox-exec"), "{argv}");
+        assert_eq!(live, 1);
+    }
+
+    #[tokio::test]
+    async fn a_container_provider_or_dolt_provider_launch_on_a_node_with_a_login_on_fails_with_its_reason() {
+        let r = sandboxed::rig("guard-refuse", true).await;
+        let db = DoltDb::parse("inventory").unwrap();
+        for (repo, why) in [
+            (RepoRef::Container { node: r.node.clone(), name: "scratch".into() }, "container provider is not sandboxed while a login is on"),
+            (RepoRef::Dolt { node: r.node.clone(), db: db.clone() }, "dolt provider is not sandboxed while a login is on"),
+        ] {
+            let (s, h) = r.launch(start("noperm", repo));
+            h.await.unwrap();
+            let st = r.last_status(&s);
+            assert_eq!((st.state, st.detail.as_deref(), st.login), (StatusState::Failed, Some(why), None));
+            assert_eq!(r.errors(&s), [format!("sandbox: {why}")]);
+            assert!(r.store.session(&s).unwrap().unwrap().adapter_pgid.is_none(), "no harness ran");
+        }
+        assert_eq!(r.sup.unsandboxed_live(), 0);
+        let off = sandboxed::rig("guard-refuse-off", false).await;
+        let (s, h) = off.launch(start("noperm", RepoRef::Dolt { node: off.node.clone(), db }));
+        h.await.unwrap();
+        let detail = off.last_status(&s).detail.unwrap();
+        assert!(detail.starts_with("workspace: "), "with no login on the provider decides, as in M5.1: {detail}");
+    }
 }

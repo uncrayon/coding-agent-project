@@ -8,8 +8,16 @@ use crate::gateway::plan::PlanConfig;
 
 /// The one inventory of the switches, read by `ci-mac-check.sh` and V0.
 #[cfg(feature = "test-fake-upstream")]
-pub const SWITCHES: [&str; 7] =
-    ["--gateway-profile", "--no-sandbox", "--registration", "--plan-data", "ALETHIO_TEST_OPENAI", "ALETHIO_TEST_REDACT_OFF", "ALETHIO_TEST_PLANT_TOKEN"];
+pub const SWITCHES: [&str; 8] = [
+    "--gateway-profile",
+    "--no-sandbox",
+    "--registration",
+    "--plan-data",
+    "ALETHIO_TEST_OPENAI",
+    "ALETHIO_TEST_REDACT_OFF",
+    "ALETHIO_TEST_PLANT_TOKEN",
+    "--env-capture-leaf",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TestHooks {
@@ -22,6 +30,9 @@ pub struct TestHooks {
     pub openai: Option<String>,
     pub redact_off: bool,
     pub plant_token: Option<String>,
+    /// The G1 amendment's env-capture leaf: before each harness, the same launch with
+    /// `/usr/bin/env -0` as its program writes the env it got to `<dir>/<session ulid>.env`.
+    pub env_capture_leaf: Option<PathBuf>,
 }
 
 /// The broker's part of `TestHooks`.
@@ -35,7 +46,7 @@ impl TestHooks {
     /// Reads the switches from the command's arguments and the environment.
     #[cfg(feature = "test-fake-upstream")]
     pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let [gateway_profile, no_sandbox, registration, plan_data, openai, redact_off, plant_token] = SWITCHES;
+        let [gateway_profile, no_sandbox, registration, plan_data, openai, redact_off, plant_token, env_capture_leaf] = SWITCHES;
         let value = |name: &str| match args.iter().position(|a| a == name) {
             None => Ok(None),
             Some(i) => args.get(i + 1).map(|v| Some(PathBuf::from(v))).ok_or(format!("{name} needs a value")),
@@ -48,6 +59,7 @@ impl TestHooks {
             openai: env(openai),
             redact_off: env(redact_off).is_some(),
             plant_token: env(plant_token),
+            env_capture_leaf: value(env_capture_leaf)?,
         })
     }
 
@@ -65,8 +77,8 @@ impl TestHooks {
 /// True when a switch other than `--registration` is set without the fake issuer: the effective
 /// issuer decides, so a real bearer never goes to a test URL or past a test-only switch.
 pub fn refuse_to_start(h: &TestHooks) -> bool {
-    let TestHooks { gateway_profile, no_sandbox, registration: _, plan_data, openai, redact_off, plant_token } = h;
-    openai.is_none() && (gateway_profile.is_some() || *no_sandbox || plan_data.is_some() || *redact_off || plant_token.is_some())
+    let TestHooks { gateway_profile, no_sandbox, registration: _, plan_data, openai, redact_off, plant_token, env_capture_leaf } = h;
+    openai.is_none() && (gateway_profile.is_some() || *no_sandbox || plan_data.is_some() || *redact_off || plant_token.is_some() || env_capture_leaf.is_some())
 }
 
 /// `GatewayProfile::bundled()`, or `--gateway-profile`'s file in a `test-fake-upstream` build.
@@ -118,7 +130,7 @@ mod tests {
     use crate::gateway::plan::PlanCaps;
 
     fn every_switch() -> (Vec<String>, impl Fn(&str) -> Option<String>) {
-        let args = ["serve", "--gateway-profile", "/g.json", "--no-sandbox", "--registration", "/r.json", "--plan-data", "/p.json"];
+        let args = ["serve", "--gateway-profile", "/g.json", "--no-sandbox", "--registration", "/r.json", "--plan-data", "/p.json", "--env-capture-leaf", "/e"];
         let env = |k: &str| match k {
             "ALETHIO_TEST_OPENAI" => Some("http://127.0.0.1:9/".to_string()),
             "ALETHIO_TEST_REDACT_OFF" => Some("1".to_string()),
@@ -137,6 +149,7 @@ mod tests {
             openai: Some("http://127.0.0.1:9/".into()),
             redact_off: true,
             plant_token: Some("plant-control-token".into()),
+            env_capture_leaf: Some("/e".into()),
         }
     }
 
@@ -159,10 +172,19 @@ mod tests {
 
     #[cfg(feature = "test-fake-upstream")]
     #[test]
-    fn switches_lists_the_seven_switches_of_1_7() {
+    fn switches_lists_the_seven_switches_of_1_7_and_g1s_env_capture_leaf() {
         assert_eq!(
             SWITCHES,
-            ["--gateway-profile", "--no-sandbox", "--registration", "--plan-data", "ALETHIO_TEST_OPENAI", "ALETHIO_TEST_REDACT_OFF", "ALETHIO_TEST_PLANT_TOKEN"]
+            [
+                "--gateway-profile",
+                "--no-sandbox",
+                "--registration",
+                "--plan-data",
+                "ALETHIO_TEST_OPENAI",
+                "ALETHIO_TEST_REDACT_OFF",
+                "ALETHIO_TEST_PLANT_TOKEN",
+                "--env-capture-leaf"
+            ]
         );
         for name in SWITCHES {
             assert_ne!(only(name), TestHooks::default(), "{name} alone sets nothing");

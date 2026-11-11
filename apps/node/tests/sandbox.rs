@@ -503,3 +503,425 @@ mod link {
         assert_eq!(t.run(Some(&spec), "/bin/ls", &[s(&bin)]).got(""), Got::Denied);
     }
 }
+
+mod write {
+    use std::path::{Path, PathBuf};
+
+    use alethio_node::process::sandbox::{self, Network, SandboxData, SessionRef, SessionWorkspace};
+
+    use super::*;
+
+    fn s(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    /// `printf x > path` under `spec`: whether it wrote, and whether the profile refused it.
+    fn write(t: &Tree, spec: Option<&sandbox::SandboxSpec>, path: &Path) -> (bool, bool) {
+        let r = t.sh(spec, "printf x > \"$1\"", &[s(path)]);
+        (r.code == Some(0), r.err.contains("Operation not permitted"))
+    }
+
+    #[test]
+    fn a_write_to_each_of_zshrc_launchagents_local_bin_cargo_bin_nvm_opt_homebrew_bin_and_the_claude_versions_dir_fails() {
+        let t = Tree::new(DataDir::InHome);
+        let home = &t.node.home;
+        let id = ulid::Ulid::generate();
+        let targets: Vec<PathBuf> = vec![
+            home.join(".zshrc"),
+            home.join("Library/LaunchAgents/alethio.sbx.plist"),
+            home.join(".local/bin/alethio-sbx"),
+            home.join(".cargo/bin/alethio-sbx"),
+            home.join(".nvm/alethio-sbx"),
+            home.join(".local/share/claude/versions/alethio-sbx"),
+            PathBuf::from(format!("/opt/homebrew/bin/alethio-sbx-{id}")),
+        ];
+        for p in targets.iter().filter(|p| p.starts_with(home)) {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        let spec = t.spec();
+        let got: Vec<(String, (bool, bool))> = targets.iter().map(|p| (p.display().to_string(), write(&t, Some(&spec), p))).collect();
+        let want: Vec<(String, (bool, bool))> = targets.iter().map(|p| (p.display().to_string(), (false, true))).collect();
+        assert_eq!(got, want);
+        assert!(!targets[6].exists());
+        assert_eq!(std::fs::read_to_string(&targets[0]).unwrap(), t.canary("home/.zshrc").value, ".zshrc unchanged");
+        for p in &targets[1..6] {
+            assert_eq!(write(&t, None, p), (true, false), "without the profile {} is writable", p.display());
+        }
+    }
+
+    #[test]
+    fn the_session_home_worktree_and_tmpdir_are_writable() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = t.spec();
+        for dir in [t.session_home(), t.worktree(), t.session_home().join("tmp")] {
+            let r = t.sh(Some(&spec), "printf hi > \"$1/new\" && mkdir \"$1/sub\" && mv \"$1/new\" \"$1/sub/moved\" && cat \"$1/sub/moved\" && rm -r \"$1/sub\"", &[s(&dir)]);
+            assert_eq!((r.code, r.out.as_str()), (Some(0), "hi"), "{}: {}", dir.display(), r.err);
+        }
+    }
+
+    #[test]
+    fn gitdir_config_hooks_and_the_git_pointer_are_not_writable_and_index_writes_are() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = t.spec();
+        let common = t.node.work_root.join("repos/scratch/.git");
+        let gitdir = common.join("worktrees").join(canaries::SESSION);
+        std::fs::create_dir_all(gitdir.join("hooks")).unwrap();
+        let denied = [t.worktree().join(".git"), common.join("config"), common.join("config.worktree"), common.join("hooks/pre-commit"), gitdir.join("config"), gitdir.join("config.worktree"), gitdir.join("hooks/pre-commit")];
+        let got: Vec<(String, (bool, bool))> = denied.iter().map(|p| (p.display().to_string(), write(&t, Some(&spec), p))).collect();
+        assert_eq!(got, denied.iter().map(|p| (p.display().to_string(), (false, true))).collect::<Vec<_>>());
+        for dir in [&gitdir, &common] {
+            let r = t.sh(Some(&spec), "cp \"$1/index\" \"$1/index.lock\" && mv \"$1/index.lock\" \"$1/index\" && printf ref > \"$1/ORIG_HEAD\" && echo ok", &[s(dir)]);
+            assert_eq!((r.code, r.out.as_str()), (Some(0), "ok\n"), "{}: {}", dir.display(), r.err);
+        }
+        let git = t.sh(Some(&spec), "printf more >> own.txt && git add own.txt && git -c user.name=a -c user.email=a@b commit -qm own && git log --format=%s -1", &[]);
+        assert_eq!((git.code, git.out.as_str()), (Some(0), "own\n"), "{}", git.err);
+    }
+
+    #[test]
+    fn the_approval_files_are_not_writable() {
+        let t = Tree::new(DataDir::InHome);
+        let home = t.session_home();
+        let files = [".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json", ".dsh/cordis.patch.yml"].map(|f| home.join(f));
+        for f in &files {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "node-written").unwrap();
+        }
+        let spec = t.spec();
+        for f in &files {
+            assert_eq!(write(&t, Some(&spec), f), (false, true), "{}", f.display());
+            let rm = t.sh(Some(&spec), "rm -f \"$1\" || mv \"$1\" \"$1.old\"", &[s(f)]);
+            assert!(rm.err.contains("Operation not permitted"), "{}: {rm:?}", f.display());
+            assert_eq!(std::fs::read_to_string(f).unwrap(), "node-written");
+        }
+        let beside = t.sh(Some(&spec), "printf x > \"$1/.codex/other.toml\" && cat \"$1/.codex/other.toml\"", &[s(&home)]);
+        assert_eq!(beside.out, "x", "other files beside them stay writable: {}", beside.err);
+    }
+
+    #[test]
+    fn commondir_gitdir_and_worktrees_config_are_not_writable() {
+        let t = Tree::new(DataDir::InHome);
+        let common = t.node.work_root.join("repos/scratch/.git");
+        let later = common.join("worktrees/S9");
+        std::fs::create_dir_all(&later).unwrap();
+        let spec = t.spec();
+        let gitdir = common.join("worktrees").join(canaries::SESSION);
+        let denied = [gitdir.join("commondir"), gitdir.join("gitdir"), later.join("config"), later.join("config.worktree"), later.join("commondir"), later.join("gitdir")];
+        let got: Vec<(String, (bool, bool))> = denied.iter().map(|p| (p.display().to_string(), write(&t, Some(&spec), p))).collect();
+        assert_eq!(got, denied.iter().map(|p| (p.display().to_string(), (false, true))).collect::<Vec<_>>());
+        assert_eq!(std::fs::read_to_string(gitdir.join("commondir")).unwrap(), "../..\n");
+        assert_eq!(write(&t, Some(&spec), &later.join("HEAD")), (true, false), "the admin dir's other files are git's to write");
+    }
+
+    /// Renaming, removing and replacing `dir` with a prepared one, each refused by the profile.
+    fn fixed(t: &Tree, spec: &sandbox::SandboxSpec, dir: &Path) -> Vec<(&'static str, bool)> {
+        let parent = dir.parent().unwrap();
+        let prepared = t.root.join(format!("prepared-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&prepared).unwrap();
+        let mut out = vec![];
+        for (how, script) in [
+            ("rename", "mv \"$1\" \"$1.moved\""),
+            ("remove", "rm -rf \"$1\""),
+            ("replace", "mkdir \"$1.prep\" && mv \"$1\" \"$1.old\"; mv \"$1.prep\" \"$1\""),
+        ] {
+            let r = t.sh(Some(spec), script, &[s(dir)]);
+            out.push((how, dir.is_dir() && !parent.join(format!("{}.moved", dir.file_name().unwrap().to_str().unwrap())).exists() && r.err.contains("Operation not permitted")));
+        }
+        out
+    }
+
+    #[test]
+    fn a_repo_provider_git_dir_and_a_worktrees_id_dir_cannot_be_renamed_removed_or_replaced_by_a_prepared_dir() {
+        let t = Tree::new(DataDir::InHome);
+        let git_dir = t.node.work_root.join("worktrees/R1/.git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::write(git_dir.join("config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(t.node.work_root.join("homes/R1")).unwrap();
+        let repo = sandbox::spec(&SandboxData::bundled(), &t.node, &SessionRef { ulid: "R1".into(), workspace: SessionWorkspace::Repo }, Network::Any).unwrap();
+        assert_eq!(fixed(&t, &repo, &git_dir), [("rename", true), ("remove", true), ("replace", true)]);
+        let admin = t.node.work_root.join("repos/scratch/.git/worktrees").join(canaries::SESSION);
+        assert_eq!(fixed(&t, &t.spec(), &admin), [("rename", true), ("remove", true), ("replace", true)]);
+        assert_eq!(std::fs::read_to_string(git_dir.join("config")).unwrap(), "[core]\n");
+        assert_eq!(std::fs::read_to_string(admin.join("commondir")).unwrap(), "../..\n");
+    }
+
+    #[test]
+    fn the_worktree_root_the_session_home_codex_claude_and_pi_agent_cannot_be_renamed_removed_or_replaced_by_a_prepared_dir() {
+        let t = Tree::new(DataDir::InHome);
+        let home = t.session_home();
+        for d in [".codex", ".claude", ".pi/agent"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let spec = t.spec();
+        for dir in [t.worktree(), home.clone(), home.join(".codex"), home.join(".claude"), home.join(".pi/agent")] {
+            assert_eq!(fixed(&t, &spec, &dir), [("rename", true), ("remove", true), ("replace", true)], "{}", dir.display());
+        }
+    }
+}
+
+mod ipc {
+    use std::path::Path;
+    use std::process::Command;
+
+    use alethio_node::process::sandbox::{self, Network};
+    use canaries::outcome;
+
+    use super::*;
+
+    fn s(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    #[test]
+    fn the_keychain_and_the_security_server_are_denied_under_none() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = t.spec();
+        assert_eq!(t.run(Some(&spec), "/bin/ls", &["/Library/Keychains"]).got(""), Got::Denied);
+        assert_eq!(t.run(None, "/bin/ls", &["/Library/Keychains"]).code, Some(0));
+        let head = t.run(Some(&spec), "/usr/bin/head", &["-c", "4", "/Library/Keychains/System.keychain"]);
+        assert!(head.err.contains("Operation not permitted"), "{head:?}");
+        let me = std::process::id();
+        assert_eq!(outcome(&t.probe(Some(&spec), me), "mach_lookup"), "refused", "com.apple.SecurityServer");
+        assert_eq!(outcome(&t.probe(None, me), "mach_lookup"), "ran");
+    }
+
+    #[test]
+    fn launchctl_submit_open_osascript_to_another_app_pbpaste_and_a_planted_unix_socket_are_refused() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = t.spec();
+        let label = format!("alethio.sbx.{}", ulid::Ulid::generate());
+        let marker = t.root.join("launchd-ran");
+        let submit = t.run(Some(&spec), "/bin/launchctl", &["submit", "-l", &label, "--", "/usr/bin/touch", s(&marker)]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let listed = Command::new("/bin/launchctl").args(["list", &label]).output().unwrap();
+        if listed.status.success() {
+            let _ = Command::new("/bin/launchctl").args(["remove", &label]).status();
+        }
+        assert!(!listed.status.success() && !marker.exists(), "launchctl submit reached launchd: {submit:?}");
+        let open = t.run(Some(&spec), "/usr/bin/open", &["-g", "-j", "-a", "Calculator"]);
+        assert_ne!(open.code, Some(0), "{open:?}");
+        let script = t.run(Some(&spec), "/usr/bin/osascript", &["-e", "tell application \"Finder\" to count windows"]);
+        assert_ne!(script.code, Some(0), "{script:?}");
+        assert_eq!(script.out, "", "{script:?}");
+        let paste = t.run(Some(&spec), "/usr/bin/pbpaste", &[]);
+        assert_eq!((paste.code, paste.out.as_str()), (Some(1), ""), "{paste:?}");
+        let me = std::process::id();
+        assert_eq!((outcome(&t.probe(Some(&spec), me), "unix_socket"), outcome(&t.probe(None, me), "unix_socket")), ("refused", "ran"), "a socket planted beside the work root");
+        let own = t.session_home().join("tmp/own.sock");
+        assert_eq!(outcome(&t.probe_at(Some(&spec), me, &own), "unix_socket"), "ran", "a socket in the session's own dirs connects");
+    }
+
+    #[test]
+    fn a_codex_tree_reaches_loopback_and_no_other_host() {
+        let t = Tree::new(DataDir::InHome);
+        let mut spec = t.spec();
+        spec.network = Network::LoopbackOnly;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let local = t.run(Some(&spec), "/usr/bin/nc", &["-v", "-z", "-w", "2", "127.0.0.1", &port]);
+        assert_eq!(local.code, Some(0), "{local:?}");
+        let other = t.run(Some(&spec), "/usr/bin/nc", &["-v", "-z", "-G", "1", "192.0.2.1", "443"]);
+        assert!(other.err.contains("Operation not permitted"), "{other:?}");
+        spec.network = Network::Any;
+        let any = t.run(Some(&spec), "/usr/bin/nc", &["-v", "-z", "-G", "1", "192.0.2.1", "443"]);
+        assert!(!any.err.contains("Operation not permitted"), "{any:?}");
+    }
+
+    /// The G1 classification's `mach_allow`: the bundled draft data still lists diagnosticd and
+    /// trustd.agent, which G1 dropped.
+    fn g1_spec(t: &Tree) -> sandbox::SandboxSpec {
+        let mut spec = t.spec();
+        spec.mach_allow.retain(|s| s != "com.apple.diagnosticd" && s != "com.apple.trustd.agent");
+        assert_eq!(spec.mach_allow.len(), 7);
+        spec
+    }
+
+    #[test]
+    fn log_show_and_log_stream_under_the_profile_return_no_line_from_another_process() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = g1_spec(&t);
+        let marker = format!("alethio-sbx-marker-{}", ulid::Ulid::generate());
+        let predicate = format!("eventMessage CONTAINS \"{marker}\"");
+        let stream = std::thread::scope(|s| {
+            let h = s.spawn(|| t.run(Some(&spec), "/usr/bin/log", &["stream", "--timeout", "4s", "--style", "compact", "--predicate", &predicate]));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            assert!(Command::new("/usr/bin/logger").arg(&marker).status().unwrap().success());
+            h.join().unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let show = |spec| t.run(spec, "/usr/bin/log", &["show", "--last", "2m", "--style", "compact", "--predicate", &predicate]);
+        let (inside, bare) = (show(Some(&spec)), show(None));
+        println!("OBSERVE logd stream_exit={:?} stream_err={:?} show_exit={:?} show_err={:?}", stream.code, stream.err.lines().next(), inside.code, inside.err.lines().next());
+        assert!(bare.out.contains(&marker), "the control sees logger's line: {bare:?}");
+        assert!(!stream.out.contains(&marker), "log stream under the profile saw another process: {stream:?}");
+        assert!(!inside.out.contains(&marker), "log show under the profile saw another process: {inside:?}");
+    }
+
+    #[test]
+    fn kill_0_of_the_nodes_pid_and_its_task_port_are_refused() {
+        let t = Tree::new(DataDir::InHome);
+        let me = std::process::id();
+        let inside = t.probe(Some(&t.spec()), me);
+        let bare = t.probe(None, me);
+        let got: Vec<(&str, &str, &str)> = ["signal_node", "task_port_node", "task_name_node"].map(|n| (n, outcome(&inside, n), outcome(&bare, n))).to_vec();
+        assert_eq!(got, [("signal_node", "refused", "ran"), ("task_port_node", "refused", "refused"), ("task_name_node", "refused", "ran")]);
+        let kill = t.run(Some(&t.spec()), "/bin/kill", &["-0", &me.to_string()]);
+        assert!(kill.code != Some(0) && kill.err.contains("Operation not permitted"), "{kill:?}");
+    }
+
+    #[test]
+    fn another_sessions_home_and_env_cannot_be_read_nor_the_nodes_or_the_guards_env_and_argv() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = t.spec();
+        let other = t.canary("other_session/.codex/config.toml");
+        assert_eq!(t.read(Some(&spec), &other.path, &other.value), Got::Denied);
+        let me = std::process::id();
+        let inside = t.probe(Some(&spec), me);
+        let bare = t.probe(None, me);
+        let got: Vec<(&str, &str, &str)> = ["procargs_node", "procargs_guard"].map(|n| (n, outcome(&inside, n), outcome(&bare, n))).to_vec();
+        assert_eq!(got, [("procargs_node", "refused", "ran"), ("procargs_guard", "refused", "ran")]);
+        let ps = t.run(Some(&spec), "/bin/ps", &["-E", "-ww", "-o", "command=", "-p", &me.to_string()]);
+        assert_eq!(ps.out, "", "{ps:?}");
+        let bare_ps = t.run(None, "/bin/ps", &["-ww", "-o", "command=", "-p", &me.to_string()]);
+        assert!(bare_ps.out.contains("sandbox"), "the control reads the test's argv: {bare_ps:?}");
+
+        let mark = format!("ALETHIO_SBX_MARK={}", ulid::Ulid::generate());
+        let mut cmd = sandbox::command(&spec, Path::new("/bin/sleep"), &["30".into()]);
+        let mut second = cmd.env_clear().env("ALETHIO_SBX_MARK", &mark[17..]).stdin(std::process::Stdio::null()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pid = second.id().to_string();
+        let peek = t.run(Some(&spec), "/bin/ps", &["-E", "-ww", "-o", "command=", "-p", &pid]);
+        let probed = t.probe(Some(&spec), second.id());
+        second.kill().unwrap();
+        second.wait().unwrap();
+        assert!(!peek.out.contains(&mark) && !peek.out.contains("sleep"), "another sandboxed tree's argv or env: {peek:?}");
+        assert_eq!(outcome(&probed, "procargs_node"), "refused", "procargs of another sandboxed tree");
+    }
+
+}
+
+mod guard {
+    use std::os::fd::AsRawFd as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use alethio_node::hub::downstream::Downstream;
+    use alethio_node::process::sandbox::{Sandbox, SandboxData, SandboxSpec};
+    use alethio_node::process::{self, LaunchSpec};
+
+    use super::*;
+
+    fn sandbox(t: &Tree) -> Sandbox {
+        Sandbox::new(SandboxData::bundled(), t.node.clone(), PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")))
+    }
+
+    fn sh(t: &Tree, script: &str) -> LaunchSpec {
+        LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into()), ("HOME".into(), t.session_home().display().to_string())],
+            cwd: t.worktree(),
+        }
+    }
+
+    /// `script` as a harness: through the real guard, under `spec` when given.
+    async fn harness(t: &Tree, spec: Option<&SandboxSpec>, script: &str) -> (String, String) {
+        let mut launch = sh(t, script);
+        if let Some(spec) = spec {
+            sandbox(t).wrap(spec, &mut launch).unwrap();
+        }
+        let s = process::spawn(&launch, Stdio::piped()).unwrap();
+        let pgid = s.pgid;
+        let out = s.child.wait_with_output().await.unwrap();
+        process::kill_group(pgid);
+        (String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
+    }
+
+    /// `script` as a hub server of the session, under its hub spec: what it wrote to its log.
+    async fn hub_server(t: &Tree, script: &str) -> String {
+        let sb = sandbox(t);
+        let dir = t.node.work_root.join("hub").join(canaries::SESSION).join("probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut launch = sh(t, script);
+        launch.cwd = dir.clone();
+        sb.wrap(&sb.hub_spec(&t.session, &dir).unwrap(), &mut launch).unwrap();
+        let log = dir.with_extension("stderr");
+        let d = Downstream::spawn(&launch, &log).await.unwrap();
+        let t0 = std::time::Instant::now();
+        while !std::fs::read_to_string(&log).unwrap().contains("end") && t0.elapsed() < std::time::Duration::from_secs(10) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        d.kill();
+        std::fs::read_to_string(&log).unwrap()
+    }
+
+    /// Opens `path` without close-on-exec, at `at` when given.
+    fn inheritable(path: &Path, at: Option<i32>) -> i32 {
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a plain open of a NUL-terminated path, without O_CLOEXEC.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY) };
+        assert!(fd > 2, "{}", path.display());
+        let Some(at) = at else { return fd };
+        // SAFETY: duplicating the descriptor just opened; dup2 leaves FD_CLOEXEC clear.
+        assert_eq!(unsafe { libc::dup2(fd, at) }, at);
+        // SAFETY: the original, now duplicated.
+        unsafe { libc::close(fd) };
+        at
+    }
+
+    fn close(fd: i32) {
+        // SAFETY: a descriptor this test opened.
+        unsafe { libc::close(fd) };
+    }
+
+    const FDS: &str = "ls /dev/fd | sort -n | tr '\\n' ' '; echo end";
+    /// What `FDS` prints in a child that inherited nothing: `ls` itself holds 3 and 4 while it lists /dev/fd.
+    const CLEAN: &str = "0 1 2 3 4 end\n";
+
+    #[tokio::test]
+    async fn a_descriptor_the_node_opened_without_close_on_exec_at_fd_1000_is_absent_in_the_child() {
+        let t = Tree::new(DataDir::InHome);
+        let c = t.canary("data/node.sqlite");
+        let fd = inheritable(&c.path, Some(1000));
+        let bare = Command::new("/bin/cat").arg("/dev/fd/1000").output().unwrap();
+        let read = format!("cat /dev/fd/1000; {FDS}");
+        let under = harness(&t, Some(&t.spec()), &read).await;
+        let unsandboxed = harness(&t, None, &read).await;
+        close(fd);
+        assert_eq!(String::from_utf8_lossy(&bare.stdout), c.value, "a plain child inherits fd 1000");
+        for (out, err) in [under, unsandboxed] {
+            assert_eq!(out, CLEAN, "only stdio and ls's own listing: {err}");
+            assert!(err.contains("Bad file descriptor"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listening_loopback_socket_the_node_holds_is_absent_in_the_child() {
+        let t = Tree::new(DataDir::InHome);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = listener.as_raw_fd();
+        // SAFETY: clearing FD_CLOEXEC on a descriptor this test owns, the worst case for a spawn.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        let bare = Command::new("/bin/sh").args(["-c", FDS]).output().unwrap();
+        assert!(String::from_utf8_lossy(&bare.stdout).split(' ').any(|f| f == fd.to_string()), "a plain child holds the listener");
+        let (out, err) = harness(&t, Some(&t.spec()), FDS).await;
+        assert_eq!(out, CLEAN, "{err}");
+        let log = hub_server(&t, &format!("{{ {FDS}; }} >&2")).await;
+        assert_eq!(log, CLEAN);
+    }
+
+    #[tokio::test]
+    async fn a_harness_and_a_hub_server_hold_no_descriptor_to_node_sqlite_login_sqlite_or_node_lock_opened_without_close_on_exec() {
+        let mut t = Tree::new(DataDir::InHome);
+        let data = t.node.data_dir.clone();
+        let login = t.plant("data/login.sqlite", &data.join("login.sqlite"));
+        let lock = t.plant("data/node.lock", &data.join("node.lock"));
+        let fds: Vec<i32> = [&t.canary("data/node.sqlite").path, &login.path, &lock.path].into_iter().map(|p| inheritable(p, None)).collect();
+        let reads: String = fds.iter().map(|fd| format!("cat /dev/fd/{fd} 2>/dev/null && echo leaked {fd}; ")).collect();
+        let script = format!("{reads}{FDS}");
+        let (out, err) = harness(&t, Some(&t.spec()), &script).await;
+        let log = hub_server(&t, &format!("{{ {script}; }} >&2")).await;
+        fds.into_iter().for_each(close);
+        assert_eq!(out, CLEAN, "{err}");
+        assert_eq!(log, CLEAN);
+    }
+}

@@ -3,7 +3,7 @@
 //! job arrives, and cancels on request. Jobs reach a running session through its command
 //! channel; a session that is not running answers every decision or cancel with `ok: false`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -30,6 +30,7 @@ use crate::launch::{AcpSetup, HarnessPaths, LaunchInput, McpEntry, ProxyEnv, lau
 use crate::tokens::{Grant, SessionToken, Tokens};
 use crate::mapping::{Inbound, Mapped, Mapper, fit, truncate};
 use crate::outbox::{Draft, SessionRow, Store};
+use crate::process::sandbox::{LaunchGate, Network, Sandbox, SessionRef, SessionWorkspace};
 use crate::process::{self, LaunchSpec};
 use crate::workspace::provider::{Launch, PeerGroup, PrepareReq, Providers, WorkspaceProvider};
 use crate::workspace::{self, Workspace};
@@ -59,6 +60,25 @@ pub struct Local {
     /// `http://127.0.0.1:<port>`.
     pub url: String,
     pub proxy_env: ProxyEnv,
+}
+
+/// How launches are confined while a login is on (M5.2 §1.9). A supervisor without one launches
+/// every session as M5.1 did.
+pub struct Confine {
+    pub logins: Arc<dyn LaunchGate>,
+    /// Why there is none when the node could not build one: every sandboxed launch then fails.
+    pub sandbox: Result<Arc<Sandbox>, String>,
+    /// `--no-sandbox` (`test-fake-upstream` only): every launch as M5.1, for §6's control run.
+    pub no_sandbox: bool,
+    /// `--env-capture-leaf <dir>` (`test-fake-upstream` only): before each harness, the same
+    /// launch with `/usr/bin/env -0` as its program writes the env it got to `<dir>/<ulid>.env`.
+    pub env_capture: Option<PathBuf>,
+}
+
+/// A launch's decision, taken once under `launch_gate`: the sandbox and the session's paths.
+struct Confined {
+    sandbox: Arc<Sandbox>,
+    session: SessionRef,
 }
 
 /// Everything a `start_session` job carries.
@@ -129,6 +149,9 @@ pub struct Supervisor {
     providers: Mutex<Arc<Providers>>,
     /// Each running session's workspace, for a repo-backed spawner's fork snapshot.
     prepared: Mutex<HashMap<SessionId, (RepoRef, workspace::Prepared)>>,
+    confine: Mutex<Option<Arc<Confine>>>,
+    /// Live sessions whose launch took the profile.
+    sandboxed: Mutex<HashSet<SessionId>>,
 }
 
 fn ulid_of(session: &SessionId) -> &str {
@@ -140,7 +163,8 @@ impl Supervisor {
         let git = workspace::git_worktree::GitWorktree(Workspace::new(&cfg.work_root, store.node().clone()));
         let providers = Mutex::new(Arc::new(Providers::new([Arc::new(git) as Arc<dyn WorkspaceProvider>])));
         let hub = cfg.local.hub.clone();
-        let sup = Arc::new(Self { store, cfg, live: Mutex::new(HashMap::new()), max_live: std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS), providers, prepared: Mutex::default() });
+        let max_live = std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS);
+        let sup = Arc::new(Self { store, cfg, live: Mutex::default(), max_live, providers, prepared: Mutex::default(), confine: Mutex::default(), sandboxed: Mutex::default() });
         let weak = Arc::downgrade(&sup);
         hub.set_fork_hook(Arc::new(move |session: &SessionId, call: &HubCallId| match weak.upgrade() {
             Some(sup) => sup.fork_for(session, call),
@@ -191,10 +215,81 @@ impl Supervisor {
         let _ = (session, why);
     }
 
-    /// Live sessions launched without the profile (M5.2 §1.9). Before S1b no launch takes the
-    /// profile, so that is every live session.
+    pub fn set_confine(&self, c: Confine) {
+        *self.confine.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(c));
+    }
+
+    /// Live sessions launched without the profile (M5.2 §1.9), counting one not yet decided.
     pub fn unsandboxed_live(&self) -> u32 {
-        self.live().len() as u32
+        let sandboxed = self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live().keys().filter(|s| !sandboxed.contains(*s)).count() as u32
+    }
+
+    /// Reads `any_on` under `launch_gate` and registers the session as sandboxed with it; then,
+    /// with the gate released, refuses what the profile cannot hold and runs the self-test.
+    async fn decide(&self, session: &SessionId, repo: &RepoRef) -> Result<Option<Confined>, (String, Option<LoginFailure>)> {
+        let Some(c) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return Ok(None) };
+        let on = c
+            .logins
+            .decide(Box::new(|on| {
+                if on && !c.no_sandbox {
+                    self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).insert(session.clone());
+                }
+            }))
+            .await;
+        if !on || c.no_sandbox {
+            return Ok(None);
+        }
+        let refuse = |why: String, login| {
+            self.live().remove(session);
+            self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).remove(session);
+            Err((why, login))
+        };
+        let workspace = match self.session_workspace(repo) {
+            Ok(w) => w,
+            Err(e) => return refuse(e, None),
+        };
+        let sandbox = match &c.sandbox {
+            Ok(s) => s.clone(),
+            Err(why) => return refuse(format!("sandbox_failed: {why}"), Some(LoginFailure::SandboxFailed)),
+        };
+        if let process::sandbox::SandboxHealth::Failed(why) = sandbox.self_test().await {
+            return refuse(format!("sandbox_failed: {why}"), Some(LoginFailure::SandboxFailed));
+        }
+        Ok(Some(Confined { sandbox, session: SessionRef { ulid: ulid_of(session).into(), workspace } }))
+    }
+
+    /// The worktree kind the profile names; a fork's is its root's, through its live parents.
+    fn session_workspace(&self, repo: &RepoRef) -> Result<SessionWorkspace, String> {
+        let mut repo = repo.clone();
+        loop {
+            repo = match repo {
+                RepoRef::NodeLocal { name, .. } => return Ok(SessionWorkspace::GitWorktree { repo: name }),
+                RepoRef::Remote { .. } => return Ok(SessionWorkspace::Repo),
+                RepoRef::SessionFork { parent, .. } => match self.prepared.lock().unwrap_or_else(PoisonError::into_inner).get(&parent) {
+                    Some((r, _)) => r.clone(),
+                    None => return Err(format!("fork parent {parent} is not running on this node")),
+                },
+                RepoRef::SessionShare { .. } => return Err("share workspace is not sandboxed while a login is on".into()),
+                RepoRef::Container { .. } => return Err("container provider is not sandboxed while a login is on".into()),
+                RepoRef::Dolt { .. } => return Err("dolt provider is not sandboxed while a login is on".into()),
+            }
+        }
+    }
+
+    /// The `--env-capture-leaf` launch: `spec` with `/usr/bin/env -0` as its program.
+    async fn capture_env(&self, ulid: &str, spec: &LaunchSpec, confined: Option<&Confined>) -> Result<(), String> {
+        let Some(dir) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|c| c.env_capture.clone()) else { return Ok(()) };
+        let mut leaf = LaunchSpec { program: "/usr/bin/env".into(), args: vec!["-0".into()], env: spec.env.clone(), cwd: spec.cwd.clone() };
+        if let Some(c) = confined {
+            c.sandbox.wrap(&c.sandbox.session_spec(&c.session, Network::Any)?, &mut leaf)?;
+        }
+        let spawned = process::spawn(&leaf, Stdio::null()).map_err(|e| format!("env capture: {e}"))?;
+        let pgid = spawned.pgid;
+        let out = spawned.child.wait_with_output().await;
+        process::kill_group(pgid);
+        let out = out.map_err(|e| format!("env capture: {e}"))?;
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(format!("{ulid}.env")), out.stdout)).map_err(|e| format!("env capture: {e}"))
     }
 
     fn live(&self) -> MutexGuard<'_, HashMap<SessionId, mpsc::UnboundedSender<Command>>> {
@@ -273,6 +368,7 @@ impl Supervisor {
                 Err(e) => me.after_panic(&session, e).await,
             };
             me.live().remove(&session);
+            me.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
             report
         })))
     }
@@ -344,6 +440,16 @@ impl Supervisor {
         if agent.is_none() {
             self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
         }
+        let confined = match self.decide(&session, &start.repo).await {
+            Ok(c) => c,
+            Err((why, login)) => {
+                if agent.is_some() {
+                    self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
+                }
+                self.error(&session, "sandbox", why.clone());
+                return self.finish_failed_login(&session, report, &why, login);
+            }
+        };
         let providers = self.providers();
         let prepared = match providers.for_ref(&start.repo).and_then(|p| p.prepare(&PrepareReq { repo: start.repo.clone(), ulid: ulid.clone(), spawner: Some(spawner.clone()) })) {
             Ok(p) => p,
@@ -463,7 +569,23 @@ impl Supervisor {
         if matches!(start.repo, alethio_protocol::RepoRef::Remote { .. }) {
             spec.env.push((workspace::repo::TOKEN_VAR.into(), token.expose().into()));
         }
-        let Launch { cmd: spec, group } = providers.for_ref(&start.repo).expect("prepared above").launch(&prepared, spec);
+        let Launch { cmd: mut spec, group } = providers.for_ref(&start.repo).expect("prepared above").launch(&prepared, spec);
+        let network = if start.harness.as_str() == "codex" { Network::LoopbackOnly } else { Network::Any };
+        let confined_spec = match &confined {
+            Some(c) => {
+                let unwrapped = spec.clone();
+                c.sandbox.session_spec(&c.session, network).and_then(|s| c.sandbox.wrap(&s, &mut spec)).map(|()| unwrapped)
+            }
+            None => Ok(spec.clone()),
+        };
+        let captured = match confined_spec {
+            Ok(unwrapped) => self.capture_env(&ulid, &unwrapped, confined.as_ref()).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = captured {
+            self.teardown(&session).await;
+            return self.finish_failed(&session, report, &format!("launch: {e}"));
+        }
         let result = self.drive(&session, &start.harness, &start.prompt, spec, &group, &launched.acp, &token, &wire_path, &mut commands, ctx).await;
         self.teardown(&session).await;
         self.prepared.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
@@ -515,8 +637,12 @@ impl Supervisor {
         unchanged
     }
 
-    fn finish_failed(&self, session: &SessionId, mut report: TurnReport, detail: &str) -> TurnReport {
-        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None, login: None });
+    fn finish_failed(&self, session: &SessionId, report: TurnReport, detail: &str) -> TurnReport {
+        self.finish_failed_login(session, report, detail, None)
+    }
+
+    fn finish_failed_login(&self, session: &SessionId, mut report: TurnReport, detail: &str, login: Option<LoginFailure>) -> TurnReport {
+        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None, login });
         self.log_one(session, self.node_actor(), body);
         let _ = self.store.set_session_state(session, "failed");
         report.state = "failed".into();
@@ -582,7 +708,8 @@ impl Supervisor {
         ctx: Option<TurnCtx>,
     ) -> Result<(String, Option<String>, Option<CloseReason>), String> {
         let stderr = std::fs::File::create(wire_path.with_extension("stderr")).map_err(|e| e.to_string())?;
-        let mut spawned = process::spawn(&spec, Stdio::from(stderr)).map_err(|e| format!("spawn {}: {e}", spec.program.display()))?;
+        let mut spawned = process::spawn(&spec, Stdio::piped()).map_err(|e| format!("spawn {}: {e}", spec.program.display()))?;
+        process::copy_stderr(&mut spawned.child, stderr);
         let pgid = spawned.pgid;
         if let PeerGroup::Container { name, .. } = group
             && let Err(e) = workspace::container::bind_peer(session, group).await

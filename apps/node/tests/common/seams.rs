@@ -57,6 +57,33 @@ impl SignInAdmission for RecordingAdmission {
     }
 }
 
+/// `Logins::any_on` as the test sets it, behind a gate of its own (U0-S's `Logins` is a stub
+/// until L1a). Counts the decisions it answered.
+#[derive(Default)]
+pub struct LoginsOn {
+    pub on: std::sync::atomic::AtomicBool,
+    pub gate: tokio::sync::Mutex<()>,
+    pub decisions: AtomicU32,
+}
+
+impl LoginsOn {
+    pub fn new(on: bool) -> Arc<Self> {
+        Arc::new(Self { on: on.into(), ..Self::default() })
+    }
+}
+
+impl alethio_node::process::sandbox::LaunchGate for LoginsOn {
+    fn decide<'a>(&'a self, register: Box<dyn FnOnce(bool) + Send + 'a>) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let _gate = self.gate.lock().await;
+            let on = self.on.load(Ordering::SeqCst);
+            self.decisions.fetch_add(1, Ordering::SeqCst);
+            register(on);
+            on
+        })
+    }
+}
+
 /// Records every `fail_turn` in order.
 #[derive(Default)]
 pub struct RecordingTurns {

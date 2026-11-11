@@ -1,6 +1,7 @@
 //! `alethio-node`: `enroll` claims a node pairing code, `serve` runs the node link, the
 //! harness supervisor and the loopback gateway and hub. `secrets`, `mcp` and `harnesses` are
-//! the node's local-user commands. `guard` runs one program and kills its group when its parent dies. `run-once` (feature `test-auto-allow` only) runs one session
+//! the node's local-user commands. `guard` runs one program and kills its group when its parent dies; `guard --self-test` is the
+//! sandbox self-test's probe, run by the node under the profile. `run-once` (feature `test-auto-allow` only) runs one session
 //! with no control plane and every approval allowed, for `smoke-acp.sh`.
 
 use std::io::Read as _;
@@ -48,7 +49,8 @@ const USAGE: &str = "usage:
   alethio-node endpoints list --data <dir>
   alethio-node repo push <repo> --dir <git dir> [--trunk main] --data <dir>
   alethio-node repo clone <repo> <dest> --data <dir>
-  alethio-node guard --parent <pid> --grace-ms <n> -- <program> <args…>";
+  alethio-node guard --parent <pid> --grace-ms <n> -- <program> <args…>
+  alethio-node guard --self-test --node-pid <pid> --user-home <dir> --canary <file> --outside <file> --socket <path> --session-home <dir>";
 
 struct Args(Vec<String>);
 
@@ -173,6 +175,22 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: G
     Ok(Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env })
 }
 
+/// The sandbox every launch takes while a login is on (M5.2 §1.9), or why the node has none.
+#[cfg(target_os = "macos")]
+fn node_sandbox(data: &Path, work_root: &Path, harness_dir: &Path) -> std::result::Result<Arc<alethio_node::process::sandbox::Sandbox>, String> {
+    use alethio_node::process::sandbox::{NodeDirs, Sandbox, SandboxData};
+    let sandbox_data = SandboxData::bundled();
+    let node_dirs = NodeDirs::from_env(&sandbox_data, data, work_root, harness_dir, None)?;
+    let exe = std::env::current_exe().map_err(|e| format!("this executable: {e}"))?;
+    Ok(Arc::new(Sandbox::new(sandbox_data, node_dirs, exe)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn node_sandbox(data: &Path, work_root: &Path, harness_dir: &Path) -> std::result::Result<Arc<alethio_node::process::sandbox::Sandbox>, String> {
+    let _ = (data, work_root, harness_dir);
+    Err("no sandbox on this OS".into())
+}
+
 async fn serve(args: Args) -> Result<ExitCode> {
     let hooks = TestHooks::parse(&args.0, |k| std::env::var(k).ok())?;
     if refuse_to_start(&hooks) {
@@ -270,7 +288,17 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let sup = Supervisor::new(store.clone(), Config { data_dir: data.clone(), work_root, paths, policy: Policy::AskUser, local });
     sup.set_max_live(max_live);
     let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain), plan, store.redactor.clone(), hooks.openai()));
-    plan_gateway.set_plan(PlanDeps { broker, plan, turns: sup.clone() });
+    plan_gateway.set_plan(PlanDeps { broker: broker.clone(), plan, turns: sup.clone() });
+    let sandbox = node_sandbox(&data, &work_root_for_providers, &harness_dir_for_providers);
+    match &sandbox {
+        Ok(s) => match s.self_test().await {
+            alethio_node::process::sandbox::SandboxHealth::Ok => eprintln!("serve: sandbox self-test ok"),
+            alethio_node::process::sandbox::SandboxHealth::Failed(why) => eprintln!("serve: sandbox self-test failed: {why}"),
+        },
+        Err(why) => eprintln!("serve: no sandbox: {why}"),
+    }
+    let logins = Arc::new(alethio_node::logins::Logins::new(broker));
+    sup.set_confine(supervisor::Confine { logins, sandbox, no_sandbox: hooks.no_sandbox, env_capture: hooks.env_capture_leaf.clone() });
     let dolt = alethio_node::workspace::dolt::DoltProvider::new(&work_root_for_providers, store.node().clone(), &data.join("bin/dolt"));
     let repo = Arc::new(alethio_node::workspace::repo::RepoProvider::new(&work_root_for_providers, store.node().clone(), upstream, &local_url, store.redactor.clone()));
     sup.add_providers(vec![Arc::new(dolt), repo.clone()]);
@@ -536,9 +564,30 @@ async fn serve_until_term(args: Args) -> Result<ExitCode> {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let mut os_argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+fn main() -> ExitCode {
+    let os_argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // Before any runtime opens a descriptor: the self-test checks it holds none above 2.
+    if os_argv.len() >= 2 && os_argv[0] == "guard" && os_argv[1] == "--self-test" {
+        use alethio_node::process::sandbox;
+        let code = match sandbox::SelfTestArgs::parse(&os_argv[2..]) {
+            Ok(a) => sandbox::run_probe(&a),
+            Err(e) => {
+                eprintln!("alethio-node: {e}");
+                alethio_node::process::guard::EXIT_GUARD_FAILED
+            }
+        };
+        return ExitCode::from(code);
+    }
+    match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt.block_on(async_main(os_argv)),
+        Err(e) => {
+            eprintln!("alethio-node: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn async_main(mut os_argv: Vec<std::ffi::OsString>) -> ExitCode {
     if os_argv.first().is_some_and(|c| c == "guard") {
         use alethio_node::process::guard;
         let code = match guard::GuardArgs::parse(os_argv.split_off(1)) {

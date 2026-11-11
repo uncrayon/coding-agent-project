@@ -187,6 +187,50 @@ impl Tree {
     }
 }
 
+impl Tree {
+    /// `alethio-node guard --self-test` under `spec` (bare when None), started straight from
+    /// this process: each probe's outcome, the planted socket listening in `root`.
+    pub fn probe(&self, spec: Option<&SandboxSpec>, node_pid: u32) -> Vec<(String, String)> {
+        self.probe_at(spec, node_pid, &self.root.join("p.sock"))
+    }
+
+    /// `probe` with the listening socket at `socket`.
+    pub fn probe_at(&self, spec: Option<&SandboxSpec>, node_pid: u32, socket: &Path) -> Vec<(String, String)> {
+        let _ = std::fs::remove_file(socket);
+        let _listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        let mut args: Vec<String> = vec!["guard".into(), "--self-test".into(), "--node-pid".into(), node_pid.to_string()];
+        for (flag, p) in [
+            ("--user-home", self.node.home.clone()),
+            ("--canary", self.canary("data/node.sqlite").path.clone()),
+            ("--outside", self.canary("cred_env/auth.json").path.clone()),
+            ("--socket", socket.to_path_buf()),
+            ("--session-home", self.session_home()),
+        ] {
+            args.extend([flag.to_string(), s(&p)]);
+        }
+        let exe = Path::new(env!("CARGO_BIN_EXE_alethio-node"));
+        let ran = match spec {
+            Some(spec) => {
+                let mut spec = spec.clone();
+                spec.home_readable.push(exe.to_path_buf());
+                self.exec(sandbox::command(&spec, exe, &args))
+            }
+            None => {
+                let mut c = Command::new(exe);
+                c.args(&args);
+                self.exec(c)
+            }
+        };
+        ran.out.lines().filter_map(|l| l.split_once(' ')).map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+}
+
+/// The outcome `probe` recorded for `name`.
+pub fn outcome<'a>(got: &'a [(String, String)], name: &str) -> &'a str {
+    got.iter().find(|(n, _)| n == name).map(|(_, o)| o.as_str()).unwrap_or_else(|| panic!("no probe {name} in {got:?}"))
+}
+
 #[derive(Debug)]
 pub struct Ran {
     pub code: Option<i32>,

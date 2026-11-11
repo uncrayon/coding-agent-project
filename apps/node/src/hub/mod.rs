@@ -209,7 +209,8 @@ impl Hub {
             }
             let dir = session_home.join("mcp").join(name.as_str());
             let log = session_home.join("mcp").join(format!("{name}.stderr"));
-            let started = match Downstream::spawn(command, args, vars, &dir, &log).await {
+            let launch = crate::process::LaunchSpec { program: command.into(), args: args.clone(), env: vars, cwd: dir.clone() };
+            let started = match Downstream::spawn(&launch, &log).await {
                 Ok(d) => d,
                 Err(e) => {
                     out.errors.push(format!("mcp server {name}: {e}"));

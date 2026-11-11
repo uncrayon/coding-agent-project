@@ -67,6 +67,17 @@ pub fn spawn(spec: &LaunchSpec, stderr: Stdio) -> std::io::Result<Spawned> {
     Ok(Spawned { child, pgid: pid, start_time })
 }
 
+/// Copies a child's piped stderr into `log`. The child gets a pipe, not the file: under the
+/// profile the log's dir is denied, and a program that checks its stdio (node aborts when
+/// `fstat` of fd 2 fails) would not start.
+pub fn copy_stderr(child: &mut tokio::process::Child, log: std::fs::File) {
+    if let Some(mut err) = child.stderr.take() {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut err, &mut tokio::fs::File::from_std(log)).await;
+        });
+    }
+}
+
 /// Records a group spawned elsewhere (the hub's MCP servers) so `kill_all` covers it.
 pub fn track(pgid: i32) {
     if let Some(start) = proc_start_time(pgid) {
