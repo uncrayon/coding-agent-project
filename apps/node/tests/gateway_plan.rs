@@ -534,9 +534,9 @@ mod routes {
     async fn a_gateway_without_set_plan_resolves_no_plan_model() {
         let r = rig("plan-unset", &["gpt-5.5"], false).await;
         let (session, plan) = r.plan_token(&["gpt-5.5"]);
-        for model in ["gpt-5.5", "gpt-6-sol"] {
+        for (model, want) in [("gpt-5.5", (403, json!("model_out_of_scope"))), ("gpt-6-sol", (404, json!("model_not_found")))] {
             let (status, body) = status_and_body(r.post(&plan, &plan_req(model)).await).await;
-            assert_eq!((status, body["error"]["type"].clone()), (404, json!("model_not_found")), "{model}");
+            assert_eq!((status, body["error"]["type"].clone()), want, "{model}: the keyed route names gpt-5.5, nothing names gpt-6-sol");
         }
         let (_, listed) = status_and_body(r.get(Some(&plan), "/openai/v1/models").await).await;
         assert_eq!(listed["data"], json!([]));

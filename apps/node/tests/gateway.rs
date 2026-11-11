@@ -494,10 +494,10 @@ async fn a_plan_token_with_no_plan_route_resolves_nothing() {
     let mut r = rig(canned("anthropic_messages-json.json"), None).await;
     let grant = Grant { session: r.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), route: TokenRoute::Plan, models: vec!["deepseek-flash".into(), "alias".into()] };
     r.token = r.tokens.mint(grant).expose().to_string();
-    for model in ["deepseek-flash", "alias", "claude-3-5-haiku-latest"] {
+    for (model, status) in [("deepseek-flash", 403), ("alias", 403), ("claude-3-5-haiku-latest", 404)] {
         let mut req = anthropic_req(false);
         req["model"] = json!(model);
-        assert_eq!(r.post("/anthropic/v1/messages", &req).await.status(), 404, "{model}");
+        assert_eq!(r.post("/anthropic/v1/messages", &req).await.status(), status, "{model}: a keyed id is out of a plan token's scope, an unknown one is not found");
     }
     assert!(r.seen.lock().unwrap().is_empty(), "nothing went upstream");
 }

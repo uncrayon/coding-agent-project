@@ -749,6 +749,13 @@ impl Gateway {
             return self.refused(grant, r, StatusCode::UNSUPPORTED_MEDIA_TYPE, ModelCallOutcome::GatewayError, "encoded_body_unsupported", plan_error("encoded_body_unsupported"));
         }
         let Some(route) = route else {
+            let other_route = match grant.route {
+                TokenRoute::Gateway => self.plan.get().is_some_and(|p| p.broker.models().iter().any(|m| m.slug == requested)),
+                TokenRoute::Plan => self.profile.models.iter().any(|m| m.id == requested),
+            };
+            if other_route {
+                return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedScope, "model_out_of_scope");
+            }
             return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "model_not_found");
         };
         if !grant.models.contains(&route.id) {
