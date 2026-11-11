@@ -724,7 +724,7 @@ impl Supervisor {
         let confined_spec = match &confined {
             Some(c) => {
                 let unwrapped = spec.clone();
-                c.sandbox.session_spec(&c.session, network).and_then(|s| c.sandbox.wrap(&s, &mut spec)).map(|()| unwrapped)
+                c.sandbox.session_spec(&c.session, network).and_then(|s| process::sandbox::make_fixed_dirs(&s).and_then(|()| c.sandbox.wrap(&s, &mut spec))).map(|()| unwrapped)
             }
             None => Ok(spec.clone()),
         };

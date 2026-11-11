@@ -521,6 +521,22 @@ mod write {
         (r.code == Some(0), r.err.contains("Operation not permitted"))
     }
 
+    /// dsh's gateway launch writes no home file, so `.dsh` did not exist, and dsh's first
+    /// `mkdir -p ~/.dsh/profiles/acp` met the fixed-dir deny on `.dsh` and dsh exited.
+    #[test]
+    fn a_fresh_session_home_gets_its_fixed_dirs_so_a_tree_can_fill_them_but_not_replace_them() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = t.spec();
+        let home = t.session_home();
+        let _ = std::fs::remove_dir_all(home.join(".dsh"));
+        let mkdir = |t: &Tree| t.sh(Some(&spec), "mkdir -p \"$1/.dsh/profiles/acp\"", &[s(&home)]).code;
+        assert_ne!(mkdir(&t), Some(0), "the tree cannot make a fixed dir itself");
+        sandbox::make_fixed_dirs(&spec).unwrap();
+        assert_eq!(mkdir(&t), Some(0), "inside a fixed dir made for it, it can");
+        assert_ne!(t.sh(Some(&spec), "mv \"$1/.dsh\" \"$1/.dsh-moved\"", &[s(&home)]).code, Some(0), "and still cannot move it");
+        assert_eq!(write(&t, Some(&spec), &home.join(".dsh/cordis.patch.yml")), (false, true), "nor write the approval file in it");
+    }
+
     #[test]
     fn a_write_to_each_of_zshrc_launchagents_local_bin_cargo_bin_nvm_opt_homebrew_bin_and_the_claude_versions_dir_fails() {
         let t = Tree::new(DataDir::InHome);

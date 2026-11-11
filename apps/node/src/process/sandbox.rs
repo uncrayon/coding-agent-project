@@ -172,6 +172,16 @@ impl Sandbox {
     }
 }
 
+/// Makes each of `spec`'s fixed dirs that does not exist yet. The profile denies a tree creating
+/// a fixed dir, so a harness whose launch wrote no file there (dsh on the gateway and its `.dsh`)
+/// could not make it and then could not start.
+pub fn make_fixed_dirs(spec: &SandboxSpec) -> Result<(), String> {
+    for d in &spec.fixed_dirs {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    Ok(())
+}
+
 /// `-p <profile>` and one `-D NAME=path` per parameter.
 fn argv(spec: &SandboxSpec) -> Vec<OsString> {
     let (text, params) = profile(spec);
