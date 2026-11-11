@@ -9,6 +9,7 @@ pub mod event;
 pub mod frames;
 pub mod ids;
 pub mod jcs;
+pub mod login_policy;
 pub mod parse;
 pub mod registry;
 pub mod replication;

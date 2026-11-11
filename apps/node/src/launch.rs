@@ -448,6 +448,7 @@ fn info(p: &Profile, paths: &HarnessPaths, models: &[String], tmp: &Path) -> Har
         approval_model: p.approval,
         auth: AuthMode::GatewayApiKey,
         probe: None,
+        logins: Vec::new(),
     }
 }
 

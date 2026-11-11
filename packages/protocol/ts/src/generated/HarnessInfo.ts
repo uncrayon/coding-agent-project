@@ -5,6 +5,7 @@ import type { Effort } from "./Effort.ts";
 import type { HarnessId } from "./HarnessId.ts";
 import type { HarnessProbe } from "./HarnessProbe.ts";
 import type { HarnessState } from "./HarnessState.ts";
+import type { LoginOffer } from "./LoginOffer.ts";
 
 export type HarnessInfo = { id: HarnessId, 
 /**
@@ -27,4 +28,8 @@ state: HarnessState, detail: string | null, approval_model: ApprovalModel, auth:
  * M5: the node's probe of this harness. Absent in an M4 hello. A `broken` harness with
  * `probe.next_at` set is retrying; with `probe.attempt` 0 it is still starting.
  */
-probe?: HarnessProbe, };
+probe?: HarnessProbe, 
+/**
+ * M5.2: the logins this harness can run on here. Absent (an M5.1 hello) is none.
+ */
+logins?: Array<LoginOffer>, };

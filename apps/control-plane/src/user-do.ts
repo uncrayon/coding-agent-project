@@ -168,6 +168,7 @@ function queuedSummary(a: InitArgs): SessionSummary {
     effort: a.effort ?? null,
     registry_version: (a.registry?.version ?? 0) as RegistryVersion,
     spend_nanousd: 0,
+    source: null,
     ...(a.tree ? { tree: a.tree } : {}),
   };
 }
@@ -856,7 +857,7 @@ export class UserDO extends DurableObject<Env> {
       }
       const created = await this.createSession(
         NO_DEVICE,
-        { client_request_id: o.message_id, prompt: o.prompt, node: e.node, harness: o.profile.harness!, model: o.profile.model!, repo, effort: o.profile.effort, limits: o.limits, approval_floor: e.approval_floor ?? "per_tool", nodes: null, on_offline: null, move_after_ms: null, conversation: null },
+        { client_request_id: o.message_id, prompt: o.prompt, node: e.node, harness: o.profile.harness!, model: o.profile.model!, repo, effort: o.profile.effort, limits: o.limits, approval_floor: e.approval_floor ?? "per_tool", nodes: null, on_offline: null, move_after_ms: null, conversation: null, source: null },
         {
           origin: "a2a",
           endpoint: e.name,

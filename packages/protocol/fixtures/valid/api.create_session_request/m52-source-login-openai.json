@@ -1,0 +1,17 @@
+{
+  "client_request_id": "cr_m52_login",
+  "prompt": "create hello.txt containing hi",
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "harness": "codex",
+  "model": "gpt-5.5",
+  "repo": {
+    "provider": "node_local",
+    "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+    "name": "scratch"
+  },
+  "effort": "high",
+  "source": {
+    "kind": "login",
+    "provider": "openai"
+  }
+}

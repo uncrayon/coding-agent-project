@@ -220,6 +220,9 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub conversation: Option<ConversationInfo>,
+    /// M5.2. Absent (an M5.1 summary) is null: `gateway`.
+    #[serde(default)]
+    pub source: Option<ModelSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -269,6 +272,9 @@ pub struct CreateSessionRequest {
     /// M5.1: a root that stays open between turns. Absent or null is false (M1 to M5 bodies).
     #[serde(default)]
     pub conversation: Option<bool>,
+    /// M5.2. Absent or null is `gateway`.
+    #[serde(default)]
+    pub source: Option<ModelSource>,
 }
 
 fn move_after_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -517,6 +523,46 @@ pub enum ApiError {
     NotConversation,
     /// 409: a message to a conversation already at its `max_turns`.
     TurnLimit { max_turns: u32 },
+    /// M5.2. 409 at create, or at the phone's `SetLogin` route. `why` names the first refusal.
+    LoginUnavailable { provider: LoginProvider, why: LoginRefusal },
+    /// M5.2. 503 at the `SetLogin` route: the node was not connected, or its socket closed
+    /// before it answered. The control plane never retries.
+    NodeOffline,
+    /// M5.2. 504 at the `SetLogin` route: the node stayed connected but sent no `SetLoginResult`
+    /// within 60 s. The action may still finish on the computer; Check shows the outcome.
+    NodeTimeout,
+}
+
+/// Phase 2 adds `Off`, `UnofficialBinary`, `ExcludesOtherLogin` and `NoticeNotShown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum LoginRefusal {
+    ForbiddenByPolicy,
+    NodeTooOld,
+    Busy,
+    SignedOut,
+    Expired,
+    NotEligible,
+    Unavailable,
+    NoSandbox,
+    SandboxFailed,
+    /// A sign-in while sessions launched without the profile are live.
+    UnsandboxedSessionsLive,
+    /// A sign-in while signed in, not eligible or locked: sign out first.
+    AlreadySignedIn,
+    /// A sign-out while the grant's key in the login keychain cannot be read now. Only the
+    /// setup window and the CLI offer "Sign out anyway".
+    Locked,
+}
+
+/// The phone's `SetLogin` route body, reused as the setup window's `set_login` IPC argument.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct SetLoginRequest {
+    pub provider: LoginProvider,
+    pub action: crate::frames::LoginAction,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -530,5 +576,5 @@ pub enum BusyWhy {
 }
 
 crate::object_only!(TreeRef, NodeAgent, NodeView, MeLinksRequest, MeLinksResponse, LoginRequest, MirrorSettings, RepoPutRequest, RepoRefTip, RepoPutResponse);
-crate::object_only!(UserSettings, ConversationInfo, SendMessageRequest);
+crate::object_only!(UserSettings, ConversationInfo, SendMessageRequest, SetLoginRequest);
 crate::object_only!(PairClaimRequest, PairClaimResponse, PairCodesRequest, PairCodesResponse, PairStateResponse, MeResponse, NodeSummary, SessionSummary, CreateSessionRequest, CreateSessionResponse, EventsPage, SeqResponse, StreamFrame, DecideRequest, CancelSessionRequest, ApiError);

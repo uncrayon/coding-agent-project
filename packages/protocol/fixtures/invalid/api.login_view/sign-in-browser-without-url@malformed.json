@@ -1,0 +1,14 @@
+{
+  "provider": "openai",
+  "state": "signed_out",
+  "sign_in": {
+    "t": "browser"
+  },
+  "used_by": [
+    "codex",
+    "pi",
+    "dsh"
+  ],
+  "unsandboxed_live": 0,
+  "sign_out_offered": false
+}

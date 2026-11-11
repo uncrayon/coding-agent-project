@@ -3,6 +3,7 @@ import type { ClaudeCli } from "./ClaudeCli.ts";
 import type { CredentialView } from "./CredentialView.ts";
 import type { HarnessInfo } from "./HarnessInfo.ts";
 import type { LanView } from "./LanView.ts";
+import type { LoginView } from "./LoginView.ts";
 import type { NodeLinkView } from "./NodeLinkView.ts";
 import type { PhonePairing } from "./PhonePairing.ts";
 import type { ProductInfo } from "./ProductInfo.ts";
@@ -13,4 +14,8 @@ export type DesktopStatus = { product: ProductInfo, sidecars: Array<SidecarView>
 /**
  * M5.1: which credential the shell holds for the main window.
  */
-credential: CredentialView, };
+credential: CredentialView, 
+/**
+ * M5.2: one per login provider the node can offer.
+ */
+logins: Array<LoginView>, };

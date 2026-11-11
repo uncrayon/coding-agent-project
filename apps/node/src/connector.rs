@@ -332,6 +332,8 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
                             c.on_grant(&root, &lease);
                         }
                     }
+                    // The control plane sends these only to a node whose hello names `logins`, which no node does yet.
+                    CpToNode::SetLogin { .. } | CpToNode::LoginsOff { .. } => {}
                     CpToNode::Moved { to, reason, url } => {
                         if let (Some(c), Some(u)) = (opts.cps.as_deref(), url.as_deref()) {
                             c.on_moved(&to, u);

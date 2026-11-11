@@ -1,0 +1,9 @@
+{
+  "provider": "openai",
+  "state": "signed_out",
+  "sign_in": {
+    "t": "idle"
+  },
+  "unsandboxed_live": 0,
+  "sign_out_offered": false
+}

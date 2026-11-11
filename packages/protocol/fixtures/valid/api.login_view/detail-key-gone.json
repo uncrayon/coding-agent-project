@@ -1,0 +1,15 @@
+{
+  "provider": "openai",
+  "state": "unavailable",
+  "sign_in": {
+    "t": "idle"
+  },
+  "used_by": [
+    "codex",
+    "pi",
+    "dsh"
+  ],
+  "unsandboxed_live": 0,
+  "sign_out_offered": false,
+  "detail": "key_gone"
+}

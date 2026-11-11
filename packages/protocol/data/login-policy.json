@@ -1,0 +1,38 @@
+{
+  "comment": "Narrows LOGIN_PAIRS in apps/node/src/auth.rs (ARCHITECTURE §6.2).",
+  "providers": {
+    "openai": { "harnesses": ["codex", "pi", "dsh"], "max_live": 4,
+                "sign_in": { "broker": "chatgpt" } }
+  },
+  "labels": {
+    "openai": {
+      "title": "Sign in with ChatGPT", "group": "Your ChatGPT plan", "block": "Sign in with ChatGPT",
+      "button": "Continue with ChatGPT", "picker_note": "Using ChatGPT plan",
+      "first_use": "You're using your ChatGPT plan", "first_use_body": "Eligible usage in this app uses your ChatGPT plan.",
+      "first_use_ok": "Got it", "manage": "Manage usage",
+      "manage_url": "https://chatgpt.com/settings/usage",
+      "intro": "One sign-in lets {used_by} on this computer use your ChatGPT plan. Alethio holds the sign-in, and the harnesses never see it. Your plan's limits are shared with your other ChatGPT apps. The sign-in is tied to the ChatGPT workspace you choose the first time.",
+      "consent": "Let Alethio use my ChatGPT plan for sessions I start from any of my devices, including while I am away from this computer.",
+      "sandbox_note": "While you are signed in, every session on this computer runs in a sandbox. {breaks} If agents ran here before without it, restart this computer first.",
+      "signed_in": "Signed in. Used by {used_by}.",
+      "expired": "Your ChatGPT sign-in expired. Sign in again.",
+      "not_eligible": "ChatGPT plan usage is not available for this account. Check Usage in your ChatGPT settings.",
+      "unavailable": "ChatGPT is not answering right now. Plan sessions will try again.",
+      "locked": "Alethio cannot read its key in your login keychain. Unlock the keychain, then Check again.",
+      "key_gone": "Alethio's key for this sign-in is gone from your login keychain. Sign out, then sign in again.",
+      "refresh_stopped": "ChatGPT did not confirm a sign-in renewal, so Alethio stopped renewing it. Check again to retry.",
+      "backoff": "Alethio asked ChatGPT too often in the last hour. Check again later.",
+      "port_busy": "Another app's ChatGPT sign-in is using this computer's sign-in port. Finish or close it, then try again.",
+      "revoke_failed": "Signed out here. To disconnect Alethio fully, open ChatGPT settings, Usage.",
+      "other_account": "This is a different ChatGPT account from the one this computer signed in with. Sign out and forget that account first. The entry you approved for this computer stays in ChatGPT settings, Usage, for you to remove.",
+      "reregister": "ChatGPT no longer accepts this computer's registration. Signing in again registers it again and adds a new entry in ChatGPT settings, Usage, where you can remove the one you approved before.",
+      "usage_limit": "Usage limit reached. Try again at {time}.",
+      "usage_limit_no_time": "Usage limit reached.",
+      "turn_cap": "This turn used its {n} plan calls.",
+      "hourly_cap": "This computer used its {n} plan calls this hour; try again at {time}.",
+      "too_long": "This conversation is too long for your ChatGPT plan. Start a new session, or compact this one first.",
+      "refused": "The ChatGPT plan refused this request ({param}).",
+      "spend": "Your ChatGPT plan pays. Its limits are shared with your other ChatGPT apps."
+    }
+  }
+}

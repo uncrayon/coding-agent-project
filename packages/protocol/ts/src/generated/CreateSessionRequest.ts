@@ -2,6 +2,7 @@
 import type { ApprovalFloor } from "./ApprovalFloor.ts";
 import type { Effort } from "./Effort.ts";
 import type { HarnessId } from "./HarnessId.ts";
+import type { ModelSource } from "./ModelSource.ts";
 import type { NodeAllow } from "./NodeAllow.ts";
 import type { NodeId } from "./NodeId.ts";
 import type { OnOffline } from "./OnOffline.ts";
@@ -40,4 +41,8 @@ move_after_ms: number | null,
 /**
  * M5.1: a root that stays open between turns. Absent or null is false (M1 to M5 bodies).
  */
-conversation: boolean | null, };
+conversation: boolean | null, 
+/**
+ * M5.2. Absent or null is `gateway`.
+ */
+source: ModelSource | null, };

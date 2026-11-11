@@ -1,0 +1,6 @@
+{
+  "provider": "google",
+  "action": {
+    "kind": "check"
+  }
+}

@@ -22,4 +22,9 @@ status: number, outcome: ModelCallOutcome,
 /**
  * The stream ended before its final usage.
  */
-partial: boolean, tokens: TokenCounts | null, cost: Cost | null, usage_raw: UsageRaw | null, started_at: string, ttfb_ms: number | null, duration_ms: number, request_bytes: number, response_bytes: number, error: string | null, };
+partial: boolean, tokens: TokenCounts | null, cost: Cost | null, usage_raw: UsageRaw | null, started_at: string, ttfb_ms: number | null, duration_ms: number, request_bytes: number, response_bytes: number, error: string | null, 
+/**
+ * M5.2: OpenAI's opaque request id on a failed plan call, for the person to quote to
+ * OpenAI. Never another header's value.
+ */
+upstream_request_id?: string, };

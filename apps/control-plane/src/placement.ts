@@ -95,7 +95,7 @@ export function place(need: Need, nodes: NodeRow[]): Placed {
 }
 
 /** The `need` part of a `placement` event. */
-export const needOf = (need: Need): PlacementNeed => ({ harness: need.harness, model: need.model, provider: need.provider });
+export const needOf = (need: Need): PlacementNeed => ({ harness: need.harness, model: need.model, provider: need.provider, source: { kind: "gateway" } });
 
 /** One line for a refusal: each ineligible machine and why. */
 export function refusal(p: Extract<Placed, { ok: false }>): string {

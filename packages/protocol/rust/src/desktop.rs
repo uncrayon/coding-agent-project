@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{DeviceId, HarnessInfo, NodeId, ProviderId};
+use crate::{DeviceId, HarnessId, HarnessInfo, LoginProvider, LoginState, NodeId, ProviderId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +128,75 @@ pub struct DesktopStatus {
     pub data_dir: String,
     /// M5.1: which credential the shell holds for the main window.
     pub credential: CredentialView,
+    /// M5.2: one per login provider the node can offer.
+    pub logins: Vec<LoginView>,
+}
+
+/// M5.2: one login as the setup window shows it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct LoginView {
+    pub provider: LoginProvider,
+    pub state: LoginState,
+    pub sign_in: SignIn,
+    /// The harnesses this login serves on this node: the compiled pairs, narrowed by the login
+    /// policy and by what is installed.
+    pub used_by: Vec<HarnessId>,
+    /// Sessions launched without the sandbox profile, which block a sign-in.
+    pub unsandboxed_live: u32,
+    /// Why the state reads `unavailable` when the broker knows, or a boot-finished sign-out that
+    /// was unproven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail: Option<LoginDetail>,
+    /// Sign out is offered whatever `state` says, `expired` and `sandbox_failed` included.
+    #[serde(default)]
+    pub sign_out_offered: bool,
+}
+
+/// Phase 2 adds `Terminal { command }` for the Claude login.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export)]
+pub enum SignIn {
+    /// A ChatGPT sign-in waiting in the browser. Held in memory, never in run/state.json.
+    Browser { url: String },
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum LoginDetail {
+    /// The grant's key cannot be read now.
+    Locked,
+    /// The grant's key is confirmed gone.
+    KeyGone,
+    /// A `Stopped` refresh and no valid access token.
+    RefreshStopped,
+    /// A Check the backoff or the hourly refresh cap held back.
+    Backoff,
+    /// `signed_out` after a boot finished an unproven sign-out.
+    RevokeFailed,
+}
+
+/// The `chatgpt_sign_in` IPC argument. The `set_login` IPC takes `SetLoginRequest` for `check`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct ChatgptSignInRequest {
+    pub consent_background_use: bool,
+}
+
+/// The `chatgpt_sign_out` IPC argument (online, or `--offline` when the node is down).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct ChatgptSignOutRequest {
+    pub forget_registration: bool,
+    pub without_revoking: bool,
 }
 
 /// M5.1 (docs/M5.1-PLAN.md §1.4): where the desktop credential is kept at rest.
@@ -201,7 +270,7 @@ pub enum ClaimCodeReply {
     Rejected { reason: String },
 }
 
-crate::object_only!(ClaimCodeRequest);
+crate::object_only!(ClaimCodeRequest, LoginView, SignIn, ChatgptSignInRequest, ChatgptSignOutRequest);
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]

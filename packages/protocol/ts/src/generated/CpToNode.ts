@@ -7,6 +7,9 @@ import type { CpId } from "./CpId.ts";
 import type { EventId } from "./EventId.ts";
 import type { HubCallId } from "./HubCallId.ts";
 import type { Job } from "./Job.ts";
+import type { LoginAction } from "./LoginAction.ts";
+import type { LoginCallId } from "./LoginCallId.ts";
+import type { LoginProvider } from "./LoginProvider.ts";
 import type { MovedReason } from "./MovedReason.ts";
 import type { NodeId } from "./NodeId.ts";
 import type { NodeSeq } from "./NodeSeq.ts";
@@ -29,4 +32,4 @@ capability_updates?: boolean, } | { "t": "ack", session: SessionId, acks: Array<
 /**
  * `to`'s public URL, for a node that has not yet been welcomed with it.
  */
-url?: string, } | { "t": "budget_grant", root: SessionId, lease: BudgetLease, };
+url?: string, } | { "t": "budget_grant", root: SessionId, lease: BudgetLease, } | { "t": "set_login", call: LoginCallId, provider: LoginProvider, action: LoginAction, } | { "t": "logins_off", providers: Array<LoginProvider>, };

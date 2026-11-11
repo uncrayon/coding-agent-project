@@ -83,10 +83,15 @@ api_bodies! {
     "credential_view" => crate::desktop::CredentialView,
     "claim_code_request" => crate::desktop::ClaimCodeRequest,
     "claim_code_reply" => crate::desktop::ClaimCodeReply,
+    "model_source" => crate::event::ModelSource,
+    "set_login_request" => SetLoginRequest,
+    "login_view" => crate::desktop::LoginView,
+    "chatgpt_sign_in_request" => crate::desktop::ChatgptSignInRequest,
+    "chatgpt_sign_out_request" => crate::desktop::ChatgptSignOutRequest,
 }
 
-const NODE_TO_CP: &[&str] = &["hello", "capabilities", "events", "job_ack", "coord", "budget_lease"];
-const CP_TO_NODE: &[&str] = &["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant"];
+const NODE_TO_CP: &[&str] = &["hello", "capabilities", "events", "job_ack", "coord", "budget_lease", "set_login_result"];
+const CP_TO_NODE: &[&str] = &["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant", "set_login", "logins_off"];
 
 pub fn variants() -> Vec<String> {
     let mut out = Vec::new();

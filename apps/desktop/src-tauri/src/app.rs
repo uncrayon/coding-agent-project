@@ -648,6 +648,7 @@ impl App {
             lan: snap.lan.clone(),
             data_dir: self.dirs.root.display().to_string(),
             credential: snap.credential.clone(),
+            logins: Vec::new(),
         }
     }
 

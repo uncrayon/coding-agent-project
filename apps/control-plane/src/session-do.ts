@@ -320,6 +320,7 @@ export class SessionDO extends DurableObject<Env> {
       effort: info.effort ?? null,
       registry_version: (info.registry_version ?? 0) as RegistryVersion,
       spend_nanousd: f.spend_nanousd,
+      source: null,
       ...(info.tree ? { tree: info.tree } : {}),
       ...(info.conversation
         ? { conversation: { turn: this.turns(), max_turns: info.conversation.max_turns, ends_at: iso(Date.parse(info.created_at) + info.conversation.wall_ms) } }

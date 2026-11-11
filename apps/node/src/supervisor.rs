@@ -189,7 +189,7 @@ impl Supervisor {
     /// background; a decision or cancel is answered by the running session.
     pub async fn handle_job(self: &Arc<Self>, session: SessionId, job: Job) -> JobResult {
         match job {
-            Job::StartSession { prompt, harness, model, effort, repo, registry, agent } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent }) {
+            Job::StartSession { prompt, harness, model, effort, repo, registry, agent, source: _ } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent }) {
                 Ok(_) => JobResult::Ok,
                 Err(reason) => JobResult::Failed { reason },
             },
@@ -225,7 +225,7 @@ impl Supervisor {
         if self.live().len() >= self.max_live.load(std::sync::atomic::Ordering::SeqCst) {
             let row = SessionRow { session: session.to_string(), harness: start.harness.to_string(), model: start.model.clone(), state: "failed".into(), ..Default::default() };
             self.store.put_session(&row).map_err(|e| e.to_string())?;
-            let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node_busy".into()), turn: None });
+            let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node_busy".into()), turn: None, login: None });
             self.log_one(&session, self.node_actor(), body);
             return Ok(None);
         }
@@ -316,7 +316,7 @@ impl Supervisor {
 
     async fn run(self: &Arc<Self>, session: SessionId, start: Start, mut commands: mpsc::UnboundedReceiver<Command>) -> TurnReport {
         let ulid = ulid_of(&session).to_string();
-        let status = |state, detail: Option<String>| EventBody::Status(StatusChange { state, stop_reason: None, detail, turn: None });
+        let status = |state, detail: Option<String>| EventBody::Status(StatusChange { state, stop_reason: None, detail, turn: None, login: None });
         let agent = start.agent.clone();
         let ws = self.workspace();
         let mut report = TurnReport { worktree: ws.worktree_path(&ulid), ..Default::default() };
@@ -496,7 +496,7 @@ impl Supervisor {
     }
 
     fn finish_failed(&self, session: &SessionId, mut report: TurnReport, detail: &str) -> TurnReport {
-        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None });
+        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None, login: None });
         self.log_one(session, self.node_actor(), body);
         let _ = self.store.set_session_state(session, "failed");
         report.state = "failed".into();
@@ -858,7 +858,7 @@ impl Turn {
         let mut text = prompt.to_string();
         loop {
             let _ = self.sup.store.set_session_state(&self.session, "running");
-            let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None, turn: ctx.as_ref().map(|_| turn) });
+            let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None, turn: ctx.as_ref().map(|_| turn), login: None });
             self.sup.log_one(&self.session, self.sup.node_actor(), running);
             self.answer.clear();
             self.last_answer.clear();
@@ -946,7 +946,7 @@ impl Turn {
         let answer = if self.last_answer.trim().is_empty() { &self.answer } else { &self.last_answer };
         let result = TurnResult { turn, text: tail(answer.trim(), RESULT_TEXT_MAX), stop_reason: stop.to_string(), checks: workspace::file_checks(&ctx.worktree, &ctx.checks) };
         let node = self.sup.node_actor();
-        let idle = EventBody::Status(StatusChange { state: StatusState::Idle, stop_reason: Some(stop.to_string()), detail: None, turn: Some(turn) });
+        let idle = EventBody::Status(StatusChange { state: StatusState::Idle, stop_reason: Some(stop.to_string()), detail: None, turn: Some(turn), login: None });
         let drafts = vec![
             Draft { eid: self.sup.store.mint_eid(), actor: node.clone(), causation_id: None, body: fit(EventBody::Result(result)) },
             Draft { eid: self.sup.store.mint_eid(), actor: node, causation_id: None, body: idle },
@@ -970,7 +970,7 @@ pub fn recover(store: &Store, work_root: &Path) -> Result<(), String> {
         if pending.iter().any(|p| p.session == session) {
             continue;
         }
-        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node restarted mid-turn".into()), turn: None });
+        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node restarted mid-turn".into()), turn: None, login: None });
         store
             .append_with(&session, vec![Draft { eid: store.mint_eid(), actor: Actor::Node { node: store.node().clone() }, causation_id: None, body }], |tx| {
                 tx.execute("UPDATE sessions SET state = 'failed' WHERE session = ?", [session.as_str()]).map(|_| ())

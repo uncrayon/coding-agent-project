@@ -172,7 +172,7 @@ impl Workspace {
         let ulid = &end.session.as_str()["session:".len()..];
         let wt = self.worktree_path(ulid);
         let status_eid = store.mint_eid();
-        let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None, turn: None });
+        let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None, turn: None, login: None });
         let state = state_name(end.state);
         if end.share {
             return finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None);
@@ -293,7 +293,7 @@ impl Workspace {
             if causation == p.status_eid.as_str() {
                 let repo = RepoRef::NodeLocal { node: self.node.clone(), name: self.repo_name_of(&wt)? };
                 let parent = self.git.run(&wt, &["rev-parse", "HEAD^"])?;
-                let status = EventBody::Status(StatusChange { state, stop_reason: p.stop_reason.clone(), detail: None, turn: None });
+                let status = EventBody::Status(StatusChange { state, stop_reason: p.stop_reason.clone(), detail: None, turn: None, login: None });
                 self.complete(store, &p.session, &repo, p.status_eid, status, &p.state, &parent, None)?;
             } else {
                 let status = EventBody::Status(StatusChange {
@@ -301,6 +301,7 @@ impl Workspace {
                     stop_reason: None,
                     detail: Some("node restarted before checkpoint".into()),
                     turn: None,
+                    login: None,
                 });
                 finish(store, &p.session, vec![], p.status_eid, status, "failed", None)?;
             }

@@ -374,6 +374,7 @@ impl Gateway {
             request_bytes: r.request_bytes,
             response_bytes: r.response_bytes,
             error,
+            upstream_request_id: None,
         };
         self.log(grant, call);
     }

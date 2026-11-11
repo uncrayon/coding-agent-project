@@ -1,0 +1,8 @@
+{
+  "t": "set_login_result",
+  "call": "01JC2G7Q8M3X9K4T5V6W7Y8Z9K",
+  "outcome": {
+    "kind": "ok",
+    "revoke_failed": "yes"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "provider": "openai",
+  "action": {
+    "kind": "check"
+  }
+}

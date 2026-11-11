@@ -57,6 +57,7 @@ mod tests {
             approval_model: ApprovalModel::PerTool,
             auth: AuthMode::GatewayApiKey,
             probe: None,
+            logins: Vec::new(),
         }
     }
 

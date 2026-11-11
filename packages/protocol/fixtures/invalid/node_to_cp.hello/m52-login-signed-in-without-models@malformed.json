@@ -1,0 +1,58 @@
+{
+  "t": "hello",
+  "protocol": 1,
+  "node": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B",
+  "name": "laptop",
+  "version": "0.1.0",
+  "capabilities": {
+    "os": "linux-x86_64",
+    "harnesses": [
+      {
+        "id": "codex",
+        "version": "2.1.318",
+        "adapter_version": "0.100.0",
+        "models": [
+          "deepseek-flash"
+        ],
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "state": "ready",
+        "detail": null,
+        "approval_model": "per_tool",
+        "auth": "gateway_api_key",
+        "logins": [
+          {
+            "provider": "openai",
+            "state": "signed_in",
+            "models": []
+          }
+        ]
+      }
+    ],
+    "gateway": {
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "provider": "deepseek",
+          "available": true,
+          "price": {
+            "input_cache_miss_nanousd_per_mtok": 150000000,
+            "output_nanousd_per_mtok": 600000000,
+            "tiered": true
+          }
+        },
+        {
+          "id": "openrouter/deepseek-v4.1-flash",
+          "provider": "openrouter",
+          "available": false,
+          "price": null
+        }
+      ]
+    }
+  },
+  "pending_events": 0
+}
