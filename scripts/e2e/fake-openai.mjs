@@ -185,7 +185,7 @@ export const CASES = {
 
 const sse = (res, ev) => res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
 
-function streamResponse(res, body, reply, { truncate = false, failCode = null, failAfterText = false } = {}) {
+async function streamResponse(res, body, reply, { truncate = false, failCode = null, failAfterText = false } = {}) {
   const respId = id("resp");
   const model = body?.model ?? "fake";
   let seq = 0;
@@ -193,6 +193,10 @@ function streamResponse(res, body, reply, { truncate = false, failCode = null, f
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": id("req"), "openai-organization": "org-fake", "x-codex-primary-used-percent": "1", ...(reply.headers ?? {}) });
   sse(res, { type: "response.created", sequence_number: seq++, response: base });
   sse(res, { type: "response.in_progress", sequence_number: seq++, response: base });
+  if (reply.holdMs) {
+    await new Promise((ok) => setTimeout(ok, reply.holdMs));
+    if (res.destroyed) return;
+  }
   const output = [];
   const wantsEncrypted = Array.isArray(body?.include) && body.include.includes("reasoning.encrypted_content");
   const reasoning = { id: id("rs"), type: "reasoning", summary: [], ...(wantsEncrypted ? { encrypted_content: randomBytes(48).toString("base64") } : {}) };

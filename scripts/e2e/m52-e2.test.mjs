@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { root } from "./lib.mjs";
+import { startFakeOpenai } from "./fake-openai.mjs";
 import { dryRun, stepIds } from "./m52-dryrun.mjs";
 import { acceptedGaps } from "./m52-gap.mjs";
 import { SECRET_PATTERNS, openerArgv, row20Prediction, scanText, switchesInLiveNode, testSwitches, tokenShapedEnvNames, v3Outbound } from "./m52-live.mjs";
@@ -101,4 +102,27 @@ test("the dry run lists all eleven scenarios, the live steps and V5, from the co
   assert.deepEqual(Object.keys(byLetter).sort(), ["a", "b", "h", "l", "o", "p", "q", "r", "s", "w", "x"]);
   const plan = await dryRun();
   assert.equal(plan.line, "OK e2e-plan scenarios=l,p,b,h,q,r,s,a,x,o,w live=v0,v3,v4,xl app=v5");
+});
+
+test("a reply with holdMs sends its stream's headers and first events, then holds the rest", async () => {
+  const fake = await startFakeOpenai();
+  try {
+    fake.script({ kind: "text", text: "held", holdMs: 400 });
+    const t0 = Date.now();
+    const res = await fetch(`${fake.url}/v1/responses`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "m", stream: true, input: "hi" }) });
+    const headersAt = Date.now() - t0;
+    const reader = res.body.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    let rest = "";
+    for (let r = await reader.read(); !r.done; r = await reader.read()) rest += new TextDecoder().decode(r.value);
+    const endAt = Date.now() - t0;
+    assert.equal(res.status, 200);
+    assert.ok(headersAt < 300, `headers after ${headersAt} ms`);
+    assert.match(first, /^event: response\.created/);
+    assert.doesNotMatch(first, /response\.completed/);
+    assert.ok(endAt >= 400, `stream ended after ${endAt} ms`);
+    assert.match(rest, /"delta":"held"[\s\S]*event: response\.completed/);
+  } finally {
+    await fake.close();
+  }
 });

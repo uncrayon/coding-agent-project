@@ -26,10 +26,7 @@ export const O = {
       const harness = k.includes("dsh") ? "dsh" : k[0];
       const signIn = await freshSignIn(ctx);
       report.expect("the sign-in before O exits 0", signIn.result === 0);
-      stack.openai.script(async () => {
-        await sleep(15_000);
-        return { kind: "text", text: "a long reply the sign-out cuts" };
-      });
+      stack.openai.script({ kind: "text", text: "a long reply the sign-out cuts", holdMs: 15_000 });
       const s = await scriptedSession(ctx, { harness, plan: true, prompt: "Write a long reply." });
       await until("the upstream request to start", 60_000, () => planRequests(stack).length > 0 && stack.openai.requests.at(-1)?.reply !== undefined);
       const revokedBefore = revocations(stack).length;
