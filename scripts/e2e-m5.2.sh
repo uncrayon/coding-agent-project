@@ -4,11 +4,13 @@
 # `VERDICT: PASS|FAIL|INCONCLUSIVE <reason>`, exiting 0 only on PASS. The lock is the script's own
 # (.e2e/m52.lock, taken in m52.mjs), because macOS has no flock.
 #
-#   scripts/e2e-m5.2.sh [--leg hermetic|live|app <dmg>] [--only l,p,r,a,x] [--keep] [--keep-login] [--no-build]
+#   scripts/e2e-m5.2.sh [--leg hermetic|live|app <dmg>] [--only l,p,b,h,q,r,s,a,x,o,w] [--steps <ids>] [--keep] [--keep-login] [--no-build]
+#   scripts/e2e-m5.2.sh --dry-run        the plan, checked from the code; starts nothing
 #
 # Base port E2E_M52_PORT (default 8890: +1 fake Anthropic, +2 fake OpenAI, +3 the control plane's
 # second listener, +4 the node's local port). The hermetic leg never leaves loopback and uses no
-# real key; the live leg is E2's.
+# real key. The live and app legs are refused (`REFUSED gate_provisional`) while docs/M5.2-P0.md's
+# GATE line says provisional; the live leg also needs ALETHIO_E2E_LIVE=1.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -17,7 +19,10 @@ args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) build=0; shift ;;
-    --leg|--only) args+=("$1" "$2"); shift 2 ;;
+    --leg|--only|--steps)
+      [ "$1" = --leg ] && [ "${2:-}" = app ] && build=0
+      args+=("$1" "${2:-}"); shift 2 ;;
+    --dry-run) build=0; args+=("$1"); shift ;;
     --keep|--keep-login) args+=("$1"); shift ;;
     [!-]*) args+=("$1"); shift ;;
     *) echo "usage: scripts/e2e-m5.2.sh [--leg hermetic|live|app <dmg>] [--only list] [--keep] [--keep-login] [--no-build]" >&2; exit 2 ;;

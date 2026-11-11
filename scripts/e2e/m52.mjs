@@ -13,17 +13,20 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { root } from "./lib.mjs";
-import { acceptedGaps, applicableGaps, checkGaps, printGapLines } from "./m52-gap.mjs";
+import { acceptedGaps, applicableGaps, checkGaps, gateRefusal, printGapLines } from "./m52-gap.mjs";
+import { dryRun } from "./m52-dryrun.mjs";
 import { Report, acquireLock, verdictOf } from "./m52-core.mjs";
 import { SCENARIOS, detectUnits } from "./m52-scenarios.mjs";
 import { selfTest } from "./m52-selftest.mjs";
 import { claimDevice, portsFree, startStack } from "./m52-stack.mjs";
 
-const { values: opt } = parseArgs({
+const { values: opt, positionals } = parseArgs({
   options: {
     "self-test": { type: "boolean", default: false },
     leg: { type: "string", default: "hermetic" },
     only: { type: "string" },
+    steps: { type: "string" },
+    "dry-run": { type: "boolean", default: false },
     keep: { type: "boolean", default: false },
     "keep-login": { type: "boolean", default: false },
     "no-build": { type: "boolean", default: false },
@@ -38,12 +41,11 @@ async function hermetic() {
   const report = new Report();
   const only = opt.only ? new Set(opt.only.split(",")) : null;
   const chosen = Object.keys(SCENARIOS).filter((k) => !only || only.has(k));
-  const unknown = [...(only ?? [])].filter((k) => !(k in SCENARIOS) && !"bhqsow".includes(k));
+  const unknown = [...(only ?? [])].filter((k) => !(k in SCENARIOS));
   if (unknown.length) {
     report.out(`VERDICT: FAIL unknown scenario ${unknown.join(",")}`);
     return 1;
   }
-  for (const k of only ?? []) if (!(k in SCENARIOS)) report.skip(k, "later_unit (E2)");
   const port = Number(opt.port);
   const busy = await portsFree(port, 5);
   if (busy !== null) {
@@ -69,7 +71,8 @@ async function hermetic() {
   try {
     stack = await startStack({ run, port, nodeBin });
     const cookie = await claimDevice(stack);
-    const ctx = { report, stack, cookie, platform, units, root, run, nodeBin };
+    const onlySteps = opt.steps ? new Set(opt.steps.split(",")) : null;
+    const ctx = { report, stack, cookie, platform, units, root, run, nodeBin, onlySteps };
     for (const k of chosen) {
       report.out(`SCENARIO ${k}`);
       try {
@@ -101,9 +104,22 @@ async function hermetic() {
 
 async function main() {
   if (opt["self-test"]) return selfTest({ root, nodeBin: opt["node-bin"], build: !opt["no-build"] });
+  if (opt["dry-run"]) {
+    const plan = await dryRun();
+    console.log(plan.line);
+    return plan.ok ? 0 : 1;
+  }
   if (opt.leg === "live" || opt.leg === "app") {
-    console.log(`VERDICT: INCONCLUSIVE the ${opt.leg} leg lands in E2; E1 holds its LIVE_CAP watchdog (--self-test trips it on the fake)`);
-    return 2;
+    const accepted = acceptedGaps(readFileSync(join(root, "docs/M5.2-P0.md"), "utf8"));
+    const refused = gateRefusal(accepted);
+    if (refused) {
+      console.log(`REFUSED ${refused}`);
+      console.log(`VERDICT: INCONCLUSIVE ${refused}`);
+      return 2;
+    }
+    const nodeBin = opt["node-bin"] ?? ["target/debug/alethio-node", "target/release/alethio-node"].map((p) => join(root, p)).find(existsSync);
+    const { runApp, runLive } = await import("./m52-live-run.mjs");
+    return opt.leg === "live" ? runLive({ root, opt, nodeBin, accepted }) : runApp({ root, opt, dmg: positionals[0], accepted });
   }
   if (opt.leg !== "hermetic") {
     console.log(`VERDICT: FAIL unknown leg ${opt.leg}`);

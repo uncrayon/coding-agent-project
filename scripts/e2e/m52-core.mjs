@@ -37,6 +37,12 @@ export class Report {
     this.out(`PENDING ${id} ${unit}${why ? ` ${why}` : ""}`);
   }
 
+  /** A model-driven step with no reply to judge. The leg cannot PASS, and says so. */
+  inconclusive(why) {
+    this.pending.push({ id: "inconclusive", unit: "live_precondition" });
+    this.out(`INCONCLUSIVE ${why}`);
+  }
+
   expect(name, ok, detail = "") {
     if (ok) this.out(`CHECK ok ${name}`);
     else {
