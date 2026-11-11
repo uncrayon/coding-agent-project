@@ -242,8 +242,8 @@ const REFUSALS: readonly LoginRefusal[] = ["forbidden_by_policy", "node_too_old"
 /** The refusal in a failed status's `detail`, `login_unavailable <why>`, or null for any other detail. */
 export const refusalOf = (detail: string | undefined): LoginRefusal | null => REFUSALS.find((r) => detail === `login_unavailable ${r}`) ?? null;
 
-/** The upstream says the conversation outgrew the plan's window under one of these `param`s. */
-const TOO_LONG = new Set(["too_long", "context_length_exceeded"]);
+/** The node refuses a body over the plan route's size limit with this `param`. */
+const TOO_LONG_PARAM = "body_too_large";
 
 export interface LoginNotice {
   seq: number;
@@ -289,7 +289,7 @@ export function failureWords(p: LoginProvider, n: LoginNotice, machine: string):
         ? words("turn_cap", label(p, "turn_cap", { n: n.turnCalls || undefined }))
         : words("hourly_cap", label(p, "hourly_cap", { time: f.until ? clock(f.until) : undefined }));
     case "unsupported_request":
-      return TOO_LONG.has(f.param) ? words("too_long", label(p, "too_long")) : words("refused", label(p, "refused", { param: f.param }));
+      return f.param === TOO_LONG_PARAM ? words("too_long", label(p, "too_long")) : words("refused", label(p, "refused", { param: f.param }));
   }
 }
 
