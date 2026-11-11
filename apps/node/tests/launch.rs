@@ -47,6 +47,7 @@ fn run_from(harness: &str, effort: Option<Effort>, cwd: &Path, proxy_env: ProxyE
         floor: ApprovalFloor::None,
         context_window: None,
         sandboxed: false,
+        plan_models: &[],
     };
     (launch(&input), token)
 }
@@ -161,6 +162,7 @@ fn with_floor(harness: &str, floor: ApprovalFloor, context_window: Option<u64>) 
         floor,
         context_window,
         sandboxed: false,
+        plan_models: &[],
     };
     launch(&input)
 }
@@ -214,13 +216,17 @@ mod policy {
     #[test]
     fn a_login_never_falls_back_to_the_gateway() {
         let wt = tempfile::tempdir().unwrap();
-        for h in ["claude-code", "codex", "dsh", "pi"] {
-            let (l, _) = run_from(h, None, wt.path(), ProxyEnv::Keep, OPENAI);
-            assert_eq!(l.unwrap_err(), LaunchRefusal::NoLoginProfile(LoginProvider::Openai), "{h}");
-            assert_eq!(LaunchRefusal::NoLoginProfile(LoginProvider::Openai).to_string(), "no_login_profile openai");
-        }
-        let (gateway, _) = run_from("codex", None, wt.path(), ProxyEnv::Keep, Resolved::Gateway);
-        assert!(gateway.is_ok());
+        let (claude, _) = run_from("claude-code", None, wt.path(), ProxyEnv::Keep, OPENAI);
+        assert_eq!(claude.unwrap_err(), LaunchRefusal::NoLoginProfile(LoginProvider::Openai));
+        assert_eq!(LaunchRefusal::NoLoginProfile(LoginProvider::Openai).to_string(), "no_login_profile openai");
+        let provider_keys = |source| {
+            let cfg = codex_config_of(&run_from("codex", None, wt.path(), ProxyEnv::Keep, source).0.unwrap());
+            cfg["model_providers"]["alethio"].as_table().unwrap().keys().cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(provider_keys(OPENAI), ["base_url", "env_key", "name", "requires_openai_auth", "supports_websockets", "wire_api"], "a login builds the plan profile");
+        assert_eq!(provider_keys(Resolved::Gateway), ["base_url", "env_key", "name", "wire_api"]);
+        let (dsh, _) = run_from("dsh", None, wt.path(), ProxyEnv::Keep, OPENAI);
+        assert!(env(&dsh.unwrap(), "DEEPSEEK_BASE_URL").is_none());
     }
 
     #[test]
@@ -694,6 +700,7 @@ fn launch_with(harness: &str, floor: ApprovalFloor, sandboxed: bool, cwd: &Path)
         floor,
         context_window: Some(1_000_000),
         sandboxed,
+        plan_models: &[],
     };
     launch(&input).map(|l| (l, token))
 }
@@ -1020,9 +1027,7 @@ mod codex_sandbox {
             let local = local(&dir, &store, upstream(commands).await).await;
             let (data, work) = (dir.join("data"), dir.join("work"));
             std::fs::create_dir_all(&data).unwrap();
-            let mut sandbox_data = SandboxData::bundled();
-            let store_dir = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../node_modules")).unwrap();
-            sandbox_data.paths.home_readable.push(store_dir.display().to_string());
+            let sandbox_data = SandboxData::bundled();
             let node_dirs = NodeDirs::from_env(&sandbox_data, &data, &work, &paths.harness_dir, None).unwrap();
             let sandbox = Arc::new(Sandbox::new(sandbox_data, node_dirs, PathBuf::from(env!("CARGO_BIN_EXE_alethio-node"))));
             let cfg = Config { data_dir: data, work_root: work, paths, policy: Policy::AskUser, local };
@@ -1082,6 +1087,415 @@ mod codex_sandbox {
             assert_eq!(ran.worktree_file("result.txt"), "", "Codex ran the command");
             assert!(!target.exists());
             assert_eq!(ran.approvals(), 0);
+        }
+    }
+}
+
+mod plan {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const OPENAI: Resolved = Resolved::Login(LoginProvider::Openai);
+    const HARNESS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/harness");
+
+    fn listed(slugs: &[&str]) -> Vec<PlanModel> {
+        slugs.iter().map(|s| PlanModel { slug: s.to_string(), display_name: format!("{s} name"), context_window: 200_000, max_output: 64_000 }).collect()
+    }
+
+    /// The plan models a session's grant names, as the supervisor hands them to the launch.
+    fn granted(harness: &HarnessId, model: &str, listed: &[PlanModel]) -> Vec<PlanModel> {
+        let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+        let grant = auth::grant(session, harness.clone(), OPENAI, model, listed);
+        grant.models.iter().filter_map(|g| listed.iter().find(|m| m.slug == *g).cloned()).collect()
+    }
+
+    struct Planned {
+        launch: Result<Launch, LaunchRefusal>,
+        token: SessionToken,
+    }
+
+    struct At<'a> {
+        paths: HarnessPaths,
+        home: &'a Path,
+        local: &'a str,
+    }
+
+    fn here() -> At<'static> {
+        At { paths: paths(), home: Path::new("/home/s"), local: "http://127.0.0.1:4321" }
+    }
+
+    fn plan_launch(harness: &str, model: &str, effort: Option<Effort>, account: &[&str], source: Resolved, at: &At) -> Planned {
+        let token = SessionToken::mint();
+        let h = HarnessId::parse(harness).unwrap();
+        let account = listed(account);
+        let plan_models = if source == OPENAI { granted(&h, model, &account) } else { vec![] };
+        let input = LaunchInput {
+            harness: &h,
+            model,
+            effort,
+            source,
+            paths: &at.paths,
+            home: at.home,
+            cwd: Path::new("/nonexistent-cwd"),
+            local: at.local,
+            token: &token,
+            proxy_env: ProxyEnv::Keep,
+            node_env: &node_env,
+            floor: ApprovalFloor::None,
+            context_window: None,
+            sandboxed: true,
+            plan_models: &plan_models,
+        };
+        Planned { launch: launch(&input), token }
+    }
+
+    fn on_plan(harness: &str, model: &str, effort: Option<Effort>, account: &[&str]) -> (Launch, SessionToken) {
+        let p = plan_launch(harness, model, effort, account, OPENAI, &here());
+        (p.launch.unwrap(), p.token)
+    }
+
+    fn file<'a>(l: &'a Launch, path: &str) -> &'a str {
+        &l.home_files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no {path}")).content
+    }
+
+    fn json_file(l: &Launch, path: &str) -> Value {
+        serde_json::from_str(file(l, path)).unwrap()
+    }
+
+    fn env_keys(l: &Launch) -> Vec<&str> {
+        let mut keys: Vec<&str> = l.spec.env.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort();
+        keys
+    }
+
+    const ACCOUNT: [&str; 4] = ["gpt-5.5", "gpt-5.6-luna", "gpt-6-astra", "gpt-5.5-pro"];
+
+    #[test]
+    fn each_sources_env_is_the_allowlist_plus_its_profile_only() {
+        let base = ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "TMPDIR", "https_proxy", "no_proxy"];
+        let expected: [(&str, Resolved, &[&str]); 6] = [
+            ("codex", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
+            ("codex", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
+            ("pi", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
+            ("pi", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
+            ("dsh", Resolved::Gateway, &["DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
+            ("dsh", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
+        ];
+        for (h, source, profile) in expected {
+            let l = plan_launch(h, "gpt-5.5", None, &ACCOUNT, source, &here()).launch.unwrap();
+            let mut want: Vec<&str> = base.iter().chain(profile).copied().collect();
+            want.sort();
+            assert_eq!(env_keys(&l), want, "{h} {source:?}");
+            assert!(l.spec.env.iter().all(|(_, v)| v != "leak"), "{h} {source:?}: nothing from the node's secrets");
+        }
+    }
+
+    #[test]
+    fn a_plan_launch_for_codex_pi_and_dsh_points_at_the_gateway_with_the_session_token_and_the_real_slug() {
+        let (codex, token) = on_plan("codex", "gpt-6-astra", None, &ACCOUNT);
+        let cfg: toml::Table = file(&codex, ".codex/config.toml").parse().unwrap();
+        assert_eq!((cfg["model"].as_str(), cfg["model_provider"].as_str()), (Some("gpt-6-astra"), Some("alethio")));
+        let p = &cfg["model_providers"]["alethio"];
+        assert_eq!((p["base_url"].as_str(), p["env_key"].as_str(), p["wire_api"].as_str()), (Some("http://127.0.0.1:4321/openai/v1"), Some("ALETHIO_GATEWAY_TOKEN"), Some("responses")));
+        assert_eq!(env(&codex, "ALETHIO_GATEWAY_TOKEN").as_deref(), Some(token.expose()));
+
+        let (pi, token) = on_plan("pi", "gpt-6-astra", Some(Effort::Low), &ACCOUNT);
+        let models = json_file(&pi, ".pi/agent/models.json");
+        let alethio = &models["providers"]["alethio"];
+        assert_eq!((alethio["baseUrl"].as_str(), alethio["api"].as_str(), alethio["apiKey"].as_str()), (Some("http://127.0.0.1:4321/openai/v1"), Some("openai-responses"), Some("$ALETHIO_GATEWAY_TOKEN")));
+        assert_eq!(
+            alethio["models"],
+            json!([{
+                "id": "gpt-6-astra", "name": "gpt-6-astra name", "reasoning": true, "contextWindow": 200_000, "maxTokens": 64_000,
+                "thinkingLevelMap": { "off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+                "compat": { "supportsAdditionalTools": true, "supportsMidConvoSystemMessages": true },
+            }])
+        );
+        let settings = json_file(&pi, ".pi/agent/settings.json");
+        assert_eq!((settings["defaultProvider"].as_str(), settings["defaultModel"].as_str(), settings["defaultThinkingLevel"].as_str()), (Some("alethio"), Some("gpt-6-astra"), Some("low")));
+        assert_eq!(env(&pi, "ALETHIO_GATEWAY_TOKEN").as_deref(), Some(token.expose()));
+
+        let (dsh, token) = on_plan("dsh", "gpt-5.5", Some(Effort::High), &ACCOUNT);
+        let patch = json_file(&dsh, ".dsh/cordis.patch.yml");
+        assert_eq!(
+            patch,
+            json!([{ "id": "llm-pi-ai", "config": { "providers": { "alethio-chatgpt": {
+                "apiKeyEnv": "ALETHIO_GATEWAY_TOKEN", "api": "openai-responses", "baseURL": "http://127.0.0.1:4321/openai/v1",
+                "models": [{ "id": "gpt-5.5", "name": "gpt-5.5 name", "contextWindow": 200_000,
+                    "reasoningEfforts": { "off": "none", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh" } }],
+            } } } }])
+        );
+        assert_eq!(dsh.acp.config, vec![("model".to_string(), json!("[\"alethio-chatgpt\",\"gpt-5.5\"]")), ("reasoning_effort".to_string(), json!("high"))]);
+        assert_eq!(env(&dsh, "ALETHIO_GATEWAY_TOKEN").as_deref(), Some(token.expose()));
+    }
+
+    #[test]
+    fn no_plan_home_holds_auth_json_or_a_token() {
+        for h in ["codex", "pi", "dsh"] {
+            for model in ACCOUNT {
+                let (l, token) = on_plan(h, model, None, &ACCOUNT);
+                for f in &l.home_files {
+                    let name = Path::new(&f.path).file_name().unwrap().to_str().unwrap();
+                    assert!(!["auth.json", "oauth.json", ".credentials.json", "credentials.json"].contains(&name), "{h} {model}: {}", f.path);
+                    assert!(!f.content.contains(token.expose()), "{h} {model}: the token in {}", f.path);
+                    let lower = f.content.to_ascii_lowercase();
+                    for bad in ["openai-codex", "oauth", "anthropic", "\"openai\"", "chatgpt.com"] {
+                        assert!(!lower.contains(bad), "{h} {model}: {bad} in {}", f.path);
+                    }
+                }
+                let carriers: Vec<&str> = l.spec.env.iter().filter(|(_, v)| v.contains(token.expose())).map(|(k, _)| k.as_str()).collect();
+                assert_eq!(carriers, ["ALETHIO_GATEWAY_TOKEN"], "{h} {model}");
+                assert!(l.spec.args.iter().all(|a| !a.contains(token.expose())), "{h} {model}: the token in argv");
+            }
+        }
+    }
+
+    #[test]
+    fn dsh_on_the_plan_has_no_deepseek_variables() {
+        let (l, _) = on_plan("dsh", "gpt-5.5", Some(Effort::Low), &ACCOUNT);
+        let deepseek: Vec<&str> = l.spec.env.iter().map(|(k, _)| k.as_str()).filter(|k| k.contains("DEEPSEEK")).collect();
+        assert_eq!(deepseek, Vec::<&str>::new());
+        assert!(!serde_json::to_string(&l.acp.config).unwrap().contains("deepseek"));
+        assert_eq!(l.home_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [".dsh/cordis.patch.yml"]);
+    }
+
+    #[test]
+    fn codex_gets_supports_websockets_false_and_requires_openai_auth_false() {
+        let (l, _) = on_plan("codex", "gpt-5.5", Some(Effort::Max), &ACCOUNT);
+        let cfg: toml::Table = file(&l, ".codex/config.toml").parse().unwrap();
+        let p = &cfg["model_providers"]["alethio"];
+        assert_eq!((p["supports_websockets"].as_bool(), p["requires_openai_auth"].as_bool()), (Some(false), Some(false)));
+        assert_eq!(cfg["model_reasoning_effort"].as_str(), Some("xhigh"));
+        assert_eq!(env(&l, "INITIAL_AGENT_MODE").as_deref(), Some("agent-full-access"));
+        assert!(l.spec.env.iter().all(|(k, _)| !["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"].contains(&k.as_str())));
+    }
+
+    #[test]
+    fn a_codex_catalog_entry_is_written_only_for_a_granted_slug_codex_does_not_bundle() {
+        for model in ["gpt-5.5", "gpt-6-astra"] {
+            let (l, _) = on_plan("codex", model, None, &ACCOUNT);
+            assert_eq!(l.home_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [".codex/config.toml"], "{model} is bundled, and so is the helper");
+            let cfg: toml::Table = file(&l, ".codex/config.toml").parse().unwrap();
+            assert!(!cfg.contains_key("model_catalog_json"), "{model}");
+        }
+        let (l, _) = on_plan("codex", "gpt-5.5-pro", None, &ACCOUNT);
+        let cfg: toml::Table = file(&l, ".codex/config.toml").parse().unwrap();
+        assert_eq!(cfg["model_catalog_json"].as_str(), Some("/home/s/.codex/model-catalog.json"));
+        let catalog = json_file(&l, ".codex/model-catalog.json");
+        let entries = catalog["models"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "the bundled helper gpt-5.6-luna gets no entry");
+        let m = &entries[0];
+        assert_eq!((m["slug"].as_str(), m["display_name"].as_str(), m["context_window"].as_u64()), (Some("gpt-5.5-pro"), Some("gpt-5.5-pro name"), Some(200_000)));
+        let levels: Vec<&str> = m["supported_reasoning_levels"].as_array().unwrap().iter().map(|e| e["effort"].as_str().unwrap()).collect();
+        assert_eq!(levels, ["medium", "high", "xhigh"]);
+        assert!(m["base_instructions"].as_str().unwrap().starts_with("You are a coding agent running in the Codex CLI"));
+
+        let (l, _) = on_plan("codex", "gpt-5.6-cyber", None, &["gpt-5.6-cyber"]);
+        assert_eq!(json_file(&l, ".codex/model-catalog.json")["models"][0]["slug"], "gpt-5.6-cyber", "a helper the account does not list changes nothing");
+    }
+
+    #[test]
+    fn the_codex_bundled_list_is_the_one_codex_0_165_ships() {
+        let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../../node_modules/.pnpm/@openai+codex@0.165.0-darwin-arm64/node_modules/@openai/codex/vendor/aarch64-apple-darwin/bin/codex");
+        let Ok(bytes) = std::fs::read(bin) else {
+            println!("SKIP the darwin-arm64 codex binary is not installed here");
+            return;
+        };
+        let needle = b"\"slug\": \"";
+        let mut slugs: Vec<String> = bytes
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, w)| *w == needle)
+            .filter_map(|(i, _)| {
+                let rest = &bytes[i + needle.len()..];
+                let end = rest.iter().position(|b| *b == b'"')?;
+                String::from_utf8(rest[..end].to_vec()).ok()
+            })
+            .collect();
+        slugs.sort();
+        slugs.dedup();
+        assert_eq!(slugs, alethio_node::launch::CODEX_BUNDLED);
+    }
+
+    #[test]
+    fn pi_copies_the_tool_shape_flags_per_slug_and_dsh_none() {
+        let (l, _) = on_plan("pi", "gpt-5.5", None, &ACCOUNT);
+        let models = json_file(&l, ".pi/agent/models.json");
+        assert_eq!(models["providers"]["alethio"]["models"][0]["compat"], json!({ "supportsMidConvoSystemMessages": true }), "gpt-5.5's tools stay bare");
+        let (l, _) = on_plan("pi", "gpt-5.5-pro", Some(Effort::Medium), &ACCOUNT);
+        let entry = &json_file(&l, ".pi/agent/models.json")["providers"]["alethio"]["models"][0];
+        assert!(entry.get("compat").is_none(), "{entry}");
+        for model in ACCOUNT {
+            for h in ["pi", "dsh"] {
+                let (l, _) = on_plan(h, model, None, &ACCOUNT);
+                assert!(l.home_files.iter().all(|f| !f.content.contains("supportsMidConvoEffort")), "{h} {model}");
+            }
+            let (l, _) = on_plan("dsh", model, None, &ACCOUNT);
+            assert!(!file(&l, ".dsh/cordis.patch.yml").contains("compat"), "{model}");
+        }
+    }
+
+    #[test]
+    fn the_node_offers_dsh_and_pi_only_the_slugs_efforts() {
+        for h in ["pi", "dsh"] {
+            let refused = plan_launch(h, "gpt-5.5-pro", Some(Effort::Low), &ACCOUNT, OPENAI, &here()).launch;
+            assert_eq!(refused.unwrap_err(), LaunchRefusal::UnmappedEffort(Effort::Low), "{h}");
+        }
+        let (l, _) = on_plan("dsh", "gpt-5.5", Some(Effort::Max), &ACCOUNT);
+        assert_eq!(l.acp.config[1], ("reasoning_effort".to_string(), json!("xhigh")), "gpt-5.5 has no max");
+        let (l, _) = on_plan("dsh", "gpt-6-astra", Some(Effort::Max), &ACCOUNT);
+        assert_eq!(l.acp.config[1], ("reasoning_effort".to_string(), json!("max")));
+        let (l, _) = on_plan("pi", "gpt-6-astra", Some(Effort::Max), &ACCOUNT);
+        assert_eq!(json_file(&l, ".pi/agent/settings.json")["defaultThinkingLevel"], "max", "Pi's gateway table has no max; the slug's levels do");
+        let (l, _) = on_plan("dsh", "gpt-6-astra", None, &ACCOUNT);
+        let efforts = &json_file(&l, ".dsh/cordis.patch.yml")[0]["config"]["providers"]["alethio-chatgpt"]["models"][0]["reasoningEfforts"];
+        assert_eq!(efforts, &json!({ "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" }), "no off: the slug has none");
+        assert_eq!(l.acp.config.len(), 1, "no effort, no reasoning_effort option");
+    }
+
+    mod dsh_wire {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use super::*;
+
+        const SSE: &str = include_str!("fixtures/gateway/openai_responses-sse.txt");
+
+        type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+        /// Stands in for the gateway at the local URL: records each request's path and body and
+        /// answers the recorded Responses stream.
+        async fn gateway() -> (String, Seen) {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            let seen = Seen::default();
+            let s = seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = l.accept().await.unwrap();
+                    let s = s.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 65536];
+                        let (head, start) = loop {
+                            let n = sock.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break (String::from_utf8_lossy(&buf[..i]).to_string(), i + 4);
+                            }
+                        };
+                        let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                        while buf.len() < start + len {
+                            let n = sock.read(&mut chunk).await.unwrap();
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        s.lock().unwrap().push((path, serde_json::from_slice(&buf[start..start + len]).unwrap_or(Value::Null)));
+                        let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{SSE}", SSE.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (url, seen)
+        }
+
+        struct Acp {
+            stdin: tokio::process::ChildStdin,
+            lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+            next: u64,
+        }
+
+        impl Acp {
+            async fn call(&mut self, method: &str, params: Value) -> Value {
+                self.next += 1;
+                let line = format!("{}\n", json!({ "jsonrpc": "2.0", "id": self.next, "method": method, "params": params }));
+                self.stdin.write_all(line.as_bytes()).await.unwrap();
+                loop {
+                    let line = self.lines.next_line().await.unwrap().expect("dsh closed its stdout");
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                    if msg["id"] == json!(self.next) && msg.get("method").is_none() {
+                        assert!(msg.get("error").is_none(), "{method}: {msg}");
+                        return msg["result"].clone();
+                    }
+                    if msg.get("method").is_some() && msg.get("id").is_some() {
+                        let reply = format!("{}\n", json!({ "jsonrpc": "2.0", "id": msg["id"], "error": { "code": -32601, "message": "not handled" } }));
+                        self.stdin.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        }
+
+        /// One `Say hi.` turn of the real dsh under its plan launch, driven over ACP as the
+        /// supervisor drives it; every request the gateway got.
+        async fn one_turn(model: &str, effort: Option<Effort>) -> Vec<(String, Value)> {
+            let dir = tempfile::tempdir().unwrap();
+            let (home, repo) = (dir.path().join("home"), dir.path().join("repo"));
+            std::fs::create_dir_all(home.join("tmp")).unwrap();
+            std::fs::create_dir_all(&repo).unwrap();
+            let (url, seen) = gateway().await;
+            let at = At { paths: HarnessPaths { node_bin: common::node_bin(), harness_dir: HARNESS_DIR.into(), claude_bin: "/bin/false".into() }, home: &home, local: &url };
+            let l = plan_launch("dsh", model, effort, &ACCOUNT, OPENAI, &at).launch.unwrap();
+            for f in &l.home_files {
+                let p = home.join(&f.path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, &f.content).unwrap();
+            }
+            let mut child = tokio::process::Command::new(&l.spec.program)
+                .args(&l.spec.args)
+                .env_clear()
+                .envs(l.spec.env.iter().cloned())
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pgid = child.id().unwrap() as i32;
+            let mut acp = Acp { stdin: child.stdin.take().unwrap(), lines: BufReader::new(child.stdout.take().unwrap()).lines(), next: 0 };
+            let turn = async {
+                acp.call("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } })).await;
+                let session = acp.call("session/new", json!({ "cwd": repo, "mcpServers": [] })).await;
+                let sid = session["sessionId"].clone();
+                for (id, value) in &l.acp.config {
+                    acp.call("session/set_config_option", json!({ "sessionId": sid, "configId": id, "value": value })).await;
+                }
+                acp.call("session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "Say hi." }] })).await
+            };
+            let done = tokio::time::timeout(Duration::from_secs(120), turn).await.expect("dsh's turn finished");
+            // SAFETY: kill(2) on the process group this test started.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            assert_eq!(done["stopReason"], "end_turn");
+            seen.lock().unwrap().clone()
+        }
+
+        fn responses(seen: &[(String, Value)]) -> Vec<&Value> {
+            let bodies: Vec<&Value> = seen.iter().filter(|(p, _)| p == "/openai/v1/responses").map(|(_, b)| b).collect();
+            assert!(!bodies.is_empty(), "no model call reached the gateway: {seen:?}");
+            bodies
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_effort_off_dsh_session_on_a_slug_with_off_null_sends_no_reasoning_effort() {
+            let seen = one_turn("gpt-6-astra", None).await;
+            for b in responses(&seen) {
+                assert_eq!((b["model"].as_str(), b.get("reasoning")), (Some("gpt-6-astra"), None), "{b}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn dsh_effort_low_reaches_the_gateway() {
+            let seen = one_turn("gpt-6-astra", Some(Effort::Low)).await;
+            for b in responses(&seen) {
+                assert_eq!((b["model"].as_str(), b["reasoning"]["effort"].as_str()), (Some("gpt-6-astra"), Some("low")), "{b}");
+            }
         }
     }
 }

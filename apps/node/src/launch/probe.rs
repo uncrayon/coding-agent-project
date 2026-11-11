@@ -313,6 +313,7 @@ async fn in_home(p: &Profile, paths: &HarnessPaths, home: &Path, timeout: Durati
         floor: ApprovalFloor::None,
         context_window: None,
         sandboxed: false,
+        plan_models: &[],
     };
     let l = launch(&input).map_err(|e| ProbeError::Spawn(e.to_string()))?;
     let _ = std::fs::create_dir_all(home.join(super::SESSION_TMP));

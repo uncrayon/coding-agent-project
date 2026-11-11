@@ -189,6 +189,9 @@ pub fn spec(data: &SandboxData, node: &NodeDirs, session: &SessionRef, network: 
 
     let mut readable = Paths::default();
     readable.both(&node.harness_dir);
+    for p in harness_link_roots(&node.harness_dir) {
+        readable.add(p);
+    }
     for p in data.paths.home_readable.iter().chain(&data.paths.home_named).flat_map(|e| expand(&home, e)) {
         if std::fs::symlink_metadata(&p).is_ok() {
             readable.both(&p);
@@ -270,6 +273,32 @@ impl Paths {
         self.add(p.to_path_buf());
         self.add(real_path(p));
     }
+}
+
+/// Where the harness tree's package links lead outside it: for each link in a harness's
+/// `node_modules` (and in its scope and `.bin` dirs), the outermost `node_modules` above the
+/// link's real target, else the target itself. A pnpm workspace links each harness package into
+/// the workspace's `node_modules/.pnpm` store, whose packages link to each other there, so the
+/// whole store is what the harness reads.
+fn harness_link_roots(harness_dir: &Path) -> Vec<PathBuf> {
+    let real_dir = real_path(harness_dir);
+    let entries = |d: &Path| -> Vec<PathBuf> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect() };
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let mut roots = Paths::default();
+    for harness in entries(harness_dir) {
+        for entry in entries(&harness.join("node_modules")) {
+            let links = if is_link(&entry) { vec![entry] } else { entries(&entry).into_iter().filter(|p| is_link(p)).collect() };
+            for link in links {
+                let Ok(target) = std::fs::canonicalize(&link) else { continue };
+                if target.starts_with(&real_dir) {
+                    continue;
+                }
+                let store = target.ancestors().filter(|a| a.file_name().is_some_and(|n| n == "node_modules")).last();
+                roots.add(store.unwrap_or(&target).to_path_buf());
+            }
+        }
+    }
+    roots.0
 }
 
 /// A data entry as paths under `home`, its globs expanded over existing entry names.
@@ -388,6 +417,26 @@ mod tests {
             ]
         );
         assert_eq!(s.read_only_admin, Some(root.join("work/repos/scratch/.git/worktrees")));
+    }
+
+    #[test]
+    fn a_harness_tree_linked_into_a_workspace_store_makes_the_store_readable() {
+        let (_t, node) = tree();
+        let root = node.home.parent().unwrap().to_path_buf();
+        let store = root.join("home/repo/node_modules/.pnpm");
+        let pkg = store.join("@deepseek-ai+dsh@0.2.1/node_modules/@deepseek-ai/dsh");
+        let pi = store.join("pi-acp@0.0.34/node_modules/pi-acp");
+        for d in [&pkg, &pi, &node.harness_dir.join("dsh/node_modules/@deepseek-ai"), &node.harness_dir.join("pi/node_modules/.bin"), &node.harness_dir.join("pi/node_modules/local")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(pi.join("cli.js"), "").unwrap();
+        std::os::unix::fs::symlink(&pkg, node.harness_dir.join("dsh/node_modules/@deepseek-ai/dsh")).unwrap();
+        std::os::unix::fs::symlink(&pi, node.harness_dir.join("pi/node_modules/pi-acp")).unwrap();
+        std::os::unix::fs::symlink("../pi-acp/cli.js", node.harness_dir.join("pi/node_modules/.bin/pi-acp")).unwrap();
+        std::os::unix::fs::symlink(node.harness_dir.join("pi/node_modules/local"), node.harness_dir.join("pi/node_modules/inside")).unwrap();
+        let s = spec(&SandboxData::bundled(), &node, &gw("S4"), Network::Any).unwrap();
+        assert_eq!(&rel(&root, &s.home_readable)[..2], ["home/harnesses", "home/repo/node_modules"]);
+        assert_eq!(s.home_readable.iter().filter(|p| p.starts_with(root.join("home/repo"))).count(), 1, "one store root, not each package");
     }
 
     #[test]

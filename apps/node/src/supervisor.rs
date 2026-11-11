@@ -600,7 +600,9 @@ impl Supervisor {
             return self.finish_failed(&session, report, &format!("launch: {e}"));
         }
         let local = self.cfg.local.clone();
-        let token = local.tokens.mint(auth::grant(session.clone(), start.harness.clone(), resolved, &start.model, &models));
+        let grant = auth::grant(session.clone(), start.harness.clone(), resolved, &start.model, &models);
+        let granted: Vec<PlanModel> = grant.models.iter().filter_map(|g| models.iter().find(|m| m.slug == *g).cloned()).collect();
+        let token = local.tokens.mint(grant);
         let node_env = |k: &str| std::env::var(k).ok();
         let input = LaunchInput {
             harness: &start.harness,
@@ -617,6 +619,7 @@ impl Supervisor {
             floor: agent.as_ref().map_or(ApprovalFloor::None, |a| a.floor),
             context_window: local.gateway.context_window(&start.model),
             sandboxed: confined.is_some(),
+            plan_models: &granted,
         };
         let launched = launch(&input);
         drop(input);
