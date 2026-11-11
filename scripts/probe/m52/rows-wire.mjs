@@ -78,7 +78,7 @@ export function row10Replay(req) {
   return { outcome: "no_reasoning_items", ...detail };
 }
 
-export const TRAIL_TURNS = ["Say hi.", "Run one command. [[fake:tool]]", "Second turn.", "[[fake:big_usage]] A long turn.", "After the long turn."];
+export const TRAIL_TURNS = ["Say hi. [[fake:plain]]", "Run one command. [[fake:tool]]", "Second turn. [[fake:plain]]", "A long turn. [[fake:big_usage]]", "After the long turn. [[fake:plain]]"];
 export const CODEX_COMPACT = ["model_auto_compact_token_limit = 100000"];
 
 /** Rows 9, 10 and 19 share one session per harness. */

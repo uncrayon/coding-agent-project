@@ -4,7 +4,7 @@ import { request } from "node:http";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { CASES, shellCall, startFakeOpenai } from "../e2e/fake-openai.mjs";
+import { CASES, markers, shellCall, startFakeOpenai } from "../e2e/fake-openai.mjs";
 import { liveToken, plan } from "./m52-probe.mjs";
 import { byTurn, row10Replay, row9Lists, unionShape } from "./m52/rows-wire.mjs";
 import { layout, params, runDir, sandboxed } from "./m52/sandbox.mjs";
@@ -65,6 +65,14 @@ test("requests split into turns and the gaps after them", () => {
   const { inTurn, after } = byTurn([{ at: at(1000) }, { at: at(2500) }, { at: at(4000) }], [{ started: 900, ended: 2000 }, { started: 3900, ended: 5000 }]);
   assert.deepEqual(inTurn.map((t) => t.length), [1, 1]);
   assert.equal(after.length, 1);
+});
+
+test("the fake reads the turn's last marked prompt, past dsh's context message and Codex's compacted history", () => {
+  const u = (text) => ({ role: "user", content: [{ type: "input_text", text }] });
+  assert.deepEqual(markers({ input: [{ role: "system", content: "s" }, u("do [[fake:tool]]"), u("context")] }), { tool: true });
+  assert.deepEqual(markers({ input: [{ role: "developer", content: "d" }, u("old [[fake:tool]]"), u("long [[fake:big_usage]]"), u("now [[fake:plain]]")] }), { plain: true });
+  assert.deepEqual(markers({ input: [u("a [[fake:tool]]"), { role: "assistant", content: [] }, u("b")] }), {});
+  assert.deepEqual(markers({ input: [u("x [[fake:case=usage_limit]] [[fake:cmd=echo a > b]]")] }), { case: "usage_limit", cmd: "echo a > b" });
 });
 
 test("the fake calls each harness's own shell tool with arguments its schema takes", () => {

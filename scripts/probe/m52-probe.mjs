@@ -185,7 +185,7 @@ async function live(ctx, record) {
       const unlisted = r19 ? Object.entries(r19.data.helper_models).flatMap(([h, ms]) => ms.filter((m) => !slugs.includes(m)).map((m) => `${h}:${m}`)) : ["row_19_missing"];
       record("19-live", { outcome: unlisted.length ? `stop helper_model_unlisted ${unlisted.join(",")}` : "helpers_listed", unlisted });
       const r9 = existsSync(join(ROOT, ".probe/m52/results/row-9.json")) ? JSON.parse(readFileSync(join(ROOT, ".probe/m52/results/row-9.json"), "utf8")) : null;
-      const need = r9 ? Math.max(...HARNESSES.map((h) => (r9.per[h]?.union.requests ?? 4) - 1)) : 99;
+      const need = r9 && r19 ? Math.max(...HARNESSES.map((h) => (r9.per[h]?.union.requests ?? 99) - 1 + (r19.per[h]?.helper_calls ?? 0))) : 99;
       if (need > 4) {
         say(`spend_cap_too_low per_harness=${need}`);
         return out;

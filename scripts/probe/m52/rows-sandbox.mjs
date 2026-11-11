@@ -272,10 +272,12 @@ export async function row13(base, { runSession, fake }) {
       per[`${provider}/${h}`] = { turn: r.turns[0]?.stop ?? r.error ?? null, committed: after !== before ? "yes" : "no", stderr_tail: r.stderr_tail.slice(-200) };
     }
   }
-  const since = t0.toISOString().replace("T", " ").slice(0, 19);
-  const log = spawnSync("/usr/bin/log", ["show", "--start", since, "--style", "compact", "--predicate", 'eventMessage CONTAINS "deny(1)"'], { encoding: "utf8", timeout: 120_000 }).stdout ?? "";
-  const mach = [...new Set([...log.matchAll(/deny\(1\) mach-lookup ([\w.\-]+)/g)].map((m) => m[1]))].sort();
-  const sockets = [...new Set([...log.matchAll(/deny\(1\) network-outbound (\/\S+)/g)].map((m) => m[1]))].sort();
+  const pad = (n) => String(n).padStart(2, "0");
+  const since = `${t0.getFullYear()}-${pad(t0.getMonth() + 1)}-${pad(t0.getDate())} ${pad(t0.getHours())}:${pad(t0.getMinutes())}:${pad(t0.getSeconds())}`;
+  const log = spawnSync("/usr/bin/log", ["show", "--start", since, "--style", "compact", "--predicate", 'eventMessage CONTAINS "Sandbox:" AND eventMessage CONTAINS " deny"'], { encoding: "utf8", timeout: 120_000 }).stdout ?? "";
+  const pairs = (op) => [...new Set([...log.matchAll(new RegExp(`Sandbox: (\\S+?)\\(\\d+\\) deny(?:\\(\\d+\\))? ${op} (\\S+)`, "g"))].map((m) => `${m[1]}:${m[2]}`))].sort();
+  const mach = pairs("mach-lookup");
+  const sockets = pairs("network-outbound").filter((p) => p.includes(":/"));
   const broken = Object.entries(per).filter(([, v]) => v.turn !== "end_turn" || v.committed !== "yes").map(([k]) => k);
   return { outcome: broken.length ? `cannot_run ${broken.join(",")}` : "works", per, mach_denied: mach, unix_sockets_denied: sockets, not_driven: ["claude-code gateway turn", "dsh gateway turn", "the user's hub servers"] };
 }

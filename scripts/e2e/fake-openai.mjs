@@ -81,19 +81,23 @@ export function describeBody(body) {
   };
 }
 
+const MARKER = /\[\[fake:([a-z_]+)(?:=([^\]]*))?\]\]/g;
+
 /**
- * The text of this turn's user messages (every user message after the last assistant message,
- * since dsh adds a context message after the prompt), read in memory only to pick a reply.
+ * The text of this turn's prompt, read in memory only to pick a reply: the last user message
+ * after the last assistant message that carries a marker. dsh adds a context message after the
+ * prompt, and Codex's compacted history repeats earlier prompts, so neither the last user
+ * message nor all of them would do; every probe prompt carries at least one marker.
  */
 function lastUserText(body) {
   if (typeof body?.input === "string") return body.input;
   const input = Array.isArray(body?.input) ? body.input : [];
   const from = input.findLastIndex((it) => it?.role === "assistant") + 1;
-  return input
+  const texts = input
     .slice(from)
     .filter((it) => it?.role === "user")
-    .map((it) => (typeof it.content === "string" ? it.content : Array.isArray(it.content) ? it.content.map((c) => c?.text ?? "").join("\n") : ""))
-    .join("\n");
+    .map((it) => (typeof it.content === "string" ? it.content : Array.isArray(it.content) ? it.content.map((c) => c?.text ?? "").join("\n") : ""));
+  return texts.findLast((t) => t.match(MARKER)) ?? texts.at(-1) ?? "";
 }
 
 /** Tool outputs since the last user message. */
@@ -111,7 +115,7 @@ function outputsSinceUser(body) {
 /** `[[fake:key=value]]` markers in the last user message. */
 export function markers(body) {
   const out = {};
-  for (const m of lastUserText(body).matchAll(/\[\[fake:([a-z_]+)(?:=([^\]]*))?\]\]/g)) out[m[1]] = m[2] ?? true;
+  for (const m of lastUserText(body).matchAll(MARKER)) out[m[1]] = m[2] ?? true;
   return out;
 }
 
