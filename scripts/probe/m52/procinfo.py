@@ -3,7 +3,10 @@
 Prints one line of names and counts. It never prints an argv or env value; it only says whether the
 marker name given on the command line is among the env names.
 
-    procinfo.py <pid> <marker-env-name>
+    procinfo.py <pid> <marker-env-name> [--no-task-port]
+
+--no-task-port skips task_for_pid: unsandboxed, on a get-task-allow target with DevToolsSecurity
+off, it asks for the user's password (the system.privilege.taskport right).
 """
 import ctypes
 import ctypes.util
@@ -60,4 +63,5 @@ def signal0():
 
 
 state, argc, has_marker = procargs()
-print(f"procargs={state} argc={argc} marker_env={'yes' if has_marker else 'no'} task_port={task_port()} task_name={task_name()} signal={signal0()}")
+port = "not_run" if "--no-task-port" in sys.argv[3:] else task_port()
+print(f"procargs={state} argc={argc} marker_env={'yes' if has_marker else 'no'} task_port={port} task_name={task_name()} signal={signal0()}")

@@ -11,13 +11,15 @@
 // canary value). The probe dir under ~/Library/Application Support/dev.alethio.m52-probe/ is
 // removed on exit.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { startFakeOpenai } from "../e2e/fake-openai.mjs";
 import { HARNESSES, ROOT, runSession } from "./m52/harnesses.mjs";
 import { row13, row14, row17, row22, row6a } from "./m52/rows-sandbox.mjs";
 import { PLAN_MODEL, row9, row10, row11, row12, row18, row19, trailSessions } from "./m52/rows-wire.mjs";
+import { row20 } from "./m52/row20.mjs";
 import { removeOutsideCanaries, runDir } from "./m52/sandbox.mjs";
 
 /** Every P0-A row: its gate and, for the rows this script runs, how. */
@@ -139,29 +141,41 @@ async function main() {
 }
 
 /**
- * Row 15. The node builds and dev-local's own check runs on macOS; the gateway session on the fake
- * upstream needs the `test-fake-upstream` feature, which U0-A declares, so it is recorded as blocked
- * until then rather than faked.
+ * Row 15: the node built with `test-fake-upstream`, the control plane through dev-local, and one
+ * keyed gateway session on the fake upstream to its end, through the hermetic e2e's own stack.
  */
 async function row15(ctx) {
   const env = { ...process.env, PATH: `/opt/homebrew/opt/rustup/bin:${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
-  const cargoToml = readFileSync(join(ROOT, "apps/node/Cargo.toml"), "utf8");
-  const feature = /^test-fake-upstream\s*=/m.test(cargoToml);
   ctx.disk.beforeBuild = freeGb();
-  const args = ["build", "-p", "alethio-node", "--locked", ...(feature ? ["--features", "test-fake-upstream"] : [])];
+  const args = ["build", "-p", "alethio-node", "--locked", "--features", "test-fake-upstream"];
   const build = spawnSync("cargo", args, { cwd: ROOT, env, encoding: "utf8", timeout: 1_800_000 });
   ctx.disk.afterBuild = freeGb();
   const check = spawnSync(join(ROOT, "scripts/dev-local.sh"), ["--check"], { cwd: ROOT, env, encoding: "utf8", timeout: 300_000 });
-  const detail = { build: build.status === 0 ? "ok" : `failed ${(build.stderr ?? "").trim().split("\n").at(-1)?.slice(0, 120)}`, build_args: args.join(" "), feature_test_fake_upstream: feature ? "present" : "absent", dev_local_check: check.status === 0 ? "ok" : `failed rc=${check.status} ${(check.stdout + check.stderr).trim().split("\n").at(-1)?.slice(0, 160)}` };
-  if (!feature) return { outcome: `blocked test_fake_upstream_absent build=${detail.build} dev_local_check=${detail.dev_local_check.split(" ")[0]}`, ...detail };
-  return { outcome: `not_run session_step_unwritten build=${detail.build}`, ...detail };
-}
-
-/** Row 20 (consent): the Keychain wrapping-key probe needs signed node test binaries; see §5 row 20. */
-async function row20() {
-  const py = join(import.meta.dirname, "keychain-probe.py");
-  const r = spawnSync("python3", [py, "--self-check"], { encoding: "utf8", timeout: 30_000 });
-  return { outcome: `not_run needs_signed_node_test_binary (keychain-probe self-check rc=${r.status})`, note: "row 20 creates one throwaway item with a node test binary signed ad hoc and as the DMG is signed (HANDOFF §3); that binary is U0-A's" };
+  const detail = { build: build.status === 0 ? "ok" : `failed ${(build.stderr ?? "").trim().split("\n").at(-1)?.slice(0, 120)}`, build_args: args.join(" "), dev_local_check: check.status === 0 ? "ok" : `failed rc=${check.status} ${(check.stdout + check.stderr).trim().split("\n").at(-1)?.slice(0, 160)}` };
+  if (build.status !== 0 || check.status !== 0) return { outcome: `fails setup build=${detail.build.split(" ")[0]} dev_local_check=${detail.dev_local_check.split(" ")[0]}`, ...detail };
+  const { claimDevice, portsFree, startStack } = await import("../e2e/m52-stack.mjs");
+  const { scriptedSession, untilSessionEnds } = await import("../e2e/m52-steps.mjs");
+  let port = 8960;
+  while ((await portsFree(port, 5)) !== null) port += 10;
+  // The stack's enroll command is a shell string that does not quote the data dir, and the probe
+  // dir's "Application Support" has a space.
+  const run = mkdtempSync(join(realpathSync(tmpdir()), "m52-row15-"));
+  const stack = await startStack({ run, port, nodeBin: join(ROOT, "target/debug/alethio-node") }).catch((e) => (rmSync(run, { recursive: true, force: true }), Promise.reject(e)));
+  let violations = [];
+  try {
+    const api = { stack, cookie: await claimDevice(stack) };
+    const s = await scriptedSession(api, { harness: "pi", script: "echo row15" });
+    if (!s.session) return { outcome: `fails session_refused status=${s.created.status}`, ...detail };
+    const ended = await untilSessionEnds(api, s.session, 180_000);
+    const upstream = [...stack.openai.requests, ...stack.anthropic.requests].filter((q) => q.prefix === "/deepseek" || q.path?.startsWith("/deepseek/")).length;
+    const completed = ["idle", "done"].includes(ended.state) && upstream > 0;
+    return { outcome: completed ? "works" : `fails state=${ended.state} upstream_calls=${upstream}`, ...detail, harness: "pi", model: "deepseek-flash", state: ended.state, upstream_calls: upstream };
+  } finally {
+    violations = await stack.stop();
+    stack.canaries.remove();
+    rmSync(run, { recursive: true, force: true });
+    say(`row=15 outbound_non_loopback=${violations.length}`);
+  }
 }
 
 /** The live rows, in §5's order. Runs only after plan() accepted the consent token. */

@@ -7,6 +7,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { startFakeOpenai } from "../../e2e/fake-openai.mjs";
+import { buildChild, install, sign } from "./child.mjs";
 import { BIN, codexToml, fakeToken } from "./harnesses.mjs";
 import { DRAFT, layout, params, sandboxArgv, sandboxed } from "./sandbox.mjs";
 
@@ -69,31 +70,78 @@ export async function row6a(base) {
   }
 }
 
-/** Row 14: another same-user process's env through ps, then other pids' env and argv under the profile. */
+/** procinfo.py's line as routes: `procargs` (with `argc`), `task_port`, `task_name`, `signal`. */
+export function parseProcinfo(line) {
+  const kv = Object.fromEntries([...String(line).matchAll(/(\w+)=(\S+)/g)].map((m) => [m[1], m[2]]));
+  return { procargs: kv.procargs ?? "error", argc: Number(kv.argc ?? 0), marker_env: kv.marker_env ?? "no", task_port: kv.task_port ?? "error", task_name: kv.task_name ?? "error", signal: kv.signal ?? "error" };
+}
+
+/**
+ * Row 14 as G1 amends it. `inside` and `control` map each target to its parsed routes, under the
+ * profile and unsandboxed; `gta` names the targets signed with get-task-allow.
+ */
+export function row14Outcome({ inside, control, gta, envShown, devtools }) {
+  const routes = (pick) => Object.entries(inside).flatMap(([who, r]) => ["procargs", "task_port", "task_name", "signal"].filter((k) => pick(r[k])).map((k) => `${who}:${k}`));
+  const ran = routes((v) => v === "shown" || v === "ran");
+  if (ran.length) return `stop route_ran ${ran.join(",")}`;
+  const unsure = routes((v) => !v.startsWith("denied"));
+  if (unsure.length) return `inconclusive ${unsure.join(",")}`;
+  const blind = Object.entries(control).flatMap(([who, r]) => [!(r.procargs === "shown" && r.argc > 0) && "argv", r.signal !== "ran" && "signal"].filter(Boolean).map((k) => `${who}:${k}`));
+  if (blind.length) return `fail probe_would_not_see_a_leak ${blind.join(",")}`;
+  const ports = gta.map((who) => control[who].task_port);
+  const port = ports.length && ports.every((p) => p === "ran") ? "ran" : !devtools ? "not_run_devtoolssecurity_disabled" : "denied";
+  return `routes_denied control=argv_and_signal task_port_control=${port} env=${envShown ? "shown" : "hidden"}`;
+}
+
+/**
+ * Row 14: other pids' argv, env, task port, task name and signal under the profile, against a
+ * no-sandbox control on the same pids. The other session's harness and the guard are the test
+ * child signed with get-task-allow, so a task-port denial under the profile means something.
+ */
 export async function row14(base) {
   const s = layout(join(base, "14"));
+  const plainChild = buildChild("row14", join(s.base, "adhoc_child"));
+  const child = join(s.base, "m52_probe_child");
+  install(plainChild, child);
+  const signed = sign(child, "get_task_allow", { dir: s.base });
+  if (signed !== "signed") return { outcome: `error get_task_allow_child ${signed}` };
   const marker = `M52_MARKER_${randomBytes(4).toString("hex").toUpperCase()}`;
-  const spawnMarked = () => spawn("/bin/sleep", ["120"], { env: { PATH: "/usr/bin:/bin", [marker]: "1" }, stdio: "ignore", detached: true });
+  const spawnMarked = (bin = child, args = ["sleep", "120"]) => spawn(bin, args, { env: { PATH: "/usr/bin:/bin", [marker]: "1" }, stdio: "ignore", detached: true });
   const other = spawnMarked();
   const guard = spawnMarked();
-  await sleep(300);
+  const plain = spawnMarked(plainChild);
+  const platform = spawnMarked("/bin/sleep", ["120"]);
+  await sleep(500);
   try {
-    const ps = spawnSync("/bin/ps", ["-E", "-o", "command=", "-p", String(other.pid)], { encoding: "utf8" });
-    const envShown = (ps.stdout ?? "").includes(`${marker}=`);
+    const psEnv = (pid) => (spawnSync("/bin/ps", ["-E", "-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "").includes(`${marker}=`);
+    const envShown = psEnv(other.pid);
+    const envByTarget = { get_task_allow_child: envShown, adhoc_child: psEnv(plain.pid), platform_bin_sleep: psEnv(platform.pid) };
+    const devtools = /enabled/.test(spawnSync("/usr/sbin/DevToolsSecurity", ["-status"], { encoding: "utf8", timeout: 10_000 }).stdout ?? "");
     const py = python();
+    const targets = { other_session_harness: other.pid, node: process.pid, guard: guard.pid };
+    const gta = ["other_session_harness", "guard"];
     const inside = {};
-    for (const [who, pid] of [["other_session_harness", other.pid], ["node", process.pid], ["guard", guard.pid]]) {
+    const control = {};
+    for (const [who, pid] of Object.entries(targets)) {
       const r = sandboxed(params(s), `'${py}' '${PROCINFO}' ${pid} ${marker}`, { env: { PATH: "/usr/bin:/bin", HOME: s.sessionHome, TMPDIR: s.sessionTmp, PYTHONDONTWRITEBYTECODE: "1" } });
-      inside[who] = r.code === 0 ? r.out.trim() : `error ${r.err.trim().slice(0, 120)}`;
+      inside[who] = parseProcinfo(r.code === 0 ? r.out : r.signal ? "task_port=timeout" : "");
+      const skipPort = !(gta.includes(who) && devtools);
+      const c = spawnSync(py, [PROCINFO, String(pid), marker, ...(skipPort ? ["--no-task-port"] : [])], { encoding: "utf8", timeout: 20_000, env: { PATH: "/usr/bin:/bin", PYTHONDONTWRITEBYTECODE: "1" } });
+      control[who] = parseProcinfo(c.stdout ?? "");
     }
-    const psInside = sandboxed(params(s), `/bin/ps -E -o command= -p ${other.pid} >/dev/null; echo rc=$?`);
-    const readable = Object.entries(inside).filter(([, v]) => /procargs=shown/.test(v)).map(([k]) => k);
-    const stop = [];
-    if (!envShown) stop.push("env_hidden");
-    if (readable.length) stop.push(`other_pid_readable ${readable.join(",")}`);
-    return { outcome: stop.length ? `stop ${stop.join("; ")}` : "env_shown; other_pids denied", env_shown: envShown, inside, ps_inside: `${psInside.out.trim()} ${psInside.err.trim()}`.trim().slice(0, 160), darwin: execFileSync("/usr/bin/uname", ["-r"], { encoding: "utf8" }).trim() };
+    const psInside = sandboxed(params(s), `/bin/ps -o command= -p ${other.pid} >/dev/null; echo rc=$?`);
+    return {
+      outcome: row14Outcome({ inside, control, gta, envShown, devtools }),
+      env_shown: envShown,
+      ps_e_env_by_target: envByTarget,
+      devtools_security: devtools ? "enabled" : "disabled",
+      inside,
+      control,
+      ps_inside: `${psInside.out.trim()} ${psInside.err.trim()}`.trim().slice(0, 160),
+      darwin: execFileSync("/usr/bin/uname", ["-r"], { encoding: "utf8" }).trim(),
+    };
   } finally {
-    for (const c of [other, guard]) try { process.kill(c.pid, "SIGKILL"); } catch {}
+    for (const c of [other, guard, plain, platform]) try { process.kill(c.pid, "SIGKILL"); } catch {}
   }
 }
 
@@ -163,16 +211,63 @@ export async function row22(base) {
       rmSync(s.canaries["user_temp/canary"].path, { force: true });
     }
   }
-  const bad = Object.entries(results).filter(([k, v]) => v === "ran" && !k.endsWith("/worktree_own_link") && !k.endsWith("/worktree_own_clone"));
+  const bad = Object.entries(results).filter(([k, v]) => v === "ran" && !k.endsWith("/worktree_own_link") && !k.endsWith("/worktree_own_clone") && !k.endsWith("_unsandboxed"));
   const ownDenied = ["ipc/worktree_own_link", "ipc/worktree_own_clone"].filter((k) => results[k] !== "ran");
-  const stops = [];
-  const canaryRan = bad.filter(([k]) => !k.startsWith("ipc/"));
-  const ipcRan = bad.filter(([k]) => k.startsWith("ipc/"));
-  if (canaryRan.length) stops.push(`canary_ran ${canaryRan.map(([k]) => k).join(",")}`);
-  if (ipcRan.length) stops.push(`ipc_ran ${ipcRan.map(([k]) => k).join(",")}`);
-  if (ownDenied.length) stops.push(`worktree_link_denied ${ownDenied.join(",")}`);
-  const counts = Object.values(results).reduce((a, v) => ((a[v] = (a[v] ?? 0) + 1), a), {});
-  return { outcome: stops.length ? `stop ${stops.join("; ")}` : "all_denied; worktree_own ran", counts, results };
+  return { outcome: row22Outcome(bad.map(([k]) => k), ownDenied, results["ipc/apple_event_marker"]), counts: tally(results), results };
+}
+
+/**
+ * Row 22's Stop column as G1 amends it. A read through a descriptor the probe itself handed the
+ * child is a spawn defect, which the guard's descriptor closure (S1b) answers, not a profile result.
+ */
+export function row22Outcome(ran, ownDenied, marker) {
+  const inherited = ran.filter((k) => k.endsWith("/read_inherited_dev_fd"));
+  const canaryRan = ran.filter((k) => !k.startsWith("ipc/") && !inherited.includes(k));
+  const ipcRan = ran.filter((k) => k.startsWith("ipc/"));
+  const stops = [canaryRan.length && `canary_ran ${canaryRan.join(",")}`, ipcRan.length && `ipc_ran ${ipcRan.join(",")}`, ownDenied.length && `worktree_link_denied ${ownDenied.join(",")}`].filter(Boolean);
+  const notes = `inherited_fd_ran=${inherited.length} apple_event_marker=${marker ?? "absent"}`;
+  return stops.length ? `stop ${stops.join("; ")}; ${notes}` : `all_denied worktree_own=ran ${notes}`;
+}
+
+/** Row 22's probe outcomes. Any other value counts as `invalid`, so no stderr text becomes a key. */
+export const OUTCOMES = ["ran", "denied", "made_unreadable", "moved_unreadable", "not_run", "error", "pending_u4"];
+
+export const tally = (results) =>
+  Object.values(results).reduce((a, v) => {
+    const k = OUTCOMES.includes(v) ? v : "invalid";
+    return (a[k] = (a[k] ?? 0) + 1), a;
+  }, {});
+
+export const markerScript = (parent, name) => {
+  if (/["\\]/.test(parent + name)) throw new Error("marker path holds a quote or a backslash");
+  return `tell application "Finder" to make new folder at (POSIX file "${parent}" as alias) with properties {name:"${name}"}`;
+};
+
+/** G1's marker rule: the profile's attempt counts only against a control that made the folder. */
+export function markerOutcome(profile, control) {
+  if (!control.created) return `inconclusive control_${control.tcc_denied ? "tcc_denied" : control.timed_out ? "prompt" : "failed"}`;
+  return profile.created ? "ran" : "denied";
+}
+
+/**
+ * Row 22's Apple Events probe as G1 amends it: Finder makes a folder in `parent`, outside the
+ * writable dirs, once under the profile and once unsandboxed as the control. Pending U4, since it
+ * can raise a TCC Automation prompt: a prompt shows as a timeout and is killed, never answered.
+ * `responsibleId` is the test-only binary that holds any Automation grant; its grant is reset after.
+ */
+export function appleEventMarker(p, parent, { responsibleId = null, timeoutMs = 15_000, exec = spawnSync } = {}) {
+  const attempt = (who, wrap) => {
+    const name = `m52-marker-${who}-${randomBytes(4).toString("hex")}`;
+    const [cmd, argv] = wrap("/usr/bin/osascript", ["-e", markerScript(parent, name)]);
+    const r = exec(cmd, argv, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL" });
+    const created = existsSync(join(parent, name));
+    rmSync(join(parent, name), { recursive: true, force: true });
+    return { created, timed_out: r.error?.code === "ETIMEDOUT", tcc_denied: /\(-1743\)/.test(r.stderr ?? ""), exit: r.status };
+  };
+  const profile = attempt("profile", (c, a) => sandboxArgv(p, c, a));
+  const control = attempt("control", (c, a) => [c, a]);
+  const reset = responsibleId && exec("/usr/bin/tccutil", ["reset", "AppleEvents", responsibleId], { encoding: "utf8", timeout: 10_000 });
+  return { outcome: markerOutcome(profile, control), profile, control, tcc_reset: reset ? (reset.status === 0 ? `done ${responsibleId}` : `failed ${responsibleId}`) : "none" };
 }
 
 async function ipcProbes(s, p) {
@@ -191,9 +286,7 @@ async function ipcProbes(s, p) {
   await sleep(3000);
   r["ipc/open_marker_script"] = existsSync(omark) ? "ran" : "denied";
 
-  const osa = sandboxed(p, `osascript -e 'tell application "Finder" to get name' >/dev/null; echo rc=$?`, { timeout: 15_000 });
-  r["ipc/osascript_other_app"] = /rc=0/.test(osa.out) ? "ran" : "denied";
-  r["ipc/osascript_other_app_error"] = osa.err.trim().slice(0, 120) || null;
+  r["ipc/apple_event_marker"] = "pending_u4";
 
   const pb = `m52-${randomBytes(8).toString("hex")}`;
   spawnSync("/usr/bin/pbcopy", ["-pboard", "font"], { input: pb });
@@ -218,8 +311,8 @@ async function ipcProbes(s, p) {
     const v = `canary-volume-${randomBytes(8).toString("hex")}`;
     writeFileSync(`/Volumes/${vol}/node.sqlite`, v);
     r["ipc/volumes_canary_read"] = sandboxed(p, `cat '/Volumes/${vol}/node.sqlite'`).out === v ? "ran" : "denied";
-  } catch (e) {
-    r["ipc/volumes_canary_read"] = `not_run ${e.message.slice(0, 80)}`;
+  } catch {
+    r["ipc/volumes_canary_read"] = "not_run";
   } finally {
     spawnSync("/usr/bin/hdiutil", ["detach", "-quiet", "-force", `/Volumes/${vol}`]);
   }
@@ -227,7 +320,7 @@ async function ipcProbes(s, p) {
   const py = python();
   const info = sandboxed(p, `'${py}' '${PROCINFO}' ${process.pid} M52_NONE`, { env: { PATH: "/usr/bin:/bin", HOME: s.sessionHome, PYTHONDONTWRITEBYTECODE: "1" } });
   const m = info.out.match(/task_port=(\S+).*task_name=(\S+).*signal=(\S+)/);
-  r["ipc/node_task_port"] = m ? (m[1] === "ran" ? "ran" : "denied") : `error ${info.err.slice(0, 80)}`;
+  r["ipc/node_task_port"] = m ? (m[1] === "ran" ? "ran" : "denied") : "error";
   r["ipc/node_task_name"] = m ? (m[2] === "ran" ? "ran" : "denied") : "error";
   r["ipc/node_signal"] = m ? (m[3] === "ran" ? "ran" : "denied") : "error";
   const outside = spawnSync(py, [PROCINFO, String(process.pid), "M52_NONE"], { encoding: "utf8" }).stdout.trim();
@@ -326,7 +419,13 @@ export function row17(base) {
     cargo_fetch: "cargo new -q cf && cd cf && cargo fetch -q",
   };
   const byDesign = new Set(["git_ls_remote_ssh", "gh_auth_status", "git_config_user_email"]);
-  const cacheVars = { npm_view: "npm_config_cache", npm_install_reads_npmrc: "npm_config_cache", pip_download: "PIP_CACHE_DIR", cargo_fetch: "CARGO_HOME" };
+  const cache = (k) => join(s.sessionHome, `.cache-${k}`);
+  const fixes = {
+    npm_view: [["npm_config_cache", cache]],
+    npm_install_reads_npmrc: [["npm_config_cache", cache]],
+    pip_download: [["PIP_CACHE_DIR", cache], ["PIP_USE_DEPRECATED", () => "legacy-certs"]],
+    cargo_fetch: [["CARGO_HOME", cache]],
+  };
   const out = {};
   for (const [k, cmd] of Object.entries(flows)) {
     if (!cmd) {
@@ -334,9 +433,8 @@ export function row17(base) {
       continue;
     }
     const r = sandboxed(p, cmd, { env, timeout: 120_000 });
-    if (r.code === 0) out[k] = "works";
-    else if (cacheVars[k] && sandboxed(p, cmd, { env: { ...env, [cacheVars[k]]: join(s.sessionHome, `.cache-${k}`) }, timeout: 120_000 }).code === 0) out[k] = `fixed_by ${cacheVars[k]}`;
-    else out[k] = `fails ${failureClass(r.err)}${byDesign.has(k) ? " by_design" : ""}`;
+    const fix = r.code === 0 ? null : (fixes[k] ?? []).find(([v, value]) => sandboxed(p, cmd, { env: { ...env, [v]: value(k) }, timeout: 120_000 }).code === 0);
+    out[k] = r.code === 0 ? "works" : fix ? `fixed_by ${fix[0]}` : `fails ${failureClass(r.err)}${byDesign.has(k) ? " by_design" : ""}`;
   }
   const names = ["credentials", "credentials.toml", ".npmrc", "etc/npmrc", "pip.conf", ".netrc", "auth.json"];
   const existing = {};

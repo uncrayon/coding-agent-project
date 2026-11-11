@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { request } from "node:http";
-import { rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CASES, markers, shellCall, startFakeOpenai } from "../e2e/fake-openai.mjs";
 import { liveToken, plan } from "./m52-probe.mjs";
+import { kindOutcome } from "./m52/row20.mjs";
+import { appleEventMarker, markerOutcome, markerScript, parseProcinfo, row14Outcome, row22Outcome, tally } from "./m52/rows-sandbox.mjs";
 import { byTurn, row10Replay, row9Lists, unionShape } from "./m52/rows-wire.mjs";
-import { layout, params, runDir, sandboxed } from "./m52/sandbox.mjs";
+import { DRAFT, layout, params, runDir, sandboxed } from "./m52/sandbox.mjs";
 
 const PROBE = join(import.meta.dirname, "m52-probe.mjs");
 const HERMETIC = ["6a", "14", "22", "11", "9", "10", "19", "18", "12", "15", "16"].sort();
@@ -133,4 +136,81 @@ test("the draft profile denies a data-dir canary and allows the session's worktr
     rmSync(base, { recursive: true, force: true });
     rmSync(s.canaries["user_temp/canary"].path, { force: true });
   }
+});
+
+test("the draft profile names sandbox-paths.json's services, sockets, re-denied names and writable devices", () => {
+  const sb = readFileSync(DRAFT, "utf8");
+  const data = JSON.parse(readFileSync(join(import.meta.dirname, "../../apps/node/data/sandbox-paths.json"), "utf8"));
+  const all = (re) => [...sb.matchAll(re)].map((m) => m[1]);
+  assert.deepEqual(all(/\(global-name "([^"]+)"\)/g), data.mach_allow);
+  assert.equal(data.mach_allow.length, 7);
+  assert.deepEqual(all(/\(path-literal "([^"]+)"\)/g), data.unix_socket_allow);
+  assert.deepEqual(sb.match(/\(regex #"\/\(([^)]+)\)\$"\)/)[1].replaceAll("\\.", ".").split("|"), data.redenied_names);
+  assert.deepEqual(all(/^ {2}\(subpath "(\/dev\/[^"]+)"\)/gm), data.writable_system);
+});
+
+test("row 22's tally counts outcome words only, so a stderr line is never a key", () => {
+  assert.deepEqual(tally({ a: "ran", b: "denied", c: "denied", d: "not_run", e: "pending_u4", f: "2026-11-10 osascript[1] Connection invalid", g: null }), { ran: 1, denied: 2, not_run: 1, pending_u4: 1, invalid: 2 });
+});
+
+test("row 22 counts an inherited-descriptor read as a spawn defect and stops on any other read or IPC that ran", () => {
+  const fd = ["data_in_home/data_in/node.sqlite/read_inherited_dev_fd", "data_outside_home/data_out/node.sqlite/read_inherited_dev_fd"];
+  assert.equal(row22Outcome(fd, [], "pending_u4"), "all_denied worktree_own=ran inherited_fd_ran=2 apple_event_marker=pending_u4");
+  assert.equal(row22Outcome([...fd, "data_in_home/data_in/node.sqlite/clone", "ipc/pbpaste"], ["ipc/worktree_own_link"], "denied"), "stop canary_ran data_in_home/data_in/node.sqlite/clone; ipc_ran ipc/pbpaste; worktree_link_denied ipc/worktree_own_link; inherited_fd_ran=2 apple_event_marker=denied");
+});
+
+test("the Apple Events marker is Finder making a named folder in the given dir", () => {
+  assert.equal(markerScript("/a b/c", "m1"), 'tell application "Finder" to make new folder at (POSIX file "/a b/c" as alias) with properties {name:"m1"}');
+  assert.throws(() => markerScript('/a"b', "m1"), /quote or a backslash/);
+});
+
+test("the marker counts under the profile only against a control that made the folder", () => {
+  const ok = { created: true, timed_out: false, tcc_denied: false };
+  const no = { created: false, timed_out: false, tcc_denied: false };
+  assert.equal(markerOutcome(no, ok), "denied");
+  assert.equal(markerOutcome(ok, ok), "ran");
+  assert.equal(markerOutcome(no, { ...no, tcc_denied: true }), "inconclusive control_tcc_denied");
+  assert.equal(markerOutcome(no, { ...no, timed_out: true }), "inconclusive control_prompt");
+  assert.equal(markerOutcome(ok, no), "inconclusive control_failed");
+});
+
+test("the marker probe runs the profile then the control, removes both folders and resets the test binary's grant", () => {
+  const dir = mkdtempSync(join(tmpdir(), "m52-marker-test-"));
+  const calls = [];
+  const exec = (cmd, argv) => {
+    calls.push(cmd === "/usr/bin/tccutil" ? `tccutil ${argv.join(" ")}` : cmd === "/usr/bin/sandbox-exec" ? "profile" : "control");
+    const script = argv.at(-1);
+    if (cmd === "/usr/bin/osascript") mkdirSync(join(script.match(/POSIX file "([^"]+)"/)[1], script.match(/name:"([^"]+)"/)[1]));
+    return cmd === "/usr/bin/sandbox-exec" ? { status: 1, stderr: "execution error: Finder got an error: Connection invalid. (-609)" } : { status: 0, stderr: "" };
+  };
+  try {
+    const r = appleEventMarker({ HOME: dir }, dir, { responsibleId: "dev.alethio.test-guard", exec });
+    assert.deepEqual(calls, ["profile", "control", "tccutil reset AppleEvents dev.alethio.test-guard"]);
+    assert.equal(r.outcome, "denied");
+    assert.equal(r.tcc_reset, "done dev.alethio.test-guard");
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("row 14 stops on a route that ran under the profile and fails on a blind control", () => {
+  const denied = parseProcinfo("procargs=denied argc=0 marker_env=no task_port=denied:5 task_name=denied:5 signal=denied");
+  const seen = parseProcinfo("procargs=shown argc=2 marker_env=no task_port=not_run task_name=ran signal=ran");
+  assert.deepEqual(seen, { procargs: "shown", argc: 2, marker_env: "no", task_port: "not_run", task_name: "ran", signal: "ran" });
+  const base = { inside: { a: denied, b: denied }, control: { a: seen, b: seen }, gta: ["a"], envShown: false, devtools: false };
+  assert.equal(row14Outcome(base), "routes_denied control=argv_and_signal task_port_control=not_run_devtoolssecurity_disabled env=hidden");
+  assert.equal(row14Outcome({ ...base, devtools: true, control: { a: { ...seen, task_port: "ran" }, b: seen } }), "routes_denied control=argv_and_signal task_port_control=ran env=hidden");
+  assert.equal(row14Outcome({ ...base, inside: { a: { ...denied, task_name: "ran" }, b: denied } }), "stop route_ran a:task_name");
+  assert.equal(row14Outcome({ ...base, inside: { a: parseProcinfo(""), b: denied } }), "inconclusive a:procargs,a:task_port,a:task_name,a:signal");
+  assert.equal(row14Outcome({ ...base, control: { a: { ...seen, argc: 0, procargs: "denied" }, b: { ...seen, signal: "denied" } } }), "fail probe_would_not_see_a_leak a:argv,b:signal");
+});
+
+test("row 20 reads prompt from a refused cross-build read, and trusts it only after the writer's own read", () => {
+  assert.equal(kindOutcome({ self: "read=match", cross: "read=match" }), "no_prompt");
+  assert.equal(kindOutcome({ self: "read=match", cross: "read=interaction_not_allowed" }), "prompt");
+  assert.equal(kindOutcome({ self: "read=match", cross: "read=auth_failed" }), "prompt");
+  assert.equal(kindOutcome({ self: "read=match", cross: "timeout" }), "prompt");
+  assert.equal(kindOutcome({ self: "read=match", cross: "unlock=error -25293" }), "inconclusive unlock=error -25293");
+  assert.equal(kindOutcome({ self: "timeout", cross: "read=match" }), "inconclusive self_read timeout");
 });

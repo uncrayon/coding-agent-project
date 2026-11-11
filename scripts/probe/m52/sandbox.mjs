@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 export const DRAFT = join(import.meta.dirname, "../m52-draft.sb");
 export const PROBE_BASE = join(homedir(), "Library/Application Support/dev.alethio.m52-probe");
@@ -72,20 +72,6 @@ export function layout(base, { readable = null } = {}) {
   return s;
 }
 
-/** Ancestors of the carve-outs up to (and including) HOME, padded to twelve. */
-function ancestors(s, home) {
-  const out = new Set();
-  for (const p of [s.sessionHome, s.worktree, s.gitdir]) {
-    for (let d = dirname(p); d.length > 1; d = dirname(d)) {
-      out.add(d);
-      if (d === home) break;
-    }
-  }
-  const list = [...out].slice(0, 12);
-  while (list.length < 12) list.push(list[0] ?? "/");
-  return Object.fromEntries(list.map((d, i) => [`A${i}`, d]));
-}
-
 /** The eight HOME_READABLE parameters; unused slots repeat the first path. */
 function readableSlots(readable) {
   const list = [readable].flat().slice(0, 8);
@@ -94,7 +80,6 @@ function readableSlots(readable) {
 
 export function params(s, { net = "any", home = s.home } = {}) {
   return {
-    ...ancestors(s, home),
     HOME: home,
     ...readableSlots(s.readable),
     DATA_DIR: s.dataIn,
