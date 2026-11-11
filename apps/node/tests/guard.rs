@@ -145,6 +145,36 @@ fn guard_passes_stdin_and_stdout_through_byte_for_byte() {
     assert!(out.stderr.is_empty(), "the guard wrote nothing of its own: {}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// The desktop's workerd serves the listener the shell holds, which reaches the guard as fd 3.
+#[cfg(target_os = "macos")]
+#[test]
+fn guard_passes_on_only_the_descriptor_its_caller_keeps() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let probe = "for fd in 3 4; do if { : <&$fd; } 2>/dev/null; then echo \"$fd open\"; else echo \"$fd closed\"; fi; done";
+    let run = |keep: &[&str]| {
+        let nulls = [std::fs::File::open("/dev/null").unwrap(), std::fs::File::open("/dev/null").unwrap()];
+        let (a, b) = (nulls[0].as_raw_fd(), nulls[1].as_raw_fd());
+        let mut c = Command::new(BIN);
+        c.args(["guard", "--parent", &std::process::id().to_string(), "--grace-ms", "500"]).args(keep).args(["--", "/bin/sh", "-c", probe]);
+        // SAFETY: dup2 and fcntl only, in the forked child. F_SETFD also covers a file already at 3 or 4.
+        unsafe {
+            c.pre_exec(move || {
+                use nix::libc::{F_SETFD, dup2, fcntl};
+                if dup2(a, 3) < 0 || dup2(b, 4) < 0 || fcntl(3, F_SETFD, 0) < 0 || fcntl(4, F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        };
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run(&["--keep-fd", "3"]), "3 open\n4 closed\n");
+    assert_eq!(run(&[]), "3 closed\n4 closed\n");
+}
+
 #[test]
 fn guard_sends_sigterm_before_sigkill_after_grace_ms() {
     let marker = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("guard-term-{}", ulid::Ulid::generate()));
