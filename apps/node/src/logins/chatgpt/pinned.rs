@@ -34,7 +34,6 @@ pub(super) struct Endpoints {
     pub jwks: Url,
 }
 
-#[allow(dead_code, reason = "B1c2: send uses the API client")]
 pub(super) struct PinnedClient {
     http: reqwest::Client,
     /// No idle pool, so every token request opens a fresh connection.
@@ -132,7 +131,6 @@ impl PinnedClient {
 
     /// One plan API request on `path` under the API base, with the bearer and the headers the
     /// plan route let through. A 3xx comes back as it is, and its `Location` gets no request.
-    #[allow(dead_code, reason = "B1c2: send calls it")]
     pub async fn api(&self, req: ApiRequest<'_>) -> Result<reqwest::Response, Unpinned> {
         let url = self.api_base.join(req.path).map_err(|_| Unpinned::Refused)?;
         self.pinned(&url)?;
@@ -147,7 +145,6 @@ impl PinnedClient {
     }
 }
 
-#[allow(dead_code, reason = "B1c2: send builds it")]
 pub(super) struct ApiRequest<'a> {
     pub method: reqwest::Method,
     pub path: &'a str,

@@ -33,6 +33,13 @@ fn wrapped() -> &'static PlanConfig {
 
 type Steps<'a> = Pin<Box<dyn Stream<Item = SignInStep> + 'a>>;
 
+/// What a signed-in broker reads after a restart, before its first models fetch (§1.7's table).
+const UNLISTED: (LoginState, Option<LoginDetail>) = (LoginState::Unavailable, None);
+
+fn listing(b: &ChatgptBroker) -> (LoginState, Option<LoginDetail>) {
+    (b.login_state(), b.detail())
+}
+
 /// Every test's `KeyStore`: the key it makes on the first `create`, an answer the test forces,
 /// and a switch that holds every read until cleared. It counts its calls.
 #[derive(Default)]
@@ -348,6 +355,7 @@ mod signin {
                     "GET /oauth/authorize",
                     "POST /oauth/token",
                     "GET /jwks",
+                    "GET /v1/models",
                     "GET /.well-known/openid-configuration",
                     "POST /oauth/revoke"
                 ]
@@ -998,7 +1006,7 @@ mod storage {
             assert_eq!(holders(r.dir.path(), kept_out), Vec::<String>::new(), "{kept_out} is stored");
         }
         r.restart().await;
-        assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        assert_eq!(listing(&r.broker), UNLISTED);
         assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
         assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh, "the stored token is the refresh token");
     }
@@ -1047,7 +1055,7 @@ mod storage {
         let rusqlite::types::Value::Integer(at) = column(&r.login_db(), "consent_at") else { panic!("consent_at is stored") };
         assert!((before..=after).contains(&at), "{before} <= {at} <= {after}");
         r.restart().await;
-        assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        assert_eq!(listing(&r.broker), UNLISTED);
         assert_eq!(column(&r.login_db(), "consent_at"), rusqlite::types::Value::Integer(at));
         assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
         assert_eq!(column(&r.login_db(), "consent_at"), rusqlite::types::Value::Null, "it goes with the grant");
@@ -1245,7 +1253,7 @@ mod storage {
             assert_eq!(sealed.len(), 12 + refresh.len() + 16, "a nonce, the ciphertext and the tag");
             assert_eq!(r.broker.grant(), GrantPresence::Stored(StorageKind::Wrapped));
             r.restart().await;
-            assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+            assert_eq!(listing(&r.broker), UNLISTED);
             assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
             assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh, "the key opened the stored token");
             assert!(!std::fs::read_to_string(&log).unwrap().contains("GAP grant_plaintext_same_uid"), "the wrapped path is no GAP");
@@ -1269,12 +1277,12 @@ mod storage {
             assert_eq!(r.broker.check().await, LoginState::Unavailable);
             assert_eq!((column(&r.login_db(), "storage"), column(&r.login_db(), "refresh")), (text("wrapped"), sealed));
             r.restart_as(wrapped()).await;
-            assert_eq!(r.broker.login_state(), LoginState::SignedIn, "the wrapping build reads it intact");
+            assert_eq!(listing(&r.broker), UNLISTED, "the wrapping build reads it intact");
 
             let mut r = rig().await;
             assert_eq!(r.sign_in().await, Ok(()));
             r.restart_as(wrapped()).await;
-            assert_eq!((r.broker.login_state(), r.broker.grant()), (LoginState::SignedIn, GrantPresence::Stored(StorageKind::Plain)), "a wrapping build reads a plain row");
+            assert_eq!((listing(&r.broker), r.broker.grant()), (UNLISTED, GrantPresence::Stored(StorageKind::Plain)), "a wrapping build reads a plain row");
             assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
             assert_eq!(r.sign_in().await, Ok(()));
             assert_eq!(column(&r.login_db(), "storage"), text("wrapped"), "and wraps its next grant write");
@@ -1297,10 +1305,10 @@ mod storage {
             assert!(r.fake.seen("/oauth/revoke").is_empty());
             r.keys.answer(None);
             r.restart().await;
-            assert_eq!((r.broker.login_state(), r.broker.detail()), (LoginState::SignedIn, None));
+            assert_eq!(listing(&r.broker), UNLISTED);
         }
 
-        /// One refresh and one models fetch follow in B1c's `check`.
+        /// B1b's item, with the half B1c adds: after one refresh and one models fetch.
         #[tokio::test]
         async fn a_check_that_reads_the_key_again_goes_to_signed_in() {
             let mut r = rig_with(wrapped()).await;
@@ -1310,8 +1318,10 @@ mod storage {
             r.restart().await;
             assert_eq!(r.broker.check().await, LoginState::Unavailable);
             assert_eq!(r.broker.detail(), Some(LoginDetail::Locked));
+            let fetched = r.fake.seen("/v1/models").len();
             r.keys.answer(None);
             assert_eq!(r.broker.check().await, LoginState::SignedIn);
+            assert_eq!(r.fake.seen("/v1/models").len(), fetched + 1, "one models fetch");
             assert_eq!((r.broker.detail(), r.broker.grant()), (None, GrantPresence::Stored(StorageKind::Wrapped)));
             assert_eq!(r.redactor.text(&refresh).0, alethio_node::redact::SECRET, "the opened token went to the redactor");
             let refreshes = r.fake.refreshes();
@@ -1379,9 +1389,9 @@ mod storage {
             assert_eq!(b.broker.grant(), GrantPresence::Unreadable, "another generation");
             set(&b, &b_sealed, 1);
             b.restart().await;
-            assert_eq!((b.broker.grant(), b.broker.login_state()), (GrantPresence::Stored(StorageKind::Wrapped), LoginState::SignedIn));
+            assert_eq!((b.broker.grant(), b.broker.login_state()), (GrantPresence::Stored(StorageKind::Wrapped), UNLISTED.0));
             a.restart().await;
-            assert_eq!(a.broker.login_state(), LoginState::SignedIn);
+            assert_eq!(listing(&a.broker), UNLISTED);
             assert_eq!(column(&a.login_db(), "generation"), Integer(1));
         }
 
@@ -1890,7 +1900,7 @@ mod refresh {
         ];
         for answer in answers {
             r.fake.script(|s| s.refresh.push_back(answer));
-            r.broker.check().await;
+            assert_eq!(r.broker.check().await, LoginState::Unavailable, "no access token, so the offer is unavailable");
             assert_eq!((stored(&r), in_flight(&r), column(&r.login_db(), "status")), (blob(&first), Null, text("ok")), "the grant is kept");
             assert_eq!((r.broker.on(), r.broker.grant()), (true, GrantPresence::Stored(StorageKind::Plain)));
         }
@@ -1975,5 +1985,120 @@ mod refresh {
         assert!(pending(&r), "an unknown outcome is not an end: Pending keeps it for the retry");
         pause(1500).await;
         assert_eq!((in_flight(&r), column(&r.login_db(), "status")), (Null, text("refresh_stopped")), "stopped");
+    }
+
+    #[tokio::test]
+    async fn check_retries_a_locked_key_clears_stopped_and_makes_one_refresh_and_one_models_fetch() {
+        let mut r = rig_with(config(|c| {
+            c.refresh_token_storage = StorageKind::Wrapped;
+            c.refresh_backoff = RefreshBackoff { first_s: 0, max_s: 0 };
+            c.unknown_retry_after_s = 1;
+        }))
+        .await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.keys.answer(Some(KeyError::Locked));
+        r.restart().await;
+        assert_eq!((r.broker.check().await, r.broker.detail()), (LoginState::Unavailable, Some(LoginDetail::Locked)));
+        let fetches = |r: &Rig| (r.fake.refreshes().len(), r.fake.seen("/v1/models").len());
+        assert_eq!(fetches(&r), (0, 1), "only the sign-in's models fetch");
+        r.keys.answer(None);
+        assert_eq!((r.broker.check().await, r.broker.detail()), (LoginState::SignedIn, None), "the key is read again");
+        assert_eq!(fetches(&r), (1, 2));
+
+        r.restart().await;
+        r.fake.script(|s| s.refresh.extend([RefreshAnswer::Drop { rotated: false }, RefreshAnswer::Drop { rotated: false }]));
+        r.broker.check().await;
+        pause(1500).await;
+        assert_eq!((r.broker.detail(), column(&r.login_db(), "status")), (Some(LoginDetail::RefreshStopped), text("refresh_stopped")));
+        assert_eq!(fetches(&r), (3, 2));
+        assert_eq!((r.broker.check().await, r.broker.detail(), column(&r.login_db(), "status")), (LoginState::SignedIn, None, text("ok")));
+        assert_eq!(fetches(&r), (4, 3), "one refresh and one models fetch");
+    }
+}
+
+mod models {
+    use super::*;
+    use alethio_node::logins::chatgpt::PlanModel;
+
+    fn gpt_5_5() -> PlanModel {
+        PlanModel { slug: "gpt-5.5".into(), display_name: "GPT-5.5".into(), context_window: 272000, max_output: 128000 }
+    }
+
+    #[tokio::test]
+    async fn models_keeps_visibility_list_only() {
+        let r = rig().await;
+        r.fake.script(|s| {
+            s.models = json!([
+                {"slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list", "context_window": 272000, "max_output_tokens": 128000},
+                {"slug": "gpt-hidden-internal", "display_name": "Hidden", "visibility": "hide"},
+                {"slug": "gpt-no-visibility", "display_name": "No visibility"},
+                {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "visibility": "list"},
+            ])
+        });
+        assert_eq!(r.sign_in().await, Ok(()));
+        let luna = PlanModel { slug: "gpt-6-luna".into(), display_name: "GPT-6 Luna".into(), context_window: 272000, max_output: 128000 };
+        assert_eq!(r.broker.models(), [gpt_5_5(), luna], "the listed ones, under their real slugs; limits the entry lacks come from model_defaults");
+        assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+    }
+
+    #[tokio::test]
+    async fn models_drops_a_slug_outside_the_pattern_or_a_bad_display_name_and_logs_it_once() {
+        let Some(log) = storage::node_log_in_child("models::models_drops_a_slug_outside_the_pattern_or_a_bad_display_name_and_logs_it_once") else { return };
+        let r = rig().await;
+        let long_slug = format!("g{}", "x".repeat(64));
+        let entry = |slug: &str, name: &str| json!({"slug": slug, "display_name": name, "visibility": "list"});
+        r.fake.script(|s| {
+            s.models = json!([
+                entry("gpt 5", "Spaced"),
+                entry("-gpt", "Leading dash"),
+                entry(&long_slug, "Too long a slug"),
+                entry("gpt-name", &"n".repeat(81)),
+                entry("gpt-bell", "Bell\u{7}"),
+                {"slug": "gpt-unnamed", "visibility": "list"},
+                {"slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list", "context_window": 272000, "max_output_tokens": 128000},
+            ])
+        });
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.broker.refresh_models().await, Ok(()));
+        assert_eq!(r.broker.models(), [gpt_5_5()]);
+        assert_eq!(r.fake.seen("/v1/models").len(), 2);
+        let printed = std::fs::read_to_string(log).unwrap();
+        let dropped: Vec<&str> = printed.lines().filter(|l| l.starts_with("chatgpt: models dropped")).collect();
+        assert_eq!(dropped.len(), 6, "each once over two fetches: {dropped:?}");
+        assert!(!printed.contains('\u{7}'), "no control character reaches the log");
+    }
+
+    #[tokio::test]
+    async fn models_reads_the_cache_and_makes_no_upstream_call() {
+        let r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let seen = r.fake.all_seen().len();
+        for _ in 0..3 {
+            assert_eq!(r.broker.models(), [gpt_5_5()]);
+        }
+        assert_eq!(r.fake.all_seen().len(), seen);
+    }
+
+    #[tokio::test]
+    async fn models_failing_offers_unavailable() {
+        let mut r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        let mut changes = r.broker.changes();
+        changes.mark_unchanged();
+        r.fake.script(|s| s.api.push_back(ApiAnswer::Always(500, json!({"error": "upstream"}))));
+        assert_eq!(r.broker.refresh_models().await, Err(alethio_node::logins::chatgpt::BrokerError::Unavailable));
+        assert_eq!((r.broker.login_state(), r.broker.models()), (LoginState::Unavailable, vec![]));
+        assert!(changes.has_changed().unwrap(), "changes() reports it");
+        r.fake.script(|s| s.models = json!([]));
+        assert_eq!(r.broker.refresh_models().await, Ok(()));
+        assert_eq!(r.broker.login_state(), LoginState::Unavailable, "an empty list too");
+        r.fake.script(|s| s.models = OauthScript::default().models);
+        assert_eq!(r.broker.refresh_models().await, Ok(()));
+        assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        r.restart().await;
+        assert_eq!((listing(&r.broker), r.broker.models()), (UNLISTED, vec![]), "a restart starts with no list");
+        assert_eq!(r.broker.refresh_models().await, Ok(()), "the node's hello fetch refreshes first");
+        assert_eq!((r.broker.login_state(), r.fake.refreshes().len()), (LoginState::SignedIn, 1));
     }
 }

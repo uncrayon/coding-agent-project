@@ -6,6 +6,7 @@ mod idtoken;
 mod keys;
 mod pinned;
 mod refresh;
+mod send;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -157,7 +158,6 @@ impl Secret {
 
     /// The `Authorization` value, marked sensitive so the HTTP stack keeps it out of its debug
     /// output and its header compression tables.
-    #[cfg_attr(not(test), expect(dead_code, reason = "B1c2's send is its caller"))]
     fn bearer(&self) -> Option<http::HeaderValue> {
         let mut v = http::HeaderValue::try_from(format!("Bearer {}", self.expose())).ok()?;
         v.set_sensitive(true);
@@ -193,7 +193,6 @@ impl TokenFamily {
     }
 }
 
-#[allow(dead_code, reason = "B1c2: send reads it")]
 struct Access {
     token: Secret,
     expires_at: OffsetDateTime,
@@ -282,13 +281,15 @@ impl BrokerState {
     }
 }
 
-/// §1.7's state table: what every reader of the broker sees, published on each change.
-#[derive(Clone, Copy)]
+/// §1.7's state table and the models cache: what every reader of the broker sees, published on
+/// each change.
+#[derive(Clone)]
 struct View {
     on: bool,
     grant: GrantPresence,
     sign_out_offered: bool,
     detail: Option<LoginDetail>,
+    models: Arc<Vec<PlanModel>>,
 }
 
 struct Core {
@@ -309,6 +310,10 @@ struct Core {
     /// A Check found no attempt allowed; cleared by the next attempt.
     held_back: bool,
     refreshes: u64,
+    /// The last models fetch's list; empty after a failure. It has no age limit.
+    models: Vec<PlanModel>,
+    /// The entries a fetch dropped and logged, so each is logged once.
+    dropped: std::collections::HashSet<String>,
 }
 
 impl Core {
@@ -323,6 +328,7 @@ impl Core {
             BrokerState::SignedIn { family, .. } if matches!(family.refreshing, Refreshing::Stopped) && family.access(OffsetDateTime::now_utc()).is_none() => {
                 (LoginState::Unavailable, Some(LoginDetail::RefreshStopped))
             }
+            BrokerState::SignedIn { .. } if self.models.is_empty() => (LoginState::Unavailable, None),
             BrokerState::Locked { gone: false, .. } => (LoginState::Unavailable, Some(LoginDetail::Locked)),
             BrokerState::Locked { gone: true, .. } => (LoginState::Unavailable, Some(LoginDetail::KeyGone)),
             BrokerState::SignedOut { .. } if self.revoke_failed => (LoginState::SignedOut, Some(LoginDetail::RevokeFailed)),
@@ -361,6 +367,7 @@ impl Core {
             grant,
             sign_out_offered: !matches!(self.state, BrokerState::SignedOut { .. } | BrokerState::SigningIn { .. } | BrokerState::SigningOut { .. }),
             detail: self.login_state().1,
+            models: Arc::new(if matches!(self.state, BrokerState::SignedIn { .. }) { self.models.clone() } else { vec![] }),
         }
     }
 }
@@ -383,6 +390,8 @@ struct Inner {
     settled: tokio::sync::Notify,
     /// How long a sign-out waits on a running refresh's result.
     sign_out_wait: Duration,
+    /// Every in-flight `send` holds a receiver; `finish_sign_out` bumps it, which cuts them.
+    cut: watch::Sender<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -447,6 +456,8 @@ impl ChatgptBroker {
             limiter: Limiter::new(cfg, vec![]),
             held_back: false,
             refreshes: 0,
+            models: vec![],
+            dropped: Default::default(),
         };
         let inner = Inner {
             snapshot: watch::channel(core.login_state().0).0,
@@ -462,6 +473,7 @@ impl ChatgptBroker {
             seed,
             settled: tokio::sync::Notify::new(),
             sign_out_wait: pinned::TOKEN_TIMEOUT,
+            cut: watch::channel(0).0,
         };
         Self { inner: Arc::new(inner) }
     }
@@ -590,6 +602,9 @@ impl ChatgptBroker {
         let inner = inner.clone();
         tokio::spawn(async move {
             let step = inner.attempt(run).await;
+            if matches!(step, SignInStep::Done) {
+                let _ = inner.refresh_models().await;
+            }
             let _ = tx.unbounded_send(step);
         });
         Ok(rx)
@@ -669,6 +684,7 @@ impl ChatgptBroker {
             Finish::Revoke { forget } => forget,
         };
         let inner = &self.inner;
+        inner.cut.send_modify(|n| *n += 1);
         let held = match &mut inner.core.lock().await.state {
             BrokerState::SigningOut { registration, refresh, inflight, unproven } => Some((registration.client_id.clone(), refresh.duplicate(), inflight.take(), *unproven)),
             _ => None,
@@ -735,25 +751,30 @@ impl ChatgptBroker {
             }
         }
         inner.check_refresh().await;
+        if inner.has_access().await {
+            let _ = inner.refresh_models().await;
+        }
         self.login_state()
     }
 
     /// The cached list; no upstream call.
     pub fn models(&self) -> Vec<PlanModel> {
-        vec![]
+        self.inner.view().models.to_vec()
     }
 
     /// One upstream `GET /v1/models` that replaces the cache.
     pub async fn refresh_models(&self) -> Result<(), BrokerError> {
-        Err(BrokerError::SignedOut)
+        self.inner.refresh_models().await
     }
 
-    /// Adds the bearer and sends on the pinned client; the caller gets the upstream response,
-    /// never a token. B1c sends from `SignedIn`; every other state refuses here.
+    /// Adds the bearer, sends on the pinned client, and on a 401 before the stream opens
+    /// refreshes once (if the token is still the one it sent) and retries once. It reads
+    /// `SignedIn` and registers the call for sign-out's cut in one hold of the state mutex.
+    /// `abort` lets the caller end the call too. The caller gets the upstream response, never a
+    /// token.
     #[cfg_attr(not(test), expect(dead_code, reason = "B2a's plan route is its caller"))]
     pub(crate) async fn send(&self, call: PlanCall, abort: AbortRegistration) -> Result<reqwest::Response, BrokerError> {
-        let _ = (call, abort);
-        Err(self.inner.core.lock().await.state.unsent())
+        self.inner.send(call, abort).await
     }
 }
 
@@ -809,7 +830,7 @@ fn boot_state(registration: Option<Registration>, opened: Unsealed, b: Boot) -> 
 
 impl Inner {
     fn view(&self) -> View {
-        *self.view.read().expect("the view lock is never poisoned")
+        self.view.read().expect("the view lock is never poisoned").clone()
     }
 
     fn publish(&self, core: &Core) {
@@ -1067,6 +1088,7 @@ impl Inner {
         core.generation = generation;
         core.storage = storage;
         core.revoke_failed = false;
+        core.models.clear();
         core.held_back = false;
         core.state = if eligible {
             let access = Access { token: access, expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(expires_in), earliest_refresh_at: refresh::earliest(&body) };
@@ -1449,7 +1471,7 @@ mod fake_oauth;
 #[cfg(test)]
 mod rig {
     use super::*;
-    pub(super) use super::fake_oauth::{FakeOauth, RefreshAnswer};
+    pub(super) use super::fake_oauth::{ApiAnswer, FakeOauth, OauthScript, RefreshAnswer};
     use super::super::AdmitGuard;
     use futures::StreamExt;
     use futures::future::BoxFuture;
@@ -1466,7 +1488,6 @@ mod rig {
         }
     }
 
-    #[allow(dead_code, reason = "B1c2: the failed-commit test locks the file")]
     pub(super) struct Rig {
         pub fake: FakeOauth,
         pub broker: ChatgptBroker,
@@ -1483,7 +1504,13 @@ mod rig {
 
     /// A broker that signed in on the fake.
     pub(super) async fn signed_in(cfg: &'static PlanConfig) -> Rig {
+        signed_in_as(cfg, |_| {}).await
+    }
+
+    /// A broker that signed in on the fake, scripted first by `f`.
+    pub(super) async fn signed_in_as(cfg: &'static PlanConfig, f: impl FnOnce(&mut OauthScript)) -> Rig {
         let fake = FakeOauth::start().await;
+        fake.script(f);
         let dir = tempfile::tempdir().unwrap();
         let test = TestOpenai { openai: Some(fake.url.clone()), registration: None };
         let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(storage::NoKey), cfg, Arc::default(), Some(test));
@@ -1498,6 +1525,33 @@ mod rig {
     }
 
     impl Rig {
+        pub async fn models_call(&self) -> Result<reqwest::Response, BrokerError> {
+            self.broker.send(PlanCall::Models, futures::future::AbortHandle::new_pair().1).await
+        }
+
+        pub async fn sign_out(&self) -> Result<(), SignOutError> {
+            let gate = Mutex::new(());
+            let ticket = self.broker.begin_sign_out(SignOutOpts::default(), &LaunchGuard(gate.lock().await)).await?;
+            self.broker.finish_sign_out(ticket).await
+        }
+
+        /// The bearer each plan API request carried, oldest first.
+        pub fn bearers(&self) -> Vec<String> {
+            let seen = self.fake.all_seen().into_iter().filter(|s| s.path.starts_with("/v1/"));
+            seen.map(|s| s.authorization.unwrap_or_default().trim_start_matches("Bearer ").to_string()).collect()
+        }
+
+        /// Reads the stored refresh token from a second, read-only connection, for the fake to
+        /// call as a plan API request arrives.
+        pub fn stored_refresh_reader(&self) -> Arc<dyn Fn() -> String + Send + Sync> {
+            let db = self.dir.path().join(store::FILE);
+            Arc::new(move || {
+                let read = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                let stored: Vec<u8> = read.query_row("SELECT refresh FROM chatgpt_login WHERE id = 1", [], |r| r.get(0)).unwrap();
+                String::from_utf8(stored).unwrap()
+            })
+        }
+
         pub fn column(&self, name: &str) -> rusqlite::types::Value {
             self.broker.inner.store(|db| db.query_row(&format!("SELECT {name} FROM chatgpt_login WHERE id = 1"), [], |r| r.get(0))).ok().unwrap()
         }
@@ -1510,7 +1564,6 @@ mod rig {
 
         /// Holds an exclusive lock on the file from a second connection, so every write the
         /// broker tries answers busy, until the returned connection drops.
-        #[allow(dead_code, reason = "B1c2: the failed-commit test")]
         pub fn lock_file(&self) -> rusqlite::Connection {
             let other = rusqlite::Connection::open(self.dir.path().join(store::FILE)).unwrap();
             other.execute_batch("BEGIN EXCLUSIVE").unwrap();
@@ -1541,7 +1594,7 @@ mod rig {
         }
 
         pub async fn until(&self, what: &str, mut f: impl FnMut(&Self) -> bool) {
-            for _ in 0..500 {
+            for _ in 0..1500 {
                 if f(self) {
                     return;
                 }
@@ -1650,10 +1703,10 @@ mod signout {
         let b = storage::broker(dir.path(), PlanConfig::bundled());
         b.start().await;
         let registration = Registration { client_id: IssuedClientId("oaiapp_x".into()), issuer: Issuer("https://auth.openai.com".into()) };
-        let family = TokenFamily::stored(Secret::new("eyJrefresh.fake".into()), 1, vec![], Refreshing::No);
+        let family = TokenFamily::stored(Secret::new("eyJrefresh.fake".into()), 1, vec![], Refreshing::Stopped);
         b.inner.core.lock().await.state = BrokerState::SignedIn { registration, family };
         let send = || b.send(PlanCall::Models, futures::future::AbortHandle::new_pair().1);
-        assert_eq!(send().await.err(), Some(BrokerError::Unavailable), "B1c sends from signed_in");
+        assert_eq!(send().await.err(), Some(BrokerError::Unavailable), "stopped, with no access token: nothing is sent, and no refresh can start against the real issuer");
         let gate = Mutex::new(());
         assert!(b.begin_sign_out(SignOutOpts::default(), &LaunchGuard(gate.lock().await)).await.is_ok());
         assert_eq!(send().await.err(), Some(BrokerError::SigningOut));

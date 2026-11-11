@@ -42,7 +42,6 @@ pub(super) enum RefreshResult {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trigger {
-    #[allow(dead_code, reason = "B1c2: send starts it")]
     /// A `send` that needs a new token now or soon.
     Expiry,
     /// A 401 on the token in hand: `earliest_refresh_at` does not hold it back.
@@ -303,7 +302,7 @@ impl Inner {
         }
         let cfg = self.cfg;
         match outcome {
-            Outcome::Answered(t) => self.answered(&mut core, t, a.trigger, key.as_deref()),
+            Outcome::Answered(t) => self.answered(&mut core, t, key.as_deref()),
             Outcome::Terminal(code) => {
                 eprintln!("chatgpt: refresh ended {code}");
                 self.expire(&mut core, false);
@@ -369,8 +368,9 @@ impl Inner {
     }
 
     /// New tokens: committed (fsync) before the old refresh token is dropped and before the new
-    /// access token is used. A failed commit keeps them in memory only, unused, and retries.
-    fn answered(self: &Arc<Self>, core: &mut Core, t: Tokens, trigger: Trigger, key: Option<&[u8; 32]>) {
+    /// access token is used. A failed commit keeps them in memory only, unused, and retries. The
+    /// backoff stays where it is: only a plan call the API accepts resets it.
+    fn answered(self: &Arc<Self>, core: &mut Core, t: Tokens, key: Option<&[u8; 32]>) {
         let cfg = self.cfg;
         let Core { state, limiter, generation, storage, identity, .. } = core;
         let BrokerState::SignedIn { family, .. } = state else { return };
@@ -385,9 +385,6 @@ impl Inner {
             family.access = Some(access);
             family.scopes = scopes;
             family.refreshing = Refreshing::No;
-            if trigger != Trigger::Unauthorized {
-                limiter.reset(cfg);
-            }
             return;
         }
         eprintln!("chatgpt: refresh commit failed");
