@@ -189,7 +189,9 @@ export async function scriptedSession(ctx, { harness, plan = false, script = "tr
   const node = identity(ctx, "node");
   const b64 = Buffer.from(script).toString("base64");
   const cmd = `echo ${b64} | base64 -d | sh`;
-  const prompt = given ?? (harness === "claude-code" ? `[[fake:bash=${cmd}]]` : `[[fake:tool=1]][[fake:cmd=${cmd}]]`);
+  // Claude Code and dsh on the gateway talk to the fake Anthropic upstream, the others to the fake Responses one.
+  const anthropic = harness === "claude-code" || (harness === "dsh" && !plan);
+  const prompt = given ?? (anthropic ? `[[fake:bash=${cmd}]]` : `[[fake:tool=1]][[fake:cmd=${cmd}]]`);
   const body = {
     client_request_id: `e2e-${randomBytes(6).toString("hex")}`, prompt, node, harness, model: model ?? (plan ? "gpt-5.5" : "deepseek-flash"), effort: null,
     repo: { provider: "node_local", node, name: "scratch" }, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null, ...(conversation ? { conversation } : {}),

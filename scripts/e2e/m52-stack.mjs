@@ -50,10 +50,10 @@ export async function portsFree(base, count) {
 }
 
 /** The node's env: the M0-3 allowlist, HOME in the run, and the test switch that points OpenAI at the fake. */
-export function nodeEnvFor({ home, openaiUrl }) {
+export function nodeEnvFor({ home, openaiUrl, codexHome = null }) {
   const keep = ["PATH", "LANG"];
   const env = Object.fromEntries(keep.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]]));
-  return { ...env, LANG: env.LANG ?? "C.UTF-8", HOME: home, ALETHIO_TEST_OPENAI: openaiUrl };
+  return { ...env, LANG: env.LANG ?? "C.UTF-8", HOME: home, ALETHIO_TEST_OPENAI: openaiUrl, ...(codexHome ? { CODEX_HOME: codexHome } : {}) };
 }
 
 /** The bundled gateway profile with both providers' bases moved to the fakes. */
@@ -99,7 +99,11 @@ export function nodeCapabilities(cpDir, node = null) {
 export async function startStack({ run, port, nodeBin, log = false, withNode = true }) {
   const dirs = Object.fromEntries(["home", "data", "work", "cp", "logs", "outside", "other-home"].map((d) => [d, join(run, d)]));
   dirs.envcap = join(run, "envcap");
+  // Where the desktop app keeps it, under HOME: the node is not told the control plane's storage dir, so HOME is
+  // what denies it (plan section 1.9).
+  dirs.cp = join(dirs.home, "Library/Application Support/dev.alethio.desktop/cp");
   for (const [name, d] of Object.entries(dirs)) if (name !== "cp") mkdirSync(d, { recursive: true });
+  mkdirSync(dirname(dirs.cp), { recursive: true });
   const anthropic = await startFakeAnthropic({ port: port + 1, log: join(dirs.logs, "fake-anthropic.jsonl") });
   const minted = [];
   const oauth = createOauthHalf({ onMint: (kind, value) => minted.push({ kind, value }) });
@@ -111,7 +115,8 @@ export async function startStack({ run, port, nodeBin, log = false, withNode = t
   const planPath = join(dirs.logs, "plan-data.json");
   writeFileSync(planPath, planDataText());
 
-  const env = nodeEnvFor({ home: dirs.home, openaiUrl: openai.url });
+  // The node's CODEX_HOME names a credential dir outside HOME, which credential-paths.json's `env` denies by path.
+  const env = nodeEnvFor({ home: dirs.home, openaiUrl: openai.url, codexHome: dirs.outside });
   const enroll = `env -i PATH=${JSON.stringify(process.env.PATH)} HOME=${JSON.stringify(dirs.home)} ${nodeBin} enroll --cp http://127.0.0.1:${port} --data ${JSON.stringify(dirs.data)} --work-root ${JSON.stringify(dirs.work)} --code-stdin --name e2e --node-bin ${JSON.stringify(process.execPath)} --claude-bin /nonexistent/claude`;
   const cp = new ControlPlane({ data: dirs.cp, port, listen: `127.0.0.1:${port + 3}`, enrollCmd: withNode ? enroll : null, log });
   const stack = { dirs, anthropic, openai, oauth, minted, cp, canaries: null, port, nodeBin, env, profilePath, planPath, node: null, observer: null };

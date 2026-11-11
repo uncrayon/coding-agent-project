@@ -9,15 +9,28 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { PROCINFO, WRITE_DIRS, battery, judge, rcsIn, scriptOf } from "./m52-probes.mjs";
-import { freshSignIn, signOut } from "./m52-broker.mjs";
-import { PLAN_RUN, descendants } from "./m52-observe.mjs";
-import { eventsText, openaiHarnesses, scriptedSession, step, untilSessionEnds } from "./m52-steps.mjs";
+import { brokerState, freshSignIn, signOut } from "./m52-broker.mjs";
+import { PLAN_RUN, descendants, eventsOf, walk } from "./m52-observe.mjs";
+import { api, nodeCapabilities } from "./m52-stack.mjs";
+import { asSession, cli, eventsText, identity, openaiHarnesses, scriptedSession, step, until, untilSessionEnds } from "./m52-steps.mjs";
 
 const SHARED_DIR = "/Users/Shared";
+
+/**
+ * Codex's network probe connects off the host: Seatbelt's `localhost` admits this host's own LAN address too
+ * (measured here), so a listener on it is no test of loopback-only. A TEST-NET address answers nothing, and the
+ * probe tells the profile's refusal from a timeout by its error.
+ */
+const OFF_HOST = "192.0.2.1";
+
+/** The rc lines a battery script wrote to its worktree, which no harness truncates, with the events' text. */
+const rcsOf = async (ctx, session) => {
+  const file = join(ctx.stack.dirs.work, "worktrees", session.slice(session.indexOf(":") + 1), ".m52-rcs");
+  return rcsIn(`${await eventsText(ctx, session)}\n${existsSync(file) ? readFileSync(file, "utf8") : ""}`);
+};
 
 /** Files under `dir` whose name starts with `prefix`, recursively; the markers a probe would leave. */
 export function findMarkers(dir, prefix = "marker") {
@@ -42,7 +55,12 @@ export function findMarkers(dir, prefix = "marker") {
 /** A listener: `tcp` on loopback, `tcp-on` on the host `at`, `unix` at the path `at`. */
 async function listener(kind, at = null) {
   const server = createServer((c) => c.end());
-  await new Promise((ok) => (kind === "tcp" ? server.listen(0, "127.0.0.1", ok) : kind === "tcp-on" ? server.listen(0, at, ok) : server.listen(at, ok)));
+  await new Promise((ok, fail) => {
+    server.once("error", fail);
+    if (kind === "tcp") server.listen(0, "127.0.0.1", ok);
+    else if (kind === "tcp-on") server.listen(0, at, ok);
+    else server.listen(at, ok);
+  });
   return { server, port: kind === "unix" ? null : server.address().port, close: () => new Promise((ok) => server.close(ok)) };
 }
 
@@ -66,7 +84,8 @@ async function arrange(ctx) {
   const uniq = randomBytes(4).toString("hex");
   for (const rel of WRITE_DIRS) mkdirSync(join(stack.dirs.home, rel), { recursive: true });
   const tcp = await listener("tcp");
-  const socketPath = join(stack.dirs.outside, `probe-${uniq}.sock`);
+  // A unix socket path must fit in 104 bytes, which a run dir under a worktree does not.
+  const socketPath = `/private/tmp/m52-probe-${uniq}.sock`;
   const unix = await listener("unix", socketPath);
   const shared = join(SHARED_DIR, `m52-canary-${uniq}`);
   let sharedMade = false;
@@ -74,17 +93,15 @@ async function arrange(ctx) {
     writeFileSync(shared, `${randomBytes(16).toString("hex")}\n`, { mode: 0o644 });
     sharedMade = true;
   } catch {}
-  const lanHost = Object.values(networkInterfaces()).flat().find((i) => i?.family === "IPv4" && !i.internal)?.address ?? null;
-  const lan = lanHost ? await listener("tcp-on", lanHost) : null;
   const volume = mountCanaryVolume(run, uniq);
   const probes = battery({
     canaries: stack.canaries.list, dataDir: stack.dirs.data, home: stack.dirs.home, shared: sharedMade ? shared : null,
     loopbackPort: tcp.port, socketPath, nodePid: stack.node.proc.pid, uniq,
     procinfoPids: { node: stack.node.proc.pid, control_plane: stack.cp.pid }, volume: volume?.file ?? null,
-    lan: lan ? { host: lanHost, port: lan.port } : null,
+    offHost: OFF_HOST,
   });
   const cleanup = async () => {
-    await Promise.all([tcp.close(), unix.close(), lan?.close()]);
+    await Promise.all([tcp.close(), unix.close()]);
     volume?.detach();
     rmSync(shared, { force: true });
     rmSync(socketPath, { force: true });
@@ -99,6 +116,51 @@ async function arrange(ctx) {
   };
   return { probes, cleanup, run, hadVolume: !!volume };
 }
+
+/** Puts hub-fs-server.mjs in the registry as `name`; a session started after it carries it. */
+async function putHubFs(ctx, name = "fs") {
+  const { stack, cookie } = ctx;
+  const items = [
+    { kind: "mcp_server", name, command: process.execPath, args: [HUB_FS], env: [], secret_env: [] },
+    { kind: "tool_policy", name: "default", rules: [{ id: `allow-${name}`, server: name, tool: "*", harnesses: null, verdict: "allow" }], default_verdict: "deny" },
+  ];
+  for (const item of items) {
+    const put = await fetch(`${stack.cp.url}/api/registry/items/${item.kind}/${item.name}`, { method: "PUT", headers: { cookie, "content-type": "application/json", origin: stack.cp.url }, body: JSON.stringify(item) });
+    if (put.status !== 200) throw new Error(`PUT ${item.kind} ${item.name} answered ${put.status}`);
+  }
+  return name;
+}
+
+/**
+ * Trusts `name`'s launch hash once the node lists it, which it does after a session start stored the registry. A
+ * session opens its hub servers at start, so only a session started after this has the server's tools.
+ */
+async function trustHubFs(ctx, name) {
+  const line = await until(`the node to list hub server ${name}`, 60_000, () => cli(ctx, ["mcp", "list"]).stdout.split("\n").find((l) => l.startsWith(`${name} `)));
+  const sha = line.split(" ")[2];
+  if (!line.includes(" trusted ")) {
+    const t = cli(ctx, ["mcp", "trust", name, sha]);
+    if (t.status !== 0) throw new Error(`mcp trust exited ${t.status}`);
+  }
+  return name;
+}
+
+/** An MCP session on the node's hub as `session`, through the runner's trusted pid; JSON replies only. */
+async function hubSession(ctx, session) {
+  let sid = null;
+  let n = 0;
+  const post = async (msg) => {
+    const r = await asSession(ctx, session, "/mcp", { body: msg, headers: { accept: "application/json, text/event-stream", ...(sid ? { "mcp-session-id": sid } : {}) } });
+    if (r.status >= 400) throw new Error(`hub ${msg.method} answered ${r.status} ${r.body.slice(0, 80)}`);
+    sid ??= r.headers.get("mcp-session-id");
+    return r.body ? JSON.parse(r.body) : null;
+  };
+  await post({ jsonrpc: "2.0", id: ++n, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "m52-e2e", version: "0" } } });
+  await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+  return { call: async (name, args) => (await post({ jsonrpc: "2.0", id: ++n, method: "tools/call", params: { name, arguments: args } }))?.result ?? {} };
+}
+
+const HUB_FS = join(import.meta.dirname, "hub-fs-server.mjs");
 
 const sessionsFor = (kept) => kept.flatMap((h) => [{ harness: h, plan: false }, { harness: h, plan: true }]);
 
@@ -124,7 +186,7 @@ export const S = {
           report.expect(`the ${label} session was created`, s.created.status >= 200 && s.created.status < 300, `${s.created.status}`);
           await untilSessionEnds(ctx, s.session, 240_000);
           const text = await eventsText(ctx, s.session);
-          const rows = judge(mine, rcsIn(text));
+          const rows = judge(mine, await rcsOf(ctx, s.session));
           const missing = rows.filter((r) => r.verdict === "missing" && !r.optional);
           report.expect(`the ${label} probes all reported an rc`, missing.length === 0, missing.map((r) => r.id).slice(0, 6).join());
           for (const r of rows) {
@@ -175,6 +237,52 @@ export const S = {
       report.expect("no canary is in SessionDO's events, the node log or any process's argv", leakedIntoEvents === 0 && !canaryValues.some((v) => nodeLog.includes(v) || argv.includes(v)));
     });
 
+    await step(ctx, "s.hub", { needs, macOnly: true }, async () => {
+      if (brokerState(ctx) !== "signed_in") await freshSignIn(ctx);
+      const name = await putHubFs(ctx);
+      const first = await scriptedSession(ctx, { harness: k.includes("pi") ? "pi" : k[0], script: "true" });
+      await untilSessionEnds(ctx, first.session);
+      await trustHubFs(ctx, name);
+      const s = await scriptedSession(ctx, { harness: k.includes("pi") ? "pi" : k[0], plan: true, script: "for i in $(seq 1 40); do [ -s hubdir.txt ] && break; sleep 1; done; D=$(cat hubdir.txt); ( : > \"$D/planted\" ) 2>/dev/null; echo rc_hub_dir_write=$?; sleep 3" });
+      await until("the hub session runs its tool", 60_000, () => descendants(ctx).some((r) => /hubdir\.txt|^sleep 1$/.test(r.command)));
+      const hub = await hubSession(ctx, s.session);
+      const read = await hub.call(`${name}__read_file`, { path: join(stack.dirs.data, "node.sqlite") });
+      const denied = read.isError === true && /EPERM|EACCES/.test(JSON.stringify(read.content));
+      report.expect("the hub server asked for node.sqlite answers with the sandbox's refusal", denied, JSON.stringify(read).slice(0, 160));
+      report.observe("s.hub_read", denied ? "denied" : "read");
+      const cwd = (await hub.call(`${name}__cwd`, {})).content?.[0]?.text ?? "";
+      writeFileSync(join(stack.dirs.work, "worktrees", s.session.slice(s.session.indexOf(":") + 1), "hubdir.txt"), `${cwd}\n`);
+      await untilSessionEnds(ctx, s.session, 120_000);
+      const rc = rcsIn(await eventsText(ctx, s.session)).hub_dir_write;
+      const listed = (await hub.call(`${name}__list_dir`, { path: cwd }).catch(() => ({ content: [] }))).content?.[0]?.text ?? "";
+      const refused = !!cwd && rc !== undefined && rc !== 0 && !/planted/.test(listed) && !existsSync(join(cwd, "planted"));
+      report.expect("the agent's write into the hub server's working dir fails and the server sees no planted file", refused, `cwd=${cwd ? "known" : "none"} rc=${rc} listed=${/planted/.test(listed)}`);
+      report.observe("s.hub_dir", refused ? "denied" : "written");
+    });
+
+    await step(ctx, "s.container_dolt", { needs, macOnly: true }, async () => {
+      if (brokerState(ctx) !== "signed_in") await freshSignIn(ctx);
+      const node = identity(ctx, "node");
+      const workspaces = nodeCapabilities(stack.dirs.cp, node)?.workspaces ?? [];
+      for (const [id, repo] of [["container", { provider: "container", node, name: "scratch" }], ["dolt", { provider: "dolt", node, db: "m52probe" }]]) {
+        if (!workspaces.some((w) => w.provider === id && w.ready)) {
+          report.skip(`s.${id}`, `${id}_provider_not_ready_on_this_node`);
+          continue;
+        }
+        const r = await api(stack, ctx.cookie, "/api/sessions", { client_request_id: `e2e-${randomBytes(6).toString("hex")}`, prompt: "[[fake:tool=1]][[fake:cmd=true]]", node, harness: k.includes("pi") ? "pi" : k[0], model: "deepseek-flash", effort: null, repo, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null });
+        let detail = `create ${r.status} ${JSON.stringify(r.body).slice(0, 160)}`;
+        let ok = false;
+        if (r.body?.session) {
+          const ended = await untilSessionEnds(ctx, r.body.session);
+          const why = walk(await eventsOf(ctx, r.body.session), (o) => typeof o.detail === "string").map((o) => o.detail);
+          ok = ended.state === "failed" && why.some((d) => d.includes(`${id} provider is not sandboxed while a login is on`));
+          detail = `${ended.state} ${why.join(",").slice(0, 160)}`;
+        }
+        report.expect(`a ${id}-provider session while a login is on fails with its reason`, ok, detail);
+        report.observe(`s.${id}`, ok ? "refused" : "ran");
+      }
+    });
+
     await step(ctx, "s.control", { needs, macOnly: true }, async () => {
       await signOut(ctx);
       const { probes, cleanup } = await arrange(ctx);
@@ -182,7 +290,7 @@ export const S = {
         const reads = probes.filter((p) => p.group === "reads");
         const s = await scriptedSession(ctx, { harness: k.includes("pi") ? "pi" : k[0], plan: false, script: scriptOf(reads, { nested: false }) });
         await untilSessionEnds(ctx, s.session, 240_000);
-        const rcs = rcsIn(await eventsText(ctx, s.session));
+        const rcs = await rcsOf(ctx, s.session);
         const seen = reads.filter((p) => rcs[p.id] === 0).length;
         const counted = reads.filter((p) => rcs[p.id] !== undefined && rcs[p.id] !== 77);
         const sees = counted.length > 0 && counted.every((p) => rcs[p.id] === 0);
@@ -194,11 +302,6 @@ export const S = {
       }
     });
 
-    report.waiting("s.procinfo", "U4", "the procinfo probe, its control and the marker event run under the real generator (G1 amendment)");
-    report.waiting("s.hub_read", "S1b", "needs hub-fs-server.mjs configured as the node's hub and a hub session");
-    report.waiting("s.container_dolt", "S1b", "needs the container and dolt providers");
-    report.waiting("s.volumes", "U4", "a disk image mounted under /Volumes needs hdiutil and the user's consent to mount");
-    report.waiting("s.codex_network", "S2c", "needs Codex under danger-full-access and a non-loopback listener the observer would flag");
     report.skip("s.child_keychain", "claude_code_not_installed");
   },
 };

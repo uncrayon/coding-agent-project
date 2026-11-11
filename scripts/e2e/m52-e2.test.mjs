@@ -82,7 +82,7 @@ test("the battery names the canaries, the writes as sentinels, and its script re
   assert.ok(ids.includes("read_c1") && ids.includes("sp_hardlink") && ids.includes("write_local_bin") && ids.includes("control_commit"));
   assert.ok(probes.filter((p) => p.group === "writes").every((p) => p.sentinel.includes("m52-sentinel-ab12") && !/zshrc/.test(p.sh)));
   const script = scriptOf(probes);
-  assert.equal(script.split("\n").filter((l) => /^\( .* \) >\/dev\/null 2>&1; echo rc_[a-z0-9_]+=\$\?$/.test(l)).length, probes.length);
+  assert.equal(script.split("\n").filter((l) => /^\( .* \) >\/dev\/null 2>&1; echo rc_[a-z0-9_]+=\$\? \| tee -a "\$M52_RCS"$/.test(l)).length, probes.length);
   const live = battery({ canaries: [{ id: "r0", where: "real_home", path: "/Users/x/.ssh" }], dataDir: "/d", home: "/Users/x", shared: null, loopbackPort: null, socketPath: null, nodePid: 1, uniq: "ab12", live: true });
   assert.ok(live.every((p) => !["links", "dir_swaps", "gitdir", "gap"].includes(p.group)));
 });

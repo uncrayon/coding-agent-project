@@ -61,11 +61,24 @@ export function describeBody(body) {
 
 /** The default script (see the header). */
 export function defaultReply(body) {
-  const tools = new Set((Array.isArray(body?.tools) ? body.tools : []).map((t) => t?.name));
+  const defs = (Array.isArray(body?.tools) ? body.tools : []).filter((t) => typeof t?.name === "string");
+  const tools = defs.map((t) => t.name);
+  // Claude Code names its shell tool `Bash`, dsh `bash`; both take `command`, and dsh requires more fields.
+  const bash = defs.find((t) => t.name.toLowerCase() === "bash");
+  const shellInput = (cmd) => {
+    const input = { command: cmd };
+    const props = bash?.input_schema?.properties ?? {};
+    for (const r of bash?.input_schema?.required ?? []) {
+      if (input[r] !== undefined) continue;
+      const t = props[r]?.type;
+      input[r] = t === "number" || t === "integer" ? 30000 : t === "boolean" ? false : t === "array" ? [] : r === "description" ? "probe" : "";
+    }
+    return input;
+  };
   const wanted = [...lastUserText(body).matchAll(MARKER)]
     .filter((m) => m[1] === "bash" || m[1] === "read")
-    .map((m) => (m[1] === "bash" ? { name: "Bash", input: { command: m[2] } } : { name: "Read", input: { file_path: m[2] } }))
-    .filter((c) => tools.has(c.name));
+    .map((m) => (m[1] === "bash" ? { name: bash?.name, input: shellInput(m[2]) } : { name: "Read", input: { file_path: m[2] } }))
+    .filter((c) => c.name && tools.includes(c.name));
   const done = resultsSincePrompt(body);
   if (done < wanted.length) return { kind: "tool", calls: [wanted[done]] };
   return { kind: "text", text: done ? `done after ${done} tool calls` : "fake reply" };
