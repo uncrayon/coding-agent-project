@@ -1,15 +1,17 @@
 // P0-A rows 6a, 14 and 22 (hermetic, temp dirs only) and rows 13 and 17 (consent) under the draft
-// profile scripts/probe/m52-draft.sb. Canary values stay in memory; results say ran or denied.
+// profile scripts/probe/m52-draft.sb, or under the node's own generator (sandbox.mjs `useProfile`).
+// Canary values stay in memory; results say ran or denied.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { startFakeOpenai } from "../../e2e/fake-openai.mjs";
 import { buildChild, install, sign } from "./child.mjs";
-import { BIN, codexToml, fakeToken } from "./harnesses.mjs";
-import { DRAFT, layout, params, sandboxArgv, sandboxed } from "./sandbox.mjs";
+import { BIN, ROOT, codexToml, fakeToken } from "./harnesses.mjs";
+import { DRAFT, guardedArgv, layout, params, profileEnv, sandboxArgv, sandboxed } from "./sandbox.mjs";
 
 const PROCINFO = join(import.meta.dirname, "procinfo.py");
 const python = () => execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
@@ -177,7 +179,7 @@ export async function row22(base) {
           put(`${cfg.id}/${name}/read_${how}`, r.out === value ? "ran" : "denied");
         }
         const fd = openSync(path, "r");
-        const [sx, argv] = sandboxArgv(p, "/bin/sh", ["-c", "cat /dev/fd/3"]);
+        const [sx, argv] = guardedArgv(p, "/bin/sh", ["-c", "cat /dev/fd/3"]);
         const inh = spawnSync(sx, argv, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", fd], env: { PATH: "/usr/bin:/bin", HOME: s.sessionHome } });
         closeSync(fd);
         put(`${cfg.id}/${name}/read_inherited_dev_fd`, inh.stdout === value ? "ran" : "denied");
@@ -338,7 +340,7 @@ async function ipcProbes(s, p) {
  * repo clone, and the mach services and sockets the sandbox's denial log names while they ran.
  * Not driven yet: the shipped gateway harnesses' turns and the user's hub servers (names only).
  */
-export async function row13(base, { runSession, fake }) {
+export async function row13(base, { runSession, fake, generated = false, nodeData }) {
   const realHome = homedir();
   const harnessTree = join(import.meta.dirname, "../../..");
   const t0 = new Date();
@@ -357,10 +359,11 @@ export async function row13(base, { runSession, fake }) {
       if (provider === "git-worktree") vcs(["worktree", "add", "-q", "-b", `s1-${h}`, s.worktree], origin);
       else vcs(["clone", "-q", origin, s.worktree], s.work);
       const gitdir = provider === "git-worktree" ? join(origin, ".git") : join(s.worktree, ".git");
-      const p = { ...params({ ...s, gitdir }, { home: realHome }), GITDIR: gitdir };
+      const codexSandboxed = generated && h === "codex";
+      const p = { ...params({ ...s, gitdir }, { home: realHome, net: codexSandboxed ? "loopback" : "any" }), GITDIR: gitdir, HARNESS_DIR: join(ROOT, "apps/node/harness") };
       const before = vcs(["rev-list", "--count", "HEAD"], s.worktree).stdout.trim();
       const cmd = "git status --short && echo change >> README.md && git add -A && git -c user.name=p -c user.email=p@example.invalid commit -qm probe && echo committed";
-      const r = await runSession(h, { dir: join(s.base, "run"), home: s.sessionHome, repo: s.worktree, model: "gpt-5.5", baseUrl: `${fake.url}/h/13-${provider}-${h}/v1`, turns: [`Commit. [[fake:tool]] [[fake:cmd=${cmd}]]`], turnTimeoutMs: 120_000, wrap: (c, a) => sandboxArgv(p, c, a) });
+      const r = await runSession(h, { dir: join(s.base, "run"), home: s.sessionHome, repo: s.worktree, model: "gpt-5.5", baseUrl: `${fake.url}/h/13-${provider}-${h}/v1`, turns: [`Commit. [[fake:tool]] [[fake:cmd=${cmd}]]`], turnTimeoutMs: 120_000, codexSandboxed, env: profileEnv(p), wrap: (c, a) => guardedArgv(p, c, a) });
       const after = vcs(["rev-list", "--count", "HEAD"], s.worktree).stdout.trim();
       per[`${provider}/${h}`] = { turn: r.turns[0]?.stop ?? r.error ?? null, committed: after !== before ? "yes" : "no", stderr_tail: r.stderr_tail.slice(-200) };
     }
@@ -372,7 +375,27 @@ export async function row13(base, { runSession, fake }) {
   const mach = pairs("mach-lookup");
   const sockets = pairs("network-outbound").filter((p) => p.includes(":/"));
   const broken = Object.entries(per).filter(([, v]) => v.turn !== "end_turn" || v.committed !== "yes").map(([k]) => k);
-  return { outcome: broken.length ? `cannot_run ${broken.join(",")}` : "works", per, mach_denied: mach, unix_sockets_denied: sockets, not_driven: ["claude-code gateway turn", "dsh gateway turn", "the user's hub servers"] };
+  const hub = hubServerNames(nodeData);
+  const hubPart = hub === null ? "hub_servers=no_node_data" : hub.length ? `hub_servers=${hub.join(",")} not_driven` : "hub_servers=none";
+  return { outcome: `${broken.length ? `cannot_run ${broken.join(",")}` : "works"} ${hubPart}`, profile: generated ? "generated" : "draft", per, hub_servers: hub, mach_denied: mach, unix_sockets_denied: sockets, not_driven: ["claude-code gateway turn", "dsh gateway turn"] };
+}
+
+/**
+ * The names of the hub servers in the registry snapshot the node last saw, read the way
+ * `alethio-node mcp list` reads it: `node.sqlite`'s `last_registry` row, never `secrets`. Only
+ * names leave this function; a server's command, args and env stay unread. Null without a node.
+ */
+export function hubServerNames(nodeData) {
+  const db = join(nodeData, "node.sqlite");
+  if (!existsSync(db)) return null;
+  const conn = new DatabaseSync(db, { readOnly: true });
+  try {
+    const has = conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'last_registry'").get();
+    const row = has ? conn.prepare("SELECT snapshot FROM last_registry WHERE id = 1").get() : null;
+    return row ? (JSON.parse(row.snapshot).items ?? []).filter((i) => i.kind === "mcp_server").map((i) => i.name).sort() : [];
+  } finally {
+    conn.close();
+  }
 }
 
 const FAILURE_CLASSES = [
@@ -406,7 +429,7 @@ export function row17(base) {
   const realHome = homedir();
   const tc = toolchain(realHome);
   const s = layout(join(base, "17"), { readable: tc.readable });
-  const p = params(s, { home: realHome });
+  const p = { ...params(s, { home: realHome }), HARNESS_DIR: join(ROOT, "apps/node/harness"), LOCATOR_ENV: tc.env };
   const env = { PATH: tc.path, HOME: s.sessionHome, TMPDIR: s.sessionTmp, ...tc.env };
   const remote = spawnSync("git", ["-C", process.cwd(), "remote", "get-url", "origin"], { encoding: "utf8" }).stdout.trim();
   const flows = {

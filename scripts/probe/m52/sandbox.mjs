@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export const DRAFT = join(import.meta.dirname, "../m52-draft.sb");
 export const PROBE_BASE = join(homedir(), "Library/Application Support/dev.alethio.m52-probe");
@@ -100,14 +100,67 @@ export function params(s, { net = "any", home = s.home } = {}) {
   };
 }
 
-/** argv for `sandbox-exec -f m52-draft.sb -D ... -- cmd args`. */
-export function sandboxArgv(p, cmd, args = []) {
-  return ["/usr/bin/sandbox-exec", ["-f", DRAFT, ...Object.entries(p).flatMap(([k, v]) => ["-D", `${k}=${v}`]), "--", cmd, ...args]];
+/**
+ * Which profile the rows run under: the draft, or (U4's `--generated`) the node's own `spec()` and
+ * `profile()` through `m52_probe_child profile`. `guard` is the `alethio-node` whose `guard` hands
+ * row 22's inherited descriptor to the tree, as a session's launch does.
+ */
+const source = { generator: null, guard: null, cache: new Map() };
+
+export function useProfile({ generator = null, guard = null } = {}) {
+  Object.assign(source, { generator, guard, cache: new Map() });
 }
 
-/** Runs `sh -c script` under the draft profile; stdout is returned to the caller, never logged. */
+export const profileName = () => (source.generator ? "generated" : "draft");
+
+/** The node's spec input for the dirs a row laid out: its session is the one under WORK_ROOT. */
+export function nodeDirsFor(p) {
+  const repo = p.GITDIR === join(p.WORKTREE, ".git") ? null : (p.GITDIR.startsWith(`${p.WORK_ROOT}/repos/`) && p.GITDIR.endsWith("/.git") ? p.GITDIR.slice(`${p.WORK_ROOT}/repos/`.length, -"/.git".length) : null);
+  return {
+    home: p.HOME,
+    data_dir: p.DATA_DIR,
+    work_root: p.WORK_ROOT,
+    harness_dir: p.HARNESS_DIR ?? p.HOME_READABLE0,
+    cp_storage: p.CP_DIR,
+    user_temp: p.USER_TEMP,
+    user_cache: p.USER_CACHE,
+    credential_env: [p.CRED_OUTSIDE],
+    session: basename(p.SESSION_HOME),
+    repo,
+    network: p.NET === "loopback" ? "loopback_only" : "any",
+  };
+}
+
+function generated(p) {
+  const input = JSON.stringify(nodeDirsFor(p));
+  if (!source.cache.has(input)) {
+    const r = spawnSync(source.generator, ["profile"], { input, encoding: "utf8", env: { PATH: "/usr/bin:/bin", ...(p.LOCATOR_ENV ?? {}) } });
+    if (r.status !== 0) throw new Error(`generator: ${(r.stderr ?? "").trim().slice(0, 200)}`);
+    source.cache.set(input, JSON.parse(r.stdout));
+  }
+  return source.cache.get(input);
+}
+
+/** What the node's launch sets on top of a tree's env under this profile (none for the draft). */
+export const profileEnv = (p) => (source.generator ? Object.fromEntries(generated(p).env) : {});
+
+const DRAFT_KEYS = new Set(["HARNESS_DIR", "LOCATOR_ENV"]);
+
+/** argv for `sandbox-exec <profile> -- cmd args`. */
+export function sandboxArgv(p, cmd, args = []) {
+  const profile = source.generator ? generated(p).argv : ["-f", DRAFT, ...Object.entries(p).filter(([k]) => !DRAFT_KEYS.has(k)).flatMap(([k, v]) => ["-D", `${k}=${v}`])];
+  return ["/usr/bin/sandbox-exec", [...profile, "--", cmd, ...args]];
+}
+
+/** `sandboxArgv` started by the node's guard when one is set, so descriptors above 2 are closed. */
+export function guardedArgv(p, cmd, args = []) {
+  const [sx, argv] = sandboxArgv(p, cmd, args);
+  return source.guard ? [source.guard, ["guard", "--parent", String(process.pid), "--grace-ms", "1000", "--", sx, ...argv]] : [sx, argv];
+}
+
+/** Runs `sh -c script` under the profile; stdout is returned to the caller, never logged. */
 export function sandboxed(p, script, { env, cwd, timeout = 20_000, stdio } = {}) {
   const [cmd, argv] = sandboxArgv(p, "/bin/sh", ["-c", script]);
-  const r = spawnSync(cmd, argv, { encoding: "utf8", env: env ?? { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: p.HOME, TMPDIR: p.SESSION_TMP }, cwd: cwd ?? p.WORKTREE, timeout, stdio });
+  const r = spawnSync(cmd, argv, { encoding: "utf8", env: { ...(env ?? { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: p.HOME, TMPDIR: p.SESSION_TMP }), ...profileEnv(p) }, cwd: cwd ?? p.WORKTREE, timeout, stdio });
   return { code: r.status, signal: r.signal, out: r.stdout ?? "", err: (r.stderr ?? "").slice(0, 2000) };
 }

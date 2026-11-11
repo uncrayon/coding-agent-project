@@ -4,6 +4,8 @@
 //!   m52_probe_child build                       the build tag, so two builds differ
 //!   m52_probe_child sleep <seconds>             row 14's target, signed with get-task-allow
 //!   m52_probe_child keychain <create|write|read|delete> <keychain path> [<service>]
+//!   m52_probe_child profile                     U4's `--generated`: the node's own spec and
+//!                                               profile for the dirs on stdin
 //!
 //! The keychain verbs act only on the throwaway keychain file at the given path. Stdin carries
 //! its password, then the item's random value, one per line; neither is ever printed. `read`
@@ -18,8 +20,15 @@ fn main() -> std::process::ExitCode {
         ["build"] => println!("build={}", option_env!("M52_PROBE_BUILD").unwrap_or("none")),
         ["sleep", s] => std::thread::sleep(std::time::Duration::from_secs(s.parse().unwrap_or(60))),
         ["keychain", verb, path, rest @ ..] => println!("{}", keychain::run(verb, path, rest.first().copied())),
+        ["profile"] => match generated::run() {
+            Ok(out) => println!("{out}"),
+            Err(e) => {
+                eprintln!("profile: {e}");
+                return std::process::ExitCode::from(2);
+            }
+        },
         _ => {
-            eprintln!("usage: m52_probe_child build | sleep <s> | keychain <create|write|read|delete> <path> [<service>]");
+            eprintln!("usage: m52_probe_child build | sleep <s> | keychain <create|write|read|delete> <path> [<service>] | profile");
             return std::process::ExitCode::from(3);
         }
     }
@@ -28,6 +37,49 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
+
+/// The node's `spec()` over the bundled data files, and `profile()`, for dirs the probe laid
+/// out. Stdin: `{home, data_dir, work_root, harness_dir, cp_storage, user_temp, user_cache,
+/// credential_env, session, repo, network}`; `repo` names `<work_root>/repos/<repo>` for a git
+/// worktree and is null for a clone. Stdout: `{argv, env}`, where `argv` is what follows
+/// `sandbox-exec` before `--` and `env` is what the node's launch sets on top.
+#[cfg(target_os = "macos")]
+mod generated {
+    use std::path::PathBuf;
+
+    use alethio_node::process::sandbox::{Network, NodeDirs, SandboxData, SessionRef, SessionWorkspace, profile, spec};
+
+    pub fn run() -> Result<String, String> {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let path = |k: &str| v[k].as_str().map(PathBuf::from).ok_or(format!("missing {k}"));
+        let node = NodeDirs {
+            home: path("home")?,
+            data_dir: path("data_dir")?,
+            work_root: path("work_root")?,
+            harness_dir: path("harness_dir")?,
+            cp_storage: v["cp_storage"].as_str().map(PathBuf::from),
+            user_temp: path("user_temp")?,
+            user_cache: path("user_cache")?,
+            credential_env: v["credential_env"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(PathBuf::from)).collect(),
+        };
+        let workspace = match v["repo"].as_str() {
+            Some(repo) => SessionWorkspace::GitWorktree { repo: repo.into() },
+            None => SessionWorkspace::Repo,
+        };
+        let network = if v["network"] == "loopback_only" { Network::LoopbackOnly } else { Network::Any };
+        let session = SessionRef { ulid: v["session"].as_str().ok_or("missing session")?.into(), workspace };
+        let s = spec(&SandboxData::bundled(), &node, &session, network)?;
+        let (text, params) = profile(&s);
+        let mut argv = vec!["-p".to_string(), text];
+        for (name, p) in params {
+            argv.push("-D".into());
+            argv.push(format!("{name}={}", p.to_str().ok_or("a parameter is not UTF-8")?));
+        }
+        Ok(serde_json::json!({ "argv": argv, "env": s.env }).to_string())
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod keychain {

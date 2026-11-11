@@ -6,11 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CASES, markers, shellCall, startFakeOpenai } from "../e2e/fake-openai.mjs";
-import { liveToken, plan } from "./m52-probe.mjs";
+import { breaksDiff, leafDiff, liveToken, plan } from "./m52-probe.mjs";
 import { kindOutcome } from "./m52/row20.mjs";
 import { appleEventMarker, markerOutcome, markerScript, parseProcinfo, row14Outcome, row22Outcome, tally } from "./m52/rows-sandbox.mjs";
 import { byTurn, row10Replay, row9Lists, unionShape } from "./m52/rows-wire.mjs";
-import { DRAFT, layout, params, runDir, sandboxed } from "./m52/sandbox.mjs";
+import { DRAFT, layout, nodeDirsFor, params, runDir, sandboxed } from "./m52/sandbox.mjs";
 
 const PROBE = join(import.meta.dirname, "m52-probe.mjs");
 const HERMETIC = ["6a", "14", "22", "11", "9", "10", "19", "18", "12", "15", "16"].sort();
@@ -31,11 +31,29 @@ test("--live without the day's consent token is refused, naming the missing cons
   assert.deepEqual(plan({ live: true, liveConsent: "m52-live-2026-11-10" }, day).run, ["L1", "L2", "L3", "L4", "L5", "L6"]);
 });
 
-test("--consent adds rows 13, 17 and 20; --generated is refused before S1", () => {
+test("--consent adds rows 13, 17 and 20; --generated takes only rows 13, 14, 17 and 22", () => {
   assert.deepEqual(plan({ consent: true, rows: ["13", "17", "20", "9"] }).run, ["9", "13", "17", "20"]);
   assert.deepEqual(plan({ rows: ["13"] }).pending, [{ id: "13", why: "pending_consent" }]);
-  assert.match(plan({ generated: true }).refuse, /^generated_profile_unavailable/);
+  assert.equal(plan({ generated: true }).refuse, "generated_rows: --generated runs only --rows 13,14,17,22 or a subset");
+  assert.equal(plan({ generated: true, rows: ["22", "9"] }).refuse, "generated_rows: --generated runs only --rows 13,14,17,22 or a subset");
+  assert.deepEqual(plan({ generated: true, consent: true, rows: ["13", "14", "17", "22"] }).run, ["14", "22", "13", "17"]);
+  assert.deepEqual(plan({ generated: true, rows: ["13", "14"] }), { run: ["14"], pending: [{ id: "13", why: "pending_consent" }] });
   assert.match(plan({ rows: ["99"] }).refuse, /^unknown_rows: 99/);
+});
+
+test("leafDiff names each probe whose outcome differs, and breaksDiff the names in one list only", () => {
+  assert.deepEqual(leafDiff({ a: { x: "denied", y: "ran" }, b: "denied" }, { a: { x: "denied", y: "denied" }, b: "denied", c: "ran" }), ["a/y", "c"]);
+  assert.deepEqual(leafDiff({ a: { x: "denied" } }, { a: { x: "denied" } }), []);
+  assert.equal(breaksDiff(["pip_download", "cargo_fetch"], ["pip_download"]), "cargo_fetch");
+  assert.equal(breaksDiff([], ["pip_download"]), "pip_download");
+  assert.equal(breaksDiff([], []), "none");
+});
+
+test("nodeDirsFor reads the session, its gitdir kind and the network from a row's parameters", () => {
+  const base = { HOME: "/h", HOME_READABLE0: "/h/.local/bin", DATA_DIR: "/h/d", WORK_ROOT: "/w", CRED_OUTSIDE: "/c", USER_TEMP: "/t", USER_CACHE: "/k", CP_DIR: "/cp", SESSION_HOME: "/w/homes/s1", WORKTREE: "/w/worktrees/s1", NET: "any" };
+  assert.deepEqual(nodeDirsFor({ ...base, GITDIR: "/w/worktrees/s1/.git" }), { home: "/h", data_dir: "/h/d", work_root: "/w", harness_dir: "/h/.local/bin", cp_storage: "/cp", user_temp: "/t", user_cache: "/k", credential_env: ["/c"], session: "s1", repo: null, network: "any" });
+  const wt = nodeDirsFor({ ...base, GITDIR: "/w/repos/origin/.git", NET: "loopback", HARNESS_DIR: "/r/apps/node/harness" });
+  assert.deepEqual([wt.repo, wt.network, wt.harness_dir], ["origin", "loopback_only", "/r/apps/node/harness"]);
 });
 
 test("the CLI exits 2 on --live without consent and starts nothing", () => {

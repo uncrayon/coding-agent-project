@@ -72,7 +72,7 @@ export function dshPatch({ model, baseUrl }) {
 }
 
 /** Launch spec for one harness; `opts.dshPatchAt` is row 11's "a" or "b". */
-export function launchSpec(harness, { home, model, baseUrl, token, shim, dshPatchAt = "a", codexExtra = [] }) {
+export function launchSpec(harness, { home, model, baseUrl, token, shim, dshPatchAt = "a", codexExtra = [], codexSandboxed = false }) {
   const env = {
     PATH: `${shim}:${process.env.PATH}`,
     LANG: process.env.LANG ?? "en_US.UTF-8",
@@ -84,8 +84,9 @@ export function launchSpec(harness, { home, model, baseUrl, token, shim, dshPatc
   mkdirSync(env.TMPDIR, { recursive: true });
   if (harness === "codex") {
     const codexHome = join(home, ".codex");
-    write(join(codexHome, "config.toml"), codexToml({ model, baseUrl, extra: codexExtra }));
-    return { cmd: process.execPath, args: [BIN.codexAcp], env: { ...env, CODEX_HOME: codexHome, ALETHIO_GATEWAY_TOKEN: token, NO_BROWSER: "1", INITIAL_AGENT_MODE: "workspace-write" }, config: {} };
+    const mode = codexSandboxed ? { id: "agent-full-access", approval: "never", sandbox: "danger-full-access" } : { id: "workspace-write", approval: "on-request", sandbox: "workspace-write" };
+    write(join(codexHome, "config.toml"), codexToml({ model, baseUrl, extra: codexExtra, sandbox: mode.sandbox, approval: mode.approval }));
+    return { cmd: process.execPath, args: [BIN.codexAcp], env: { ...env, CODEX_HOME: codexHome, ALETHIO_GATEWAY_TOKEN: token, NO_BROWSER: "1", INITIAL_AGENT_MODE: mode.id }, config: {} };
   }
   if (harness === "pi") {
     const agent = join(home, ".pi/agent");
@@ -114,15 +115,15 @@ export function launchSpec(harness, { home, model, baseUrl, token, shim, dshPatc
  * counts; never a prompt or reply body. `turnTimeoutMs` bounds each turn, after which the turn
  * is cancelled and recorded as `timeout`.
  */
-export async function runSession(harness, { dir, model, baseUrl, turns, turnTimeoutMs = 120_000, dshPatchAt, codexExtra, gapMs = 0, home = join(dir, "home"), repo = join(dir, "repo"), wrap = null }) {
+export async function runSession(harness, { dir, model, baseUrl, turns, turnTimeoutMs = 120_000, dshPatchAt, codexExtra, codexSandboxed, gapMs = 0, home = join(dir, "home"), repo = join(dir, "repo"), wrap = null, env = {} }) {
   mkdirSync(home, { recursive: true });
   mkdirSync(repo, { recursive: true });
   if (!existsSync(join(repo, "README.md"))) writeFileSync(join(repo, "README.md"), "probe repo\n");
   const { shim, marker } = shimDir(dir);
   const token = fakeToken();
-  const spec = launchSpec(harness, { home, model, baseUrl, token, shim, dshPatchAt, codexExtra });
+  const spec = launchSpec(harness, { home, model, baseUrl, token, shim, dshPatchAt, codexExtra, codexSandboxed });
   const [cmd, args] = wrap ? wrap(spec.cmd, spec.args) : [spec.cmd, spec.args];
-  const child = spawnGroup(cmd, args, { env: spec.env, cwd: repo, stderrLog: join(dir, "stderr.log") });
+  const child = spawnGroup(cmd, args, { env: { ...spec.env, ...env }, cwd: repo, stderrLog: join(dir, "stderr.log") });
   const rpc = new Rpc(child, join(dir, "wire.jsonl"));
   const out = { harness, model, turns: [], approvals: 0, authenticate: 0 };
   let text = [];

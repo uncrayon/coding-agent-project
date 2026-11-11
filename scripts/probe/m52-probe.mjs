@@ -6,21 +6,28 @@
 // coordinator passes after the user's yes in chat. T1 is the user's own reading.
 //
 //   node scripts/probe/m52-probe.mjs [--rows 6a,9,...] [--consent] [--live --live-consent m52-live-<YYYY-MM-DD>]
+//   node scripts/probe/m52-probe.mjs --rows 13,14,17,22 --generated --consent [--node-data <dir>]
+//
+// --generated (U4) runs those rows under the node's own spec() and profile() and hands every
+// tree's descriptors through the node's guard. Rows 14 and 22 run under the draft first, and
+// `generated_matches_draft` names any probe whose outcome differs. Row 13 lists the hub servers
+// in the node's last registry snapshot (--node-data, the desktop app's node dir by default).
 //
 // Raw results go to .probe/m52/results/row-<n>.json (names, counts, outcomes; no token, prompt or
 // canary value). The probe dir under ~/Library/Application Support/dev.alethio.m52-probe/ is
 // removed on exit.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { startFakeOpenai } from "../e2e/fake-openai.mjs";
+import { buildChild } from "./m52/child.mjs";
 import { HARNESSES, ROOT, runSession } from "./m52/harnesses.mjs";
 import { row13, row14, row17, row22, row6a } from "./m52/rows-sandbox.mjs";
 import { PLAN_MODEL, row9, row10, row11, row12, row18, row19, trailSessions } from "./m52/rows-wire.mjs";
 import { row20 } from "./m52/row20.mjs";
-import { removeOutsideCanaries, runDir } from "./m52/sandbox.mjs";
+import { removeOutsideCanaries, runDir, useProfile } from "./m52/sandbox.mjs";
 
 /** Every P0-A row: its gate and, for the rows this script runs, how. */
 export const ROWS = [
@@ -49,9 +56,12 @@ export const ROWS = [
 
 export const liveToken = (d = new Date()) => `m52-live-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
+/** The rows U4 reruns under the node's own generator (§5 row U4). */
+export const GENERATED_ROWS = ["13", "14", "17", "22"];
+
 /** Which rows run and which are refused, from the flags alone. Pure. */
 export function plan({ rows = null, consent = false, live = false, liveConsent = null, generated = false } = {}, today = new Date()) {
-  if (generated) return { refuse: "generated_profile_unavailable: --generated needs S1's profile() generator, which does not exist before U0-S" };
+  if (generated && (live || !rows || rows.some((r) => !GENERATED_ROWS.includes(r)))) return { refuse: `generated_rows: --generated runs only --rows ${GENERATED_ROWS.join(",")} or a subset` };
   if (live && liveConsent !== liveToken(today)) return { refuse: `missing_consent: --live needs --live-consent ${liveToken(today)}, passed only after the user's yes in chat to the P0-A live list (§5 Consent)` };
   const wanted = rows ? new Set(rows) : null;
   const unknown = wanted ? [...wanted].filter((r) => !ROWS.some((x) => x.id === r)) : [];
@@ -68,10 +78,31 @@ export function plan({ rows = null, consent = false, live = false, liveConsent =
 }
 
 const say = (line) => console.log(`PROBE_M52 ${line}`);
+
+/** The `a/b/c` paths of every scalar in `o`. */
+const leavesOf = (o, at = "", out = {}) => {
+  for (const [k, v] of Object.entries(o ?? {})) {
+    if (v && typeof v === "object") leavesOf(v, `${at}${k}/`, out);
+    else out[`${at}${k}`] = v;
+  }
+  return out;
+};
+
+/** The paths whose values differ between two row results, sorted. Pure. */
+export function leafDiff(a, b) {
+  const [x, y] = [leavesOf(a), leavesOf(b)];
+  return [...new Set([...Object.keys(x), ...Object.keys(y)])].filter((k) => x[k] !== y[k]).sort();
+}
+
+/** Row 17's `{breaks}` against the data file's: `none`, or the names in one and not the other. Pure. */
+export const breaksDiff = (got, recorded) => {
+  const d = [...got.filter((n) => !recorded.includes(n)), ...recorded.filter((n) => !got.includes(n))].sort();
+  return d.length ? d.join(",") : "none";
+};
 const freeGb = () => Math.round((Number(execFileSync("/bin/df", ["-k", "/"], { encoding: "utf8" }).trim().split("\n").at(-1).split(/\s+/)[3]) / 1024 / 1024) * 10) / 10;
 
 async function main() {
-  const { values: opt } = parseArgs({ options: { rows: { type: "string" }, consent: { type: "boolean", default: false }, live: { type: "boolean", default: false }, "live-consent": { type: "string" }, generated: { type: "boolean", default: false } } });
+  const { values: opt } = parseArgs({ options: { rows: { type: "string" }, consent: { type: "boolean", default: false }, live: { type: "boolean", default: false }, "live-consent": { type: "string" }, generated: { type: "boolean", default: false }, "node-data": { type: "string", default: join(homedir(), "Library/Application Support/dev.alethio.desktop/node") } } });
   const p = plan({ rows: opt.rows ? opt.rows.split(",").filter(Boolean) : null, consent: opt.consent, live: opt.live, liveConsent: opt["live-consent"] ?? null, generated: opt.generated });
   if (p.refuse) {
     say(`refused ${p.refuse}`);
@@ -96,10 +127,30 @@ async function main() {
     writeFileSync(join(results, `row-${id}.json`), `${JSON.stringify(r, null, 2)}\n`);
     say(`row=${id} ${r.outcome}`);
   };
+  let gen = null;
+  const guard = join(ROOT, "target/debug/alethio-node");
+  if (opt.generated) {
+    if (!existsSync(guard)) {
+      say("refused generated_needs_node: cargo build --locked -p alethio-node --features test-fake-upstream");
+      process.exit(2);
+    }
+    gen = buildChild("generator", join(base, "m52_probe_child-generator"));
+    useProfile({ generator: gen, guard });
+  }
+  const differs = [];
+  const againstDraft = (id, leaves, run) => async () => {
+    useProfile({ guard });
+    const draft = await run(join(base, "draft"));
+    useProfile({ generator: gen, guard });
+    const got = await run(join(base, "generated"));
+    const diff = leafDiff(leaves(draft), leaves(got)).map((k) => `${id}:${k}`);
+    differs.push(...diff);
+    return { ...got, profile: "generated", draft_outcome: draft.outcome, differs_from_draft: diff };
+  };
   const runs = {
     "6a": () => row6a(base),
-    "14": () => row14(base),
-    "22": () => row22(base),
+    "14": opt.generated ? againstDraft("14", (r) => r.inside, row14) : () => row14(base),
+    "22": opt.generated ? againstDraft("22", (r) => r.results, row22) : () => row22(base),
     "11": async () => (ctx.row11 = await row11(fake, base)),
     "9": async () => row9(await trail()),
     "10": async () => row10(await trail()),
@@ -107,8 +158,8 @@ async function main() {
     "18": async () => row18(fake, base, await trail()),
     "12": async () => row12(fake, base, await trail()),
     "15": () => row15(ctx),
-    "13": () => row13(base, { runSession, fake }),
-    "17": async () => row17(base),
+    "13": () => row13(base, { runSession, fake, generated: !!gen, nodeData: opt["node-data"] }),
+    "17": async () => ({ ...row17(base), profile: gen ? "generated" : "draft" }),
     "20": () => row20(),
   };
   let trailP = null;
@@ -120,12 +171,15 @@ async function main() {
     for (const id of p.run) {
       if (id.startsWith("L") || id === "16") continue;
       try {
-        record(id, await runs[id]());
+        const r = await runs[id]();
+        record(id, r);
+        if (id === "17" && gen) say(`row=17 breaks_diff=${breaksDiff(r.breaks, JSON.parse(readFileSync(join(ROOT, "apps/node/data/sandbox-paths.json"), "utf8")).breaks)}`);
       } catch (e) {
         failed = true;
         record(id, { outcome: `error ${e.message.slice(0, 160)}` });
       }
     }
+    if (gen && p.run.some((id) => id === "14" || id === "22")) say(`generated_matches_draft=${differs.length ? `no ${differs.join(",")}` : "yes"}`);
     if (p.run.some((id) => id.startsWith("L"))) await live(ctx, record);
     for (const r of p.pending) say(`row=${r.id} ${r.why}`);
     if (p.run.includes("16")) {
