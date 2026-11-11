@@ -879,14 +879,23 @@ mod codex_sandbox {
         };
         assert_eq!(got(false), ("workspace-write".into(), "on-request".into(), "workspace-write".into()));
         assert_eq!(got(true), ("danger-full-access".into(), "never".into(), "agent-full-access".into()));
-        for h in ["claude-code", "dsh", "pi"] {
+        for h in ["claude-code", "pi"] {
             let shape = |sandboxed| {
                 let (l, token) = launch_with(h, ApprovalFloor::None, sandboxed, wt.path()).unwrap();
                 let env: Vec<_> = l.spec.env.iter().map(|(k, v)| (k.clone(), v.replace(token.expose(), "<token>"))).collect();
                 (env, l.home_files, l.acp)
             };
-            assert_eq!(shape(false), shape(true), "{h}: the profile changes only Codex's launch");
+            assert_eq!(shape(false), shape(true), "{h}: the profile changes only Codex's and dsh's launches");
         }
+    }
+
+    /// dsh 0.2.1-rc.5 confines each shell call with its own Seatbelt profile, which cannot nest
+    /// under the node's, and then refuses to run the command at all.
+    #[test]
+    fn dsh_runs_its_shell_calls_unconfined_by_its_own_sandbox_only_under_the_profile() {
+        let wt = tempfile::tempdir().unwrap();
+        let mode = |sandboxed| env(&launch_with("dsh", ApprovalFloor::None, sandboxed, wt.path()).unwrap().0, "DSH_PERMISSION_MODE");
+        assert_eq!((mode(false), mode(true)), (None, Some("danger-full-access".into())));
     }
 
     #[test]
@@ -1269,6 +1278,7 @@ mod plan {
         assert_eq!(deepseek, Vec::<&str>::new());
         assert!(!serde_json::to_string(&l.acp.config).unwrap().contains("deepseek"));
         assert_eq!(l.home_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [".dsh/cordis.patch.yml"]);
+        assert_eq!(env(&l, "DSH_PERMISSION_MODE").as_deref(), Some("danger-full-access"), "a plan session always runs under the profile");
     }
 
     #[test]
