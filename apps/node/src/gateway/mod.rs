@@ -139,6 +139,42 @@ struct PlanRoute {
     turns: Weak<dyn TurnSink>,
     sessions: Mutex<HashMap<SessionId, PlanSession>>,
     hourly: Mutex<plan::Hourly>,
+    pause: Arc<Mutex<plan::Pause>>,
+}
+
+/// The broker states in which no grant is held to call with: the pause belongs to a grant.
+fn grant_gone(state: LoginState) -> bool {
+    matches!(state, LoginState::SignedOut | LoginState::Expired | LoginState::NotEligible)
+}
+
+/// A plan call the pause let through. However the call ends, it settles the pause once, so a
+/// probe's slot is released on an answer, an error, a truncated stream, a cancel or an abort.
+struct Admitted {
+    pause: Arc<Mutex<plan::Pause>>,
+    broker: Arc<ChatgptBroker>,
+    probe: Option<u64>,
+    settled: bool,
+}
+
+impl Admitted {
+    /// Settles the pause and answers the `Retry-After` a paused call now gets. A usage limit
+    /// that arrives once the grant is gone starts no pause.
+    fn settle(&mut self, end: plan::Settle) -> Option<u64> {
+        self.settled = true;
+        let end = if grant_gone(self.broker.login_state()) { plan::Settle::Other } else { end };
+        let mut pause = lock_recover(&self.pause);
+        let now = Instant::now();
+        pause.settle(self.probe, end, now);
+        pause.retry_after(now)
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if !self.settled {
+            lock_recover(&self.pause).settle(self.probe, plan::Settle::Other, Instant::now());
+        }
+    }
 }
 
 /// A session's calls in its running turn, and its in-flight slots.
@@ -204,6 +240,15 @@ impl PlanRoute {
         Ok(())
     }
 
+    /// Lets a call through the usage-limit pause, or answers the pause's end as said and its
+    /// `Retry-After`.
+    fn admit(&self) -> Result<Admitted, (Option<String>, u64)> {
+        match lock_recover(&self.pause).admit(Instant::now()) {
+            plan::Admit::Go(probe) => Ok(Admitted { pause: self.pause.clone(), broker: self.broker.clone(), probe, settled: false }),
+            plan::Admit::Paused { retry_after_s, until } => Err((until, retry_after_s)),
+        }
+    }
+
     /// A counted call the broker never sent.
     fn give_back(&self, session: &SessionId, turn: u64) {
         self.session(session, |s| s.turn.give_back(turn));
@@ -217,6 +262,7 @@ struct PlanTail {
     request_id: Option<String>,
     /// The session's in-flight slot, held until the stream ends.
     _slot: tokio::sync::OwnedSemaphorePermit,
+    admitted: Admitted,
 }
 
 /// `Retry-After` in whole seconds, at least 1, as OpenAI sent it.
@@ -431,9 +477,25 @@ impl Gateway {
         })
     }
 
-    /// Gives the gateway its plan route; a second call changes nothing.
+    /// Gives the gateway its plan route; a second call changes nothing. The usage-limit pause
+    /// is cleared each time the broker leaves `SignedIn`, so a new grant starts unpaused.
     pub fn set_plan(&self, deps: PlanDeps) {
-        let _ = self.plan.set(PlanRoute { broker: deps.broker, plan: deps.plan, turns: Arc::downgrade(&deps.turns), sessions: Mutex::default(), hourly: Mutex::default() });
+        let pause = Arc::new(Mutex::new(plan::Pause::new(deps.plan)));
+        let mut changes = deps.broker.changes();
+        let watched = Arc::downgrade(&pause);
+        let route = PlanRoute { broker: deps.broker, plan: deps.plan, turns: Arc::downgrade(&deps.turns), sessions: Mutex::default(), hourly: Mutex::default(), pause };
+        if self.plan.set(route).is_err() {
+            return;
+        }
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let state = *changes.borrow_and_update();
+                let Some(pause) = watched.upgrade() else { return };
+                if grant_gone(state) {
+                    lock_recover(&pause).clear();
+                }
+            }
+        });
     }
 
     /// The route `requested` takes for this grant: a `Plan` token only plan routes, a `Gateway`
@@ -824,6 +886,10 @@ impl Gateway {
         }
         let mut out = shaped.body;
         out["model"] = json!(route.upstream_model);
+        let mut admitted = match plan.admit() {
+            Ok(a) => a,
+            Err((until, retry_after)) => return end(self, r, plan::Ending::Paused { until }, Some(retry_after)),
+        };
         let slots = plan.session(&grant.session, |s| s.slots.clone());
         let Ok(Ok(slot)) = tokio::time::timeout(Duration::from_secs(plan.plan.inflight_wait_s), slots.acquire_owned()).await else {
             return end(self, r, plan::Ending::Busy, None);
@@ -856,7 +922,7 @@ impl Gateway {
         let request_id = request_id(resp.headers());
         if resp.status().is_success() {
             let pass = &plan.plan.response_headers;
-            return self.relay(grant, r, resp, done, cut, |name| pass.iter().any(|p| p.eq_ignore_ascii_case(name)), Some(PlanTail { turn, request_id, _slot: slot }));
+            return self.relay(grant, r, resp, done, cut, |name| pass.iter().any(|p| p.eq_ignore_ascii_case(name)), Some(PlanTail { turn, request_id, _slot: slot, admitted }));
         }
         let status = resp.status().as_u16();
         let retry_after = retry_after(resp.headers());
@@ -865,7 +931,7 @@ impl Gateway {
         let mut answer_after = None;
         if let plan::PlanOutcome::UsageLimit { until } = &mut outcome {
             *until = retry_after.map(rfc3339_in);
-            answer_after = retry_after;
+            answer_after = admitted.settle(plan::Settle::UsageLimit { retry_after_s: retry_after, said: until.clone() }).or(retry_after);
         }
         eprintln!("plan_upstream status={status} code={} request_id={}", plan::name(body["error"]["code"].as_str()).unwrap_or("-"), request_id.as_deref().unwrap_or("-"));
         r.status = status as u64;
@@ -962,6 +1028,14 @@ impl Gateway {
             let ended = stream.as_ref().and_then(|s| s.ended.clone());
             if outcome != ModelCallOutcome::Ok && r.status < 400 && ended.is_none() {
                 r.status = 0;
+            }
+            if let Some(s) = &mut stream {
+                let end = match (&ended, outcome) {
+                    (Some(plan::PlanOutcome::UsageLimit { .. }), _) => plan::Settle::UsageLimit { retry_after_s: None, said: None },
+                    (None, ModelCallOutcome::Ok) => plan::Settle::Success,
+                    _ => plan::Settle::Other,
+                };
+                s.tail.admitted.settle(end);
             }
             if let (Some(o), Some(s), Some(plan)) = (ended, &stream, plan) {
                 let row = plan::Ending::InStream(o).row();

@@ -1180,6 +1180,240 @@ mod outcomes {
         assert_eq!(r.failed(&session, 1).await, [LoginFailure::UnsupportedRequest { param: "subscription_sharing_route_not_supported".into() }]);
         assert_eq!(r.login.broker.login_state(), LoginState::SignedIn);
     }
+
+    mod pause {
+        use super::*;
+
+        #[tokio::test]
+        async fn a_usage_limit_429_pauses_plan_calls_without_an_upstream_request() {
+            let r = rig("plan-pause", &["gpt-5.5"], true).await;
+            assert_eq!((r.login.cfg.pause_after_usage_limit_s, r.login.cfg.pause_max_s), (300, 3600));
+            r.script([usage_limit(None)]);
+            assert_eq!(r.ask().await, (429, Some(300)), "the node's own pause, as the probe spacing");
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            for _ in 0..3 {
+                let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+                let retry: u64 = resp.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+                assert!((298..=300).contains(&retry), "{retry}");
+                assert_eq!(status_and_body(resp).await, (429, plan_body("chatgpt_usage_limit", "Your ChatGPT plan's usage limit is reached.")));
+            }
+            assert_eq!(r.responses().len(), 1, "no paused call went upstream");
+            let calls = r.calls(&session, 3).await;
+            assert!(calls.iter().all(|c| (c.status, c.outcome, c.error.as_deref()) == (429, ModelCallOutcome::RejectedLimit, Some("chatgpt_usage_limit"))));
+            assert_eq!(r.failed(&session, 1).await, [LoginFailure::RateLimited { until: None }], "no reset time is inferred");
+        }
+
+        #[tokio::test]
+        async fn when_a_pause_ends_one_probe_goes_upstream_and_the_rest_get_the_pause() {
+            let r = rig_with("plan-probe", |c| c.pause_after_usage_limit_s = 1).await;
+            r.script([usage_limit(None)]);
+            assert_eq!(r.ask().await, (429, Some(1)));
+            sleep_ms(1100).await;
+            let gate = hold(&r, 1);
+            let (probe, during) = tokio::join!(r.ask(), async {
+                until_upstream(&r, 2).await;
+                let during = [r.ask().await, r.ask().await];
+                assert_eq!(r.responses().len(), 2, "only the probe went upstream");
+                gate.add_permits(1);
+                during
+            });
+            assert_eq!((probe, during), ((200, None), [(429, Some(1)), (429, Some(1))]));
+            let gate = hold(&r, 2);
+            let (a, b) = tokio::join!(r.ask(), async {
+                until_upstream(&r, 3).await;
+                let b = r.ask();
+                let release = async {
+                    until_upstream(&r, 4).await;
+                    gate.add_permits(2);
+                };
+                tokio::join!(b, release).0
+            });
+            assert_eq!((a, b), ((200, None), (200, None)), "a success ends the pause: calls go upstream side by side");
+        }
+
+        #[tokio::test]
+        async fn a_probe_that_is_cancelled_aborted_truncated_or_answered_unavailable_releases_the_slot_and_the_next_call_probes() {
+            let r = rig_with("plan-probe-ends", |c| {
+                c.pause_after_usage_limit_s = 1;
+                c.pause_max_s = 1;
+            })
+            .await;
+            let paused = async |r: &Rig| {
+                r.script([usage_limit(None)]);
+                assert_eq!(r.ask().await.0, 429);
+                sleep_ms(1100).await;
+            };
+            let next_probes = async |r: &Rig, why: &str| {
+                let before = r.responses().len();
+                assert_eq!(r.ask().await, (200, None), "{why}: the next call is the probe");
+                assert_eq!(r.responses().len(), before + 1, "{why}");
+            };
+
+            paused(&r).await;
+            r.script([ApiAnswer::Status(503, upstream_error("server_is_overloaded"))]);
+            assert_eq!(r.ask().await.0, 503);
+            next_probes(&r, "answered unavailable").await;
+
+            paused(&r).await;
+            r.script([ApiAnswer::Stream(vec![created(), delta("cut")])]);
+            assert_eq!(r.post(&r.plan_token(&["gpt-5.5"]).1, &plan_req("gpt-5.5")).await.text().await.unwrap(), sse_text(&[created(), delta("cut")]));
+            next_probes(&r, "truncated").await;
+
+            paused(&r).await;
+            r.script([ApiAnswer::Trickle]);
+            let mut stream = r.post(&r.plan_token(&["gpt-5.5"]).1, &plan_req("gpt-5.5")).await.bytes_stream();
+            assert!(stream.next().await.is_some_and(|c| c.is_ok()), "the probe streams");
+            drop(stream);
+            sleep_ms(200).await;
+            next_probes(&r, "aborted by the harness").await;
+
+            paused(&r).await;
+            r.script([ApiAnswer::Trickle]);
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            let mut stream = r.post(&plan, &plan_req("gpt-5.5")).await.bytes_stream();
+            assert!(stream.next().await.is_some_and(|c| c.is_ok()));
+            assert_eq!(r.gateway.drain(&session, Duration::ZERO).await.cut, 1, "the session's cancel cuts the probe");
+            next_probes(&r, "cancelled").await;
+        }
+
+        #[tokio::test]
+        async fn consecutive_usage_limits_without_retry_after_double_the_pause_and_a_success_resets_it() {
+            let r = rig_with("plan-doubling", |c| {
+                c.pause_after_usage_limit_s = 1;
+                c.pause_max_s = 2;
+            })
+            .await;
+            r.script([usage_limit(None)]);
+            assert_eq!((r.ask().await, r.ask().await), ((429, Some(1)), (429, Some(1))));
+            sleep_ms(1100).await;
+            r.script([usage_limit(None)]);
+            assert_eq!((r.ask().await, r.ask().await), ((429, Some(2)), (429, Some(2))), "doubled");
+            sleep_ms(2100).await;
+            r.script([usage_limit(None)]);
+            assert_eq!(r.ask().await, (429, Some(2)), "capped at pause_max_s");
+            sleep_ms(2100).await;
+            assert_eq!(r.ask().await, (200, None), "the probe succeeds");
+            r.script([usage_limit(None)]);
+            assert_eq!(r.ask().await, (429, Some(1)), "a success reset the doubling");
+            assert_eq!(r.responses().len(), 5);
+        }
+
+        #[tokio::test]
+        async fn a_retry_after_is_honoured_as_sent_never_doubled_or_capped() {
+            let r = rig_with("plan-retry-after", |c| {
+                c.pause_after_usage_limit_s = 1;
+                c.pause_max_s = 1;
+            })
+            .await;
+            r.script([usage_limit(Some("0"))]);
+            assert_eq!(r.ask().await, (429, Some(1)), "at least 1 s");
+            sleep_ms(1100).await;
+            r.script([usage_limit(Some("2"))]);
+            assert_eq!((r.ask().await, r.ask().await), ((429, Some(2)), (429, Some(2))), "over pause_max_s, as sent");
+            sleep_ms(2100).await;
+            r.script([usage_limit(Some("2"))]);
+            assert_eq!(r.ask().await, (429, Some(2)), "not doubled");
+            sleep_ms(2100).await;
+            r.script([usage_limit(Some("7200"))]);
+            assert_eq!(r.ask().await, (429, Some(7200)), "not capped");
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 429);
+            let failed = r.failed(&session, 1).await;
+            let [LoginFailure::RateLimited { until: Some(until) }] = &failed[..] else { panic!("{failed:?}") };
+            assert!(until_in(until, 7200), "a paused call carries the time OpenAI sent: {until}");
+            assert_eq!(r.responses().len(), 4);
+        }
+
+        #[tokio::test]
+        async fn sign_out_expiry_and_a_new_grant_clear_the_pause_and_its_probe_slot() {
+            let r = rig_with("plan-pause-cleared", |c| c.refresh_backoff = alethio_node::gateway::plan::RefreshBackoff { first_s: 0, max_s: 0 }).await;
+            r.script([usage_limit(None)]);
+            assert_eq!(r.ask().await, (429, Some(300)));
+            assert_eq!(r.ask().await.0, 429, "paused");
+            sign_out(&r.login).await;
+            r.login.fake.script(|s| s.expires_in = 2);
+            sign_in(&r.login).await;
+            assert_eq!(r.ask().await, (200, None), "signed out and in: the new grant starts unpaused");
+
+            r.script([usage_limit(None)]);
+            assert_eq!(r.ask().await.0, 429);
+            sleep_ms(2100).await;
+            r.login.fake.script(|s| {
+                s.expires_in = 3600;
+                s.refresh.push_back(RefreshAnswer::Status(400, json!({"error": "invalid_grant"})));
+            });
+            assert_eq!(r.login.broker.check().await, LoginState::Expired);
+            sign_in(&r.login).await;
+            let before = r.responses().len();
+            assert_eq!(r.ask().await, (200, None), "expired and signed in again: unpaused");
+            assert_eq!(r.responses().len(), before + 1);
+
+            let r = rig_with("plan-probe-cleared", |c| c.pause_after_usage_limit_s = 1).await;
+            r.script([usage_limit(None)]);
+            assert_eq!(r.ask().await.0, 429);
+            sleep_ms(1100).await;
+            let gate = hold(&r, 1);
+            let (probe, ()) = tokio::join!(r.ask(), async {
+                until_upstream(&r, 2).await;
+                assert_eq!(r.ask().await.0, 429, "the probe holds the slot");
+                sign_out(&r.login).await;
+            });
+            assert_eq!(probe.0, 403, "sign-out cut the probe");
+            gate.add_permits(1);
+            sign_in(&r.login).await;
+            let gate = hold(&r, 2);
+            let (a, b) = tokio::join!(r.ask(), async {
+                until_upstream(&r, 3).await;
+                let b = r.ask();
+                let release = async {
+                    until_upstream(&r, 4).await;
+                    gate.add_permits(2);
+                };
+                tokio::join!(b, release).0
+            });
+            assert_eq!((a, b), ((200, None), (200, None)), "no probe slot is left: calls go upstream side by side");
+        }
+
+        #[tokio::test]
+        async fn sign_out_cuts_an_in_flight_stream_and_no_new_upstream_request_starts() {
+            let r = rig("plan-sign-out-cut", &["gpt-5.5"], true).await;
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            r.script([ApiAnswer::Trickle]);
+            let mut stream = r.post(&plan, &plan_req("gpt-5.5")).await.bytes_stream();
+            assert!(stream.next().await.is_some_and(|c| c.is_ok()), "the stream flows");
+            sign_out(&r.login).await;
+            let ended = tokio::time::timeout(Duration::from_secs(2), async { while let Some(Ok(_)) = stream.next().await {} }).await;
+            assert!(ended.is_ok(), "the stream was cut");
+            let (status, body) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+            assert_eq!((status, body), (403, plan_body("chatgpt_signed_out", "You are signed out of your ChatGPT plan.")));
+            assert_eq!(r.responses().len(), 1, "no new upstream request");
+            let calls = r.calls(&session, 2).await;
+            assert_eq!((calls[0].partial, calls[1].error.as_deref()), (true, Some("chatgpt_signed_out")));
+        }
+
+        #[tokio::test]
+        async fn a_send_racing_sign_outs_flip_in_a_forced_interleaving_is_either_aborted_or_never_sent() {
+            let r = rig("plan-sign-out-race", &["gpt-5.5"], true).await;
+            let (session, plan) = r.plan_token(&["gpt-5.5"]);
+            let gate = hold(&r, 1);
+            let req = plan_req("gpt-5.5");
+            let (sent, ()) = tokio::join!(r.post(&plan, &req), async {
+                until_upstream(&r, 1).await;
+                sign_out(&r.login).await;
+            });
+            assert_eq!(status_and_body(sent).await, (403, plan_body("chatgpt_signed_out", "You are signed out of your ChatGPT plan.")), "sent before the flip: aborted at the cut");
+            gate.add_permits(1);
+
+            sign_in(&r.login).await;
+            let before = r.responses().len();
+            let ticket = r.login.broker.begin_sign_out(SignOutOpts::default(), &r.login.logins.launch_gate().await).await.expect("the flip");
+            let (status, _) = status_and_body(r.post(&plan, &plan_req("gpt-5.5")).await).await;
+            assert_eq!((status, r.responses().len()), (403, before), "after the flip: never sent");
+            assert!(r.login.broker.finish_sign_out(ticket).await.is_ok());
+            let calls = r.calls(&session, 2).await;
+            assert_eq!(calls.iter().map(|c| (c.outcome, c.error.as_deref())).collect::<Vec<_>>(), [(ModelCallOutcome::GatewayError, Some("chatgpt_signed_out")); 2]);
+        }
+    }
 }
 
 /// Holds the next `n` upstream answers until the returned gate gets permits.
@@ -1356,4 +1590,24 @@ mod turn {
         assert_eq!(r.calls(&session, 3).await.iter().map(|c| c.error.clone()).collect::<Vec<_>>(), [Some("plan_busy".to_string()), None, Some("plan_outside_turn".into())]);
         assert_eq!(r.failed(&session, 0).await, []);
     }
+}
+
+/// A 429 usage limit, with OpenAI's `Retry-After` when given.
+fn usage_limit(retry_after: Option<&str>) -> ApiAnswer {
+    match retry_after {
+        Some(s) => ApiAnswer::With(429, upstream_error(USAGE_LIMIT), vec![("retry-after", s.into())]),
+        None => ApiAnswer::Status(429, upstream_error(USAGE_LIMIT)),
+    }
+}
+
+impl Rig {
+    /// One plan call in a new session: its status and the `Retry-After` it got.
+    async fn ask(&self) -> (u16, Option<u64>) {
+        let resp = self.post(&self.plan_token(&["gpt-5.5"]).1, &plan_req("gpt-5.5")).await;
+        (resp.status().as_u16(), resp.headers().get("retry-after").map(|v| v.to_str().unwrap().parse().unwrap()))
+    }
+}
+
+async fn sleep_ms(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
 }

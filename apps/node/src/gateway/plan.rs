@@ -1,5 +1,5 @@
-//! The gateway's plan route (M5.2 §1.8): `PlanConfig`, the pure `shape`, and the outcome
-//! table B2b adds.
+//! The gateway's plan route (M5.2 §1.8): `PlanConfig`, the pure `shape`, the outcome table,
+//! and the counts the caps and the usage-limit pause keep.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -68,6 +68,8 @@ pub struct PlanConfig {
     pub unavailable_fail_after: u32,
     /// How long a call over `max_inflight_per_session` waits for a slot before `plan_busy`.
     pub inflight_wait_s: u64,
+    /// The cap on the node's own usage-limit pause as it doubles.
+    pub pause_max_s: u64,
     /// An upstream answer's status, then its `error.code`, then the default arm (§1.8).
     pub status_outcomes: BTreeMap<u16, Mapped>,
     pub error_codes: BTreeMap<String, Mapped>,
@@ -598,6 +600,111 @@ impl TurnCalls {
         self.failed = true;
         true
     }
+}
+
+/// The node-wide usage-limit pause (§1.8). While it holds, every plan call is answered without
+/// an upstream call. When it ends, the first call is the one probe that goes upstream, and the
+/// rest are answered with the pause until the probe ends.
+#[derive(Debug)]
+pub struct Pause {
+    base: Duration,
+    max: Duration,
+    /// The pause the node sets itself at the next usage limit without a `Retry-After`.
+    own: Duration,
+    gate: Gate,
+    probes: u64,
+}
+
+#[derive(Debug)]
+enum Gate {
+    Open,
+    /// `said` is the end as RFC 3339, only when OpenAI sent `Retry-After`.
+    Paused { until: Instant, said: Option<String> },
+    Probing(u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Upstream, as the probe when it carries one.
+    Go(Option<u64>),
+    Paused { retry_after_s: u64, until: Option<String> },
+}
+
+/// How a call `Pause::admit` let through ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settle {
+    Success,
+    UsageLimit { retry_after_s: Option<u64>, said: Option<String> },
+    /// An error, a truncated stream, a cancel, an abort, a sign-out.
+    Other,
+}
+
+impl Pause {
+    pub fn new(cfg: &PlanConfig) -> Self {
+        let base = Duration::from_secs(cfg.pause_after_usage_limit_s.max(1));
+        Self { base, max: Duration::from_secs(cfg.pause_max_s).max(base), own: base, gate: Gate::Open, probes: 0 }
+    }
+
+    pub fn admit(&mut self, now: Instant) -> Admit {
+        match &self.gate {
+            Gate::Open => Admit::Go(None),
+            Gate::Paused { until, said } if now < *until => Admit::Paused { retry_after_s: secs(*until - now), until: said.clone() },
+            Gate::Paused { .. } => {
+                self.probes += 1;
+                self.gate = Gate::Probing(self.probes);
+                Admit::Go(Some(self.probes))
+            }
+            Gate::Probing(_) => Admit::Paused { retry_after_s: 1, until: None },
+        }
+    }
+
+    /// Only the probe, or a call while no pause holds, moves the pause: a usage limit starts
+    /// the next pause, a success ends it, and any other end lets the next call probe. Each
+    /// consecutive usage limit without `Retry-After` doubles the node's own pause up to its
+    /// cap; a `Retry-After` is honoured as sent, never doubled or capped.
+    pub fn settle(&mut self, probe: Option<u64>, end: Settle, now: Instant) {
+        let owner = match (&self.gate, probe) {
+            (Gate::Probing(id), Some(p)) => *id == p,
+            (Gate::Open, None) => true,
+            _ => false,
+        };
+        if !owner {
+            return;
+        }
+        match end {
+            Settle::Success => {
+                self.gate = Gate::Open;
+                self.own = self.base;
+            }
+            Settle::UsageLimit { retry_after_s: Some(s), said } => self.gate = Gate::Paused { until: now + Duration::from_secs(s.max(1)), said },
+            Settle::UsageLimit { retry_after_s: None, .. } => {
+                self.gate = Gate::Paused { until: now + self.own, said: None };
+                self.own = (self.own * 2).min(self.max);
+            }
+            Settle::Other if probe.is_some() => self.gate = Gate::Paused { until: now, said: None },
+            Settle::Other => {}
+        }
+    }
+
+    /// The `Retry-After` a call answered with the pause gets now.
+    pub fn retry_after(&self, now: Instant) -> Option<u64> {
+        match &self.gate {
+            Gate::Open => None,
+            Gate::Paused { until, .. } => Some(secs(until.saturating_duration_since(now))),
+            Gate::Probing(_) => Some(1),
+        }
+    }
+
+    /// The broker left `SignedIn`, or a new grant committed: another account starts unpaused.
+    pub fn clear(&mut self) {
+        self.gate = Gate::Open;
+        self.own = self.base;
+    }
+}
+
+/// Whole seconds, rounded up, at least 1.
+fn secs(d: Duration) -> u64 {
+    (d.as_secs_f64().ceil() as u64).max(1)
 }
 
 const HOUR: Duration = Duration::from_secs(3600);
