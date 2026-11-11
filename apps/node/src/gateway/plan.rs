@@ -1,11 +1,11 @@
-//! The gateway's plan route (M5.2 §1.8). So far only `PlanConfig` loads. B2a and B2b add the
-//! shaping and the outcome table.
+//! The gateway's plan route (M5.2 §1.8): `PlanConfig`, the pure `shape`, and the outcome
+//! table B2b adds.
 
 use alethio_protocol::LoginFailure;
 
 use crate::logins::chatgpt::StorageKind;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// `chatgpt-plan.json` (§1.7). Each unit types the keys it reads, and serde skips the rest of
 /// the file. `--plan-data` may replace `caps` and the top-level `*_s` timings, nothing else
@@ -54,6 +54,8 @@ pub struct PlanConfig {
     pub store_access_token: bool,
     /// Per slug, and `*` for any other, the limits a models entry that lacks them takes.
     pub model_defaults: std::collections::BTreeMap<String, ModelDefaults>,
+    #[serde(flatten)]
+    pub rules: PlanRules,
 }
 
 /// The pause between refresh attempts: `first_s`, doubling to `max_s`.
@@ -135,20 +137,181 @@ mod callback_port {
     }
 }
 
-/// The shaping lists of `chatgpt-plan.json` (B2a).
-pub struct PlanRules {}
+/// The shaping lists of `chatgpt-plan.json` (§1.8 and the G1 amendments).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRules {
+    /// Top-level fields deleted without a log line.
+    pub strip: Vec<String>,
+    /// Top-level fields P0-A row L3 saw the plan accept.
+    pub allow: Vec<String>,
+    /// What happens to a top-level field on neither `strip` nor `allow`.
+    pub unlisted_fields: UnlistedFields,
+    pub drop_input_items: Vec<String>,
+    pub drop_tool_types: Vec<String>,
+    /// The `include` values that pass; any other is dropped and logged.
+    pub include_allow: Vec<String>,
+    pub web_search: WebSearch,
+    pub tool_shape: ToolShape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlistedFields {
+    /// Removed and logged `plan_field_dropped <name>`.
+    Allow,
+    /// Forwarded and logged `plan_field_unverified <name>`.
+    Pass,
+}
+
+/// P0-A row L3: whether `web_search` and `web_search_preview` tools join `drop_tool_types`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearch {
+    Keep,
+    Drop,
+}
+
+/// P0-A row L3. Only `as_sent` is built; G1's replan, moving bare tools into the shape L3
+/// found accepted, would add its variant here and the rewrite in `shape` and `wire.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolShape {
+    AsSent,
+}
+
+/// Every plan request asks for this, so a reasoning item can be replayed with `store: false`.
+const ENCRYPTED_CONTENT: &str = "reasoning.encrypted_content";
 
 /// Pure. Applies the rules to a Responses body bound for the plan.
 pub fn shape(body: Value, rules: &PlanRules) -> Result<Shaped, PlanRefusal> {
-    let _ = (body, rules);
-    unimplemented!("B2a: shaping (M5.2 §1.8)")
+    let Value::Object(mut body) = body else { return Err(PlanRefusal::NotStreaming) };
+    if body.get("stream") != Some(&Value::Bool(true)) {
+        return Err(PlanRefusal::NotStreaming);
+    }
+    if body.remove("previous_response_id").is_some_and(|v| !v.is_null()) {
+        return Err(PlanRefusal::PreviousResponseId);
+    }
+    if body.remove("background") == Some(Value::Bool(true)) {
+        return Err(PlanRefusal::Background);
+    }
+    let mut out = Shaped::default();
+    for field in &rules.strip {
+        body.remove(field);
+    }
+    let unlisted: Vec<String> = body.keys().filter(|k| !rules.allow.contains(k)).cloned().collect();
+    match rules.unlisted_fields {
+        UnlistedFields::Allow => {
+            for field in unlisted {
+                body.remove(&field);
+                out.dropped_fields.push(field);
+            }
+        }
+        UnlistedFields::Pass => out.unverified_fields = unlisted,
+    }
+    body.insert("store".into(), Value::Bool(false));
+    if !rules.strip.iter().any(|f| f == "include") {
+        let include = include(body.remove("include"), rules, &mut out.dropped_fields);
+        body.insert("include".into(), include);
+    }
+    if let Some(Value::Array(items)) = body.get_mut("input") {
+        items.retain(|item| match item_drop(item, rules) {
+            Some(name) => {
+                push_once(&mut out.dropped_items, name);
+                false
+            }
+            None => true,
+        });
+        for item in items.iter_mut() {
+            if matches!(item.get("type").and_then(Value::as_str), None | Some("message")) && item.get("role").and_then(Value::as_str) == Some("system") {
+                item["role"] = "developer".into();
+            }
+        }
+    }
+    drop_tools(&mut body, rules, &mut out.dropped_tools)?;
+    out.body = Value::Object(body);
+    Ok(out)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// `include` normalised to `include_allow`, with `reasoning.encrypted_content` once.
+fn include(given: Option<Value>, rules: &PlanRules, dropped: &mut Vec<String>) -> Value {
+    let mut kept: Vec<Value> = vec![];
+    for v in given.as_ref().and_then(Value::as_array).into_iter().flatten() {
+        match v.as_str() {
+            Some(s) if rules.include_allow.iter().any(|a| a == s) => {
+                if !kept.contains(v) {
+                    kept.push(v.clone());
+                }
+            }
+            Some(s) => push_once(dropped, format!("include.{}", s.escape_debug().take(64).collect::<String>())),
+            None => push_once(dropped, "include.<not a string>".into()),
+        }
+    }
+    if !kept.iter().any(|v| v == ENCRYPTED_CONTENT) {
+        kept.push(ENCRYPTED_CONTENT.into());
+    }
+    Value::Array(kept)
+}
+
+/// Why an input item is dropped, if it is: a listed type, or a reasoning item that holds no
+/// `encrypted_content` and so could only point at stored state.
+fn item_drop(item: &Value, rules: &PlanRules) -> Option<String> {
+    let ty = item.get("type").and_then(Value::as_str)?;
+    if rules.drop_input_items.iter().any(|d| d == ty) {
+        return Some(ty.to_string());
+    }
+    let replayable = item.get("encrypted_content").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
+    (ty == "reasoning" && !replayable).then(|| "reasoning_without_content".into())
+}
+
+fn drop_tools(body: &mut Map<String, Value>, rules: &PlanRules, dropped: &mut Vec<String>) -> Result<(), PlanRefusal> {
+    let gone = |ty: &str| rules.drop_tool_types.iter().any(|d| d == ty) || (rules.web_search == WebSearch::Drop && matches!(ty, "web_search" | "web_search_preview"));
+    let mut emptied = false;
+    if let Some(Value::Array(tools)) = body.get_mut("tools") {
+        let before = tools.len();
+        tools.retain(|t| {
+            let ty = t.get("type").and_then(Value::as_str).unwrap_or_default();
+            let keep = !gone(ty);
+            if !keep {
+                push_once(dropped, ty.to_string());
+            }
+            keep
+        });
+        emptied = before > 0 && tools.is_empty();
+    }
+    match body.get("tool_choice") {
+        Some(Value::String(c)) if c == "required" && emptied => return Err(PlanRefusal::ToolRefused { tool_type: dropped[0].clone() }),
+        Some(Value::Object(c)) if c.get("type").and_then(Value::as_str).is_some_and(gone) => {
+            body.insert("tool_choice".into(), "auto".into());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn push_once(list: &mut Vec<String>, name: String) {
+    if !list.contains(&name) {
+        list.push(name);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shaped {
     pub body: Value,
+    /// Top-level fields `allow` removed, and `include.<value>` for each include value dropped.
     pub dropped_fields: Vec<String>,
     pub dropped_tools: Vec<String>,
+    /// Input item types dropped, and `reasoning_without_content`.
+    pub dropped_items: Vec<String>,
+    /// Unlisted top-level fields forwarded under `unlisted_fields: pass`.
+    pub unverified_fields: Vec<String>,
+}
+
+impl Shaped {
+    /// The node-log lines this request earns; the gateway prints each once per process.
+    pub fn log_lines(&self) -> Vec<String> {
+        let lines = |prefix: &str, names: &[String]| names.iter().map(|n| format!("{prefix} {n}")).collect::<Vec<_>>();
+        [lines("plan_field_dropped", &self.dropped_fields), lines("plan_item_dropped", &self.dropped_items), lines("plan_field_unverified", &self.unverified_fields)].concat()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +320,18 @@ pub enum PlanRefusal {
     PreviousResponseId,
     Background,
     ToolRefused { tool_type: String },
+}
+
+impl PlanRefusal {
+    /// The `<param>` of the 400 `unsupported:<param>` answer.
+    pub fn param(&self) -> &str {
+        match self {
+            PlanRefusal::NotStreaming => "stream",
+            PlanRefusal::PreviousResponseId => "previous_response_id",
+            PlanRefusal::Background => "background",
+            PlanRefusal::ToolRefused { tool_type } => tool_type,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
