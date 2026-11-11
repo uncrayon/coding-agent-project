@@ -10,18 +10,21 @@ pub mod wire;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::*;
 use bytes::Bytes;
 use futures::StreamExt as _;
+use futures::future::AbortHandle;
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::local_http::{Body, full, json_response, streaming};
+use crate::logins::chatgpt::{ChatgptBroker, PlanCall, PlanHeaders, PlanModel};
 use crate::mapping::fit;
 use crate::outbox::{Draft, Store, now_rfc3339};
 use crate::secrets::ProviderSecrets;
@@ -112,16 +115,91 @@ impl GatewayProfile {
     }
 
     /// A keyed gateway model by id, or a helper name of this harness mapped to the session's
-    /// model. A `Plan` token resolves against plan routes only, and none exist until B2a.
-    fn resolve(&self, requested: &str, grant: &Grant) -> Option<&ModelRoute> {
-        match grant.route {
-            TokenRoute::Gateway => {
-                let by_id = |id: &str| self.models.iter().find(|m| m.id == id);
-                by_id(requested).or_else(|| self.helper_models.iter().any(|h| h.harness == grant.harness && glob(&h.pattern, requested)).then(|| grant.models.first().and_then(|m| by_id(m))).flatten())
-            }
-            TokenRoute::Plan => None,
-        }
+    /// model.
+    fn keyed(&self, requested: &str, grant: &Grant) -> Option<&ModelRoute> {
+        let by_id = |id: &str| self.models.iter().find(|m| m.id == id);
+        by_id(requested).or_else(|| self.helper(requested, grant).then(|| grant.models.first().and_then(|m| by_id(m))).flatten())
     }
+
+    fn helper(&self, requested: &str, grant: &Grant) -> bool {
+        self.helper_models.iter().any(|h| h.harness == grant.harness && glob(&h.pattern, requested))
+    }
+
+    /// The provider whose calls the ChatGPT broker sends (`openai-chatgpt`).
+    fn brokered(&self) -> Option<&ProviderRoute> {
+        self.providers.iter().find(|p| p.auth == ProviderAuth::Brokered)
+    }
+}
+
+/// The plan route, once `set_plan` ran.
+struct PlanRoute {
+    broker: Arc<ChatgptBroker>,
+    plan: &'static plan::PlanConfig,
+    /// Weak: the supervisor owns the gateway.
+    #[expect(dead_code, reason = "B2b's outcomes call fail_turn")]
+    turns: Weak<dyn TurnSink>,
+}
+
+impl PlanRoute {
+    /// A plan model by the broker's cache, in §1.5's order: an exact slug the grant names; else
+    /// a helper name of this harness (a profile glob, or a configured helper slug the account
+    /// does not list) as the session's model; else the listed slug, which the scope check
+    /// then refuses.
+    fn resolve(&self, provider: &ProviderId, profile: &GatewayProfile, requested: &str, grant: &Grant) -> Option<ModelRoute> {
+        let listed = self.broker.models();
+        let route = |slug: &str| listed.iter().find(|m| m.slug == slug).map(|m| plan_route(provider, m));
+        if grant.models.iter().any(|m| m == requested)
+            && let Some(r) = route(requested)
+        {
+            return Some(r);
+        }
+        let configured = self.plan.helper_models.get(grant.harness.as_str()).is_some_and(|h| h.iter().any(|s| s == requested));
+        if configured && route(requested).is_none() {
+            log_once(format!("plan_helper_unlisted {requested}"));
+        }
+        if configured || profile.helper(requested, grant) {
+            return grant.models.first().and_then(|m| route(m));
+        }
+        route(requested)
+    }
+}
+
+fn plan_route(provider: &ProviderId, m: &PlanModel) -> ModelRoute {
+    ModelRoute { id: m.slug.clone(), provider: provider.clone(), upstream_model: m.slug.clone(), price_id: None, context_window: Some(m.context_window), max_output_tokens: Some(m.max_output) }
+}
+
+/// Prints a node-log line the first time this process sees it.
+fn log_once(line: String) {
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    if lock_recover(&SEEN).get_or_insert_default().insert(line.clone()) {
+        eprintln!("gateway: {line}");
+    }
+}
+
+/// The plan route's answer body: a code and fixed words, never a token or an upstream body.
+fn plan_error(code: &str) -> Value {
+    let message = match code {
+        "chatgpt_unavailable" => "Your ChatGPT plan is unavailable right now.",
+        "encoded_body_unsupported" => "An encoded request body is not supported.",
+        "plan_outside_turn" => "Your ChatGPT plan answers only during a turn.",
+        _ => "Your ChatGPT plan does not support this request.",
+    };
+    json!({"error": {"type": "alethio_plan", "code": code, "message": message}})
+}
+
+/// The application headers a plan request carries upstream.
+fn plan_headers(inbound: &HeaderMap) -> PlanHeaders {
+    let mut out = HeaderMap::new();
+    if let Some(v) = inbound.get(http::header::CONTENT_TYPE) {
+        out.insert(http::header::CONTENT_TYPE, v.clone());
+    }
+    out.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    PlanHeaders(out)
+}
+
+/// The upstream response headers a plan answer passes to the harness.
+fn plan_response_header(name: &str) -> bool {
+    !matches!(name, "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding")
 }
 
 fn glob(pattern: &str, s: &str) -> bool {
@@ -198,6 +276,7 @@ pub struct Gateway {
     leases: Arc<leases::TreeLeases>,
     /// The root of each tree session, whose lease its calls also reserve in.
     roots: Mutex<HashMap<SessionId, SessionId>>,
+    plan: OnceLock<PlanRoute>,
 }
 
 /// What a call learned, filled in as it goes and logged once at the end.
@@ -227,7 +306,7 @@ struct Record {
 }
 
 fn reqwest_client() -> reqwest::Client {
-    let mut b = crate::connector::proxy::http_client(crate::connector::proxy::process_env()).connect_timeout(Duration::from_secs(20));
+    let mut b = crate::connector::proxy::http_client(crate::connector::proxy::process_env()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(20));
     if let Ok(path) = std::env::var("SSL_CERT_FILE")
         && let Ok(pem) = std::fs::read(&path)
         && let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem)
@@ -239,12 +318,37 @@ fn reqwest_client() -> reqwest::Client {
 
 impl Gateway {
     pub fn new(store: Arc<Store>, profile: GatewayProfile, prices: PriceTable, secrets: ProviderSecrets, limits: Option<TestLimits>, tokens: Arc<Tokens>) -> Arc<Self> {
-        Arc::new(Self { store, profile, prices, secrets, limits, tokens, client: reqwest_client(), calls: Mutex::new(HashMap::new()), fences: Mutex::default(), leases: Arc::default(), roots: Mutex::default() })
+        Arc::new(Self {
+            store,
+            profile,
+            prices,
+            secrets,
+            limits,
+            tokens,
+            client: reqwest_client(),
+            calls: Mutex::new(HashMap::new()),
+            fences: Mutex::default(),
+            leases: Arc::default(),
+            roots: Mutex::default(),
+            plan: OnceLock::new(),
+        })
     }
 
-    /// A U0-S stub. The plan route arrives with B2a.
+    /// Gives the gateway its plan route; a second call changes nothing.
     pub fn set_plan(&self, deps: PlanDeps) {
-        let _ = deps;
+        let _ = self.plan.set(PlanRoute { broker: deps.broker, plan: deps.plan, turns: Arc::downgrade(&deps.turns) });
+    }
+
+    /// The route `requested` takes for this grant: a `Plan` token only plan routes, a `Gateway`
+    /// token only keyed ones (§1.5), so a name on the other route is not found.
+    fn resolve(&self, requested: &str, grant: &Grant) -> Option<ModelRoute> {
+        match grant.route {
+            TokenRoute::Gateway => self.profile.keyed(requested, grant).cloned(),
+            TokenRoute::Plan => {
+                let (plan, provider) = (self.plan.get()?, self.profile.brokered()?);
+                plan.resolve(&provider.id, &self.profile, requested, grant)
+            }
+        }
     }
 
     /// The session's own caps from its job (M3 §1.2); its ok calls count against them.
@@ -274,15 +378,15 @@ impl Gateway {
     /// Logs a call refused before it was read because its token came from another process group.
     pub fn refuse_peer(self: &Arc<Self>, grant: &Grant, w: Wire, body: &Bytes, pid: Option<i32>) {
         let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-        let mut r = self.record(grant, w, &req, body.len());
+        let route = self.resolve(req["model"].as_str().unwrap_or(""), grant);
+        let mut r = self.record(route.as_ref(), w, &req, body.len());
         r.status = 403;
         r.error = Some(format!("peer_mismatch pid={}", pid.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into())));
         self.finish(grant, r, ModelCallOutcome::RejectedPeer, false);
     }
 
-    fn record(&self, grant: &Grant, w: Wire, req: &Value, len: usize) -> Record {
+    fn record(&self, route: Option<&ModelRoute>, w: Wire, req: &Value, len: usize) -> Record {
         let requested = req["model"].as_str().unwrap_or("").to_string();
-        let route = self.profile.resolve(&requested, grant);
         Record {
             call_id: ModelCallId::parse(format!("mc_{}", ulid::Ulid::generate())).expect("valid"),
             wire: w,
@@ -328,9 +432,16 @@ impl Gateway {
             .collect()
     }
 
+    /// `GET /…/v1/models` for a live session token. A `Plan` token lists its grant's models the
+    /// broker's cache has, on the Responses wire only; nothing here calls upstream.
     pub fn models_response(&self, grant: &Grant, anthropic: bool) -> Response<Body> {
-        let _ = grant;
-        let ids: Vec<&ModelRoute> = self.profile.models.iter().collect();
+        let ids: Vec<ModelRoute> = match grant.route {
+            TokenRoute::Gateway => self.profile.models.clone(),
+            TokenRoute::Plan => match (self.plan.get(), self.profile.brokered()) {
+                (Some(plan), Some(provider)) if !anthropic => plan.broker.models().iter().filter(|m| grant.models.contains(&m.slug)).map(|m| plan_route(&provider.id, m)).collect(),
+                _ => vec![],
+            },
+        };
         let body = if anthropic {
             json!({
                 "data": ids.iter().map(|m| json!({"type": "model", "id": m.id, "display_name": m.id, "created_at": "1970-01-01T00:00:00Z"})).collect::<Vec<_>>(),
@@ -437,19 +548,24 @@ impl Gateway {
         self.log(grant, call);
     }
 
+    /// Logs a refused call and answers `body`. An upstream status already on `r` is kept.
+    fn refused(&self, grant: &Grant, mut r: Record, status: StatusCode, outcome: ModelCallOutcome, error: &str, body: Value) -> Response<Body> {
+        if r.status == 0 {
+            r.status = status.as_u16() as u64;
+        }
+        r.error = Some(error.into());
+        self.finish(grant, r, outcome, false);
+        json_response(status, &body)
+    }
+
     /// One request on a gateway route. `revoked` requests are logged and refused before
     /// anything is read upstream.
     pub async fn handle(self: &Arc<Self>, grant: &Grant, revoked: bool, w: Wire, query: Option<&str>, headers: &HeaderMap, body: Bytes) -> Response<Body> {
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let requested = req["model"].as_str().unwrap_or("").to_string();
-        let route = self.profile.resolve(&requested, grant).cloned();
-        let r = self.record(grant, w, &req, body.len());
-        let refuse = |me: &Self, mut r: Record, status: StatusCode, outcome, error: &str| {
-            r.status = status.as_u16() as u64;
-            r.error = Some(error.into());
-            me.finish(grant, r, outcome, false);
-            json_response(status, &json!({"type": "error", "error": {"type": error, "message": error}}))
-        };
+        let route = self.resolve(&requested, grant);
+        let r = self.record(route.as_ref(), w, &req, body.len());
+        let refuse = |me: &Self, r: Record, status: StatusCode, outcome, error: &str| me.refused(grant, r, status, outcome, error, json!({"type": "error", "error": {"type": error, "message": error}}));
         if revoked {
             return refuse(self, r, StatusCode::UNAUTHORIZED, ModelCallOutcome::RejectedRevoked, "revoked");
         }
@@ -459,6 +575,19 @@ impl Gateway {
         if !grant.models.contains(&route.id) {
             return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedScope, "model_out_of_scope");
         }
+        let Some(provider) = self.profile.provider(&route.provider) else {
+            return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "provider_key_missing");
+        };
+        let Some(base) = provider.base.get(&w) else {
+            return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "wire_not_served_by_provider");
+        };
+        let key_header = match provider.auth {
+            ProviderAuth::Key(h) => h,
+            ProviderAuth::Brokered => match (grant.route, self.plan.get()) {
+                (TokenRoute::Plan, Some(plan)) => return self.plan_call(plan, grant, route, r, req, headers, body.len()).await,
+                _ => return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedScope, "model_out_of_scope"),
+            },
+        };
         let mut r = r;
         let calls = self.calls(&grant.session);
         let n = calls.count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -505,26 +634,14 @@ impl Gateway {
         }
         let max_tokens = out[field].as_u64().unwrap_or(0);
         let nanousd = cost(max_tokens);
-        let mut reservation = match self.reserve(&grant.session, body.len(), max_tokens, nanousd) {
+        let reservation = match self.reserve_call(&grant.session, root, body.len(), max_tokens, nanousd).await {
             Ok(res) => res,
-            Err(limits::Rejected::Budget) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, "session_budget_reached"),
+            Err(error) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error),
         };
-        if let Some(root) = root {
-            match self.leases.reserve(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await {
-                leases::LeaseCheck::Fits => reservation.root = Some(root),
-                _ => {
-                    self.settle(reservation, 0, 0);
-                    return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, "tree_budget_reached");
-                }
-            }
-        }
         r.reservation = Some(reservation);
         let upstream_body = if out == req { body.clone() } else { Bytes::from(serde_json::to_vec(&out).expect("json")) };
-        let (Some(provider), Some(key)) = (self.profile.provider(&route.provider), self.secrets.get(&route.provider)) else {
+        let Some(key) = self.secrets.get(&route.provider) else {
             return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "provider_key_missing");
-        };
-        let Some(base) = provider.base.get(&w) else {
-            return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "wire_not_served_by_provider");
         };
         let url = format!("{}{}{}", base.trim_end_matches('/'), spec(w).upstream_path, limits::allowed_query(query).map(|q| format!("?{q}")).unwrap_or_default());
         let mut up = self.client.post(url).body(upstream_body).header("accept-encoding", "identity");
@@ -534,38 +651,97 @@ impl Gateway {
                 up = up.header(name, value);
             }
         }
-        up = match provider.auth {
-            ProviderAuth::Key(KeyHeader::Bearer) => up.bearer_auth(key),
-            ProviderAuth::Key(KeyHeader::XApiKey) => up.header("x-api-key", key),
-            ProviderAuth::Brokered => return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "provider_key_missing"),
+        up = match key_header {
+            KeyHeader::Bearer => up.bearer_auth(key),
+            KeyHeader::XApiKey => up.header("x-api-key", key),
         };
-
-        calls.inflight.fetch_add(1, Ordering::SeqCst);
-        let done = Done { calls: calls.clone() };
-        let mut cut = calls.cut.subscribe();
+        let (done, mut cut) = self.start(&calls);
         let sent = tokio::select! {
             r = up.send() => Some(r),
             _ = cut.wait_for(|c| *c) => None,
         };
+        match sent {
+            Some(Ok(resp)) => self.relay(grant, r, resp, done, cut, |name| !matches!(name, "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding")),
+            Some(Err(e)) => refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::UpstreamError, &format!("upstream: {e}")),
+            None => refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling"),
+        }
+    }
+
+    /// Books the call's reservation in its session and, for a tree, in the root's lease.
+    async fn reserve_call(&self, session: &SessionId, root: Option<SessionId>, body_bytes: usize, max_tokens: u64, nanousd: u64) -> Result<limits::Reservation, &'static str> {
+        let mut reservation = self.reserve(session, body_bytes, max_tokens, nanousd).map_err(|limits::Rejected::Budget| "session_budget_reached")?;
+        if let Some(root) = root {
+            match self.leases.reserve(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await {
+                leases::LeaseCheck::Fits => reservation.root = Some(root),
+                _ => {
+                    self.settle(reservation, 0, 0);
+                    return Err("tree_budget_reached");
+                }
+            }
+        }
+        Ok(reservation)
+    }
+
+    /// Counts the call in flight until the returned guard drops; the receiver says when a drain
+    /// cuts it.
+    fn start(&self, calls: &Arc<Calls>) -> (Done, watch::Receiver<bool>) {
+        calls.inflight.fetch_add(1, Ordering::SeqCst);
+        (Done { calls: calls.clone() }, calls.cut.subscribe())
+    }
+
+    /// A call on the plan route (§1.8): shaped, reserved with output 0 and cost 0, and sent
+    /// through the broker, which adds the bearer.
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_call(self: &Arc<Self>, plan: &PlanRoute, grant: &Grant, route: ModelRoute, mut r: Record, req: Value, headers: &HeaderMap, body_bytes: usize) -> Response<Body> {
+        let refuse = |me: &Self, r: Record, status: StatusCode, outcome, code: &str| me.refused(grant, r, status, outcome, code, plan_error(code));
+        if !self.tokens.turn_active(&grant.session) {
+            return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedLimit, "plan_outside_turn");
+        }
+        let shaped = match plan::shape(req, &plan.plan.rules) {
+            Ok(s) => s,
+            Err(refusal) => return refuse(self, r, StatusCode::BAD_REQUEST, ModelCallOutcome::GatewayError, &format!("unsupported:{}", refusal.param())),
+        };
+        for line in shaped.log_lines() {
+            log_once(line);
+        }
+        let mut out = shaped.body;
+        out["model"] = json!(route.upstream_model);
+        let root = lock_recover(&self.roots).get(&grant.session).cloned();
+        match self.reserve_call(&grant.session, root, body_bytes, 0, 0).await {
+            Ok(res) => r.reservation = Some(res),
+            Err(error) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error),
+        }
+        let call = PlanCall::Responses { body: Bytes::from(serde_json::to_vec(&out).expect("json")), headers: plan_headers(headers) };
+        let calls = self.calls(&grant.session);
+        let (done, mut cut) = self.start(&calls);
+        let sent = tokio::select! {
+            r = plan.broker.send(call, AbortHandle::new_pair().1) => Some(r),
+            _ = cut.wait_for(|c| *c) => None,
+        };
         let resp = match sent {
             Some(Ok(resp)) => resp,
-            Some(Err(e)) => {
-                let resp = refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::UpstreamError, &format!("upstream: {e}"));
-                drop(done);
-                return resp;
-            }
-            None => {
-                let resp = refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling");
-                drop(done);
-                return resp;
-            }
+            Some(Err(_)) => return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "chatgpt_unavailable"),
+            None => return refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling"),
         };
+        if resp.status().is_success() {
+            return self.relay(grant, r, resp, done, cut, plan_response_header);
+        }
+        r.status = resp.status().as_u16() as u64;
+        match resp.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => refuse(self, r, StatusCode::BAD_REQUEST, ModelCallOutcome::UpstreamError, "unsupported:body_too_large"),
+            _ => refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::UpstreamError, "chatgpt_unavailable"),
+        }
+    }
+
+    /// Streams an upstream answer to the harness with the headers `pass` lets through, reading
+    /// usage on the way, and logs the call when it ends.
+    fn relay(self: &Arc<Self>, grant: &Grant, mut r: Record, resp: reqwest::Response, done: Done, mut cut: watch::Receiver<bool>, pass: impl Fn(&str) -> bool) -> Response<Body> {
         r.ttfb_ms = Some(r.started.elapsed().as_millis() as u64);
         r.status = resp.status().as_u16() as u64;
         r.sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
         let mut builder = Response::builder().status(resp.status().as_u16());
         for (name, value) in resp.headers() {
-            if !matches!(name.as_str(), "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding") {
+            if pass(name.as_str()) {
                 builder = builder.header(name.as_str(), HeaderValue::from_bytes(value.as_bytes()).unwrap_or(HeaderValue::from_static("")));
             }
         }

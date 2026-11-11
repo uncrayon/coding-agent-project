@@ -54,6 +54,8 @@ pub struct PlanConfig {
     pub store_access_token: bool,
     /// Per slug, and `*` for any other, the limits a models entry that lacks them takes.
     pub model_defaults: std::collections::BTreeMap<String, ModelDefaults>,
+    /// Per harness, the plan slugs its helper calls name (P0-A row 19).
+    pub helper_models: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(flatten)]
     pub rules: PlanRules,
 }

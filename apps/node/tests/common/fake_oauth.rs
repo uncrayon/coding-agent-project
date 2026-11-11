@@ -104,6 +104,10 @@ pub struct OauthScript {
     pub api: VecDeque<ApiAnswer>,
     /// The `models` list `/v1/models` answers.
     pub models: Value,
+    /// Headers every plan API answer adds, as OpenAI's do.
+    pub api_headers: Vec<(&'static str, String)>,
+    /// `/v1/responses` answers 413 to a body longer than this.
+    pub body_limit: Option<usize>,
 }
 
 impl Default for OauthScript {
@@ -126,6 +130,8 @@ impl Default for OauthScript {
                 {"slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list", "context_window": 272000, "max_output_tokens": 128000},
                 {"slug": "gpt-hidden-internal", "display_name": "Hidden", "visibility": "hide", "context_window": 8000, "max_output_tokens": 1000},
             ]),
+            api_headers: vec![],
+            body_limit: None,
         }
     }
 }
@@ -139,6 +145,18 @@ pub struct Seen {
     pub authorization: Option<String>,
     /// What the test's probe returned when this request arrived.
     pub probe: Option<String>,
+    /// Every header, its name lowercased, in the order sent.
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// The headers the plan API takes (§1.8): the application headers `content-type`, `accept` and
+/// `user-agent`, and the transport headers. Any other is refused.
+const PLAN_HEADERS: [&str; 7] = ["host", "content-length", "content-encoding", "authorization", "content-type", "accept", "user-agent"];
+
+/// The first header of a plan API request the plan route may not send.
+fn unlisted_header(headers: &[(String, String)]) -> Option<String> {
+    headers.iter().find(|(k, v)| !(PLAN_HEADERS.contains(&k.as_str()) || (k == "accept-encoding" && v == "identity"))).map(|(k, _)| k.clone())
 }
 
 struct Issued {
@@ -167,6 +185,8 @@ pub struct FakeState {
     pub revoked: HashSet<String>,
     /// Called as each plan API request arrives; its answer is kept on that request's `Seen`.
     pub probe: Option<Probe>,
+    /// Each header a plan API request was refused for.
+    pub refused_headers: Vec<String>,
     owners: HashMap<String, String>,
     codes: HashMap<String, Issued>,
     clients: u32,
@@ -277,6 +297,10 @@ impl FakeOauth {
         self.state.lock().unwrap().seen.clone()
     }
 
+    pub fn refused_headers(&self) -> Vec<String> {
+        self.state.lock().unwrap().refused_headers.clone()
+    }
+
     pub fn refresh_tokens(&self) -> Vec<String> {
         self.state.lock().unwrap().refresh_tokens.clone()
     }
@@ -371,6 +395,7 @@ struct Request {
     method: String,
     target: String,
     authorization: Option<String>,
+    headers: Vec<(String, String)>,
     body: String,
 }
 
@@ -401,6 +426,7 @@ async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<Request> {
         method: line.next()?.to_string(),
         target: line.next()?.to_string(),
         authorization: header("authorization"),
+        headers: head.lines().skip(1).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect(),
         body: String::from_utf8_lossy(&buf[start..start + len]).to_string(),
     })
 }
@@ -432,9 +458,18 @@ fn act(base: &str, state: &Mutex<FakeState>, req: &Request) -> Action {
     }
     let mut s = state.lock().unwrap();
     let probe = path.starts_with("/v1/").then(|| s.probe.clone()).flatten().map(|p| p());
-    s.seen.push(Seen { method: req.method.clone(), path: path.into(), params: params.clone(), authorization: req.authorization.clone(), probe });
+    s.seen.push(Seen { method: req.method.clone(), path: path.into(), params: params.clone(), authorization: req.authorization.clone(), probe, headers: req.headers.clone(), body: req.body.clone() });
     if let Some(to) = s.script.redirects.get(path) {
         return Action::Reply((302, vec![("location", to.clone())], String::new()));
+    }
+    if path.starts_with("/v1/")
+        && let Some(name) = unlisted_header(&req.headers)
+    {
+        s.refused_headers.push(name.clone());
+        return Action::Reply(json(400, json!({"error": {"message": "unlisted header", "type": "invalid_request_error", "code": "unlisted_header", "param": name}})));
+    }
+    if path == "/v1/responses" && s.script.body_limit.is_some_and(|limit| req.body.len() > limit) {
+        return Action::Reply(json(413, json!({"error": {"message": "request too large", "type": "invalid_request_error", "code": "request_too_large"}})));
     }
     let reply = match path {
         "/.well-known/openid-configuration" => json(
@@ -493,13 +528,13 @@ fn api(s: &mut FakeState, req: &Request, answer: Option<ApiAnswer>) -> Answer {
     if !bearer_ok(s, req) {
         return json(401, json!({"error": {"message": "invalid bearer", "type": "invalid_request_error", "code": "invalid_token"}}));
     }
-    if let Some(ApiAnswer::Status(status, body)) = answer {
-        return json(status, body);
-    }
-    if req.target.starts_with("/v1/models") {
-        return json(200, json!({"models": s.script.models}));
-    }
-    json(200, json!({"id": "resp_fake", "object": "response", "status": "completed"}))
+    let (status, mut headers, body) = match answer {
+        Some(ApiAnswer::Status(status, body)) => json(status, body),
+        _ if req.target.starts_with("/v1/models") => json(200, json!({"models": s.script.models})),
+        _ => json(200, json!({"id": "resp_fake", "object": "response", "status": "completed"})),
+    };
+    headers.extend(s.script.api_headers.iter().cloned());
+    (status, headers, body)
 }
 
 fn authorize(s: &mut FakeState, params: &BTreeMap<String, String>) -> Answer {

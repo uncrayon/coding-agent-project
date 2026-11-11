@@ -773,7 +773,6 @@ impl ChatgptBroker {
     /// `SignedIn` and registers the call for sign-out's cut in one hold of the state mutex.
     /// `abort` lets the caller end the call too. The caller gets the upstream response, never a
     /// token.
-    #[cfg_attr(not(test), expect(dead_code, reason = "B2a's plan route is its caller"))]
     pub(crate) async fn send(&self, call: PlanCall, abort: AbortRegistration) -> Result<reqwest::Response, BrokerError> {
         self.inner.send(call, abort).await
     }
