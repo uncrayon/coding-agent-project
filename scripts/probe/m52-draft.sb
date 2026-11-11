@@ -1,0 +1,110 @@
+;; Draft SBPL of docs/M5.2-PLAN.md §1.9 (LoginGrant::None), hand-written for P0-A rows 6a, 13, 14,
+;; 17 and 22 before S1's generator exists. Every path is a -D parameter; nothing is spliced in.
+;; SBPL takes the last rule that matches, so the order below is §1.9's order.
+;;
+;; Parameters: HOME, HOME_READABLE (one subpath under HOME the tree reads, the harness tree),
+;; DATA_DIR, WORK_ROOT, CRED_OUTSIDE, USER_TEMP, USER_CACHE, CP_DIR, SESSION_HOME, WORKTREE,
+;; SESSION_TMP, GITDIR, RO_CODEX, RO_CLAUDE, RO_PI, RO_DSH, A0 to A11 (the ancestors of the
+;; carve-outs inside denied roots), NET ("loopback" for a Codex tree under danger-full-access,
+;; anything else for no network limit).
+(version 1)
+(allow default)
+
+;; (1) reads under HOME and /Library/Keychains
+(deny file-read* (subpath (param "HOME")) (subpath "/Library/Keychains"))
+;; (2) home_readable
+(allow file-read* (subpath (param "HOME_READABLE")))
+;; the default-deny under HOME also covers HOME's own entry; path resolution needs it
+(allow file-read-metadata (literal (param "HOME")))
+;; (3) denied_anywhere
+(deny file-read* file-write*
+  (subpath (param "DATA_DIR"))
+  (subpath (param "WORK_ROOT"))
+  (subpath (param "CRED_OUTSIDE"))
+  (subpath (param "USER_TEMP"))
+  (subpath (param "USER_CACHE"))
+  (subpath (param "CP_DIR"))
+  (subpath "/Volumes"))
+;; (4) carve_outs, and the metadata of their ancestors (A0 to A11), which path canonicalization needs
+(allow file-read*
+  (subpath (param "SESSION_HOME"))
+  (subpath (param "WORKTREE"))
+  (subpath (param "SESSION_TMP"))
+  (subpath (param "GITDIR")))
+(allow file-read-metadata
+  (literal (param "A0")) (literal (param "A1")) (literal (param "A2")) (literal (param "A3"))
+  (literal (param "A4")) (literal (param "A5")) (literal (param "A6")) (literal (param "A7"))
+  (literal (param "A8")) (literal (param "A9")) (literal (param "A10")) (literal (param "A11")))
+;; (5) credential file names re-denied inside the readable tree
+(deny file-read*
+  (require-all (subpath (param "HOME_READABLE"))
+    (regex #"/(credentials|credentials\.toml|\.npmrc|npmrc|pip\.conf|\.netrc|auth\.json)$")))
+
+;; writes: denied everywhere but the session's own dirs and a few devices
+(deny file-write*)
+(allow file-write*
+  (subpath (param "SESSION_HOME"))
+  (subpath (param "WORKTREE"))
+  (subpath (param "SESSION_TMP"))
+  (subpath (param "GITDIR"))
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/tty")
+  (literal "/dev/dtracehelper")
+  (regex #"^/dev/fd/[0-9]+$")
+  (regex #"^/dev/ttys[0-9]+$"))
+;; read_only files and fixed_dirs
+(deny file-write*
+  (literal (param "RO_CODEX"))
+  (literal (param "RO_CLAUDE"))
+  (literal (param "RO_PI"))
+  (literal (param "RO_DSH"))
+  (literal (param "SESSION_HOME"))
+  (literal (param "WORKTREE")))
+
+;; no second name for a denied file
+(deny file-link file-clone
+  (subpath (param "HOME"))
+  (subpath "/Library/Keychains")
+  (subpath (param "DATA_DIR"))
+  (subpath (param "WORK_ROOT"))
+  (subpath (param "CRED_OUTSIDE"))
+  (subpath (param "USER_TEMP"))
+  (subpath (param "USER_CACHE"))
+  (subpath (param "CP_DIR"))
+  (subpath "/Volumes"))
+(allow file-link file-clone
+  (subpath (param "SESSION_HOME"))
+  (subpath (param "WORKTREE"))
+  (subpath (param "SESSION_TMP")))
+
+;; services that act for the agent: mach-lookup denied but the draft's starting list
+;; (row 13 records what each harness needs), no Apple Events, no unix socket outside the session
+(deny mach-lookup)
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.dnssd.service")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
+(deny appleevent-send)
+(deny network-outbound (remote unix-socket))
+(allow network-outbound
+  (remote unix-socket (path-regex #"^/private/var/run/(syslog|mDNSResponder)$")))
+
+;; other processes: no process info, task port or signal outside this sandbox
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
+(deny mach-priv-task-port mach-task-name)
+(allow mach-task-name (target same-sandbox))
+(deny signal)
+(allow signal (target same-sandbox))
+
+;; a Codex tree under danger-full-access reaches loopback only
+(when (equal? (param "NET") "loopback")
+  (deny network-outbound (remote ip))
+  (allow network-outbound (remote ip "localhost:*")))

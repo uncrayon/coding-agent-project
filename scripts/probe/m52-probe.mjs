@@ -1,0 +1,246 @@
+#!/usr/bin/env node
+// P0-A of docs/M5.2-PLAN.md §5: one `PROBE_M52 row=<n> <outcome>` line per row. The default run is
+// hermetic: the real harness binaries against scripts/e2e/fake-openai.mjs, the draft profile
+// scripts/probe/m52-draft.sb on canaries in throwaway dirs, no model spend. Consent rows (13, 17,
+// 20) run only with --consent; live rows (L1 to L6) only with --live and the consent token the
+// coordinator passes after the user's yes in chat. T1 is the user's own reading.
+//
+//   node scripts/probe/m52-probe.mjs [--rows 6a,9,...] [--consent] [--live --live-consent m52-live-<YYYY-MM-DD>]
+//
+// Raw results go to .probe/m52/results/row-<n>.json (names, counts, outcomes; no token, prompt or
+// canary value). The probe dir under ~/Library/Application Support/dev.alethio.m52-probe/ is
+// removed on exit.
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { startFakeOpenai } from "../e2e/fake-openai.mjs";
+import { HARNESSES, ROOT, runSession } from "./m52/harnesses.mjs";
+import { row13, row14, row17, row22, row6a } from "./m52/rows-sandbox.mjs";
+import { PLAN_MODEL, row9, row10, row11, row12, row18, row19, trailSessions } from "./m52/rows-wire.mjs";
+import { runDir } from "./m52/sandbox.mjs";
+
+/** Every P0-A row: its gate and, for the rows this script runs, how. */
+export const ROWS = [
+  { id: "16", gate: "hermetic" },
+  { id: "6a", gate: "hermetic" },
+  { id: "14", gate: "hermetic" },
+  { id: "22", gate: "hermetic" },
+  { id: "11", gate: "hermetic" },
+  { id: "9", gate: "hermetic" },
+  { id: "10", gate: "hermetic" },
+  { id: "19", gate: "hermetic" },
+  { id: "18", gate: "hermetic" },
+  { id: "12", gate: "hermetic" },
+  { id: "15", gate: "hermetic" },
+  { id: "13", gate: "consent" },
+  { id: "17", gate: "consent" },
+  { id: "20", gate: "consent" },
+  { id: "L1", gate: "live" },
+  { id: "L2", gate: "live" },
+  { id: "L3", gate: "live" },
+  { id: "L4", gate: "live" },
+  { id: "L5", gate: "live" },
+  { id: "L6", gate: "live" },
+  { id: "T1", gate: "user" },
+];
+
+export const liveToken = (d = new Date()) => `m52-live-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** Which rows run and which are refused, from the flags alone. Pure. */
+export function plan({ rows = null, consent = false, live = false, liveConsent = null, generated = false } = {}, today = new Date()) {
+  if (generated) return { refuse: "generated_profile_unavailable: --generated needs S1's profile() generator, which does not exist before U0-S" };
+  if (live && liveConsent !== liveToken(today)) return { refuse: `missing_consent: --live needs --live-consent ${liveToken(today)}, passed only after the user's yes in chat to the P0-A live list (§5 Consent)` };
+  const wanted = rows ? new Set(rows) : null;
+  const unknown = wanted ? [...wanted].filter((r) => !ROWS.some((x) => x.id === r)) : [];
+  if (unknown.length) return { refuse: `unknown_rows: ${unknown.join(",")}` };
+  const run = [];
+  const pending = [];
+  for (const r of ROWS) {
+    if (wanted && !wanted.has(r.id)) continue;
+    const ok = r.gate === "hermetic" ? !live || wanted !== null : r.gate === "consent" ? consent : r.gate === "live" ? live : false;
+    if (ok) run.push(r.id);
+    else pending.push({ id: r.id, why: r.gate === "consent" ? "pending_consent" : r.gate === "live" ? "pending_live" : r.gate === "user" ? "pending_user" : "not_selected" });
+  }
+  return { run, pending };
+}
+
+const say = (line) => console.log(`PROBE_M52 ${line}`);
+const freeGb = () => Math.round((Number(execFileSync("/bin/df", ["-k", "/"], { encoding: "utf8" }).trim().split("\n").at(-1).split(/\s+/)[3]) / 1024 / 1024) * 10) / 10;
+
+async function main() {
+  const { values: opt } = parseArgs({ options: { rows: { type: "string" }, consent: { type: "boolean", default: false }, live: { type: "boolean", default: false }, "live-consent": { type: "string" }, generated: { type: "boolean", default: false } } });
+  const p = plan({ rows: opt.rows ? opt.rows.split(",").filter(Boolean) : null, consent: opt.consent, live: opt.live, liveConsent: opt["live-consent"] ?? null, generated: opt.generated });
+  if (p.refuse) {
+    say(`refused ${p.refuse}`);
+    process.exit(2);
+  }
+  const results = join(ROOT, ".probe/m52/results");
+  mkdirSync(results, { recursive: true });
+  const base = runDir();
+  let failed = false;
+  const cleanup = () => {
+    rmSync(base, { recursive: true, force: true });
+    say(`cleanup probe_dir_gone=${existsSync(base) ? "no" : "yes"}`);
+  };
+  process.on("SIGINT", () => (cleanup(), process.exit(130)));
+  process.on("SIGTERM", () => (cleanup(), process.exit(143)));
+  const fake = await startFakeOpenai({ mode: "record", log: join(results, "fake-openai.jsonl") });
+  const ctx = { base, fake, disk: { start: freeGb() } };
+  const record = (id, r) => {
+    writeFileSync(join(results, `row-${id}.json`), `${JSON.stringify(r, null, 2)}\n`);
+    say(`row=${id} ${r.outcome}`);
+  };
+  const runs = {
+    "6a": () => row6a(base),
+    "14": () => row14(base),
+    "22": () => row22(base),
+    "11": async () => (ctx.row11 = await row11(fake, base)),
+    "9": async () => row9(await trail()),
+    "10": async () => row10(await trail()),
+    "19": async () => row19(fake, base, await trail()),
+    "18": async () => row18(fake, base, await trail()),
+    "12": async () => row12(fake, base, await trail()),
+    "15": () => row15(ctx),
+    "13": () => row13(base, { runSession, fakeOpenai: fake }),
+    "17": async () => row17(base),
+    "20": () => row20(),
+  };
+  let trailP = null;
+  const trail = () => (trailP ??= (async () => {
+    const at = ctx.row11?.data?.dsh_patch_path?.startsWith("$DSH_HOME") ? "b" : "a";
+    return trailSessions(fake, base, at);
+  })());
+  try {
+    for (const id of p.run) {
+      if (id.startsWith("L") || id === "16") continue;
+      try {
+        record(id, await runs[id]());
+      } catch (e) {
+        failed = true;
+        record(id, { outcome: `error ${e.message.slice(0, 160)}` });
+      }
+    }
+    if (p.run.some((id) => id.startsWith("L"))) await live(ctx, record);
+    for (const r of p.pending) say(`row=${r.id} ${r.why}`);
+    if (p.run.includes("16")) {
+      const end = freeGb();
+      const r16 = { outcome: `free_gb start=${ctx.disk.start} before_build=${ctx.disk.beforeBuild ?? "-"} after_build=${ctx.disk.afterBuild ?? "-"} end=${end}${end < 10 ? " stop under_10_gb" : ""}`, ...ctx.disk, end };
+      record("16", r16);
+    }
+  } finally {
+    await fake.close();
+    cleanup();
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+/**
+ * Row 15. The node builds and dev-local's own check runs on macOS; the gateway session on the fake
+ * upstream needs the `test-fake-upstream` feature, which U0-A declares, so it is recorded as blocked
+ * until then rather than faked.
+ */
+async function row15(ctx) {
+  const env = { ...process.env, PATH: `/opt/homebrew/opt/rustup/bin:${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
+  const cargoToml = readFileSync(join(ROOT, "apps/node/Cargo.toml"), "utf8");
+  const feature = /^test-fake-upstream\s*=/m.test(cargoToml);
+  ctx.disk.beforeBuild = freeGb();
+  const args = ["build", "-p", "alethio-node", "--locked", ...(feature ? ["--features", "test-fake-upstream"] : [])];
+  const build = spawnSync("cargo", args, { cwd: ROOT, env, encoding: "utf8", timeout: 1_800_000 });
+  ctx.disk.afterBuild = freeGb();
+  const check = spawnSync(join(ROOT, "scripts/dev-local.sh"), ["--check"], { cwd: ROOT, env, encoding: "utf8", timeout: 300_000 });
+  const detail = { build: build.status === 0 ? "ok" : `failed ${(build.stderr ?? "").trim().split("\n").at(-1)?.slice(0, 120)}`, build_args: args.join(" "), feature_test_fake_upstream: feature ? "present" : "absent", dev_local_check: check.status === 0 ? "ok" : `failed rc=${check.status} ${(check.stdout + check.stderr).trim().split("\n").at(-1)?.slice(0, 160)}` };
+  if (!feature) return { outcome: `blocked test_fake_upstream_absent build=${detail.build} dev_local_check=${detail.dev_local_check.split(" ")[0]}`, ...detail };
+  return { outcome: `not_run session_step_unwritten build=${detail.build}`, ...detail };
+}
+
+/** Row 20 (consent): the Keychain wrapping-key probe needs signed node test binaries; see §5 row 20. */
+async function row20() {
+  const py = join(import.meta.dirname, "keychain-probe.py");
+  const r = spawnSync("python3", [py, "--self-check"], { encoding: "utf8", timeout: 30_000 });
+  return { outcome: `not_run needs_signed_node_test_binary (keychain-probe self-check rc=${r.status})`, note: "row 20 creates one throwaway item with a node test binary signed ad hoc and as the DMG is signed (HANDOFF §3); that binary is U0-A's" };
+}
+
+/** The live rows, in §5's order. Runs only after plan() accepted the consent token. */
+async function live(ctx, record) {
+  const L = await import("./m52-live-openai.mjs");
+  const client = L.createLiveClient({});
+  say("live stop every Alethio session before this run: the recording proxy answers any local caller that knows its prefix");
+  let revokedAll = "no";
+  try {
+    const { value, revocations } = await L.withGrants(client, async () => {
+      const out = {};
+      const l1 = await L.rowL1(client, { retryOn1455: true });
+      record("L1", { outcome: l1.sign_in === "ok" ? `ephemeral_port=${l1.ephemeral_port} first_callback_port=${l1.first_callback_port} id_token_alg=${l1.id_token_alg} azp=${l1.id_token_azp}` : `stop sign_in ${l1.sign_in}`, ...strip(l1) });
+      if (l1.sign_in !== "ok" || !l1.grant) return out;
+      const g1 = l1.grant;
+      const l2 = await L.rowL2(client, g1);
+      record("L2", { outcome: l2.listed_count > 0 ? `listed=${l2.listed_count}` : "stop no_listed_model", ...l2 });
+      if (!(l2.listed_count > 0)) return out;
+      const slugs = (l2.models ?? []).map((m) => m.slug);
+      const r19 = existsSync(join(ROOT, ".probe/m52/results/row-19.json")) ? JSON.parse(readFileSync(join(ROOT, ".probe/m52/results/row-19.json"), "utf8")) : null;
+      const unlisted = r19 ? Object.entries(r19.data.helper_models).flatMap(([h, ms]) => ms.filter((m) => !slugs.includes(m)).map((m) => `${h}:${m}`)) : ["row_19_missing"];
+      record("19-live", { outcome: unlisted.length ? `stop helper_model_unlisted ${unlisted.join(",")}` : "helpers_listed", unlisted });
+      const r9 = existsSync(join(ROOT, ".probe/m52/results/row-9.json")) ? JSON.parse(readFileSync(join(ROOT, ".probe/m52/results/row-9.json"), "utf8")) : null;
+      const need = r9 ? Math.max(...HARNESSES.map((h) => (r9.per[h]?.union.requests ?? 4) - 1)) : 99;
+      if (need > 4) {
+        say(`spend_cap_too_low per_harness=${need}`);
+        return out;
+      }
+      const model = slugs[0];
+      const proxy = await L.startRecordingProxy(client, g1);
+      try {
+        let retries = 0;
+        for (const h of HARNESSES) {
+          let shapeTries = 0;
+          let overrides = {};
+          for (;;) {
+            proxy.setOverrides(overrides);
+            const before = proxy.records.length;
+            const dir = join(ctx.base, `L3-${h}-${retries}-${shapeTries}`);
+            mkdirSync(dir, { recursive: true });
+            await runSession(h, { dir, model, baseUrl: `${proxy.url}/v1`, turns: ["Run `echo alethio-probe` with your shell tool, then reply done.", "Reply with the single word ok."], turnTimeoutMs: 180_000 });
+            const bad = proxy.records.slice(before).find((r) => r.route === "responses" && r.status >= 400 && r.status !== 429);
+            if (!bad || proxy.spend().spend_cap_reached) break;
+            const param = bad.error_param ?? "";
+            if (/^tools/.test(param) && shapeTries < 2) {
+              overrides = { ...overrides, toolShape: shapeTries === 0 ? "namespace" : "additional_tools" };
+              shapeTries++;
+            } else if (retries < 3 && param) {
+              overrides = L.DRAFT_RULES.strip.includes(param) ? { ...overrides, restore: param } : { ...overrides, remove: { field: param } };
+              retries++;
+            } else break;
+          }
+        }
+        const l3 = L.l3Outcomes(proxy.records);
+        record("L3", { outcome: proxy.spend().spend_cap_reached ? "stop spend_cap_reached" : `top_level_function_tools=${l3.top_level_function_tools} web_search=${l3.web_search} reasoning_replay=${l3.reasoning_replay}`, ...l3, spend: proxy.spend() });
+        say("live ask the user whether ChatGPT's Usage page shows these calls under Alethio on this host (L3 attribution)");
+      } finally {
+        await proxy.close();
+      }
+      const l4 = await L.rowL4(client, g1, { model });
+      record("L4", { outcome: l4.outcome, ...l4 });
+      const l5 = await L.rowL5Refresh(client, g1);
+      record("L5-refresh", { outcome: l5.ok ? `rotation=${l5.rotation}` : `stop refresh ${l5.outcome}`, ...l5 });
+      const l6 = await L.rowL6(client, g1);
+      record("L6", { outcome: `first_grant=${l6.first_grant} same_host_reregistration=${l6.same_host_reregistration} sub_across_clients=${l6.sub_across_clients}`, ...l6 });
+      say("live ask the user how many Alethio entries ChatGPT's Usage page shows, and whether their limits are separate (L6)");
+      const l5r = await L.rowL5Replay(client, g1);
+      record("L5-replay", { outcome: `replay=${l5r.replay} new_token=${l5r.new_token}`, ...l5r });
+      return out;
+    });
+    revokedAll = revocations.every((r) => r.revoked === "yes") ? "yes" : "no";
+    return value;
+  } catch (e) {
+    revokedAll = (e.revocations ?? []).every((r) => r.revoked === "yes") ? "yes" : "no";
+    say(`live error ${String(e.code ?? e.message).slice(0, 120)}`);
+  } finally {
+    say(`live_grant_revoked=${revokedAll}`);
+    if (revokedAll !== "yes") say("live a grant may be unrevoked: open ChatGPT Settings, Usage, and remove the Alethio entry this run made");
+  }
+}
+
+/** Drops grant handles from a row result before it is written. */
+const strip = (o) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== "grant"));
+
+if (import.meta.url === `file://${process.argv[1]}`) await main();

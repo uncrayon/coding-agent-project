@@ -14,7 +14,7 @@
 // Authorization header, a prompt or a tool output.
 //
 //   node scripts/e2e/fake-openai.mjs [--port <n>] [--mode record|strict] [--log <file>]   prints `LISTENING <port>`
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
@@ -52,7 +52,13 @@ export function describeBody(body) {
     stream: body.stream ?? null,
     store: body.store ?? null,
     previous_response_id: body.previous_response_id !== undefined,
-    input: input.map((i) => ({ type: i?.type ?? (i?.role ? "message(untyped)" : "(none)"), ...(i?.role ? { role: i.role } : {}), ...(i?.id !== undefined ? { has_id: true } : {}), ...(i?.encrypted_content !== undefined ? { encrypted: true } : {}) })),
+    input: input.map((i) => ({
+      type: i?.type ?? (i?.role ? "message(untyped)" : "(none)"),
+      ...(i?.role ? { role: i.role } : {}),
+      ...(typeof i?.id === "string" ? { has_id: true } : {}),
+      ...(typeof i?.encrypted_content === "string" ? { encrypted: true } : {}),
+      ...(i?.type && i.type !== "message" ? { keys: Object.keys(i).sort() } : {}),
+    })),
     reasoning_keys: keysOf(body.reasoning),
     text_keys: keysOf(body.text),
     include: Array.isArray(body.include) ? body.include.filter((x) => typeof x === "string") : body.include === undefined ? null : typeof body.include,
@@ -63,6 +69,8 @@ export function describeBody(body) {
     parallel_tool_calls: body.parallel_tool_calls ?? null,
     client_metadata_keys: keysOf(body.client_metadata),
     instructions: typeof body.instructions === "string" ? "string" : body.instructions === undefined ? null : typeof body.instructions,
+    instructions_sha256: typeof body.instructions === "string" ? createHash("sha256").update(body.instructions).digest("hex").slice(0, 16) : null,
+    reasoning: body.reasoning && typeof body.reasoning === "object" ? Object.fromEntries(Object.entries(body.reasoning).filter(([, v]) => typeof v === "string" || v === null)) : null,
   };
 }
 
