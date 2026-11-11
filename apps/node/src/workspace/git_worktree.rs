@@ -942,6 +942,7 @@ mod tests {
             node_env: &node_env,
             floor: ApprovalFloor::None,
             context_window: None,
+            sandboxed: false,
         };
         let spec = crate::launch::launch(&input).unwrap().spec;
         assert!(spec.env.iter().chain(t.ws.git().env().iter()).all(|(_, v)| !v.contains(&token)), "token in a child env");

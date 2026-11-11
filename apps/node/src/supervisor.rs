@@ -616,6 +616,7 @@ impl Supervisor {
             node_env: &node_env,
             floor: agent.as_ref().map_or(ApprovalFloor::None, |a| a.floor),
             context_window: local.gateway.context_window(&start.model),
+            sandboxed: confined.is_some(),
         };
         let launched = launch(&input);
         drop(input);

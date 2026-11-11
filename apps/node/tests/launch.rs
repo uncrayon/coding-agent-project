@@ -46,6 +46,7 @@ fn run_from(harness: &str, effort: Option<Effort>, cwd: &Path, proxy_env: ProxyE
         node_env: &node_env,
         floor: ApprovalFloor::None,
         context_window: None,
+        sandboxed: false,
     };
     (launch(&input), token)
 }
@@ -159,6 +160,7 @@ fn with_floor(harness: &str, floor: ApprovalFloor, context_window: Option<u64>) 
         node_env: &node_env,
         floor,
         context_window,
+        sandboxed: false,
     };
     launch(&input)
 }
@@ -670,6 +672,416 @@ mod lifecycle {
             r.sup.handle_job(t.clone(), Job::Cancel).await;
             until_status(&r, &t, "turn 2 ends", idle(2)).await;
             close(&r, &t).await;
+        }
+    }
+}
+
+fn launch_with(harness: &str, floor: ApprovalFloor, sandboxed: bool, cwd: &Path) -> Result<(Launch, SessionToken), LaunchRefusal> {
+    let h = HarnessId::parse(harness).unwrap();
+    let token = SessionToken::mint();
+    let input = LaunchInput {
+        harness: &h,
+        model: "deepseek-flash",
+        effort: None,
+        source: Resolved::Gateway,
+        paths: &paths(),
+        home: Path::new("/home/s"),
+        cwd,
+        local: "http://127.0.0.1:4321",
+        token: &token,
+        proxy_env: ProxyEnv::Keep,
+        node_env: &node_env,
+        floor,
+        context_window: Some(1_000_000),
+        sandboxed,
+    };
+    launch(&input).map(|l| (l, token))
+}
+
+fn codex_config_of(l: &Launch) -> toml::Table {
+    l.home_files.iter().find(|f| f.path == ".codex/config.toml").unwrap().content.parse().unwrap()
+}
+
+mod credential {
+    use super::*;
+
+    const HARNESSES: [&str; 4] = ["claude-code", "codex", "dsh", "pi"];
+
+    #[test]
+    fn no_launch_has_an_oauth_or_login_store_a_subscription_provider_entry_a_keychain_path_or_acp_authenticate() {
+        let wt = tempfile::tempdir().unwrap();
+        let secret_name = |k: &str| ["KEY", "TOKEN", "SECRET", "AUTH", "PASSWORD", "CREDENTIAL"].iter().any(|w| k.to_ascii_uppercase().contains(w));
+        for h in HARNESSES {
+            for sandboxed in [false, true] {
+                let (l, token) = launch_with(h, ApprovalFloor::None, sandboxed, wt.path()).unwrap();
+                let who = format!("{h} sandboxed {sandboxed}");
+                for f in &l.home_files {
+                    let name = Path::new(&f.path).file_name().unwrap().to_str().unwrap();
+                    assert!(!["auth.json", ".credentials.json", "credentials.json", "oauth.json", "login.sqlite"].contains(&name), "{who}: login store {}", f.path);
+                }
+                let text: Vec<String> = l
+                    .home_files
+                    .iter()
+                    .filter(|f| !f.path.ends_with("model-catalog.json"))
+                    .map(|f| f.content.clone())
+                    .chain(l.spec.env.iter().flat_map(|(k, v)| [k.clone(), v.clone()]))
+                    .chain(l.spec.args.clone())
+                    .chain([serde_json::to_string(&l.acp.config).unwrap(), serde_json::to_string(&l.acp.meta).unwrap()])
+                    .map(|t| t.to_ascii_lowercase())
+                    .collect();
+                for bad in ["keychain", "authenticate", "auth.json", "openai-codex", "oauth", "subscription", "chatgpt"] {
+                    assert!(text.iter().all(|t| !t.contains(bad)), "{who}: {bad}");
+                }
+                for (k, v) in &l.spec.env {
+                    assert!(!secret_name(k) || v == token.expose(), "{who}: {k} holds something other than the session token");
+                    assert!(!["OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"].contains(&k.as_str()), "{who}: {k}");
+                }
+                for k in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_HOME", "DSH_AGENTS_HOME", "HOME", "TMPDIR"] {
+                    if let Some(v) = env(&l, k) {
+                        assert!(v.starts_with("/home/s"), "{who}: {k}={v} leaves the session home");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_launch_declares_a_provider_other_than_the_gateway() {
+        let wt = tempfile::tempdir().unwrap();
+        for sandboxed in [false, true] {
+            let (codex, _) = launch_with("codex", ApprovalFloor::None, sandboxed, wt.path()).unwrap();
+            let cfg = codex_config_of(&codex);
+            let providers = cfg["model_providers"].as_table().unwrap();
+            assert_eq!(providers.keys().collect::<Vec<_>>(), ["alethio"]);
+            assert_eq!(providers["alethio"].as_table().unwrap().keys().collect::<Vec<_>>(), ["base_url", "env_key", "name", "wire_api"]);
+            assert_eq!(cfg["model_provider"].as_str(), Some("alethio"));
+
+            let (pi, _) = launch_with("pi", ApprovalFloor::None, sandboxed, wt.path()).unwrap();
+            let file = |p: &str| -> serde_json::Value { serde_json::from_str(&pi.home_files.iter().find(|f| f.path == p).unwrap().content).unwrap() };
+            let models = file(".pi/agent/models.json");
+            assert_eq!(models["providers"].as_object().unwrap().keys().collect::<Vec<_>>(), ["alethio"]);
+            assert_eq!(models["providers"]["alethio"]["apiKey"], "$ALETHIO_GATEWAY_TOKEN");
+            assert_eq!(file(".pi/agent/settings.json")["defaultProvider"], "alethio");
+            assert_eq!(pi.home_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [".pi/agent/models.json", ".pi/agent/settings.json", ".pi/agent/mcp.json"]);
+
+            let (claude, _) = launch_with("claude-code", ApprovalFloor::PerTool, sandboxed, wt.path()).unwrap();
+            assert_eq!(claude.home_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [".claude/settings.json"]);
+        }
+    }
+
+    #[test]
+    fn a_gateway_dsh_launch_keeps_its_local_anthropic_route() {
+        let wt = tempfile::tempdir().unwrap();
+        for sandboxed in [false, true] {
+            let (l, token) = launch_with("dsh", ApprovalFloor::None, sandboxed, wt.path()).unwrap();
+            assert_eq!(env(&l, "DEEPSEEK_BASE_URL").as_deref(), Some("http://127.0.0.1:4321/anthropic"));
+            assert_eq!(env(&l, "DEEPSEEK_API_KEY").as_deref(), Some(token.expose()));
+            assert!(l.home_files.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_session_profile_grants_no_path_under_the_keychains_and_denies_them() {
+        use alethio_node::process::sandbox::{Network, NodeDirs, Sandbox, SandboxData, SessionRef, SessionWorkspace};
+
+        let dir = std::fs::canonicalize(common::temp_dir("credential-keychain")).unwrap();
+        let (data, work) = (dir.join("data"), dir.join("work"));
+        std::fs::create_dir_all(&data).unwrap();
+        let sandbox_data = SandboxData::bundled();
+        let node = NodeDirs::from_env(&sandbox_data, &data, &work, &dir.join("harness"), None).unwrap();
+        let sandbox = Sandbox::new(sandbox_data, node, PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")));
+        let session = SessionRef { ulid: ulid::Ulid::generate().to_string(), workspace: SessionWorkspace::GitWorktree { repo: "scratch".into() } };
+        for network in [Network::Any, Network::LoopbackOnly] {
+            let spec = sandbox.session_spec(&session, network).unwrap();
+            let keychains = |paths: &[PathBuf]| paths.iter().filter(|p| p.to_string_lossy().contains("Library/Keychains")).count();
+            assert_eq!([keychains(&spec.writable), keychains(&spec.home_readable), keychains(&spec.carve_outs)], [0, 0, 0], "{network:?}");
+            assert!(keychains(&spec.denied_anywhere) >= 1, "{network:?}: the Keychains dir is denied wherever it is read");
+        }
+    }
+
+    /// A `node` that copies everything the node writes to the harness into `log`.
+    fn spying_node(dir: &Path, log: &Path) -> PathBuf {
+        let spy = dir.join("spy-node");
+        std::fs::write(&spy, format!("#!/bin/sh\ntee '{}' | exec '{}' \"$@\"\n", log.display(), common::node_bin().display())).unwrap();
+        std::fs::set_permissions(&spy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        spy
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_node_never_sends_acp_authenticate() {
+        use alethio_node::outbox::Store;
+        use alethio_node::supervisor::{Config, Policy, Supervisor};
+        use std::sync::Arc;
+
+        let dir = std::fs::canonicalize(common::temp_dir("credential-acp")).unwrap();
+        let log = dir.join("to-harness.log");
+        let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+        let store = Arc::new(Store::open(&dir.join("node.sqlite"), node.clone()).unwrap());
+        let paths = HarnessPaths { node_bin: spying_node(&dir, &log), harness_dir: common::fake_harness_dir(&dir), claude_bin: "/bin/false".into() };
+        let local = common::local(&dir, &store).await;
+        let cfg = Config { data_dir: dir.join("data"), work_root: dir.join("work"), paths, policy: Policy::AskUser, local };
+        let sup = Supervisor::new(store.clone(), cfg);
+        let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+        let repo = RepoRef::NodeLocal { node, name: "scratch".into() };
+        let start = alethio_node::supervisor::Start {
+            prompt: "noperm hello".into(),
+            harness: HarnessId::parse("claude-code").unwrap(),
+            model: "deepseek-flash".into(),
+            effort: None,
+            repo,
+            registry: RegistrySnapshot::empty(),
+            agent: None,
+            source: ModelSource::Gateway,
+        };
+        sup.start(session, start).unwrap().unwrap().await.unwrap();
+        let mut methods: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v["method"].as_str().map(str::to_string))
+            .collect();
+        methods.sort();
+        methods.dedup();
+        assert!(methods.contains(&"initialize".to_string()) && methods.contains(&"session/new".to_string()) && methods.contains(&"session/prompt".to_string()), "{methods:?}");
+        assert!(!methods.iter().any(|m| m.contains("authenticate")), "{methods:?}");
+    }
+}
+
+mod codex_sandbox {
+    use super::*;
+
+    #[test]
+    fn codexs_sandbox_mode_under_the_profile_follows_row_6a() {
+        let wt = tempfile::tempdir().unwrap();
+        let got = |sandboxed| {
+            let (l, _) = launch_with("codex", ApprovalFloor::None, sandboxed, wt.path()).unwrap();
+            let c = codex_config_of(&l);
+            (c["sandbox_mode"].as_str().unwrap().to_string(), c["approval_policy"].as_str().unwrap().to_string(), env(&l, "INITIAL_AGENT_MODE").unwrap())
+        };
+        assert_eq!(got(false), ("workspace-write".into(), "on-request".into(), "workspace-write".into()));
+        assert_eq!(got(true), ("danger-full-access".into(), "never".into(), "agent-full-access".into()));
+        for h in ["claude-code", "dsh", "pi"] {
+            let shape = |sandboxed| {
+                let (l, token) = launch_with(h, ApprovalFloor::None, sandboxed, wt.path()).unwrap();
+                let env: Vec<_> = l.spec.env.iter().map(|(k, v)| (k.clone(), v.replace(token.expose(), "<token>"))).collect();
+                (env, l.home_files, l.acp)
+            };
+            assert_eq!(shape(false), shape(true), "{h}: the profile changes only Codex's launch");
+        }
+    }
+
+    #[test]
+    fn the_floor_mapping_holds_under_the_chosen_codex_sandbox_mode() {
+        let wt = tempfile::tempdir().unwrap();
+        for sandboxed in [false, true] {
+            for (floor, want) in [(ApprovalFloor::None, Ok(())), (ApprovalFloor::Escalation, Ok(())), (ApprovalFloor::PerTool, Err("floor_unenforceable per_tool".to_string()))] {
+                let got = launch_with("codex", floor, sandboxed, wt.path()).map(|_| ()).map_err(|e| e.to_string());
+                assert_eq!(got, want, "floor {floor:?} sandboxed {sandboxed}");
+            }
+        }
+    }
+
+    /// The pinned Codex adapter under the real profile, against a scripted model upstream behind
+    /// the real gateway: what a Codex tree can do when it runs `danger-full-access` (row 6a).
+    #[cfg(target_os = "macos")]
+    mod tree {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderAuth, ProviderRoute, pricing::PriceTable};
+        use alethio_node::outbox::Store;
+        use alethio_node::process::sandbox::{NodeDirs, Sandbox, SandboxData};
+        use alethio_node::supervisor::{Config, Confine, Local, Policy, Start, Supervisor};
+        use alethio_node::{hub, local_http, secrets, tokens::Tokens};
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use super::*;
+        use crate::common::seams::LoginsOn;
+
+        const HARNESS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/harness");
+
+        fn sse(out: &mut String, ev: Value) {
+            out.push_str(&format!("event: {}\ndata: {ev}\n\n", ev["type"].as_str().unwrap()));
+        }
+
+        fn answer(call: Option<(&str, Value)>) -> String {
+            let mut out = String::new();
+            let base = json!({ "id": "resp_1", "object": "response", "model": "deepseek-flash", "status": "in_progress", "output": [] });
+            sse(&mut out, json!({ "type": "response.created", "sequence_number": 0, "response": base }));
+            let item = match call {
+                Some((name, args)) => {
+                    let args = args.to_string();
+                    let item = json!({ "id": "fc_1", "type": "function_call", "status": "completed", "call_id": "call_1", "name": name, "arguments": args });
+                    sse(&mut out, json!({ "type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": { "id": "fc_1", "type": "function_call", "status": "in_progress", "call_id": "call_1", "name": name, "arguments": "" } }));
+                    sse(&mut out, json!({ "type": "response.function_call_arguments.done", "sequence_number": 2, "item_id": "fc_1", "output_index": 0, "arguments": args }));
+                    sse(&mut out, json!({ "type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": item }));
+                    item
+                }
+                None => {
+                    let item = json!({ "id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": [{ "type": "output_text", "text": "done", "annotations": [] }] });
+                    sse(&mut out, json!({ "type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": { "id": "msg_1", "type": "message", "status": "in_progress", "role": "assistant", "content": [] } }));
+                    sse(&mut out, json!({ "type": "response.output_text.delta", "sequence_number": 2, "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "done" }));
+                    sse(&mut out, json!({ "type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": item }));
+                    item
+                }
+            };
+            let usage = json!({ "input_tokens": 100, "input_tokens_details": { "cached_tokens": 0 }, "output_tokens": 10, "output_tokens_details": { "reasoning_tokens": 0 }, "total_tokens": 110 });
+            sse(&mut out, json!({ "type": "response.completed", "sequence_number": 4, "response": { "id": "resp_1", "object": "response", "model": "deepseek-flash", "status": "completed", "output": [item], "usage": usage } }));
+            out
+        }
+
+        /// A model upstream that has the session's `exec_command` tool run `commands` (with or without asking for escalation) one per request, then says "done".
+        async fn upstream(commands: Vec<(String, bool)>) -> String {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = l.accept().await.unwrap();
+                    let commands = commands.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 65536];
+                        let (head, start) = loop {
+                            let n = sock.read(&mut chunk).await.unwrap();
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break (String::from_utf8_lossy(&buf[..i]).to_string(), i + 4);
+                            }
+                        };
+                        let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                        while buf.len() < start + len {
+                            let n = sock.read(&mut chunk).await.unwrap();
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let body: Value = serde_json::from_slice(&buf[start..start + len]).unwrap();
+                        let ran = body["input"].as_array().into_iter().flatten().filter(|i| i["type"] == "function_call_output").count();
+                        let shell = body["tools"].as_array().into_iter().flatten().find(|t| t["type"] == "function" && t["name"] == "exec_command");
+                        let call = match (commands.get(ran), shell) {
+                            (Some((cmd, escalate)), Some(_)) => {
+                                let permissions = if *escalate { "require_escalated" } else { "use_default" };
+                                Some(("exec_command", json!({ "cmd": cmd, "login": false, "yield_time_ms": 20000, "sandbox_permissions": permissions, "justification": "needed" })))
+                            }
+                            _ => None,
+                        };
+                        let sse = answer(call);
+                        let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}", sse.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            url
+        }
+
+        async fn local(dir: &Path, store: &Arc<Store>, up: String) -> Local {
+            let db = dir.join("node.sqlite");
+            secrets::set(&db, "provider/deepseek", "sk-test-key").unwrap();
+            let (providers, mcp) = secrets::open(&db).unwrap();
+            let deepseek = ProviderId::parse("deepseek").unwrap();
+            let profile = GatewayProfile {
+                providers: vec![ProviderRoute { id: deepseek.clone(), base: BTreeMap::from([(Wire::OpenaiResponses, up)]), auth: ProviderAuth::Key(KeyHeader::Bearer) }],
+                models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
+                helper_models: vec![],
+            };
+            let tokens = Arc::new(Tokens::default());
+            let gateway = Gateway::new(store.clone(), profile, PriceTable::bundled(), providers, None, tokens.clone());
+            let hub = hub::Hub::new(store.clone(), mcp, hub::trust::TrustTable::new(&db));
+            let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub.clone(), None).await.unwrap();
+            Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env: ProxyEnv::Drop }
+        }
+
+        struct Ran {
+            worktree: PathBuf,
+            store: Arc<Store>,
+            session: SessionId,
+        }
+
+        impl Ran {
+            fn worktree_file(&self, name: &str) -> String {
+                std::fs::read_to_string(self.worktree.join(name)).unwrap_or_default()
+            }
+
+            fn approvals(&self) -> usize {
+                self.store.events(&self.session).unwrap().iter().filter(|e| e.body.type_name() == "approval_request").count()
+            }
+        }
+
+        /// One Codex session under the real profile whose model has the shell run `commands` in turn.
+        async fn run(name: &str, commands: Vec<(String, bool)>) -> Ran {
+            let entry = PathBuf::from(HARNESS_DIR).join("codex/node_modules/@agentclientprotocol/codex-acp/dist/index.js");
+            assert!(entry.is_file(), "{} is missing: run pnpm install", entry.display());
+            let dir = std::fs::canonicalize(common::temp_dir(name)).unwrap();
+            let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+            let store = Arc::new(Store::open(&dir.join("node.sqlite"), node.clone()).unwrap());
+            let paths = HarnessPaths { node_bin: common::node_bin(), harness_dir: HARNESS_DIR.into(), claude_bin: "/bin/false".into() };
+            let local = local(&dir, &store, upstream(commands).await).await;
+            let (data, work) = (dir.join("data"), dir.join("work"));
+            std::fs::create_dir_all(&data).unwrap();
+            let mut sandbox_data = SandboxData::bundled();
+            let store_dir = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../node_modules")).unwrap();
+            sandbox_data.paths.home_readable.push(store_dir.display().to_string());
+            let node_dirs = NodeDirs::from_env(&sandbox_data, &data, &work, &paths.harness_dir, None).unwrap();
+            let sandbox = Arc::new(Sandbox::new(sandbox_data, node_dirs, PathBuf::from(env!("CARGO_BIN_EXE_alethio-node"))));
+            let cfg = Config { data_dir: data, work_root: work, paths, policy: Policy::AskUser, local };
+            let sup = Supervisor::new(store.clone(), cfg);
+            sup.set_confine(Confine { logins: LoginsOn::new(true), sandbox: Ok(sandbox), no_sandbox: false, env_capture: None });
+
+            let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+            let repo = RepoRef::NodeLocal { node, name: "scratch".into() };
+            let start = Start {
+                prompt: "run the commands".into(),
+                harness: HarnessId::parse("codex").unwrap(),
+                model: "deepseek-flash".into(),
+                effort: None,
+                repo,
+                registry: RegistrySnapshot::empty(),
+                agent: None,
+                source: ModelSource::Gateway,
+            };
+            let handle = sup.start(session.clone(), start).unwrap().unwrap();
+            let report = tokio::time::timeout(Duration::from_secs(120), handle).await.expect("the session ends").unwrap();
+            let last = store.events(&session).unwrap().into_iter().rev().find_map(|e| if let EventBody::Status(s) = e.body { Some(s) } else { None }).unwrap();
+            assert_eq!(last.state, StatusState::Done, "{last:?}: {:?}", store.events(&session).unwrap().into_iter().filter_map(|e| if let EventBody::Error(x) = e.body { Some(x.message) } else { None }).collect::<Vec<_>>());
+            Ran { worktree: report.worktree, store, session }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_codex_tree_under_danger_full_access_reaches_only_loopback() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let script = format!("nc -z -w 2 127.0.0.1 {port} > net.txt 2>&1; echo \"loopback=$?\" >> net.txt; nc -v -z -G 1 192.0.2.1 443 >> net.txt 2>&1; echo \"other=$?\" >> net.txt");
+            let ran = run("codex-sandbox-net", vec![(script, false)]).await;
+            let net = ran.worktree_file("net.txt");
+            assert!(net.contains("loopback=0"), "{net}");
+            assert!(net.contains("Operation not permitted") && net.contains("other=1"), "{net}");
+            drop(listener);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn under_danger_full_access_a_write_outside_the_worktree_asks_no_approval_and_the_profile_denies_it() {
+            let outside = common::temp_dir("codex-sandbox-outside");
+            let target = std::fs::canonicalize(&outside).unwrap().join("escaped.txt");
+            let script = format!("echo inside > inside.txt; {{ echo escaped > '{}'; }} 2> err.txt; echo \"exit=$?\" > result.txt", target.display());
+            let ran = run("codex-sandbox-write", vec![(script, false)]).await;
+            assert_eq!(ran.worktree_file("inside.txt"), "inside\n", "a write in the worktree works");
+            assert_eq!(ran.worktree_file("result.txt"), "exit=1\n");
+            assert!(ran.worktree_file("err.txt").to_ascii_lowercase().contains("operation not permitted"), "{}", ran.worktree_file("err.txt"));
+            assert!(!target.exists(), "the profile let the write through");
+            assert_eq!(ran.approvals(), 0, "Codex asked for no approval");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_command_that_asks_for_escalation_under_danger_full_access_is_refused_by_codex_without_a_prompt() {
+            let outside = common::temp_dir("codex-sandbox-escalated");
+            let target = std::fs::canonicalize(&outside).unwrap().join("escaped.txt");
+            let script = format!("{{ echo escaped > '{}'; }} 2> err.txt; echo \"exit=$?\" > result.txt", target.display());
+            let ran = run("codex-sandbox-escalated", vec![(script, true)]).await;
+            assert_eq!(ran.worktree_file("result.txt"), "", "Codex ran the command");
+            assert!(!target.exists());
+            assert_eq!(ran.approvals(), 0);
         }
     }
 }

@@ -110,6 +110,9 @@ pub struct LaunchInput<'a> {
     pub floor: ApprovalFloor,
     /// From the gateway profile; Codex needs it in its model catalog (carry-over d).
     pub context_window: Option<u64>,
+    /// The tree runs under the sandbox profile (§1.9). Codex's own sandbox cannot nest inside it
+    /// (P0-A row 6a), so the profile is Codex's boundary and Codex runs without its own.
+    pub sandboxed: bool,
 }
 
 /// The floors each harness enforces through its launch config (M3 P0). A floor is a minimum:
@@ -220,6 +223,23 @@ fn codex_catalog(model: &str, context_window: u64) -> String {
     format!("{}\n", json!({ "models": [entry] }))
 }
 
+/// Codex's session mode (an `AgentMode` of codex-acp, which sends its approval policy and sandbox
+/// on every turn) with the approval policy and sandbox mode that mode stands for. Under the
+/// profile Codex asks for no approval, and the profile denies what a person would have refused.
+struct CodexMode {
+    id: &'static str,
+    approval: &'static str,
+    sandbox: &'static str,
+}
+
+fn codex_mode(i: &LaunchInput) -> CodexMode {
+    if i.sandboxed {
+        CodexMode { id: "agent-full-access", approval: "never", sandbox: "danger-full-access" }
+    } else {
+        CodexMode { id: "workspace-write", approval: "on-request", sandbox: "workspace-write" }
+    }
+}
+
 fn codex_config(i: &LaunchInput, effort: Option<&str>) -> String {
     let mut t = toml::Table::new();
     t.insert("model".into(), i.model.into());
@@ -227,8 +247,8 @@ fn codex_config(i: &LaunchInput, effort: Option<&str>) -> String {
     if let Some(e) = effort {
         t.insert("model_reasoning_effort".into(), e.into());
     }
-    t.insert("approval_policy".into(), "on-request".into());
-    t.insert("sandbox_mode".into(), "workspace-write".into());
+    t.insert("approval_policy".into(), codex_mode(i).approval.into());
+    t.insert("sandbox_mode".into(), codex_mode(i).sandbox.into());
     let mut provider = toml::Table::new();
     provider.insert("name".into(), "alethio".into());
     provider.insert("base_url".into(), format!("{}/openai/v1", i.local).into());
@@ -254,7 +274,7 @@ fn codex(i: &LaunchInput, effort: Option<&str>) -> Built {
             ("CODEX_HOME", s(&i.home.join(".codex"))),
             ("ALETHIO_GATEWAY_TOKEN", i.token.expose().into()),
             ("NO_BROWSER", "1".into()),
-            ("INITIAL_AGENT_MODE", "workspace-write".into()),
+            ("INITIAL_AGENT_MODE", codex_mode(i).id.into()),
         ],
         home_files: [HomeFile { path: ".codex/config.toml".into(), content: codex_config(i, effort) }]
             .into_iter()

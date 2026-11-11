@@ -125,3 +125,29 @@ async fn a_codex_session_asks_the_gateway_for_the_session_model_only() {
     let calls: Vec<(String, u64)> = store.events(&s).unwrap().into_iter().filter_map(|e| if let EventBody::ModelCall(c) = e.body { Some((c.requested_model, c.status)) } else { None }).collect();
     assert_eq!(calls, vec![("deepseek-flash".to_string(), 200)]);
 }
+
+#[tokio::test]
+async fn the_node_never_sends_acp_authenticate_to_codex_acp() {
+    let dir = temp_dir("codex-authenticate");
+    let log = dir.join("to-adapter.log");
+    let spy = dir.join("spy-node");
+    std::fs::write(&spy, format!("#!/bin/sh\ntee '{}' | exec '{}' \"$@\"\n", log.display(), node_bin().display())).unwrap();
+    std::fs::set_permissions(&spy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    let store = Arc::new(Store::open(&dir.join("node.sqlite"), node.clone()).unwrap());
+    let paths = HarnessPaths { node_bin: spy, harness_dir: HARNESS_DIR.into(), claude_bin: "/bin/false".into() };
+    let cfg = Config { data_dir: dir.join("data"), work_root: dir.join("work"), paths, policy: Policy::AskUser, local: local(&dir, &store).await };
+    let sup = Supervisor::new(store.clone(), cfg);
+
+    let s = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+    let repo = RepoRef::NodeLocal { node, name: "scratch".into() };
+    let start = Start { prompt: "Reply with the word ok.".into(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None, source: ModelSource::Gateway };
+    sup.start(s.clone(), start).unwrap().unwrap().await.unwrap();
+    assert!(statuses(&store, &s).iter().any(|(st, _)| *st == StatusState::Done));
+
+    let mut methods: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter_map(|v| v["method"].as_str().map(str::to_string)).collect();
+    methods.sort();
+    methods.dedup();
+    assert!(["initialize", "session/new", "session/prompt"].iter().all(|m| methods.iter().any(|x| x == m)), "{methods:?}");
+    assert!(!methods.iter().any(|m| m.contains("authenticate")), "{methods:?}");
+}
