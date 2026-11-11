@@ -18,11 +18,13 @@
     "com.apple.system.notification_center",
     "com.apple.system.logger",
     "com.apple.logd",
-    "com.apple.diagnosticd",
     "com.apple.dnssd.service",
     "com.apple.SystemConfiguration.configd",
-    "com.apple.SystemConfiguration.DNSConfiguration",
-    "com.apple.trustd.agent"
+    "com.apple.SystemConfiguration.DNSConfiguration"
   ],
-  "unix_socket_allow": ["/private/var/run/syslog", "/private/var/run/mDNSResponder"]
+  "unix_socket_allow": ["/private/var/run/syslog", "/private/var/run/mDNSResponder"],
+  "cache_vars": [],
+  "locator_vars": ["PYENV_ROOT", "PYENV_VERSION"],
+  "breaks": ["pip_download"],
+  "provisional_keys": ["mach_allow", "unix_socket_allow"]
 }

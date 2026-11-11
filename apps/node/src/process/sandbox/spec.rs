@@ -41,9 +41,8 @@ pub struct SandboxPaths {
 }
 
 impl SandboxData {
-    /// Draft copies of the U0-A data files, which move to `apps/node/data/` when U0-A lands.
     pub fn bundled() -> SandboxData {
-        SandboxData::parse(include_str!("credential-paths.json"), include_str!("sandbox-paths.json")).expect("bundled sandbox data is valid")
+        SandboxData::parse(include_str!("../../../data/credential-paths.json"), include_str!("../../../data/sandbox-paths.json")).expect("bundled sandbox data is valid")
     }
 
     pub fn parse(credential_paths: &str, sandbox_paths: &str) -> Result<SandboxData, String> {
@@ -430,7 +429,7 @@ mod tests {
 
     #[test]
     fn data_with_a_relative_path_or_the_security_server_is_refused() {
-        let paths = include_str!("sandbox-paths.json");
+        let paths = include_str!("../../../data/sandbox-paths.json");
         assert_eq!(SandboxData::parse(r#"{"env":[],"paths":["~/../x"]}"#, paths).unwrap_err(), "\"~/../x\" has an empty, . or .. component");
         assert_eq!(SandboxData::parse(r#"{"env":[],"paths":[".ssh"]}"#, paths).unwrap_err(), "\".ssh\" is neither ~/ nor absolute");
         let bad = paths.replace("\"com.apple.logd\"", "\"com.apple.SecurityServer\"");
