@@ -126,6 +126,7 @@ pub struct App {
     /// One credential run at a time: boot, the setup window's commands and the watcher.
     cred_run: Mutex<()>,
     http: reqwest::blocking::Client,
+    logins: crate::logins::Logins,
 }
 
 fn policy(n: SidecarName) -> RestartPolicy {
@@ -155,6 +156,7 @@ impl App {
             Some(base) => Some((base, serde_json::from_value(manifest["claude_sdk"].clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bundle-manifest.json claude_sdk: {e}")))?)),
             None => None,
         };
+        let logins = crate::logins::Logins::new(&paths, &dirs, &opts.host);
         let (limits, why) = stack::parse_test_limits(opts.test_limits.as_deref());
         let status = Arc::new(Status::new(dirs.state_file(), 0, ClaudeCli::Missing { searched: vec![], install: claude::INSTALL.into() }));
         let supervisor = Supervisor::start(policy, status.clone());
@@ -174,6 +176,7 @@ impl App {
             cred: Mutex::new(Default::default()),
             cred_run: Mutex::new(()),
             http: crate::cp::blocking(),
+            logins,
         });
         if let Some(why) = why {
             app.log(&why);
@@ -628,6 +631,9 @@ impl App {
 
     /// Everything the setup window shows. The only place a pairing code leaves the shell.
     pub fn desktop_status(&self, product: ProductInfo) -> DesktopStatus {
+        if let Some(views) = self.logins.refresh(&self.status.snapshot().harnesses) {
+            self.status.update(|s| s.logins = views);
+        }
         let snap = self.status.snapshot();
         let phone = {
             let st = self.st.lock().unwrap();
@@ -648,7 +654,7 @@ impl App {
             lan: snap.lan.clone(),
             data_dir: self.dirs.root.display().to_string(),
             credential: snap.credential.clone(),
-            logins: Vec::new(),
+            logins: self.logins.with_attempt(snap.logins.clone()),
         }
     }
 
@@ -672,6 +678,10 @@ impl App {
             self.log("quit: a sidecar did not stop in time; the credential is not written back");
         }
         ok
+    }
+
+    pub fn logins(&self) -> &crate::logins::Logins {
+        &self.logins
     }
 
     /// Sidecar crash or test hook: the supervisor's handle.

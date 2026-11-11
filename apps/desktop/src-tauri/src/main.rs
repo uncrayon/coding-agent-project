@@ -264,6 +264,7 @@ fn main() {
                 store: Box::new(alethio_desktop::secret_store::open),
                 store_service: app.config().identifier.clone(),
             })?;
+            core.logins().set_opener(Box::new(alethio_desktop::logins::open_external));
             app.manage(core.clone());
             app.set_menu(menu(app)?)?;
             let handle = app.handle().clone();
