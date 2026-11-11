@@ -158,7 +158,7 @@ function startNode(stack, extra = [], extraEnv = {}) {
     appendFileSync(logFile, `${line}\n`);
   });
   const exited = new Promise((r) => proc.on("exit", (code, signal) => r(code ?? signal)));
-  return { proc, lines, exited };
+  return { proc, lines, exited, env: extraEnv };
 }
 
 /**

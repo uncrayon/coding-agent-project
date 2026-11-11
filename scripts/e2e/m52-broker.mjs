@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { FAKE_PATHS } from "./fake-openai-oauth.mjs";
 import { PLAN_FULL, PLAN_RUN, capturedEnv, descendants, foundIn, homeHashes, loginRow, planRequests, revocations, tokenRecords } from "./m52-observe.mjs";
 import { PLAN_DATA, restartNode } from "./m52-stack.mjs";
-import { asSession, cli, cliAsync, eventsText, planBody, scriptedSession, signInThroughFake, sleep, step, until, untilSessionEnds } from "./m52-steps.mjs";
+import { asSession, cli, cliAsync, eventsText, openaiHarnesses, planBody, scriptedSession, signInThroughFake, sleep, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
 
 export const planData = (root) => JSON.parse(readFileSync(join(root, "apps/node/data/chatgpt-plan.json"), "utf8"));
 export const brokerStatus = (ctx) => JSON.parse(cli(ctx, ["logins", "status", "--json"]).stdout || "{}");
@@ -26,6 +26,8 @@ export async function freshSignIn(ctx, { expiresIn = 3600, forget = false, settl
   try {
     const r = await signInThroughFake(ctx);
     if (r.result !== 0) ctx.report.observe("sign_in_failure", `${(r.out ?? "").trim().split("\n").slice(-2).join(" | ").slice(0, 240)} (sign-out first: ${out.status} ${out.stdout.slice(0, 80)}${out.stderr.slice(0, 80)})`);
+    // The control plane learns the new offers from the node's next capabilities frame; a plan create before it is refused.
+    if (r.result === 0 && brokerState(ctx) === "signed_in") await untilOffers(ctx, openaiHarnesses(ctx.root), "signed_in").catch(() => {});
     return r;
   } finally {
     ctx.stack.oauth.set({ expiresIn: settle });
@@ -40,8 +42,9 @@ export async function resetLoginStore(ctx) {
   const { stack } = ctx;
   stack.node.proc.kill("SIGTERM");
   await Promise.race([stack.node.exited, sleep(10_000)]);
+  const env = stack.node.env;
   for (const f of ["login.sqlite", "login.sqlite-journal"]) rmSync(join(stack.dirs.data, f), { force: true });
-  await restartNode(stack);
+  await restartNode(stack, { env });
 }
 
 /**
@@ -234,6 +237,8 @@ export const B = {
     });
 
     await step(ctx, "b.calls_during_wait", { needs: PLAN_RUN, macOnly: true }, async () => {
+      // The steps before spent max_refresh_per_hour's refreshes, so this one starts on an empty login store.
+      await resetLoginStore(ctx);
       const arm = await armRefresh(ctx);
       const armedAt = Date.now();
       report.expect("the arming sign-in exits 0", arm.signIn.result === 0);
@@ -251,6 +256,8 @@ export const B = {
     });
 
     await step(ctx, "b.reused_token", { needs: PLAN_FULL, macOnly: true }, async () => {
+      // The steps before spent max_refresh_per_hour's refreshes, so this one starts on an empty login store.
+      await resetLoginStore(ctx);
       const arm = await armRefresh(ctx);
       report.expect("the arming sign-in exits 0", arm.signIn.result === 0);
       await sleep(arm.waitMs);
@@ -275,10 +282,13 @@ export const B = {
 
     await step(ctx, "b.redirect_not_followed", { needs: PLAN_RUN, macOnly: true }, async () => {
       await freshSignIn(ctx);
-      const s = await scriptedSession(ctx, { harness: "pi", plan: true, script: "true", prompt: "hello" });
       const seen = stack.oauth.records.filter((r) => r.endpoint === "redirected").length;
+      const answered = stack.openai.requests.filter((q) => q.route === "responses").length;
       stack.openai.script({ kind: "status", status: 302, location: `${stack.openai.url}${FAKE_PATHS.redirected}` });
+      const s = await scriptedSession(ctx, { harness: "pi", plan: true, script: "true", prompt: "hello" });
       await untilSessionEnds(ctx, s.session).catch(() => {});
+      stack.openai.clearScript();
+      report.expect("the session's plan call met the 302", stack.openai.requests.filter((q) => q.route === "responses").length > answered);
       const followed = stack.oauth.records.filter((r) => r.endpoint === "redirected").length - seen;
       report.expect("a 3xx from /v1/responses sends nothing to its Location", followed === 0, `${followed}`);
       report.observe("b.redirect_followed", followed);

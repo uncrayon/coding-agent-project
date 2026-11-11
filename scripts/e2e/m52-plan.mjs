@@ -33,7 +33,7 @@ export const H = {
         const before = planRequests(stack).length;
         const s = await scriptedSession(ctx, { harness, plan: true, conversation: true, prompt: "Say hello." });
         report.expect(`the ${harness} plan session was created`, created(s), `${s.created.status}`);
-        await until(`${harness} turn 1`, 120_000, async () => (await eventsOf(ctx, s.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
+        await until(`${harness} turn 1`, 120_000, async () => (await eventsOf(ctx, s.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
         const snapshot = harnessSnapshot(ctx, [s.session]);
         await sleep(7000);
         const refreshesBefore = tokenRecords(stack, "refresh_token").length;
@@ -147,7 +147,7 @@ export const Q = {
       ex("the sign-in before Q exits 0", sign.result === 0);
       s = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: "Say hello." });
       ex(`the ${piKept} plan session was created`, created(s), `${s.created.status}`);
-      await until("turn 1", 120_000, async () => (await eventsOf(ctx, s.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
+      await until("turn 1", 120_000, async () => (await eventsOf(ctx, s.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
 
       const a = await caseTurn(ctx, s, [{ kind: "status", status: 401, code: null }]);
       ex("a 401 once: one refresh, one retry, the turn completes", a.refreshes === 1 && a.requests.length === 2 && a.state === "idle" && !a.failure, `${a.refreshes} refreshes ${a.requests.length} requests ${a.state}`);
@@ -237,7 +237,7 @@ export const Q = {
       report.expect("the sign-in before the probe check exits 0", sign.result === 0);
       const sessions = [];
       for (const h of k.slice(0, 2)) sessions.push(await scriptedSession(ctx, { harness: h, plan: true, conversation: true, prompt: "Say hello." }));
-      for (const x of sessions) await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
+      for (const x of sessions) await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
       const first = await caseTurn(ctx, sessions[0], [status(USAGE, { retryAfter: 2 })]);
       await sleep(settle(first.failure?.until));
       const slowLimit = async () => {
@@ -261,7 +261,7 @@ export const Q = {
         for (const state of Object.keys(expectKind)) {
           await freshSignIn(ctx);
           const x = await scriptedSession(ctx, { harness, plan: true, conversation: true, prompt: "Say hello." });
-          await until(`${harness} turn 1`, 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
+          await until(`${harness} turn 1`, 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
           const authorizesBefore = stack.oauth.records.filter((r) => r.endpoint === "authorize").length;
           let reply = [];
           if (state === "signed_out") await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
@@ -287,7 +287,7 @@ export const Q = {
     await step(ctx, "q.upstream_not_eligible", { needs: PLAN_RUN, macOnly: true }, async () => {
       await freshSignIn(ctx);
       const x = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: "Say hello." });
-      await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
+      await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
       const r = await caseTurn(ctx, x, [{ kind: "status", status: 403, code: "subscription_sharing_user_not_eligible" }]);
       report.expect("a 403 user_not_eligible sets the broker to not_eligible", /not_eligible/.test(String(r.failure?.kind)) && loginRow(ctx)?.status !== "ok", JSON.stringify(r.failure));
       await untilOffers(ctx, k, "not_eligible", 30_000).catch(() => {});
@@ -303,7 +303,7 @@ export const Q = {
       await restartNode(stack, { plan: { caps: Q_CAPS } });
       await freshSignIn(ctx);
       const x = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: "Say hello." });
-      await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
+      await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
       const over = await caseTurn(ctx, x, [], shellPrompt("true", 4));
       report.expect("a session with max_calls_per_turn 3 fails call_cap turn on its fourth call", over.failure?.kind === "call_cap" && over.failure.scope === "turn", JSON.stringify(over.failure));
       const next = await caseTurn(ctx, x, [], "Say hello again.");
@@ -312,7 +312,7 @@ export const Q = {
 
       await restartNode(stack, { plan: { caps: Q_CAPS } });
       const y = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: shellPrompt("true", 2) });
-      await until("the hour-cap session's turn 1", 120_000, async () => (await eventsOf(ctx, y.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
+      await until("the hour-cap session's turn 1", 120_000, async () => (await eventsOf(ctx, y.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
       await caseTurn(ctx, y, [], shellPrompt("true", 1));
       const hour = await caseTurn(ctx, y, [], "Say hello once more.");
       report.expect("a node with max_calls_per_hour_node 5 fails the sixth call call_cap hour with a time", hour.failure?.kind === "call_cap" && hour.failure.scope === "hour" && !!hour.failure.until, JSON.stringify(hour.failure));

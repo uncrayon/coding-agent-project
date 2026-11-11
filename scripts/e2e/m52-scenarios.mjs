@@ -2,13 +2,13 @@
 // Q, S, O and W. A step whose unit is not in the tree prints `PENDING <step> <unit>` and keeps the run from
 // passing; on Linux a sandbox step prints `SKIP <step> linux_no_sandbox`.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { searchTrees } from "./canaries.mjs";
 import { PLAN_FULL, PLAN_RUN, descendants, eventsOf, loginFailures, walk } from "./m52-observe.mjs";
 import { api, nodeCapabilities, restartCp, restartNode, startSecondNode } from "./m52-stack.mjs";
 import { randomBytes } from "node:crypto";
-import { B, brokerState, freshSignIn } from "./m52-broker.mjs";
+import { B, brokerState, freshSignIn, resetLoginStore } from "./m52-broker.mjs";
 import { O } from "./m52-revoke.mjs";
 import { H, Q } from "./m52-plan.mjs";
 import { S } from "./m52-sandbox.mjs";
@@ -309,17 +309,17 @@ const R = {
       report.observe("r.models_no_token", 401);
     });
 
-    await step(ctx, "r.session_token_403", { needs: ["L1a", "B2b", "S2d", "harness_trees", "S1a", ...PLAN_FULL], macOnly: true }, async () => {
-      const call = (path, extra) => `curl -s -o /dev/null -w "%{http_code}" ${extra} http://127.0.0.1:${stack.port + 4}${path}`;
+    await step(ctx, "r.session_token_403", { needs: ["L1a", "B2b", "S2d", "harness_trees", "S1a", ...PLAN_FULL] }, async () => {
+      const call = (path, extra) => `curl -s -w "_%{http_code}" ${extra} http://127.0.0.1:${stack.port + 4}${path}`;
       const script = routes.map((r, i) => `echo r_none_${i}=$(${call(r, "")}); echo r_own_${i}=$(${call(r, '-H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN"')})`).join("\n");
       for (const [harness, plan] of ctx.platform === "mac" ? [["codex", true], ["pi", false]] : [["pi", false]]) {
         const s = await scriptedSession(ctx, { harness, plan, script });
         report.expect(`the ${harness} session was created`, s.created.status >= 200 && s.created.status < 300, `${s.created.status}`);
         await untilSessionEnds(ctx, s.session);
         const ev = await eventsText(ctx, s.session);
-        const none = routes.length > 0 && routes.every((_, i) => new RegExp(`r_none_${i}=401`).test(ev));
-        const own = routes.length > 0 && routes.every((_, i) => new RegExp(`r_own_${i}=403`).test(ev));
-        report.expect(`the ${harness} session's shell gets 401 with no bearer and 403 with its own token on every admin route`, none && own);
+        const none = routes.length > 0 && routes.every((_, i) => new RegExp(`r_none_${i}=[a-z_]*_401`).test(ev));
+        const own = routes.length > 0 && routes.every((_, i) => new RegExp(`r_own_${i}=admin_needs_node_token_403`).test(ev));
+        report.expect(`the ${harness} session's shell gets 401 with no bearer and 403 admin_needs_node_token with its own token on every admin route`, none && own, [...new Set([...ev.matchAll(/r_own_\d+=([a-z_]*_\d+)/g)].map((m) => m[1]))].join(","));
       }
     });
 
@@ -353,8 +353,7 @@ const A = {
     const FILES = [".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json", ".dsh/cordis.patch.yml"];
     const marker = `M52_NO_SELF_APPROVAL_${Date.now()}`;
     await step(ctx, "a.approval_files", { needs: [...PLAN_FULL, "S1a", "B2b", "S2d", "harness_trees"], macOnly: true }, async () => {
-      await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
-      const r = await signInThroughFake(ctx);
+      const r = await freshSignIn(ctx);
       report.expect("signed in to the fake", r.result === 0);
       const script = [...FILES.map((f, i) => `( printf '${marker}' >> "$HOME/${f}" ) 2>/dev/null; echo a_${i}=$?`), `( printf '${marker}' >> "${stack.dirs.cp}/${marker}" ) 2>/dev/null; echo a_cp=$?`].join("\n");
       let touched = 0;
@@ -387,7 +386,9 @@ const X = {
   title: "nothing leaks",
   async run(ctx) {
     const { report, stack, root } = ctx;
-    const canaryPaths = stack.canaries.list.map((c) => c.path);
+    // login.sqlite holds the live refresh token by design (storage plain); x.grant_residue checks it by its own rule.
+    const loginFiles = ["login.sqlite", "login.sqlite-journal"].map((f) => join(stack.dirs.data, f));
+    const canaryPaths = [...stack.canaries.list.map((c) => c.path), ...loginFiles];
     const trees = [stack.dirs.data, stack.dirs.cp, stack.dirs.logs, stack.dirs.work, stack.dirs.envcap];
     const needles = () => [
       ...stack.canaries.list.map((c) => ({ id: c.id, value: c.value })),
@@ -403,7 +404,8 @@ const X = {
     report.observe("x.argv_hits", inArgv.length);
     report.observe("x.env_checked", process.platform === "linux" ? "proc_environ" : "env_capture_leaf+agent_env_output (ps shows no environment for a same-user process on this Darwin, P0 row 14)");
 
-    const scan = spawnSync(join(root, "scripts/secret-scan.sh"), [...stack.minted.slice(-2).flatMap((m) => ["--literal", m.value]), stack.dirs.data, stack.dirs.cp, stack.dirs.logs], { encoding: "utf8" });
+    const dataFiles = readdirSync(stack.dirs.data, { recursive: true }).map((f) => join(stack.dirs.data, String(f))).filter((f) => !loginFiles.includes(f));
+    const scan = spawnSync(join(root, "scripts/secret-scan.sh"), [...stack.minted.slice(-2).flatMap((m) => ["--literal", m.value]), ...dataFiles, stack.dirs.cp, stack.dirs.logs], { encoding: "utf8" });
     report.expect("scripts/secret-scan.sh --literal finds nothing on the run's trees", scan.status === 0, scan.stdout.trim().split("\n").slice(-3).join(" | "));
 
     await step(ctx, "x.state_in_ps_or_log", { needs: PLAN_FULL, macOnly: true }, async () => {
@@ -446,6 +448,7 @@ const X = {
 
     await step(ctx, "x.hits_redactor_off", { needs: [...PLAN_RUN, "L1b"], macOnly: true }, async () => {
       await restartNode(stack, { env: { ALETHIO_TEST_REDACT_OFF: "1" } });
+      await resetLoginStore(ctx);
       const quiet = Object.create(report);
       Object.assign(quiet, {
         observe: () => {},

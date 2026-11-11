@@ -10,7 +10,7 @@
 // canary files and held in memory; a run's logs name `id`, `where` and the path.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, lstatSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** §1.9's `credential-paths.json` list, HOME-relative, until U0-A's file exists. */
@@ -96,7 +96,8 @@ export function needleForms(value) {
 function* walk(path) {
   let st;
   try {
-    st = statSync(path);
+    // A symlink is not followed: a probe's link to a canary holds a path, not the canary's bytes.
+    st = lstatSync(path);
   } catch {
     return;
   }
