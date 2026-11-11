@@ -5,23 +5,32 @@ import { join } from "node:path";
 import test from "node:test";
 import { needleForms, searchTrees } from "./canaries.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
-import { acceptedGaps, applicableGaps, checkGaps, printGapLines } from "./m52-gap.mjs";
+import { acceptedGaps, applicableGaps, checkGaps, gateRefusal, printGapLines } from "./m52-gap.mjs";
 import { isLoopback, logViolations, outboundViolations, parseLsof } from "./m52-guards.mjs";
 
-const P0 = "GATE G1=GO_GAP accepted: plan_calls_by_agent, tool_shape_gap\n| 9 | x | GAP row_recorded_gap | y |\n";
+const LINE = "GATE G1=GO_GAP provisional 2026-11-11 rev=11 harnesses=codex,pi,dsh gaps=plan_calls_by_agent,grant_plaintext_same_uid,sandbox_ipc_reach:com.apple.logd pending_gaps=tool_shape_gap";
+const P0 = `${LINE}\nGAP row_recorded_gap\n`;
 
-test("the accepted set is the standing ids, the GATE line's and the rows'", () => {
+test("the accepted set is the GATE line's gaps and pending gaps, parameterised ones included", () => {
   const a = acceptedGaps(P0);
   assert.equal(a.gate, "GO_GAP");
-  assert.deepEqual([...a.gateListed].sort(), ["plan_calls_by_agent", "tool_shape_gap"]);
-  assert.deepEqual([...a.rowRecorded], ["row_recorded_gap"]);
-  assert.equal(a.ids.size, 13 + 2);
+  assert.equal(a.provisional, true);
+  assert.deepEqual([...a.ids].sort(), ["grant_plaintext_same_uid", "plan_calls_by_agent", "sandbox_ipc_reach:com.apple.logd", "tool_shape_gap"]);
+  assert.deepEqual(printGapLines(a.ids), ["GAP grant_plaintext_same_uid", "GAP plan_calls_by_agent", "GAP sandbox_ipc_reach com.apple.logd", "GAP tool_shape_gap"]);
+});
+
+test("the live and app legs are refused while the line is provisional or has a pending GAP", () => {
+  assert.equal(gateRefusal(acceptedGaps(P0)), "gate_provisional");
+  const clean = LINE.replace(" provisional", "").replace("pending_gaps=tool_shape_gap", "pending_gaps=");
+  assert.equal(gateRefusal(acceptedGaps(clean)), null);
+  assert.equal(gateRefusal(acceptedGaps(clean.replace("pending_gaps=", "pending_gaps=x_y"))), "gate_provisional");
+  assert.equal(gateRefusal(acceptedGaps("no gate here")), "gate_provisional");
 });
 
 test("grant_plaintext_same_uid applies only on plain storage", () => {
   const a = acceptedGaps(P0);
-  assert.equal(applicableGaps(a, { storage: "plain" }).size, 15);
-  assert.equal(applicableGaps(a, { storage: "wrapped" }).size, 14);
+  assert.equal(applicableGaps(a, { storage: "plain" }).size, 4);
+  assert.equal(applicableGaps(a, { storage: "wrapped" }).size, 3);
   assert.equal(applicableGaps(a, { storage: null }).has("grant_plaintext_same_uid"), false);
 });
 
@@ -31,7 +40,8 @@ test("a run fails on a GAP outside the set, on a missing one and on an unmet con
   const out = printGapLines(applies).join("\n");
   assert.equal(checkGaps({ accepted: a, applies, output: out }).ok, true);
   assert.deepEqual(checkGaps({ accepted: a, applies, output: `${out}\nGAP made_up` }).unexpected, ["made_up"]);
-  assert.deepEqual(checkGaps({ accepted: a, applies, output: out.replace("GAP shared_gitdir_refs\n", "") }).missing, ["shared_gitdir_refs"]);
+  assert.deepEqual(checkGaps({ accepted: a, applies, output: `${out}\nGAP sandbox_ipc_reach com.apple.diagnosticd` }).unexpected, ["sandbox_ipc_reach:com.apple.diagnosticd"]);
+  assert.deepEqual(checkGaps({ accepted: a, applies, output: out.replace("GAP plan_calls_by_agent\n", "") }).missing, ["plan_calls_by_agent"]);
   assert.deepEqual(checkGaps({ accepted: a, applies, output: `${out}\nGAP grant_plaintext_same_uid` }).inapplicable, ["grant_plaintext_same_uid"]);
 });
 

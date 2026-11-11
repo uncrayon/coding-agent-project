@@ -52,7 +52,7 @@ export function nodeEnvFor({ home, openaiUrl }) {
 /** The bundled gateway profile with both providers' bases moved to the fakes. */
 export function fakeGatewayProfile(rootDir, anthropicUrl, openaiUrl) {
   const profile = JSON.parse(readFileSync(join(rootDir, "apps/node/data/gateway-profile.json"), "utf8"));
-  for (const p of profile.providers) p.base = { anthropic_messages: `${anthropicUrl}/${p.id}`, openai_responses: `${openaiUrl}/${p.id}` };
+  for (const p of profile.providers) p.base = { anthropic_messages: `${anthropicUrl}/${p.id}`, openai_responses: `${openaiUrl}/${p.id}/v1` };
   return profile;
 }
 
@@ -90,6 +90,7 @@ export function nodeCapabilities(cpDir) {
 
 export async function startStack({ run, port, nodeBin, log = false, withNode = true }) {
   const dirs = Object.fromEntries(["home", "data", "work", "cp", "logs", "outside", "other-home"].map((d) => [d, join(run, d)]));
+  dirs.envcap = join(run, "envcap");
   for (const [name, d] of Object.entries(dirs)) if (name !== "cp") mkdirSync(d, { recursive: true });
   const anthropic = await startFakeAnthropic({ port: port + 1, log: join(dirs.logs, "fake-anthropic.jsonl") });
   const minted = [];
@@ -132,10 +133,12 @@ async function bringUpNode(stack) {
   }
 }
 
-function startNode(stack, extra = []) {
+function startNode(stack, extra = [], extraEnv = {}) {
   const { nodeBin, dirs, env, profilePath, planPath, port } = stack;
   const lines = [];
-  const proc = spawn(nodeBin, ["serve", "--data", dirs.data, "--local-port", String(port + 4), "--gateway-profile", profilePath, "--plan-data", planPath, "--max-live-sessions", "4", ...extra], { env, stdio: ["ignore", "ignore", "pipe"] });
+  mkdirSync(dirs.envcap, { recursive: true });
+  const args = ["serve", "--data", dirs.data, "--local-port", String(port + 4), "--gateway-profile", profilePath, "--plan-data", planPath, "--env-capture-leaf", dirs.envcap, "--max-live-sessions", "4", ...extra];
+  const proc = spawn(nodeBin, args, { env: { ...env, ...extraEnv }, stdio: ["ignore", "ignore", "pipe"] });
   const logFile = join(dirs.logs, "node.log");
   createInterface({ input: proc.stderr }).on("line", (line) => {
     lines.push({ at: Date.now(), line });
@@ -143,6 +146,41 @@ function startNode(stack, extra = []) {
   });
   const exited = new Promise((r) => proc.on("exit", (code, signal) => r(code ?? signal)));
   return { proc, lines, exited };
+}
+
+/**
+ * Stops the node with `signal` and starts it again over the same data dir. `plan` is merged over the
+ * overlay file (`PLAN_DATA`'s caps and timings), `extra` is more `serve` arguments, `env` more
+ * environment (the test switches that are environment variables). Returns once the node's loopback
+ * port answers and its control-plane link has had time to say hello.
+ */
+export async function restartNode(stack, { signal = "SIGTERM", plan = null, extra = [], env = {} } = {}) {
+  const old = stack.node;
+  if (old.proc.exitCode === null) {
+    old.proc.kill(signal);
+    await Promise.race([old.exited, sleep(10_000)]);
+    if (old.proc.exitCode === null) old.proc.kill("SIGKILL");
+    await old.exited;
+  }
+  if (plan) {
+    const merged = { ...PLAN_DATA, ...plan, caps: { ...PLAN_DATA.caps, ...(plan.caps ?? {}) } };
+    writeFileSync(stack.planPath, planDataText(merged));
+  }
+  stack.node = startNode(stack, extra, env);
+  await untilServing(stack);
+  await sleep(2000);
+  return stack.node;
+}
+
+async function untilServing(stack, ms = 60_000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (stack.node.proc.exitCode !== null) throw new Error(`node exited ${stack.node.proc.exitCode}: ${stack.node.lines.slice(-5).map((l) => l.line).join(" | ")}`);
+    const up = await fetch(`http://127.0.0.1:${stack.port + 4}/openai/v1/models`).then(() => true, () => false);
+    if (up) return;
+    await sleep(200);
+  }
+  throw new Error("the restarted node never served its loopback port");
 }
 
 async function untilHello(stack, ms = 60_000) {

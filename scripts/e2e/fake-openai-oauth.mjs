@@ -11,6 +11,7 @@
 //   account: "<sub>"                the next authorize signs in as another account
 //   callback_without_client_id      the next first-registration callback omits the issued id
 //   callback_client_id: "<id>"      the next callback carries this client_id
+//   scope_drop: "<scope>"           the next grant omits this scope (the plan scope makes a `not_eligible` grant)
 //   id_token: "bad_signature" | "alg_none" | "hs256" | "wrong_nonce" | "wrong_aud" | "wrong_iss" | "expired"
 //   token_error: "<code>"           the next token call answers 400 (401 for invalid_client) with it
 //   token_timeout                   the next token call reads the request and never answers
@@ -49,6 +50,8 @@ export function createOauthHalf(opts = {}) {
     reauthCallbackClientId: false,
     reuseRevokesFamily: true,
     refuse: null,
+    revokeStatus: null,
+    revokeHang: false,
     discoveryPatch: null,
     now: () => Date.now(),
     onMint: null,
@@ -174,7 +177,8 @@ export function createOauthHalf(opts = {}) {
       registrations.set(issued, { host_id: hostId });
       rec.reregistration = reregistration;
     }
-    const scope = (q.get("scope") ?? "").split(" ").filter(Boolean).sort().join(" ");
+    const dropScope = take("scope_drop");
+    const scope = (q.get("scope") ?? "").split(" ").filter((s) => s && s !== dropScope).sort().join(" ");
     const code = rand(32);
     codes.set(code, { client_id: issued, redirect_uri: q.get("redirect_uri"), challenge: q.get("code_challenge"), nonce: q.get("nonce"), sub: subFor(account, issued), scope, used: false });
     const back = new URL(q.get("redirect_uri"));
@@ -254,6 +258,15 @@ export function createOauthHalf(opts = {}) {
     const familyId = rt?.familyId ?? at?.familyId;
     const family = familyId && families.get(familyId);
     const clientMatches = !!family && form.get("client_id") === family.client_id;
+    if (settings.revokeHang) {
+      records.push({ endpoint: "revoke", keys: form ? [...new Set(form.keys())].sort() : [], token_type_hint: form?.get("token_type_hint") ?? null, token_kind: rt ? "refresh" : "unknown", client_matches: clientMatches, outcome: "hang" });
+      return;
+    }
+    if (settings.revokeStatus) {
+      records.push({ endpoint: "revoke", keys: form ? [...new Set(form.keys())].sort() : [], token_type_hint: form?.get("token_type_hint") ?? null, token_kind: rt ? "refresh" : "unknown", client_matches: clientMatches, outcome: `fail ${settings.revokeStatus}` });
+      res.writeHead(settings.revokeStatus, { "content-length": "0" });
+      return res.end();
+    }
     records.push({
       endpoint: "revoke",
       keys: form ? [...new Set(form.keys())].sort() : [],

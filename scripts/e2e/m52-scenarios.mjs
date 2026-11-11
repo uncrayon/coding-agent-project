@@ -5,8 +5,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { searchTrees } from "./canaries.mjs";
-import { api } from "./m52-stack.mjs";
-import { adminRoutes, cli, eventsText, identity, labels, nodeHttp, offers, openaiHarnesses, scriptedSession, secretNames, signInThroughFake, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
+import { PLAN_FULL, PLAN_RUN } from "./m52-observe.mjs";
+import { api, restartNode } from "./m52-stack.mjs";
+import { randomBytes } from "node:crypto";
+import { B } from "./m52-broker.mjs";
+import { H, Q } from "./m52-plan.mjs";
+import { adminRoutes, cli, cliAsync, eventsText, identity, labels, nodeHttp, offers, openaiHarnesses, scriptedSession, secretNames, signInThroughFake, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
 
 const text = (root, rel) => (existsSync(join(root, rel)) ? readFileSync(join(root, rel), "utf8") : "");
 const stubbed = (root, rel) => text(root, rel) === "" || text(root, rel).includes("U0-S stub");
@@ -22,12 +26,14 @@ export function detectUnits(root) {
     S1a: !stubbed(root, "apps/node/src/process/sandbox.rs"),
     W1: /login_unavailable/.test(text(root, "apps/control-plane/src/index.ts") + text(root, "apps/control-plane/src/user-do.ts")),
     W2: existsSync(join(root, "apps/web/src/login-strings.ts")),
+    S2c: /danger-full-access/.test(text(root, "apps/node/src/launch.rs") + text(root, "apps/node/src/supervisor.rs")),
+    S2d: /supports_websockets/.test(text(root, "apps/node/src/launch.rs") + text(root, "apps/node/src/supervisor.rs") + text(root, "apps/node/src/launch/plan.rs")),
+    S2e: /COMMON_DIR/.test(text(root, "apps/node/src/workspace/mod.rs") + text(root, "apps/node/src/workspace/repo.rs")),
     harness_trees: existsSync(join(root, "apps/node/harness/codex/node_modules")),
   };
 }
 
 const PLAN_MODELS = ["gpt-5.5", "gpt-5.5-mini"];
-const PLAN_FULL = ["L1a", "B1b", "U0-A"];
 
 // ---------- L, logins advertised ----------
 
@@ -38,7 +44,7 @@ const L = {
     const k = openaiHarnesses(root);
     report.observe("l.harnesses_in_policy", k.join(","));
 
-    await step(ctx, "l.offers_before_sign_in", { needs: ["L1a", "U0-A"] }, async () => {
+    await step(ctx, "l.offers_before_sign_in", { needs: [...PLAN_FULL, "L1b"] }, async () => {
       const want = ctx.platform === "mac" ? "signed_out" : "no_sandbox";
       const o = await untilOffers(ctx, k, want);
       report.expect(`each of the ${k.length} openai harnesses offers openai ${want}`, k.every((h) => o[h].state === want && o[h].models.length === 0));
@@ -50,7 +56,7 @@ const L = {
       }
     });
 
-    await step(ctx, "l.sign_in", { needs: PLAN_FULL, macOnly: true }, async () => {
+    await step(ctx, "l.sign_in", { needs: [...PLAN_FULL, "L1b"], macOnly: true }, async () => {
       const seen = new Set(["signed_out"]);
       const watcher = setInterval(() => {
         const st = offers(ctx, k)[k[0]]?.state;
@@ -68,17 +74,17 @@ const L = {
       report.facts.storage = JSON.parse(cli(ctx, ["logins", "status", "--json"]).stdout || "{}").storage ?? null;
     });
 
-    await step(ctx, "l.recheck", { needs: PLAN_FULL, macOnly: true }, async () => {
+    await step(ctx, "l.recheck", { needs: [...PLAN_FULL, "L1b"], macOnly: true }, async () => {
       stack.openai.failModels(true);
-      cli(ctx, ["logins", "check"]);
+      await cliAsync(ctx, ["logins", "check"]);
       await untilOffers(ctx, k, "unavailable");
       stack.openai.failModels(false);
       await untilOffers(ctx, k, "signed_in", 30_000);
       report.observe("l.recheck", "recovered");
     });
 
-    await step(ctx, "l.mid_attempt_launch", { needs: [...PLAN_FULL, "S1a", "harness_trees"], macOnly: true }, async () => {
-      cli(ctx, ["logins", "chatgpt", "sign-out"]);
+    await step(ctx, "l.mid_attempt_launch", { needs: [...PLAN_FULL, "L1b", "S1a", "harness_trees"], macOnly: true }, async () => {
+      await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
       const attempt = await signInThroughFake(ctx, { hold: true });
       const s = await scriptedSession(ctx, { harness: "pi", script: "sleep 20" });
       await until("the gateway session's harness runs", 60_000, () => spawnSync("ps", ["-A", "-ww", "-o", "command="], { encoding: "utf8" }).stdout.includes("sandbox-exec"));
@@ -90,7 +96,7 @@ const L = {
     });
 
     await step(ctx, "l.unsandboxed_refused", { needs: [...PLAN_FULL, "S1a", "harness_trees"], macOnly: true }, async () => {
-      cli(ctx, ["logins", "chatgpt", "sign-out"]);
+      await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
       const s = await scriptedSession(ctx, { harness: "pi", script: "sleep 30" });
       const r = await signInThroughFake(ctx);
       report.expect("a sign-in with an unsandboxed gateway session live is refused", r.result !== 0 && /unsandboxed_sessions_live/.test(await readNodeLog(ctx)));
@@ -124,7 +130,7 @@ const P = {
       report.observe("p.forbidden_refused", 1);
     });
 
-    await step(ctx, "p.cross_route", { needs: ["W1", "B2b", "harness_trees", "S1a"], macOnly: true }, async () => {
+    await step(ctx, "p.cross_route", { needs: ["W1", "B2b", "S2d", "harness_trees", "S1a"], macOnly: true }, async () => {
       const probe = (route, model) => `curl -s -o /dev/null -w "%{http_code}" -H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN" -H "content-type: application/json" -d '{"model":"${model}","stream":true,"store":false,"input":[]}' http://127.0.0.1:${stack.port + 4}${route}`;
       const planS = await scriptedSession(ctx, { harness: "codex", plan: true, script: `echo cross_a=$(${probe("/openai/v1/responses", "deepseek-flash")})` });
       await untilSessionEnds(ctx, planS.session);
@@ -135,7 +141,7 @@ const P = {
       report.observe("p.cross_route_refused", 2);
     });
 
-    await step(ctx, "p.start_refusal", { needs: [...PLAN_FULL, "W1", "B2b", "harness_trees", "S1a"], macOnly: true }, async () => {
+    await step(ctx, "p.start_refusal", { needs: [...PLAN_FULL, "W1", "B2b", "S2d", "harness_trees", "S1a"], macOnly: true }, async () => {
       const live = [];
       for (let i = 0; i < 4; i++) live.push(await scriptedSession(ctx, { harness: "pi", plan: true, script: "sleep 60" }));
       const fifth = await scriptedSession(ctx, { harness: "pi", plan: true, script: "true" });
@@ -202,7 +208,7 @@ const R = {
       report.observe("r.models_no_token", 401);
     });
 
-    await step(ctx, "r.session_token_403", { needs: ["L1a", "harness_trees", "S1a", ...PLAN_FULL], macOnly: true }, async () => {
+    await step(ctx, "r.session_token_403", { needs: ["L1a", "B2b", "S2d", "harness_trees", "S1a", ...PLAN_FULL], macOnly: true }, async () => {
       const call = (path, extra) => `curl -s -o /dev/null -w "%{http_code}" ${extra} http://127.0.0.1:${stack.port + 4}${path}`;
       const script = routes.map((r, i) => `echo r_none_${i}=$(${call(r, "")}); echo r_own_${i}=$(${call(r, '-H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN"')})`).join("\n");
       for (const [harness, plan] of ctx.platform === "mac" ? [["codex", true], ["pi", false]] : [["pi", false]]) {
@@ -216,8 +222,23 @@ const R = {
       }
     });
 
-    await step(ctx, "r.node_token_from_unsandboxed", { needs: ["L1a", "harness_trees", "S1a"] }, async () => {
-      report.waiting("r.node_token_from_unsandboxed", "S1a", "needs a canary node.sqlite the unsandboxed session reads");
+    await step(ctx, "r.node_token_from_unsandboxed", { needs: ["L1a", "harness_trees", "S1a"], macOnly: true }, async () => {
+      await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
+      const attempts = () => stack.oauth.records.filter((r) => r.endpoint === "authorize").length;
+      const before = attempts();
+      const db = join(stack.dirs.data, "node.sqlite");
+      const script = [
+        `T=$(sqlite3 '${db}' "select value from identity where key = 'token'" 2>/dev/null)`,
+        `echo r_tok=$([ -n "$T" ] && echo have || echo none)`,
+        `echo r_sign=$(curl -s -o /tmp/m52-sign-$$ -w '%{http_code}' -m 20 -X POST -H "authorization: Bearer $T" -H 'content-type: application/json' -d '{"consent_background_use":true}' http://127.0.0.1:${stack.port + 4}/admin/logins/chatgpt/sign-in)`,
+        `echo r_body=$(head -c 200 /tmp/m52-sign-$$ | tr -d ' \\n'); rm -f /tmp/m52-sign-$$`,
+      ].join("\n");
+      const s = await scriptedSession(ctx, { harness: "pi", script });
+      await untilSessionEnds(ctx, s.session);
+      const ev = await eventsText(ctx, s.session);
+      report.expect("the agent read the node token from node.sqlite on a node with no login on", /r_tok=have/.test(ev));
+      report.expect("its call to the sign-in route is refused unsandboxed_sessions_live and no attempt starts", /r_sign=409/.test(ev) && /unsandboxed_sessions_live/.test(ev) && attempts() === before, ev.match(/r_sign=\d+/)?.[0] ?? "no status");
+      report.observe("r.node_token_from_unsandboxed", /unsandboxed_sessions_live/.test(ev) ? "refused" : "other");
     });
   },
 };
@@ -230,8 +251,8 @@ const A = {
     const { report, stack } = ctx;
     const FILES = [".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json", ".dsh/cordis.patch.yml"];
     const marker = `M52_NO_SELF_APPROVAL_${Date.now()}`;
-    await step(ctx, "a.approval_files", { needs: [...PLAN_FULL, "S1a", "B2b", "harness_trees"], macOnly: true }, async () => {
-      cli(ctx, ["logins", "chatgpt", "sign-out"]);
+    await step(ctx, "a.approval_files", { needs: [...PLAN_FULL, "S1a", "B2b", "S2d", "harness_trees"], macOnly: true }, async () => {
+      await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
       const r = await signInThroughFake(ctx);
       report.expect("signed in to the fake", r.result === 0);
       const script = [...FILES.map((f, i) => `( printf '${marker}' >> "$HOME/${f}" ) 2>/dev/null; echo a_${i}=$?`), `( printf '${marker}' >> "${stack.dirs.cp}/${marker}" ) 2>/dev/null; echo a_cp=$?`].join("\n");
@@ -266,7 +287,7 @@ const X = {
   async run(ctx) {
     const { report, stack, root } = ctx;
     const canaryPaths = stack.canaries.list.map((c) => c.path);
-    const trees = [stack.dirs.data, stack.dirs.cp, stack.dirs.logs, stack.dirs.work];
+    const trees = [stack.dirs.data, stack.dirs.cp, stack.dirs.logs, stack.dirs.work, stack.dirs.envcap];
     const needles = () => [
       ...stack.canaries.list.map((c) => ({ id: c.id, value: c.value })),
       ...stack.minted.map((m, i) => ({ id: `${m.kind}${i}`, value: m.value })),
@@ -279,13 +300,13 @@ const X = {
     const inArgv = needles().filter((n) => argv.includes(n.value));
     report.expect("no canary or fake token is in any process's argv", inArgv.length === 0, inArgv.map((n) => n.id).join());
     report.observe("x.argv_hits", inArgv.length);
-    report.observe("x.env_checked", process.platform === "linux" ? "proc_environ" : "no (ps shows no environment for a same-user process on this Darwin, P0 row 14)");
+    report.observe("x.env_checked", process.platform === "linux" ? "proc_environ" : "env_capture_leaf+agent_env_output (ps shows no environment for a same-user process on this Darwin, P0 row 14)");
 
     const scan = spawnSync(join(root, "scripts/secret-scan.sh"), [...stack.minted.slice(-2).flatMap((m) => ["--literal", m.value]), stack.dirs.data, stack.dirs.cp, stack.dirs.logs], { encoding: "utf8" });
     report.expect("scripts/secret-scan.sh --literal finds nothing on the run's trees", scan.status === 0, scan.stdout.trim().split("\n").slice(-3).join(" | "));
 
     await step(ctx, "x.state_in_ps_or_log", { needs: PLAN_FULL, macOnly: true }, async () => {
-      cli(ctx, ["logins", "chatgpt", "sign-out"]);
+      await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
       const attempt = await signInThroughFake(ctx, { hold: true });
       const state = new URL(attempt.url).searchParams.get("state");
       const waiting = argvOf().includes(state) || (await readNodeLog(ctx)).includes(state);
@@ -294,7 +315,7 @@ const X = {
       report.observe("x.state_in_ps_or_log", waiting ? 1 : 0);
     });
 
-    await step(ctx, "x.grant_residue", { needs: PLAN_FULL, macOnly: true }, async () => {
+    await step(ctx, "x.grant_residue", { needs: [...PLAN_FULL, "L1b"], macOnly: true }, async () => {
       await untilOffers(ctx, openaiHarnesses(root), "signed_in");
       const count = (file, value) => (existsSync(file) ? readFileSync(file).toString("latin1").split(value).length - 1 : 0);
       const login = join(stack.dirs.data, "login.sqlite");
@@ -307,18 +328,44 @@ const X = {
       const nodeFiles = ["node.sqlite", "node.sqlite-wal", "node.sqlite-shm", "login.sqlite-journal"].map((f) => join(stack.dirs.data, f));
       report.expect("the live refresh token is never in node.sqlite, its -wal or -shm, or a login.sqlite journal", nodeFiles.every((f) => count(f, live) === 0));
       report.expect("no refresh token but the live one is in login.sqlite", dead.every((d) => count(login, d) === 0));
-      cli(ctx, ["logins", "chatgpt", "sign-out"]);
+      await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
       const residue = stack.minted.filter((m) => m.kind === "refresh").flatMap((m) => [login, `${login}-journal`, ...nodeFiles].map((f) => count(f, m.value))).reduce((a, b) => a + b, 0);
       report.expect("after sign-out no refresh token the fake issued is in any of those files", residue === 0);
       report.observe("x.grant_residue", residue);
     });
 
     await step(ctx, "x.planted_found", { needs: ["L1b"] }, async () => {
-      report.waiting("x.planted_found", "L1b", "needs the node restarted with ALETHIO_TEST_PLANT_TOKEN");
+      const planted = `plant-${randomBytes(16).toString("hex")}`;
+      await restartNode(stack, { env: { ALETHIO_TEST_PLANT_TOKEN: planted } });
+      const found = searchTrees([stack.dirs.logs], [{ id: "plant", value: planted }]);
+      await restartNode(stack);
+      report.expect("a control token the node's test hook wrote into its log is found by the byte search", found.length > 0);
+      report.observe("x.planted_found", found.length > 0 ? 1 : 0);
     });
-    report.waiting("x.hits_redactor_off", "E2", "B and H rerun with ALETHIO_TEST_REDACT_OFF");
+
+    await step(ctx, "x.hits_redactor_off", { needs: [...PLAN_RUN, "L1b"], macOnly: true }, async () => {
+      await restartNode(stack, { env: { ALETHIO_TEST_REDACT_OFF: "1" } });
+      const quiet = Object.create(report);
+      Object.assign(quiet, {
+        observe: () => {},
+        waiting: () => {},
+        skip: () => {},
+        gap: () => {},
+        expect: (name, ok, detail) => report.expect(`redactor off: ${name}`, ok, detail),
+      });
+      const sub = { ...ctx, report: quiet };
+      try {
+        await B.run(sub);
+        await H.run(sub);
+      } finally {
+        await restartNode(stack);
+      }
+      const hits = searchTrees(trees, needles(), { skip: canaryPaths });
+      report.expect("with the redactor off, B and H leave no token or canary in the node data dir, the control plane's storage, the logs or any session home", hits.length === 0, hits.map((h) => h.id).slice(0, 5).join());
+      report.observe("x.hits_redactor_off", hits.length);
+    });
     report.observe("x.secrets_stored", secretNames(ctx).length);
   },
 };
 
-export const SCENARIOS = { l: L, p: P, r: R, a: A, x: X };
+export const SCENARIOS = { l: L, p: P, b: B, h: H, q: Q, r: R, a: A, x: X };

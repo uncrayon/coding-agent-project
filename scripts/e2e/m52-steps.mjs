@@ -21,6 +21,7 @@ export const labels = (root) => JSON.parse(readFileSync(join(root, "packages/pro
  */
 export async function step(ctx, id, { needs = [], macOnly = false }, fn) {
   const { report, units, platform } = ctx;
+  if (ctx.onlySteps && !ctx.onlySteps.has(id)) return;
   if (macOnly && platform !== "mac") return report.skip(id, "linux_no_sandbox");
   const missing = [...new Set(needs)].filter((u) => !units[u]);
   if (missing.length) return report.waiting(id, missing.join("+"));
@@ -46,6 +47,21 @@ export function cli(ctx, args, { input } = {}) {
   const { nodeBin, stack } = ctx;
   const r = spawnSync(nodeBin, [...args, "--data", stack.dirs.data], { env: stack.env, input, encoding: "utf8", timeout: 60_000 });
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+/**
+ * `cli` without blocking the run. Every command that makes the node call a fake in this process (sign-out's
+ * revocation, Check, a sign-in) must use this one: `spawnSync` freezes the event loop the fakes run on.
+ */
+export function cliAsync(ctx, args) {
+  return new Promise((ok) => {
+    const p = spawn(ctx.nodeBin, [...args, "--data", ctx.stack.dirs.data], { env: ctx.stack.env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    p.stdout.on("data", (d) => (stdout += d));
+    p.stderr.on("data", (d) => (stderr += d));
+    p.on("exit", (status) => ok({ status, stdout, stderr, out: stdout + stderr }));
+  });
 }
 
 const nodeDb = (ctx) => new DatabaseSync(join(ctx.stack.dirs.data, "node.sqlite"), { readOnly: true });
@@ -113,15 +129,14 @@ export async function signInThroughFake(ctx, { hold = false } = {}) {
   let out = "";
   proc.stdout.on("data", (d) => (out += d));
   proc.stderr.on("data", (d) => (out += d));
-  const done = new Promise((r) => proc.on("exit", r));
-  const step = (line) => {
-    try {
-      return JSON.parse(line);
-    } catch {
-      return null;
-    }
-  };
-  const url = await until("the authorize URL", 20_000, () => out.split("\n").map(step).find((s) => s?.step === "open_browser")?.url);
+  let exited = false;
+  const done = new Promise((r) => proc.on("exit", (code) => {
+    exited = true;
+    r(code);
+  }));
+  const lines = () => out.split("\n").map(parseLine).filter(Boolean);
+  const url = await until("the authorize URL or the command's end", 20_000, () => lines().find((s) => s?.step === "open_browser")?.url ?? (exited ? "none" : null));
+  if (url === "none") return { url: null, approve: null, result: await done, out, lines, cancel: () => {} };
   const approve = async () => {
     const auth = await fetch(url, { redirect: "manual" });
     const back = auth.headers.get("location");
@@ -129,16 +144,30 @@ export async function signInThroughFake(ctx, { hold = false } = {}) {
     await fetch(back).catch(() => {});
     return await done;
   };
-  return { url, approve: hold ? approve : null, result: hold ? null : await approve(), cancel: () => proc.kill("SIGTERM") };
+  return { url, approve: hold ? approve : null, result: hold ? null : await approve(), out, lines, cancel: () => proc.kill("SIGTERM") };
 }
 
+const parseLine = (line) => {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+};
+
+/** The last `failed` step of a sign-in's output, or null. */
+export const failedStep = (attempt) => attempt.lines().findLast((s) => s.step === "failed") ?? null;
+
+/** A prompt the fake OpenAI answers with `tools` shell calls of `script`, then a closing reply. */
+export const shellPrompt = (script, tools = 1) => `[[fake:tool=${tools}]][[fake:cmd=echo ${Buffer.from(script).toString("base64")} | base64 -d | sh]]`;
+
 /** A scripted session through the API: one shell script run by the harness' own shell tool. */
-export async function scriptedSession(ctx, { harness, plan = false, script, model, conversation = false }) {
+export async function scriptedSession(ctx, { harness, plan = false, script = "true", model, conversation = false, prompt: given = null }) {
   const { stack, cookie } = ctx;
   const node = identity(ctx, "node");
   const b64 = Buffer.from(script).toString("base64");
   const cmd = `echo ${b64} | base64 -d | sh`;
-  const prompt = harness === "claude-code" ? `[[fake:bash=${cmd}]]` : `[[fake:tool=1]][[fake:cmd=${cmd}]]`;
+  const prompt = given ?? (harness === "claude-code" ? `[[fake:bash=${cmd}]]` : `[[fake:tool=1]][[fake:cmd=${cmd}]]`);
   const body = {
     client_request_id: `e2e-${randomBytes(6).toString("hex")}`, prompt, node, harness, model: model ?? (plan ? "gpt-5.5" : "deepseek-flash"), effort: null,
     repo: { provider: "node_local", node, name: "scratch" }, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null, ...(conversation ? { conversation } : {}),

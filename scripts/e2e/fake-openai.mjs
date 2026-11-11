@@ -251,11 +251,11 @@ export function strictRefusal(body, headerNames, rules) {
   return null;
 }
 
-function modelsBody() {
+function modelsBody(models = FAKE_MODELS) {
   return {
     object: "list",
-    data: FAKE_MODELS.filter((m) => m.visibility === "list").map((m) => ({ id: m.slug, object: "model", created: 0, owned_by: "openai" })),
-    models: FAKE_MODELS,
+    data: models.filter((m) => m.visibility === "list").map((m) => ({ id: m.slug, object: "model", created: 0, owned_by: "openai" })),
+    models,
   };
 }
 
@@ -275,6 +275,7 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
   const queue = [];
   let refuseAll = null;
   let modelsFailing = false;
+  let models = FAKE_MODELS;
   const reply = async (body, entry) => {
     const next = queue.shift();
     if (next === undefined) return baseReply(body, entry);
@@ -322,7 +323,7 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
       entry.status = 200;
       record(entry);
       res.writeHead(200, { "content-type": "application/json" });
-      return res.end(JSON.stringify(modelsBody()));
+      return res.end(JSON.stringify(modelsBody(models)));
     }
     if (m[2] !== "responses" || req.method !== "POST" || m[3]) {
       entry.status = 404;
@@ -422,6 +423,14 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
     },
     failModels: (on) => {
       modelsFailing = on;
+    },
+    /** The models /v1/models lists from now on (the default is FAKE_MODELS). */
+    setModels: (list) => {
+      models = list ?? FAKE_MODELS;
+    },
+    /** Drops scripted replies nobody consumed. */
+    clearScript: () => {
+      queue.length = 0;
     },
     close: () => new Promise((ok) => { server.closeAllConnections?.(); server.close(() => ok()); }),
   };

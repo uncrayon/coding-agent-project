@@ -15,7 +15,7 @@ import { startFakeAnthropic } from "./fake-anthropic.mjs";
 import { createOauthHalf } from "./fake-openai-oauth.mjs";
 import { startFakeOpenai } from "./fake-openai.mjs";
 import { Report, acquireLock, verdictOf } from "./m52-core.mjs";
-import { STANDING_GAPS, acceptedGaps, applicableGaps, checkGaps, printGapLines } from "./m52-gap.mjs";
+import { acceptedGaps, applicableGaps, checkGaps, gateRefusal, printGapLines } from "./m52-gap.mjs";
 import { LiveCapWatchdog, OutboundObserver, countPlanCalls, isLoopback, logViolations, ownNonLoopbackAddress, plantConnection } from "./m52-guards.mjs";
 import { SCENARIOS } from "./m52-scenarios.mjs";
 import { step } from "./m52-steps.mjs";
@@ -255,9 +255,11 @@ async function checkWatchdog(tmp) {
 // ---------- the GAP check ----------
 
 function checkGapPrinter(root) {
-  const p0 = ["GATE G1=GO_GAP accepted: plan_calls_by_agent, tool_shape_gap", "", "| 9 | recorded | GAP row_recorded_gap | x |", "Prose that says GAP alone and `GAP`s in general."].join("\n");
-  const accepted = acceptedGaps(p0);
-  must("gap: the GATE line and the rows are read", accepted.gate === "GO_GAP" && accepted.ids.has("tool_shape_gap") && accepted.ids.has("row_recorded_gap") && STANDING_GAPS.every((g) => accepted.ids.has(g)));
+  const line = "GATE G1=GO_GAP provisional 2026-11-11 rev=11 harnesses=codex,pi,dsh gaps=plan_calls_by_agent,grant_plaintext_same_uid,shared_gitdir_refs,sandbox_ipc_reach:com.apple.logd pending_gaps=tool_shape_gap";
+  const accepted = acceptedGaps([line, "", "Prose that says GAP alone and `GAP`s in general."].join("\n"));
+  must("gap: the GATE line is read with check-logins's parser, pending and parameterised GAPs included", accepted.gate === "GO_GAP" && accepted.provisional && accepted.ids.has("tool_shape_gap") && accepted.ids.has("sandbox_ipc_reach:com.apple.logd"));
+  must("gap: a parameterised GAP prints with a space", printGapLines(new Set(["sandbox_ipc_reach:com.apple.logd"])).join() === "GAP sandbox_ipc_reach com.apple.logd");
+  must("gap: a provisional line or a pending GAP refuses the live and app legs", gateRefusal(accepted) === "gate_provisional" && gateRefusal(acceptedGaps(line.replace(" provisional", "").replace("pending_gaps=tool_shape_gap", "pending_gaps="))) === null);
   const plain = applicableGaps(accepted, { storage: "plain" });
   const wrapped = applicableGaps(accepted, { storage: "wrapped" });
   must("gap: grant_plaintext_same_uid applies only when logins status reports storage plain", plain.has("grant_plaintext_same_uid") && !wrapped.has("grant_plaintext_same_uid") && wrapped.has("plan_calls_by_agent"));
