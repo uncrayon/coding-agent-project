@@ -97,6 +97,16 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// One row of the `settings` table (M5.2 §1.6), `None` when the key was never set.
+pub fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional()?)
+}
+
+pub fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute("INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+    Ok(())
+}
+
 pub fn read_identity(conn: &Connection) -> Result<Option<Identity>> {
     let get = |k: &str| -> Result<Option<String>> {
         Ok(conn.query_row("SELECT value FROM identity WHERE key = ?", [k], |r| r.get(0)).optional()?)

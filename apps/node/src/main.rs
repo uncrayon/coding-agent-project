@@ -19,6 +19,7 @@ use alethio_node::hub::trust::{TrustTable, launch_sha256};
 use alethio_node::launch::probe::{ProbeSchedule, Prober};
 use alethio_node::launch::{HarnessPaths, ProxyEnv};
 use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
+use alethio_node::logins::{Logins, Sandboxing};
 use alethio_node::peer::PeerSupport;
 use alethio_node::outbox::{Identity, Result, Store, open_db, read_identity, write_identity};
 use alethio_node::supervisor::{self, Config, Local, Policy, Supervisor};
@@ -177,18 +178,36 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: G
 
 /// The sandbox every launch takes while a login is on (M5.2 §1.9), or why the node has none.
 #[cfg(target_os = "macos")]
-fn node_sandbox(data: &Path, work_root: &Path, harness_dir: &Path) -> std::result::Result<Arc<alethio_node::process::sandbox::Sandbox>, String> {
+fn node_sandbox(data: &Path, work_root: &Path, harness_dir: &Path) -> Sandboxing {
     use alethio_node::process::sandbox::{NodeDirs, Sandbox, SandboxData};
-    let sandbox_data = SandboxData::bundled();
-    let node_dirs = NodeDirs::from_env(&sandbox_data, data, work_root, harness_dir, None)?;
-    let exe = std::env::current_exe().map_err(|e| format!("this executable: {e}"))?;
-    Ok(Arc::new(Sandbox::new(sandbox_data, node_dirs, exe)))
+    let built = (|| {
+        let sandbox_data = SandboxData::bundled();
+        let node_dirs = NodeDirs::from_env(&sandbox_data, data, work_root, harness_dir, None)?;
+        let exe = std::env::current_exe().map_err(|e| format!("this executable: {e}"))?;
+        Ok(Arc::new(Sandbox::new(sandbox_data, node_dirs, exe)))
+    })();
+    Sandboxing::Present(built)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn node_sandbox(data: &Path, work_root: &Path, harness_dir: &Path) -> std::result::Result<Arc<alethio_node::process::sandbox::Sandbox>, String> {
+fn node_sandbox(data: &Path, work_root: &Path, harness_dir: &Path) -> Sandboxing {
     let _ = (data, work_root, harness_dir);
-    Err("no sandbox on this OS".into())
+    Sandboxing::Absent
+}
+
+/// `<data>/node.lock` (M5.2 §1.6), held for the node's life, taken before `node.sqlite` opens.
+/// Once the loopback server binds, it also holds that server's port for the `logins` commands.
+fn lock_data_dir(data: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).mode(0o600).open(data.join("node.lock"))?;
+    match f.try_lock() {
+        Ok(()) => {
+            f.set_len(0)?;
+            Ok(f)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err("another node runs on this data dir".into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 async fn serve(args: Args) -> Result<ExitCode> {
@@ -198,12 +217,30 @@ async fn serve(args: Args) -> Result<ExitCode> {
     }
     let plan: &'static PlanConfig = Box::leak(Box::new(plan_config(&hooks)?));
     let data = private_dir(Path::new(&args.need("--data")?))?;
+    let mut lock = lock_data_dir(&data)?;
+    eprintln!("serve: temp dir {}", std::env::temp_dir().display());
     let id = read_identity(&open_db(&data.join("node.sqlite"))?)?.ok_or("not enrolled; run alethio-node enroll first")?;
     let store = Arc::new(Store::open(&data.join("node.sqlite"), id.node.clone())?);
     let work_root = PathBuf::from(&id.work_root);
     supervisor::recover(&store, &work_root)?;
+    let mut paths = HarnessPaths { node_bin: id.node_bin.into(), harness_dir: id.harness_dir.into(), claude_bin: id.claude_bin.into() };
+    for (flag, slot) in [("--node-bin", &mut paths.node_bin), ("--claude-bin", &mut paths.claude_bin), ("--harness-dir", &mut paths.harness_dir)] {
+        if let Some(v) = args.opt(flag) {
+            *slot = v.into();
+        }
+    }
     let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain::default()), plan, store.redactor.clone(), hooks.openai()));
     broker.start().await;
+    let sandbox = node_sandbox(&data, &work_root, &paths.harness_dir);
+    match &sandbox {
+        Sandboxing::Present(Ok(s)) => match s.self_test().await {
+            alethio_node::process::sandbox::SandboxHealth::Ok => eprintln!("serve: sandbox self-test ok"),
+            alethio_node::process::sandbox::SandboxHealth::Failed(why) => eprintln!("serve: sandbox self-test failed: {why}"),
+        },
+        Sandboxing::Present(Err(why)) => eprintln!("serve: no sandbox: {why}"),
+        Sandboxing::Absent => eprintln!("serve: no sandbox on this OS"),
+    }
+    let logins = Logins::new(broker.clone(), sandbox.clone(), &data.join("node.sqlite"));
     let current_cp: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(id.cp_url.clone()));
     let upstream = alethio_node::gitproxy::GitUpstream { current: current_cp.clone(), node_token: id.token.clone() };
     if args.flag("--status-lines") {
@@ -222,12 +259,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
         PeerSupport::Unavailable(reason) => eprintln!("serve: peer binding unavailable: {reason}; every session token is refused, agents and leases are off"),
     }
     let local = local_services(&args, &data, &store, gateway_profile(&hooks)?, Some(upstream.clone()), peer == PeerSupport::Verified).await?;
-    let mut paths = HarnessPaths { node_bin: id.node_bin.into(), harness_dir: id.harness_dir.into(), claude_bin: id.claude_bin.into() };
-    for (flag, slot) in [("--node-bin", &mut paths.node_bin), ("--claude-bin", &mut paths.claude_bin), ("--harness-dir", &mut paths.harness_dir)] {
-        if let Some(v) = args.opt(flag) {
-            *slot = v.into();
-        }
-    }
+    std::io::Write::write_all(&mut lock, local.url.rsplit(':').next().unwrap_or_default().as_bytes())?;
     let tmp = private_dir(&data.join("tmp"))?;
     let sched = match args.opt("--probe-timeouts") {
         Some(t) => ProbeSchedule::default().with_timeouts(&t)?,
@@ -289,17 +321,14 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let plan_gateway = local.gateway.clone();
     let sup = Supervisor::new(store.clone(), Config { data_dir: data.clone(), work_root, paths, policy: Policy::AskUser, local });
     sup.set_max_live(max_live);
-    plan_gateway.set_plan(PlanDeps { broker: broker.clone(), plan, turns: sup.clone() });
-    let sandbox = node_sandbox(&data, &work_root_for_providers, &harness_dir_for_providers);
-    match &sandbox {
-        Ok(s) => match s.self_test().await {
-            alethio_node::process::sandbox::SandboxHealth::Ok => eprintln!("serve: sandbox self-test ok"),
-            alethio_node::process::sandbox::SandboxHealth::Failed(why) => eprintln!("serve: sandbox self-test failed: {why}"),
-        },
-        Err(why) => eprintln!("serve: no sandbox: {why}"),
-    }
-    let logins = Arc::new(alethio_node::logins::Logins::new(broker));
-    sup.set_confine(supervisor::Confine { logins, sandbox, no_sandbox: hooks.no_sandbox, env_capture: hooks.env_capture_leaf.clone() });
+    plan_gateway.set_plan(PlanDeps { broker, plan, turns: sup.clone() });
+    let sessions: std::sync::Weak<dyn alethio_node::logins::LoginSessions> = Arc::downgrade(&sup) as _;
+    logins.attach(sessions);
+    let sandbox = match sandbox {
+        Sandboxing::Present(s) => s,
+        Sandboxing::Absent => Err("no sandbox on this OS".into()),
+    };
+    sup.set_confine(supervisor::Confine { logins: logins.clone(), sandbox, no_sandbox: hooks.no_sandbox, env_capture: hooks.env_capture_leaf.clone() });
     let dolt = alethio_node::workspace::dolt::DoltProvider::new(&work_root_for_providers, store.node().clone(), &data.join("bin/dolt"));
     let repo = Arc::new(alethio_node::workspace::repo::RepoProvider::new(&work_root_for_providers, store.node().clone(), upstream, &local_url, store.redactor.clone()));
     sup.add_providers(vec![Arc::new(dolt), repo.clone()]);
@@ -578,6 +607,19 @@ fn main() -> ExitCode {
             }
         };
         return ExitCode::from(code);
+    }
+    if os_argv.first().is_some_and(|c| c == "serve")
+        && let Some(i) = os_argv.iter().position(|a| a == "--data")
+        && let Some(data) = os_argv.get(i + 1)
+    {
+        match private_dir(&Path::new(data).join("tmp")) {
+            // SAFETY: no other thread exists yet; the runtime is built below.
+            Ok(tmp) => unsafe { std::env::set_var("TMPDIR", tmp) },
+            Err(e) => {
+                eprintln!("alethio-node: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt.block_on(async_main(os_argv)),

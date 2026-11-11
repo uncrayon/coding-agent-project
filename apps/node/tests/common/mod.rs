@@ -5,6 +5,7 @@
 #![allow(dead_code, clippy::result_large_err)]
 
 pub mod fake_oauth;
+pub mod logins;
 pub mod sandboxed;
 pub mod seams;
 pub mod upstream;

@@ -1407,7 +1407,7 @@ mod storage").unwrap();
             assert_eq!(naming(concat!("(Keychain", "::default()")), ["src/main.rs"], "the node itself, never a test");
             assert_eq!(naming(concat!("Keychain", "::in_file(")), ["src/logins/chatgpt.rs"], "the Keychain's own test, on a keychain file it made");
             let brokers = naming(concat!("ChatgptBroker", "::new("));
-            assert_eq!(brokers, ["src/logins/chatgpt.rs", "src/main.rs", "tests/broker.rs", "tests/secret_refresh.rs"]);
+            assert_eq!(brokers, ["src/logins/chatgpt.rs", "src/main.rs", "tests/broker.rs", "tests/common/logins.rs", "tests/secret_refresh.rs"]);
             for f in brokers.iter().filter(|f| *f != "src/main.rs") {
                 let text = std::fs::read_to_string(node.join(f)).unwrap();
                 let calls: Vec<&str> = text.lines().filter(|l| l.contains(concat!("ChatgptBroker", "::new("))).collect();
