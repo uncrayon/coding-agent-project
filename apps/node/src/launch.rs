@@ -155,6 +155,9 @@ struct Profile {
     /// The second argument is a scratch dir for anything a version command writes.
     versions: fn(&HarnessPaths, &Path) -> Versions,
     build: fn(&LaunchInput, Option<&str>) -> Built,
+    /// The profile on a login source; none until S2d writes the plan profiles, so a login is
+    /// refused rather than launched as the gateway.
+    plan: Option<fn(&LaunchInput, Option<&str>) -> Built>,
 }
 
 fn pkg_version(p: &Path) -> Option<String> {
@@ -308,7 +311,8 @@ fn pi(i: &LaunchInput, effort: Option<&str>) -> Built {
 }
 
 /// The Claude profile under a shell that leaves a background `sleep` in the harness group,
-/// so a test can see whether the whole group dies.
+/// so a test can see whether the whole group dies. It also launches on a login source, so the
+/// session lifecycle can be tested before the real plan profiles exist.
 #[cfg(feature = "test-auto-allow")]
 fn test_panic(i: &LaunchInput, effort: Option<&str>) -> Built {
     let mut b = claude_code(i, effort);
@@ -335,6 +339,7 @@ const PROFILES: &[Profile] = &[
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
         versions: |p, tmp| (claude_version(&p.claude_bin, tmp), pkg_version(&nm(p, "claude-code", "@agentclientprotocol/claude-agent-acp/package.json"))),
         build: claude_code,
+        plan: None,
     },
     Profile {
         id: "codex",
@@ -344,6 +349,7 @@ const PROFILES: &[Profile] = &[
         entry: "codex/node_modules/@agentclientprotocol/codex-acp/dist/index.js",
         versions: |p, _| (codex_version(p), pkg_version(&nm(p, "codex", "@agentclientprotocol/codex-acp/package.json"))),
         build: codex,
+        plan: None,
     },
     Profile {
         id: "dsh",
@@ -356,6 +362,7 @@ const PROFILES: &[Profile] = &[
             (v.clone(), v)
         },
         build: dsh,
+        plan: None,
     },
     Profile {
         id: "pi",
@@ -365,6 +372,7 @@ const PROFILES: &[Profile] = &[
         entry: "pi/node_modules/pi-acp/dist/index.js",
         versions: |p, _| (pkg_version(&nm(p, "pi", "@earendil-works/pi-coding-agent/package.json")), pkg_version(&nm(p, "pi", "pi-acp/package.json"))),
         build: pi,
+        plan: None,
     },
     #[cfg(feature = "test-auto-allow")]
     Profile {
@@ -375,6 +383,7 @@ const PROFILES: &[Profile] = &[
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
         versions: |_, _| (None, None),
         build: test_panic,
+        plan: Some(test_panic),
     },
 ];
 
@@ -397,9 +406,10 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     if !enforces(i.harness, i.floor) {
         return Err(LaunchRefusal::FloorUnenforced(i.floor));
     }
-    if let Resolved::Login(provider) = i.source {
-        return Err(LaunchRefusal::NoLoginProfile(provider));
-    }
+    let build = match i.source {
+        Resolved::Gateway => p.build,
+        Resolved::Login(provider) => p.plan.ok_or(LaunchRefusal::NoLoginProfile(provider))?,
+    };
     let effort = match i.effort {
         None => None,
         Some(e) => Some(p.efforts.iter().find(|(x, _)| *x == e).map(|(_, v)| *v).ok_or(LaunchRefusal::UnmappedEffort(e))?),
@@ -407,7 +417,7 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     if let Some(f) = p.refuse_repo_files.iter().find(|f| std::fs::symlink_metadata(i.cwd.join(f)).is_ok()) {
         return Err(LaunchRefusal::RepoMcpConfig(f.to_string()));
     }
-    let b = (p.build)(i, effort);
+    let b = build(i, effort);
     let mut env: Vec<(String, String)> = BASE_ALLOW
         .iter()
         .chain(PROXY_ALLOW.iter())

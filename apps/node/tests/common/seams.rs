@@ -4,9 +4,12 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use alethio_node::auth::{LiveLogins, Resolved};
 use alethio_node::gateway::TurnSink;
+use alethio_node::logins::chatgpt::PlanModel;
 use alethio_node::logins::{AdmitGuard, SignInAdmission};
-use alethio_protocol::{LoginFailure, LoginRefusal, SessionId};
+use alethio_node::supervisor::Start;
+use alethio_protocol::{LoginFailure, LoginProvider, LoginRefusal, SessionId};
 use futures::future::BoxFuture;
 use tokio::sync::watch;
 
@@ -57,13 +60,32 @@ impl SignInAdmission for RecordingAdmission {
     }
 }
 
-/// `Logins::any_on` as the test sets it, behind a gate of its own (U0-S's `Logins` is a stub
-/// until L1a). Counts the decisions it answered.
+/// `Logins::any_on` as the test sets it, behind a gate of its own. Counts the decisions it
+/// answered. Its spawn-time check admits every source unless `refuse` is set, and its broker
+/// cache is `models`.
 #[derive(Default)]
 pub struct LoginsOn {
     pub on: std::sync::atomic::AtomicBool,
     pub gate: tokio::sync::Mutex<()>,
     pub decisions: AtomicU32,
+    pub refuse: Mutex<Option<LoginRefusal>>,
+    pub models: Mutex<Vec<PlanModel>>,
+    /// Whether the gate was held at each check.
+    pub checked_under_gate: Mutex<Vec<bool>>,
+}
+
+impl alethio_node::supervisor::LoginGate for LoginsOn {
+    fn check(&self, start: &Start, _models: &[PlanModel], _live: &LiveLogins) -> Result<Resolved, LoginRefusal> {
+        self.checked_under_gate.lock().unwrap().push(self.gate.try_lock().is_err());
+        match *self.refuse.lock().unwrap() {
+            Some(why) => Err(why),
+            None => Ok(Resolved::from(&start.source)),
+        }
+    }
+
+    fn models(&self, _: LoginProvider) -> Vec<PlanModel> {
+        self.models.lock().unwrap().clone()
+    }
 }
 
 impl LoginsOn {

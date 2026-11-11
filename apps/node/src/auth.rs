@@ -58,7 +58,7 @@ impl EffectivePairs {
 }
 
 /// Live sessions launched on a login, per provider. `check` reads it; the launch registers under
-/// `launch_gate` and releases when the session ends (S2b).
+/// `launch_gate` and releases when the session ends.
 #[derive(Default)]
 pub struct LiveLogins {
     by_session: Mutex<HashMap<SessionId, LoginProvider>>,
@@ -74,7 +74,11 @@ impl LiveLogins {
     }
 
     pub fn count(&self, provider: LoginProvider) -> u32 {
-        self.by_session.lock().unwrap_or_else(PoisonError::into_inner).values().filter(|p| **p == provider).count() as u32
+        self.sessions(provider).len() as u32
+    }
+
+    pub fn sessions(&self, provider: LoginProvider) -> Vec<SessionId> {
+        self.by_session.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(_, p)| **p == provider).map(|(s, _)| s.clone()).collect()
     }
 }
 

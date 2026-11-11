@@ -1,4 +1,7 @@
-//! Launch profiles (M2 §1.7): env allowlists, home files, effort mapping, refusals.
+//! Launch profiles (M2 §1.7): env allowlists, home files, effort mapping, refusals. The
+//! `lifecycle` tests run whole sessions on a login (M5.2 §1.4 to §1.9).
+
+mod common;
 
 use std::path::{Path, PathBuf};
 
@@ -238,5 +241,331 @@ mod policy {
         assert_eq!(own_helper.models, ["gpt-5.6-luna"]);
         let pi = auth::grant(session(), HarnessId::parse("pi").unwrap(), OPENAI, "gpt-5.5", &listed(&["gpt-5.5", "gpt-5.6-luna"]));
         assert_eq!(pi.models, ["gpt-5.5"]);
+    }
+}
+
+mod lifecycle {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use alethio_node::supervisor::Start;
+    use alethio_protocol::*;
+
+    use super::common::sandboxed::{self, Rig};
+
+    const OPENAI: ModelSource = ModelSource::Login { provider: LoginProvider::Openai };
+
+    fn new_session() -> SessionId {
+        SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap()
+    }
+
+    fn setup(root: &SessionId, parent: Option<SessionId>) -> AgentSetup {
+        AgentSetup {
+            root: root.clone(),
+            depth: u64::from(parent.is_some()),
+            parent,
+            name: AgentName::parse("root").unwrap(),
+            profile: None,
+            role: None,
+            skills: None,
+            brief_md: None,
+            checks: vec![],
+            limits: SessionLimits::default(),
+            floor: ApprovalFloor::Escalation,
+            deny: vec![],
+            tools: vec![],
+        }
+    }
+
+    /// A session on the ChatGPT plan, run by `test-panic` (the fake agent under a shell), the one
+    /// profile that launches on a login before the real plan profiles exist.
+    fn plan(prompt: &str, repo: RepoRef, agent: Option<AgentSetup>) -> Start {
+        Start { prompt: prompt.into(), harness: HarnessId::parse("test-panic").unwrap(), model: "gpt-5.5".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent, source: OPENAI }
+    }
+
+    /// A plan session in a tree: it runs turn after turn until a close.
+    fn tree(r: &Rig, prompt: &str) -> SessionId {
+        let s = new_session();
+        r.sup.start(s.clone(), plan(prompt, r.scratch(), Some(setup(&s, None)))).unwrap().unwrap();
+        s
+    }
+
+    fn statuses(r: &Rig, s: &SessionId) -> Vec<StatusChange> {
+        r.store.events(s).unwrap().into_iter().filter_map(|e| if let EventBody::Status(st) = e.body { Some(st) } else { None }).collect()
+    }
+
+    async fn until(what: &str, ok: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(30), "timed out waiting: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn until_status(r: &Rig, s: &SessionId, what: &str, ok: impl Fn(&StatusChange) -> bool) -> StatusChange {
+        until(what, || statuses(r, s).iter().any(&ok)).await;
+        statuses(r, s).into_iter().find(ok).unwrap()
+    }
+
+    fn has_event(r: &Rig, s: &SessionId, ty: &str) -> bool {
+        r.store.events(s).unwrap().iter().any(|e| e.body.type_name() == ty)
+    }
+
+    fn idle(turn: u64) -> impl Fn(&StatusChange) -> bool {
+        move |st| st.state == StatusState::Idle && st.turn == Some(turn)
+    }
+
+    fn terminal(st: &StatusChange) -> bool {
+        matches!(st.state, StatusState::Done | StatusState::Failed | StatusState::Cancelled)
+    }
+
+    async fn close(r: &Rig, s: &SessionId) {
+        assert_eq!(r.sup.handle_job(s.clone(), Job::Close { reason: CloseReason::Done }).await, JobResult::Ok);
+        until_status(r, s, "the session ends", terminal).await;
+    }
+
+    mod launch {
+        use super::*;
+
+        #[test]
+        fn a_node_restart_fails_a_live_login_session_as_m5_1_does_and_nothing_relaunches_it_on_another_source() {
+            let first = tokio::runtime::Runtime::new().unwrap();
+            let (dir, node, s, start, pgid) = first.block_on(async {
+                let r = sandboxed::rig("lifecycle-restart", false).await;
+                let s = new_session();
+                let start = plan("create hello.txt", r.scratch(), None);
+                r.sup.start(s.clone(), start.clone()).unwrap().unwrap();
+                until("approval pending", || has_event(&r, &s, "approval_request")).await;
+                assert_eq!(r.sup.login_live(LoginProvider::Openai), 1);
+                let pgid = r.guard_pid(&s).await;
+                (r.dir.clone(), r.node.clone(), s, start, pgid)
+            });
+            drop(first);
+            assert!(!alethio_node::process::group_members(pgid).is_empty(), "the harness group outlives the node");
+
+            let second = tokio::runtime::Runtime::new().unwrap();
+            second.block_on(async {
+                let store = alethio_node::outbox::Store::open(&dir.join("node.sqlite"), node.clone()).unwrap();
+                alethio_node::supervisor::recover(&store, &dir.join("work")).unwrap();
+                until("the group is reaped", || alethio_node::process::group_members(pgid).is_empty()).await;
+                let r = sandboxed::rig_in(dir, node, false, |_| {}).await;
+                let last = statuses(&r, &s).pop().unwrap();
+                assert_eq!((last.state, last.detail.as_deref(), last.login), (StatusState::Failed, Some("node restarted mid-turn"), None));
+                let events = r.store.events(&s).unwrap().len();
+                let Start { prompt, harness, model, effort, repo, registry, agent, .. } = start;
+                let job = Job::StartSession { prompt, harness, model, effort, repo, registry, agent, source: None };
+                assert_eq!(r.sup.handle_job(s.clone(), job).await, JobResult::Ok);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(r.store.events(&s).unwrap().len(), events, "a redelivered start, here on the gateway, runs nothing");
+                assert_eq!((r.logins.decisions.load(Ordering::SeqCst), r.sup.login_live(LoginProvider::Openai)), (0, 0));
+            });
+        }
+
+        #[cfg(target_os = "macos")]
+        mod mac {
+            use std::path::PathBuf;
+            use std::sync::Weak;
+
+            use alethio_node::launch::HarnessPaths;
+            use alethio_node::logins::LoginSessions;
+            use alethio_node::outbox::Store;
+            use alethio_node::supervisor::{Config, Confine, Policy, Supervisor};
+            use alethio_node::tokens::{TokenRoute, TokenState};
+
+            use super::*;
+            use crate::common::logins::{LoginsRig, next, outcome};
+
+            /// A supervisor over the real `Logins` and broker, against the fake OAuth, with the
+            /// real sandbox.
+            struct Real {
+                rig: LoginsRig,
+                sup: Arc<Supervisor>,
+                store: Arc<Store>,
+                node: NodeId,
+                root: PathBuf,
+            }
+
+            impl Real {
+                async fn new(name: &str) -> Real {
+                    let rig = LoginsRig::unattached(name).await;
+                    let root = rig.data.parent().unwrap().to_path_buf();
+                    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+                    let store = Arc::new(Store::open(&rig.node_db(), node.clone()).unwrap());
+                    let paths = HarnessPaths { node_bin: crate::common::node_bin(), harness_dir: crate::common::fake_harness_dir(&root), claude_bin: "/bin/false".into() };
+                    let local = crate::common::local(&root, &store).await;
+                    let cfg = Config { data_dir: rig.data.clone(), work_root: root.join("work"), paths, policy: Policy::AskUser, local };
+                    let sup = Supervisor::new(store.clone(), cfg);
+                    let sessions: Weak<dyn LoginSessions> = Arc::downgrade(&sup) as _;
+                    rig.logins.attach(sessions);
+                    sup.set_confine(Confine { logins: rig.logins.clone(), sandbox: Ok(rig.sandbox.clone().unwrap()), no_sandbox: false, env_capture: None });
+                    Real { rig, sup, store, node, root }
+                }
+
+                /// A gateway session that waits on its approval.
+                fn launch(&self) -> (SessionId, tokio::task::JoinHandle<alethio_node::supervisor::TurnReport>) {
+                    let s = new_session();
+                    let repo = RepoRef::NodeLocal { node: self.node.clone(), name: "scratch".into() };
+                    let h = self.sup.start(s.clone(), sandboxed::start("create hello.txt", repo)).unwrap().unwrap();
+                    (s, h)
+                }
+
+                async fn launched(&self, s: &SessionId) {
+                    until("the harness is up", || self.store.session(s).unwrap().and_then(|r| r.adapter_pgid).is_some()).await;
+                }
+
+                async fn cancel(&self, s: &SessionId, h: tokio::task::JoinHandle<alethio_node::supervisor::TurnReport>) {
+                    self.sup.handle_job(s.clone(), Job::Cancel).await;
+                    h.await.unwrap();
+                }
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_launch_racing_a_sign_in_start_in_a_forced_interleaving_either_takes_the_profile_or_blocks_the_sign_in_never_neither() {
+                let a = Real::new("lifecycle-race-a").await;
+                let (mut steps, url) = a.rig.begin().await;
+                let (s, h) = a.launch();
+                a.launched(&s).await;
+                let took_profile = a.sup.unsandboxed_live() == 0;
+                a.rig.fake.approve(&url).await;
+                let signed_in = outcome(next(&mut steps).await).is_ok();
+                assert_eq!((took_profile, signed_in), (true, true), "a sign-in waiting for its browser: the launch takes the profile");
+                drop(steps);
+                a.cancel(&s, h).await;
+
+                let b = Real::new("lifecycle-race-b").await;
+                let gate = b.rig.logins.launch_gate().await;
+                let mut attempt = std::pin::pin!(b.rig.steps());
+                tokio::select! {
+                    _ = &mut attempt => panic!("the sign-in passed the held gate"),
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                }
+                let (s, h) = b.launch();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(gate);
+                let blocked = attempt.await.err();
+                b.launched(&s).await;
+                let took_profile = b.sup.unsandboxed_live() == 0;
+                assert_eq!((took_profile, blocked), (false, Some(LoginRefusal::UnsandboxedSessionsLive)), "the sign-in's admit first at the gate: it sees the launch and is refused");
+                b.cancel(&s, h).await;
+
+                let c = Real::new("lifecycle-race-c").await;
+                let gate = c.rig.logins.launch_gate().await;
+                let (s, h) = c.launch();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let blocked = c.rig.steps().await.err();
+                drop(gate);
+                c.launched(&s).await;
+                let took_profile = c.sup.unsandboxed_live() == 0;
+                assert_eq!((took_profile, blocked), (false, Some(LoginRefusal::UnsandboxedSessionsLive)), "the launch first at the gate: the sign-in is refused");
+                c.cancel(&s, h).await;
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_launch_whose_self_test_fails_after_it_registered_is_unregistered_and_fails_sandbox_failed() {
+                let r = sandboxed::rig_with("lifecycle-selftest", true, |s| s.exec = "/nonexistent/sandbox-exec".into()).await;
+                let (s, h) = r.launch(plan("create hello.txt", r.scratch(), None));
+                h.await.unwrap();
+                let last = r.last_status(&s);
+                assert_eq!((last.state, last.login), (StatusState::Failed, Some(LoginFailure::SandboxFailed)));
+                assert!(last.detail.as_deref().unwrap_or_default().starts_with("sandbox_failed"), "{:?}", last.detail);
+                assert_eq!(*r.logins.checked_under_gate.lock().unwrap(), [true], "checked and registered under the gate");
+                assert_eq!((r.sup.login_live(LoginProvider::Openai), r.sup.unsandboxed_live()), (0, 0), "unregistered");
+                assert!(!has_event(&r, &s, "compiled"), "nothing launched");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn the_spawn_time_check_makes_no_upstream_call() {
+                let real = Real::new("lifecycle-no-upstream").await;
+                real.rig.sign_in().await.expect("signed in on the fake");
+                let seen = real.rig.fake.all_seen().len();
+                let s = new_session();
+                let start = Start { harness: HarnessId::parse("codex").unwrap(), ..plan("hi", RepoRef::NodeLocal { node: real.node.clone(), name: "scratch".into() }, None) };
+                real.sup.start(s.clone(), start).unwrap().unwrap().await.unwrap();
+                let last = real.store.events(&s).unwrap().into_iter().rev().find_map(|e| if let EventBody::Status(st) = e.body { Some(st) } else { None }).unwrap();
+                assert_eq!((last.state, last.detail.as_deref()), (StatusState::Failed, Some("login_unavailable unavailable")), "signed in, but the broker's cache lists no model");
+                assert_eq!(real.rig.fake.all_seen().len(), seen, "no request reached the fake OpenAI");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn unsandboxed_live_counts_only_sessions_launched_without_the_profile() {
+                let r = sandboxed::rig("lifecycle-unsandboxed", false).await;
+                let (a, ha) = r.launch(sandboxed::start("create hello.txt", r.scratch()));
+                r.guard_pid(&a).await;
+                assert_eq!(r.sup.unsandboxed_live(), 1);
+                r.logins.on.store(true, Ordering::SeqCst);
+                let (b, hb) = r.launch(plan("create hello.txt", r.scratch(), None));
+                r.guard_pid(&b).await;
+                assert_eq!(r.sup.unsandboxed_live(), 1, "the plan session took the profile");
+                *r.logins.refuse.lock().unwrap() = Some(LoginRefusal::SignedOut);
+                let (c, hc) = r.launch(plan("create hello.txt", r.scratch(), None));
+                hc.await.unwrap();
+                assert_eq!(r.last_status(&c).detail.as_deref(), Some("login_unavailable signed_out"));
+                assert_eq!(r.sup.unsandboxed_live(), 1, "a refused start is not counted");
+                r.sup.handle_job(a.clone(), Job::Cancel).await;
+                ha.await.unwrap();
+                assert_eq!(r.sup.unsandboxed_live(), 0);
+                r.sup.handle_job(b.clone(), Job::Cancel).await;
+                hb.await.unwrap();
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn the_launch_holds_launch_gate_before_the_broker_mutex_and_runs_no_child_process_under_it() {
+                use std::os::unix::fs::PermissionsExt as _;
+                let real = Real::new("lifecycle-gate").await;
+                real.rig.sign_in().await.expect("signed in, so every launch takes the profile");
+                let (log, latch) = (real.root.join("exec.log"), real.root.join("exec.latch"));
+                let exec = &real.rig.sandbox.as_ref().unwrap().exec;
+                let script = format!("#!/bin/sh\necho run >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexec /usr/bin/sandbox-exec \"$@\"\n", log.display(), latch.display());
+                std::fs::write(exec, script).unwrap();
+                std::fs::set_permissions(exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+                let gate = real.rig.logins.launch_gate().await;
+                let (s, h) = real.launch();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!log.exists(), "no sandboxed child, the self-test's included, runs while the launch waits on the gate");
+                assert!(real.store.session(&s).unwrap().unwrap().adapter_pgid.is_none());
+                assert!(tokio::time::timeout(Duration::from_millis(200), real.rig.broker.cancel()).await.is_ok(), "the waiting launch holds no broker mutex");
+                drop(gate);
+
+                until("the self-test's first child starts", || log.exists()).await;
+                assert!(tokio::time::timeout(Duration::from_millis(500), real.rig.logins.launch_gate()).await.is_ok(), "the self-test runs with the gate released");
+                std::fs::write(&latch, "").unwrap();
+                real.launched(&s).await;
+                assert_eq!(real.sup.unsandboxed_live(), 0);
+                real.cancel(&s, h).await;
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_child_spawned_by_a_plan_session_is_launched_gateway_and_profiled() {
+                let r = sandboxed::rig("lifecycle-child", true).await;
+                let parent = tree(&r, "create hello.txt");
+                until("the parent waits on its approval", || has_event(&r, &parent, "approval_request")).await;
+                let child = new_session();
+                let job = Job::StartSession {
+                    prompt: "noperm child".into(),
+                    harness: HarnessId::parse("claude-code").unwrap(),
+                    model: "deepseek-flash".into(),
+                    effort: None,
+                    repo: r.scratch(),
+                    registry: RegistrySnapshot::empty(),
+                    agent: Some(setup(&parent, Some(parent.clone()))),
+                    source: None,
+                };
+                assert_eq!(r.sup.handle_job(child.clone(), job).await, JobResult::Ok);
+                until_status(&r, &child, "the child's first turn", idle(1)).await;
+                let env = r.captured_env(&child);
+                let token = env.iter().find_map(|kv| kv.strip_prefix("ANTHROPIC_AUTH_TOKEN=")).expect("the child's token");
+                let Some(TokenState::Live(grant)) = r.local.tokens.lookup(token) else { panic!("a live token") };
+                assert_eq!((grant.route, grant.models), (TokenRoute::Gateway, vec!["deepseek-flash".to_string()]));
+                assert_eq!((r.sup.unsandboxed_live(), r.logins.decisions.load(Ordering::SeqCst)), (0, 2), "both under the profile");
+                assert_eq!(r.sup.login_live(LoginProvider::Openai), 1, "only the parent is on the plan");
+                close(&r, &child).await;
+                until("the child's task ends", || !r.dir.join("work/homes").join(Rig::ulid(&child)).exists()).await;
+                assert!(!r.dir.join("work/hub").join(Rig::ulid(&child)).exists(), "the home sweep took the hub dir with the home");
+                assert!(r.dir.join("work/homes").join(Rig::ulid(&parent)).exists(), "the live parent keeps its home");
+                close(&r, &parent).await;
+            }
+        }
     }
 }

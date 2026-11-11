@@ -27,7 +27,8 @@ use crate::gateway::Gateway;
 use crate::hub::Hub;
 use crate::hub::trust::sha256_hex;
 use crate::launch::{AcpSetup, HarnessPaths, LaunchInput, McpEntry, ProxyEnv, launch};
-use crate::auth::{self, Resolved};
+use crate::auth::{self, EffectivePairs, LiveLogins, Resolved};
+use crate::logins::chatgpt::PlanModel;
 use crate::tokens::{SessionToken, Tokens};
 use crate::mapping::{Inbound, Mapped, Mapper, fit, truncate};
 use crate::outbox::{Draft, SessionRow, Store};
@@ -66,7 +67,7 @@ pub struct Local {
 /// How launches are confined while a login is on (M5.2 §1.9). A supervisor without one launches
 /// every session as M5.1 did.
 pub struct Confine {
-    pub logins: Arc<dyn LaunchGate>,
+    pub logins: Arc<dyn LoginGate>,
     /// Why there is none when the node could not build one: every sandboxed launch then fails.
     pub sandbox: Result<Arc<Sandbox>, String>,
     /// `--no-sandbox` (`test-fake-upstream` only): every launch as M5.1, for §6's control run.
@@ -76,10 +77,56 @@ pub struct Confine {
     pub env_capture: Option<PathBuf>,
 }
 
+/// What a launch reads of the node's logins (M5.2 §1.5). The supervisor calls both inside
+/// `LaunchGate::decide`'s `register`, so they read one snapshot under `launch_gate`, and neither
+/// makes a network call. `Logins` is the node's; tests pass a stub.
+pub trait LoginGate: LaunchGate {
+    /// The spawn-time check. `models` is what `models` read for the source's provider.
+    fn check(&self, start: &Start, models: &[PlanModel], live: &LiveLogins) -> Result<Resolved, LoginRefusal>;
+    /// The broker's cached models, which also fill a plan grant.
+    fn models(&self, p: LoginProvider) -> Vec<PlanModel>;
+}
+
+impl LoginGate for crate::logins::Logins {
+    fn check(&self, start: &Start, models: &[PlanModel], live: &LiveLogins) -> Result<Resolved, LoginRefusal> {
+        let ModelSource::Login { provider } = start.source else { return Ok(Resolved::Gateway) };
+        let off: Vec<LoginProvider> = [provider].into_iter().filter(|p| self.offer(*p).is_none()).collect();
+        auth::check(&start.harness, &start.source, &start.model, &EffectivePairs::new(&off), self.state(provider), models, live)
+    }
+
+    /// `Logins` does not expose the broker's cache yet, and the broker's own `models()` is empty
+    /// until its models fetch lands, so this reads the same.
+    fn models(&self, _: LoginProvider) -> Vec<PlanModel> {
+        Vec::new()
+    }
+}
+
 /// A launch's decision, taken once under `launch_gate`: the sandbox and the session's paths.
 struct Confined {
     sandbox: Arc<Sandbox>,
     session: SessionRef,
+}
+
+/// What `decide` settled: where the model calls go, the models a plan grant may name, and the
+/// profile, if any.
+struct Decided {
+    source: Resolved,
+    models: Vec<PlanModel>,
+    confined: Option<Confined>,
+}
+
+/// Why a launch was refused before anything ran: the error event's location, the status
+/// detail and the login failure the status carries.
+struct Refused {
+    location: &'static str,
+    detail: String,
+    login: Option<LoginFailure>,
+}
+
+impl Refused {
+    fn login(why: LoginRefusal) -> Self {
+        Refused { location: "login", detail: format!("login_unavailable {}", crate::logins::refusal_name(why)), login: None }
+    }
 }
 
 /// Everything a `start_session` job carries.
@@ -153,6 +200,8 @@ pub struct Supervisor {
     confine: Mutex<Option<Arc<Confine>>>,
     /// Live sessions whose launch took the profile.
     sandboxed: Mutex<HashSet<SessionId>>,
+    /// Live sessions on a login, registered under `launch_gate`.
+    login_live: LiveLogins,
 }
 
 fn ulid_of(session: &SessionId) -> &str {
@@ -165,7 +214,17 @@ impl Supervisor {
         let providers = Mutex::new(Arc::new(Providers::new([Arc::new(git) as Arc<dyn WorkspaceProvider>])));
         let hub = cfg.local.hub.clone();
         let max_live = std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS);
-        let sup = Arc::new(Self { store, cfg, live: Mutex::default(), max_live, providers, prepared: Mutex::default(), confine: Mutex::default(), sandboxed: Mutex::default() });
+        let sup = Arc::new(Self {
+            store,
+            cfg,
+            live: Mutex::default(),
+            max_live,
+            providers,
+            prepared: Mutex::default(),
+            confine: Mutex::default(),
+            sandboxed: Mutex::default(),
+            login_live: LiveLogins::default(),
+        });
         let weak = Arc::downgrade(&sup);
         hub.set_fork_hook(Arc::new(move |session: &SessionId, call: &HubCallId| match weak.upgrade() {
             Some(sup) => sup.fork_for(session, call),
@@ -216,6 +275,11 @@ impl Supervisor {
         let _ = (session, why);
     }
 
+    /// Live sessions on `p`.
+    pub fn login_live(&self, p: LoginProvider) -> u32 {
+        self.login_live.count(p)
+    }
+
     pub fn set_confine(&self, c: Confine) {
         *self.confine.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(c));
     }
@@ -226,27 +290,46 @@ impl Supervisor {
         self.live().keys().filter(|s| !sandboxed.contains(*s)).count() as u32
     }
 
-    /// Reads `any_on` under `launch_gate` and registers the session as sandboxed with it; then,
-    /// with the gate released, refuses what the profile cannot hold and runs the self-test.
-    async fn decide(&self, session: &SessionId, repo: &RepoRef) -> Result<Option<Confined>, (String, Option<LoginFailure>)> {
-        let Some(c) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return Ok(None) };
+    /// Under `launch_gate`: reads `any_on`, runs the spawn-time check, and registers the session
+    /// as live on its login and as sandboxed. With the gate released, refuses what the profile
+    /// cannot hold and runs the self-test; a refusal unregisters the session.
+    async fn decide(&self, session: &SessionId, start: &Start) -> Result<Decided, Refused> {
+        let Some(c) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+            return match Resolved::from(&start.source) {
+                Resolved::Gateway => Ok(Decided { source: Resolved::Gateway, models: vec![], confined: None }),
+                Resolved::Login(_) => Err(Refused::login(LoginRefusal::Unavailable)),
+            };
+        };
+        let mut checked = None;
         let on = c
             .logins
             .decide(Box::new(|on| {
-                if on && !c.no_sandbox {
+                let models = match start.source {
+                    ModelSource::Login { provider } => c.logins.models(provider),
+                    ModelSource::Gateway => vec![],
+                };
+                let r = c.logins.check(start, &models, &self.login_live);
+                if let Ok(Resolved::Login(p)) = r {
+                    self.login_live.register(session.clone(), p);
+                }
+                if r.is_ok() && on && !c.no_sandbox {
                     self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).insert(session.clone());
                 }
+                checked = Some(r.map(|source| (source, models)));
             }))
             .await;
+        let (source, models) = checked.expect("decide runs register").map_err(|why| {
+            self.unregister(session);
+            Refused::login(why)
+        })?;
         if !on || c.no_sandbox {
-            return Ok(None);
+            return Ok(Decided { source, models, confined: None });
         }
-        let refuse = |why: String, login| {
-            self.live().remove(session);
-            self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).remove(session);
-            Err((why, login))
+        let refuse = |detail: String, login| {
+            self.unregister(session);
+            Err(Refused { location: "sandbox", detail, login })
         };
-        let workspace = match self.session_workspace(repo) {
+        let workspace = match self.session_workspace(&start.repo) {
             Ok(w) => w,
             Err(e) => return refuse(e, None),
         };
@@ -257,7 +340,14 @@ impl Supervisor {
         if let process::sandbox::SandboxHealth::Failed(why) = sandbox.self_test().await {
             return refuse(format!("sandbox_failed: {why}"), Some(LoginFailure::SandboxFailed));
         }
-        Ok(Some(Confined { sandbox, session: SessionRef { ulid: ulid_of(session).into(), workspace } }))
+        Ok(Decided { source, models, confined: Some(Confined { sandbox, session: SessionRef { ulid: ulid_of(session).into(), workspace } }) })
+    }
+
+    /// The session stops counting as live, sandboxed or on a login.
+    fn unregister(&self, session: &SessionId) {
+        self.live().remove(session);
+        self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).remove(session);
+        self.login_live.release(session);
     }
 
     /// The worktree kind the profile names; a fork's is its root's, through its live parents.
@@ -310,7 +400,7 @@ impl Supervisor {
     /// background; a decision or cancel is answered by the running session.
     pub async fn handle_job(self: &Arc<Self>, session: SessionId, job: Job) -> JobResult {
         match job {
-            Job::StartSession { prompt, harness, model, effort, repo, registry, agent, source: _ } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent, source: ModelSource::Gateway }) {
+            Job::StartSession { prompt, harness, model, effort, repo, registry, agent, source } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent, source: source.unwrap_or_default() }) {
                 Ok(_) => JobResult::Ok,
                 Err(reason) => JobResult::Failed { reason },
             },
@@ -373,8 +463,7 @@ impl Supervisor {
                 Ok(report) => report,
                 Err(e) => me.after_panic(&session, e).await,
             };
-            me.live().remove(&session);
-            me.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
+            me.unregister(&session);
             report
         })))
     }
@@ -400,6 +489,9 @@ impl Supervisor {
         self.cfg.local.tokens.revoke(session);
         self.cfg.local.hub.close(session).await;
         let _ = std::fs::remove_dir_all(self.hub_dir(session));
+        if self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).contains(session) {
+            let _ = std::fs::remove_dir_all(self.cfg.work_root.join("homes").join(ulid_of(session)));
+        }
         if let Some(root) = self.cfg.local.gateway.forget_tree(session) {
             self.cfg.local.gateway.leases().session_ended(&root);
         }
@@ -447,14 +539,14 @@ impl Supervisor {
         if agent.is_none() {
             self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
         }
-        let confined = match self.decide(&session, &start.repo).await {
-            Ok(c) => c,
-            Err((why, login)) => {
+        let Decided { source: resolved, models, confined } = match self.decide(&session, &start).await {
+            Ok(d) => d,
+            Err(r) => {
                 if agent.is_some() {
                     self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
                 }
-                self.error(&session, "sandbox", why.clone());
-                return self.finish_failed_login(&session, report, &why, login);
+                self.error(&session, r.location, r.detail.clone());
+                return self.finish_failed_login(&session, report, &r.detail, r.login);
             }
         };
         let providers = self.providers();
@@ -482,8 +574,7 @@ impl Supervisor {
             return self.finish_failed(&session, report, &format!("launch: {e}"));
         }
         let local = self.cfg.local.clone();
-        let resolved = Resolved::from(&start.source);
-        let token = local.tokens.mint(auth::grant(session.clone(), start.harness.clone(), resolved, &start.model, &[]));
+        let token = local.tokens.mint(auth::grant(session.clone(), start.harness.clone(), resolved, &start.model, &models));
         let node_env = |k: &str| std::env::var(k).ok();
         let input = LaunchInput {
             harness: &start.harness,

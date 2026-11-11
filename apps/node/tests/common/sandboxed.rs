@@ -32,6 +32,11 @@ pub async fn rig(name: &str, on: bool) -> Rig {
 pub async fn rig_with(name: &str, on: bool, edit: impl FnOnce(&mut Sandbox)) -> Rig {
     let dir = std::fs::canonicalize(super::temp_dir(name)).unwrap();
     let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    rig_in(dir, node, on, edit).await
+}
+
+/// A rig on `dir` as `node`, as a node restarted on the same data dir would be.
+pub async fn rig_in(dir: PathBuf, node: NodeId, on: bool, edit: impl FnOnce(&mut Sandbox)) -> Rig {
     let store = Arc::new(Store::open(&dir.join("node.sqlite"), node.clone()).unwrap());
     let paths = HarnessPaths { node_bin: super::node_bin(), harness_dir: super::fake_harness_dir(&dir), claude_bin: "/bin/false".into() };
     let local = super::local(&dir, &store).await;
