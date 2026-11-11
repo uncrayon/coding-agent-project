@@ -15,7 +15,7 @@ local session on the user's Mac Pro. Read this first, then `CLAUDE.md`,
 | M4 run anywhere | Done, verified (five fix rounds; see §5). | `main` at `49c9b90` |
 | M5 desktop app (DMG) | Done, verified on Linux, macOS CI green on arm64 and x64. | `main` at `b9a464a` |
 | M5.1 every device a full client | Done, verified (§2). | `main` at `d03b2be` |
-| **M5.2 your own logins** | **Plan written (revision 7), not built.** One fresh critique of the sections plan revision 7 changed (its Status paragraph lists them; §9.6 records the revision 6 critique) is due before P0-A, and P0 needs the user's consent first (plan §5, §8). | `docs/M5.2-PLAN.md` |
+| **M5.2 your own logins** | **Plan split by phase, not built.** Phase 1 (one ChatGPT sign-in for Codex, Pi and dsh) is revision 11, which settled revision 10's critique; one fresh critique of its revised sections is due before P0-A, and P0 needs the user's consent first (plan §5, §8). Phase 2 (Claude Code on the user's Claude login) and Phase 3 (OpenCode) are drafts, not critiqued since the split, settled after Phase 1's acceptance. The three-phase revision 7 is commit `f270f01`. | `docs/M5.2-PLAN.md` (Phase 1), `docs/M5.2-PHASE2-PLAN.md`, `docs/M5.2-PHASE3-PLAN.md` |
 | M5.2 light and ARM | Planned (§4). | |
 | M6 computer use | Plan written. | `docs/M6-PLAN.md` |
 | M7 high-level mode | Not planned yet. | ARCHITECTURE §9 |
