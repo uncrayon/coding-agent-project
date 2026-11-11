@@ -23,7 +23,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(root: &Path, node: NodeId) -> Workspace {
-        Workspace { root: root.to_path_buf(), node, git: Git::new() }
+        Workspace { root: root.to_path_buf(), node, git: Git::rooted(root) }
     }
 
     pub fn git(&self) -> &Git {
@@ -68,6 +68,7 @@ impl Workspace {
             std::fs::create_dir_all(wt.parent().expect("has parent")).map_err(|e| e.to_string())?;
             let wt_s = wt.display().to_string();
             self.git.run(&repo_dir, &["worktree", "add", "-q", "-b", &branch, &wt_s, "HEAD"])?;
+            self.git.record_anchors(&wt, None)?;
         }
         self.git.run(&wt, &["rev-parse", "HEAD"])
     }
@@ -111,6 +112,7 @@ impl Workspace {
         let wt_s = wt.display().to_string();
         let branch = branch_name(ulid);
         self.git.run(owner, &["worktree", "add", "-q", "-b", &branch, &wt_s, &snapshot])?;
+        self.git.record_anchors(&wt, None)?;
         Ok((snapshot, excluded))
     }
 
@@ -146,6 +148,7 @@ impl Workspace {
             };
             let mut args = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
             args.extend([":(exclude).alethio".to_string(), ":(exclude).agent".into()]);
+            args.extend(self.gitlink_excludes(owner, &env)?);
             args.extend(FORK_EXCLUDE_GLOBS.iter().map(|g| format!(":(exclude,glob)**/{g}")));
             args.extend(manifest.iter().map(|p| format!(":(exclude,literal){p}")));
             self.git.run_env(owner, &args.iter().map(String::as_str).collect::<Vec<_>>(), &env)?;
@@ -177,7 +180,19 @@ impl Workspace {
         if end.share {
             return finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None);
         }
-        let dirty = wt.exists() && self.git.run(&wt, &["status", "--porcelain", "-uall"])?.lines().any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
+        let refused = |key: String| {
+            let e = self.node_error(store, format!("git config sets {key}; no checkpoint committed"));
+            finish(store, &end.session, vec![e], status_eid.clone(), status.clone(), state, None).map(|_| None)
+        };
+        if wt.exists() && let Some(key) = self.git.audit(&wt)? {
+            return refused(key);
+        }
+        let dirty = wt.exists()
+            && self
+                .git
+                .run(&wt, &["status", "--porcelain", "-uall", "--ignore-submodules=all"])?
+                .lines()
+                .any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
         if !dirty {
             return finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None);
         }
@@ -189,23 +204,15 @@ impl Workspace {
                 state: state.into(),
             })
             .map_err(|e| e.to_string())?;
-        let node_error = |message: String| Draft {
-            eid: store.mint_eid(),
-            actor: Actor::Node { node: self.node.clone() },
-            causation_id: None,
-            body: EventBody::Error(ErrorPayload { location: "workspace".into(), message, raw: None }),
-        };
-        if let Some(key) = self.git.audit(&wt)? {
-            let e = node_error(format!("git config sets {key}; no checkpoint committed"));
-            return finish(store, &end.session, vec![e], status_eid, status, state, None).map(|_| None);
-        }
         let head = self.git.run(&wt, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_else(|_| "detached".into());
         if head != format!("refs/heads/{}", branch_name(ulid)) {
-            let e = node_error(format!("HEAD is {head}, not {}; no checkpoint committed", branch_name(ulid)));
+            let e = self.node_error(store, format!("HEAD is {head}, not {}; no checkpoint committed", branch_name(ulid)));
             return finish(store, &end.session, vec![e], status_eid, status, state, None).map(|_| None);
         }
         let parent = self.git.run(&wt, &["rev-parse", "HEAD"])?;
-        self.git.run(&wt, &["add", "-A"])?;
+        let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+        add.extend(self.gitlink_excludes(&wt, &[])?);
+        self.git.run(&wt, &add.iter().map(String::as_str).collect::<Vec<_>>())?;
         if !end.unchanged_generated.is_empty() {
             let mut args = vec!["rm", "-q", "--cached", "--ignore-unmatch", "--"];
             args.extend(end.unchanged_generated.iter().map(String::as_str));
@@ -225,9 +232,42 @@ impl Workspace {
         }
         let mut args = vec!["commit", "-q", "--no-verify", "--no-gpg-sign", "-m", &message];
         args.extend(trailers.iter().map(String::as_str));
-        self.git.run(&wt, &args)?;
+        if let Some(key) = self.commit_audited(&wt, &args)? {
+            return refused(key);
+        }
         let pushed = publish(&wt, &self.git.run(&wt, &["rev-parse", "HEAD"])?)?;
         self.complete(store, &end.session, &end.repo, status_eid, status, state, &parent, pushed).map(Some)
+    }
+
+    /// Pathspecs that leave the index's gitlinks out of `add -A`. Staging a gitlink makes git
+    /// check the nested repo for changes in a child `git status`, which reads that repo's own
+    /// config (filters included). A nested repo keeps the commit the index already names.
+    fn gitlink_excludes(&self, wt: &Path, env: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        let staged = self.git.run_env(wt, &["ls-files", "-s", "-z"], env)?;
+        Ok(staged
+            .split('\0')
+            .filter(|e| e.starts_with("160000 "))
+            .filter_map(|e| e.split_once('\t'))
+            .map(|(_, path)| format!(":(exclude,literal){path}"))
+            .collect())
+    }
+
+    /// `git commit` after a last audit; the refusing key, if any, and no commit.
+    fn commit_audited(&self, wt: &Path, args: &[&str]) -> Result<Option<String>, String> {
+        if let Some(key) = self.git.audit(wt)? {
+            return Ok(Some(key));
+        }
+        self.git.run(wt, args)?;
+        Ok(None)
+    }
+
+    fn node_error(&self, store: &Store, message: String) -> Draft {
+        Draft {
+            eid: store.mint_eid(),
+            actor: Actor::Node { node: self.node.clone() },
+            causation_id: None,
+            body: EventBody::Error(ErrorPayload { location: "workspace".into(), message, raw: None }),
+        }
     }
 
     /// Step 4: `workspace` (caused by the status) then `status`, and the pending row cleared,
@@ -284,6 +324,13 @@ impl Workspace {
         for p in store.pending_checkpoints().map_err(|e| e.to_string())? {
             let ulid = &p.session.as_str()["session:".len()..];
             let wt = self.worktree_path(ulid);
+            let refusal = if wt.exists() { self.git.audit(&wt).map(|k| k.map(|k| format!("git config sets {k}"))).unwrap_or_else(Some) } else { None };
+            if let Some(why) = refusal {
+                let e = self.node_error(store, format!("{why}; recovery refused"));
+                let status = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(why), turn: None, login: None });
+                finish(store, &p.session, vec![e], p.status_eid, status, "failed", None)?;
+                continue;
+            }
             let causation = self.git.run(&wt, &["log", "-1", "--format=%(trailers:key=Causation-Id,valueonly)", "HEAD"]).unwrap_or_default();
             let state = match p.state.as_str() {
                 "cancelled" => StatusState::Cancelled,
@@ -562,6 +609,171 @@ mod tests {
         assert_eq!(events[0].eid, status_eid);
         assert!(matches!(&events[0].body, EventBody::Status(s) if s.state == StatusState::Failed && s.detail.as_deref() == Some("node restarted before checkpoint")));
         assert_eq!(t.head_count(&wt), 1);
+    }
+
+    fn plain_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_rewritten_git_pointer_commondir_or_gitdir_is_ignored_by_the_nodes_git() {
+        for variant in ["pointer", "commondir", "gitdir"] {
+            let t = setup(variant);
+            let wt = t.prepare();
+            let script = t.plant_script();
+            let decoy = t.dir.join("decoy");
+            std::fs::create_dir_all(&decoy).unwrap();
+            t.git(&decoy, &["init", "-q", "-b", "main"]);
+            t.git(&decoy, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "decoy"]);
+            t.git(&decoy, &["config", "core.fsmonitor", &script]);
+            let real_head = t.git(&wt, &["rev-parse", "HEAD"]);
+            let decoy_head = t.git(&decoy, &["rev-parse", "HEAD"]);
+            assert_ne!(real_head, decoy_head);
+            let admin = PathBuf::from(t.git(&wt, &["rev-parse", "--absolute-git-dir"]));
+            let decoy_git = format!("{}\n", decoy.join(".git").display());
+            let (probe, seen_by_plain_git): (&[&str], String) = match variant {
+                "pointer" => {
+                    std::fs::write(wt.join(".git"), format!("gitdir: {}", decoy_git)).unwrap();
+                    (&["rev-parse", "HEAD"], decoy_head.clone())
+                }
+                "commondir" => {
+                    std::fs::write(admin.join("commondir"), &decoy_git).unwrap();
+                    (&["config", "--local", "core.fsmonitor"], script.clone())
+                }
+                _ => {
+                    std::fs::write(admin.join("gitdir"), &decoy_git).unwrap();
+                    (&["rev-parse", "HEAD"], real_head.clone())
+                }
+            };
+            assert_eq!(plain_git(&wt, probe), seen_by_plain_git, "{variant}: plain git follows the rewrite, or the test proves nothing");
+            std::fs::write(wt.join("a.txt"), "a").unwrap();
+            if variant == "commondir" {
+                t.end();
+                assert_eq!(t.types(), ["error", "status"], "git reads commondir whatever GIT_COMMON_DIR says, so the audit refuses it");
+                assert!(t.last_error().contains("commondir"), "{}", t.last_error());
+                assert_eq!(t.git(&t.repo_dir(), &["rev-list", "--count", &format!("alethio/{}", t.ulid)]), "1", "no checkpoint");
+                assert!(!t.marker().exists());
+                continue;
+            }
+            assert_eq!(t.git(&wt, &["rev-parse", "HEAD"]), real_head, "{variant}");
+            assert_eq!(t.git(&wt, &["symbolic-ref", "HEAD"]), format!("refs/heads/alethio/{}", t.ulid), "{variant}");
+            assert!(t.ws.git().run(&wt, &["config", "--local", "core.fsmonitor"]).is_err(), "{variant}: the node's git does not read the decoy config");
+            t.end();
+            assert_eq!(t.types(), ["workspace", "status"], "{variant}");
+            assert_eq!(t.git(&t.repo_dir(), &["rev-list", "--count", &format!("alethio/{}", t.ulid)]), "2", "{variant}: the checkpoint landed in the real repo");
+            assert_eq!(t.git(&decoy, &["rev-list", "--count", "HEAD"]), "1", "{variant}: nothing landed in the decoy");
+            assert!(!t.marker().exists(), "{variant}: the decoy's fsmonitor ran");
+        }
+    }
+
+    #[test]
+    fn a_credential_helper_merge_driver_url_or_trailer_cmd_key_planted_after_prepare_is_refused_before_the_next_node_git_call_and_again_before_commit() {
+        for (key, listed) in [("credential.helper", "credential.helper"), ("merge.x.driver", "merge.x.driver"), ("url.http://evil.invalid/.insteadOf", "url.http://evil.invalid/.insteadof"), ("trailer.harness.cmd", "trailer.harness.cmd")] {
+            let t = setup("planted");
+            let wt = t.prepare();
+            let script = t.plant_script();
+            let value = match key {
+                "credential.helper" => format!("!{script}"),
+                k if k.starts_with("url.") => "https://github.com/".to_string(),
+                _ => script,
+            };
+            t.git(&t.repo_dir(), &["config", key, &value]);
+            std::fs::write(wt.join("a.txt"), "a").unwrap();
+            t.end();
+            assert_eq!(t.types(), ["error", "status"], "{key}");
+            assert_eq!(t.last_error(), format!("git config sets {listed}; no checkpoint committed"), "{key}");
+            assert_eq!(t.head_count(&wt), 1, "{key}: no commit");
+            assert!(!t.marker().exists(), "{key}: planted code ran");
+
+            let refused = t.ws.commit_audited(&wt, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "late"]).unwrap();
+            assert_eq!(refused.as_deref(), Some(listed), "{key}: the audit before commit");
+            assert_eq!(t.head_count(&wt), 1, "{key}: no commit after the late audit");
+        }
+    }
+
+    #[test]
+    fn a_worktree_with_a_key_planted_before_a_node_kill_is_refused_at_boot_recovery_and_its_session_fails() {
+        let t = setup("recover-planted");
+        let (wt, status_eid) = crash_with_pending(&t, true);
+        let script = t.plant_script();
+        t.git(&t.repo_dir(), &["config", "core.sshCommand", &script]);
+        let reopened = Store::open(&t.dir.join("node.sqlite"), t.node.clone()).unwrap();
+        t.ws.recover_checkpoints(&reopened).unwrap();
+        let events = reopened.events(&t.session).unwrap();
+        assert_eq!(events.iter().map(|e| e.body.type_name()).collect::<Vec<_>>(), ["error", "status"]);
+        assert_eq!(events[1].eid, status_eid);
+        assert!(matches!(&events[1].body, EventBody::Status(s) if s.state == StatusState::Failed && s.detail.as_deref() == Some("git config sets core.sshcommand")));
+        assert_eq!(reopened.session(&t.session).unwrap().unwrap().state, "failed");
+        assert!(reopened.pending_checkpoints().unwrap().is_empty());
+        assert!(!t.marker().exists());
+        assert_eq!(t.head_count(&wt), 2, "recovery touched nothing");
+    }
+
+    fn argv(c: &Command) -> Vec<String> {
+        c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn every_node_git_call_carries_the_hook_fsmonitor_and_submodule_overrides() {
+        let t = setup("overrides");
+        let wt = t.prepare();
+        let want = [
+            "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.attributesFile=/dev/null",
+            "-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse=false", "-c", "status.submoduleSummary=false", "cat-file", "-e", "HEAD",
+        ];
+        for dir in [wt.clone(), t.repo_dir()] {
+            assert_eq!(argv(&t.ws.git().command(&dir, &["cat-file", "-e", "HEAD"]).unwrap()), want, "{}", dir.display());
+        }
+        let envs: std::collections::HashMap<String, String> = t.ws.git().command(&wt, &["status"]).unwrap().get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into()))).collect();
+        let admin = t.git(&wt, &["rev-parse", "--absolute-git-dir"]);
+        assert_eq!(envs.get("GIT_DIR"), Some(&admin));
+        assert_eq!(envs.get("GIT_WORK_TREE"), Some(&wt.display().to_string()));
+        assert_eq!(envs.get("GIT_COMMON_DIR"), Some(&t.git(&wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"])));
+        assert!(t.ws.git().command(&t.ws.worktree_path("01ZZZZZZZZZZZZZZZZZZZZZZZZ"), &["status"]).is_err(), "a worktree with no record is refused");
+
+        let mut stray = Vec::new();
+        let mut dirs = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if e.is_dir() {
+                    dirs.push(e);
+                } else if e.extension().is_some_and(|x| x == "rs") {
+                    let src = std::fs::read_to_string(&e).unwrap();
+                    let prod = src.split("#[cfg(test)]").next().unwrap();
+                    if prod.contains(concat!("Command::new(\"", "git\")")) && !e.ends_with("workspace/mod.rs") {
+                        stray.push(e);
+                    }
+                }
+            }
+        }
+        assert!(stray.is_empty(), "git is spawned outside Git::command: {stray:?}");
+    }
+
+    #[test]
+    fn a_nested_repo_whose_config_sets_a_clean_filter_writing_a_marker_runs_nothing_at_the_checkpoint() {
+        let t = setup("nested");
+        let wt = t.prepare();
+        let sub = wt.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        t.git(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("f"), "aaaa\n").unwrap();
+        t.git(&sub, &["add", "f"]);
+        t.git(&sub, &["commit", "-q", "--no-verify", "-m", "nested"]);
+        t.git(&wt, &["add", "sub"]);
+        t.git(&wt, &["commit", "-q", "--no-verify", "-m", "gitlink"]);
+        t.git(&sub, &["config", "filter.x.clean", &t.plant_script()]);
+        std::fs::write(sub.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(sub.join("f"), "bbbb\n").unwrap();
+
+        plain_git(&wt, &["status", "--porcelain"]);
+        assert!(t.marker().exists(), "plain git descends into the nested repo and runs its filter, or the test proves nothing");
+        std::fs::remove_file(t.marker()).unwrap();
+
+        std::fs::write(wt.join("top.txt"), "t").unwrap();
+        t.end();
+        assert_eq!(t.types(), ["workspace", "status"]);
+        assert!(!t.marker().exists(), "the nested repo's clean filter ran");
     }
 
     mod trailer {

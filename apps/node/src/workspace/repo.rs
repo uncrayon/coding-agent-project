@@ -20,7 +20,7 @@ use crate::tokens::lock_recover;
 pub const TOKEN_VAR: &str = "ALETHIO_GIT_TOKEN";
 
 /// Prints the git credential from the harness's environment; the value never touches disk.
-const HELPER: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_TOKEN\"; }; f";
+pub(crate) const HELPER: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_TOKEN\"; }; f";
 
 pub struct RepoProvider {
     ws: Workspace,
@@ -48,6 +48,15 @@ impl RepoProvider {
         self.git().run_env(dir, args, &env)
     }
 
+    /// [`Self::node_git`] in an agent-written worktree, after the config audit: the credential
+    /// in the env must not reach a URL, helper or header the agent chose.
+    fn audited_node_git(&self, wt: &Path, args: &[&str]) -> Result<String, String> {
+        if let Some(key) = self.git().audit(wt)? {
+            return Err(format!("git config sets {key}; refusing to push"));
+        }
+        self.node_git(wt, args)
+    }
+
     pub fn origin_url(&self, repo: &RepoName) -> String {
         format!("{}/git/{repo}", self.local)
     }
@@ -56,7 +65,7 @@ impl RepoProvider {
     fn push_branch(&self, wt: &Path, repo: &RepoName, ulid: &str) -> Result<PushedRef, String> {
         let commit = self.git().run(wt, &["rev-parse", "HEAD"])?;
         let git_ref = format!("refs/heads/{}", branch_name(ulid));
-        self.node_git(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("HEAD:{git_ref}")])?;
+        self.audited_node_git(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("HEAD:{git_ref}")])?;
         Ok(PushedRef { repo: repo.clone(), git_ref: GitRef::parse(git_ref)?, commit: Sha1::parse(commit)? })
     }
 
@@ -83,13 +92,7 @@ impl RepoProvider {
     fn secret_gate(&self, wt: &Path, base: &str, snapshot: &str) -> Result<(), WsError> {
         let changed = self.git().run(wt, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=AM", base, snapshot])?;
         for path in changed.split('\0').filter(|p| !p.is_empty()) {
-            let blob = std::process::Command::new("git")
-                .current_dir(wt)
-                .env_clear()
-                .envs(self.git().env())
-                .args(["cat-file", "blob", &format!("{snapshot}:{path}")])
-                .output()
-                .map_err(|e| e.to_string())?;
+            let blob = self.git().command(wt, &["cat-file", "blob", &format!("{snapshot}:{path}")])?.output().map_err(|e| e.to_string())?;
             let text = String::from_utf8_lossy(&blob.stdout);
             if self.redactor.text(&text).1 > 0 {
                 return Err(WsError::Failed(format!("fork_secret {path}: the snapshot holds a secret; nothing was pushed")));
@@ -121,6 +124,7 @@ impl WorkspaceProvider for RepoProvider {
             std::fs::create_dir_all(wt.parent().expect("has parent")).map_err(|e| e.to_string())?;
             let parent = wt.parent().expect("has parent").to_path_buf();
             self.node_git(&parent, &["clone", "-q", "--no-checkout", &self.up.remote(repo, &req.ulid), &wt.display().to_string()])?;
+            self.git().record_anchors(&wt, Some(&self.origin_url(repo)))?;
             let start = match base {
                 RepoBase::Ref(r) => format!("refs/remotes/origin/{}", r.as_str().strip_prefix("refs/heads/").unwrap_or(r.as_str())),
                 RepoBase::Commit(c) => c.to_string(),
@@ -188,7 +192,7 @@ impl WorkspaceProvider for RepoProvider {
         self.secret_gate(wt, &prepared.base, &snapshot)?;
         let git_ref = format!("refs/heads/alethio/snap/{ulid}/{call}");
         GitRef::parse(git_ref.clone())?;
-        self.node_git(wt, &["push", "-q", &self.up.remote(&repo, &ulid), &format!("{snapshot}:{git_ref}")])?;
+        self.audited_node_git(wt, &["push", "-q", &self.up.remote(&repo, &ulid), &format!("{snapshot}:{git_ref}")])?;
         Ok(Some(ForkBase { repo, base: Sha1::parse(snapshot)? }))
     }
 }
@@ -208,11 +212,8 @@ pub fn import(git: &Git, up: &GitUpstream, repo: &RepoName, dir: &Path, trunk: &
         if shas.is_empty() {
             return Ok(vec![]);
         }
-        let mut child = std::process::Command::new("git")
-            .current_dir(dir)
-            .env_clear()
-            .envs(git.env())
-            .args(["cat-file", "--batch-check=%(objectname) %(objectsize) %(objectsize:disk)"])
+        let mut child = git
+            .command(dir, &["cat-file", "--batch-check=%(objectname) %(objectsize) %(objectsize:disk)"])?
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()

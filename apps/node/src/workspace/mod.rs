@@ -9,20 +9,68 @@ use alethio_protocol::*;
 
 use crate::outbox::{Draft, Store};
 
+pub mod anchors;
 pub mod container;
 pub mod dolt;
 pub mod git_worktree;
 pub mod repo;
 pub mod provider;
 
+pub use anchors::Anchors;
 pub use git_worktree::Workspace;
 
 pub const AUTHOR_NAME: &str = "Alethio Agent";
 pub const AUTHOR_EMAIL: &str = "agent@localhost";
 
-/// Config keys that can run code or change what git reads, refused by the audit.
-const DENY_PREFIXES: [&str; 6] = ["filter.", "include.", "includeif.", "diff.", "gpg.", "alias."];
-const DENY_KEYS: [&str; 5] = ["core.fsmonitor", "core.hookspath", "core.sshcommand", "core.editor", "core.pager"];
+/// The `-c` overrides on every node git call: no hooks, fsmonitor, external diff or attribute
+/// file, and no descent into a nested repo, whose own config the audit does not read.
+const OVERRIDES: [&str; 7] = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "diff.external=",
+    "core.attributesFile=/dev/null",
+    "diff.ignoreSubmodules=all",
+    "submodule.recurse=false",
+    "status.submoduleSummary=false",
+];
+
+/// The fixed keys the node's own `git init`, `git clone` and `git worktree add` write.
+/// `remote.<name>.url`, `remote.<name>.fetch`, `branch.<name>.remote` and `branch.<name>.merge`
+/// are matched in [`allowed`].
+const ALLOWED_KEYS: [&str; 7] = [
+    "core.repositoryformatversion",
+    "core.filemode",
+    "core.bare",
+    "core.logallrefupdates",
+    "core.ignorecase",
+    "core.precomposeunicode",
+    "extensions.worktreeconfig",
+];
+
+/// Whether a config key (section and variable lowercased, subsection as written) is one the node
+/// itself writes.
+fn allowed(key: &str) -> bool {
+    if ALLOWED_KEYS.contains(&key) {
+        return true;
+    }
+    let mut parts = key.splitn(3, '.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("remote"), Some(_), Some(var)) => matches!(var, "url" | "fetch"),
+        (Some("branch"), Some(_), Some(var)) => matches!(var, "remote" | "merge"),
+        _ => false,
+    }
+}
+
+/// `section.subsection.variable` with the section and variable lowercased, as git prints it.
+fn normal_key(key: &str) -> String {
+    match (key.split_once('.'), key.rsplit_once('.')) {
+        (Some((section, _)), Some((_, var))) if key.matches('.').count() > 1 => {
+            let mid = &key[section.len() + 1..key.len() - var.len() - 1];
+            format!("{}.{mid}.{}", section.to_ascii_lowercase(), var.to_ascii_lowercase())
+        }
+        _ => key.to_ascii_lowercase(),
+    }
+}
 
 pub fn branch_name(ulid: &str) -> String {
     format!("alethio/{ulid}")
@@ -56,10 +104,13 @@ pub struct Prepared {
 }
 
 /// Runs git with an env built from empty, a `HOME` that does not exist (global and system config
-/// are off, so git reads nothing there and the node creates nothing for it), and flags that
-/// switch off hooks, fsmonitor, external diff and attribute files.
+/// are off, so git reads nothing there and the node creates nothing for it), and the
+/// [`OVERRIDES`]. On a session's worktree it also sets `GIT_DIR`, `GIT_WORK_TREE` and
+/// `GIT_COMMON_DIR` from the [`Anchors`] recorded at creation.
 pub struct Git {
     home: PathBuf,
+    /// The work root, when worktrees under it have recorded anchors.
+    root: Option<PathBuf>,
 }
 
 impl Drop for Git {
@@ -71,7 +122,13 @@ impl Drop for Git {
 impl Git {
     pub fn new() -> Git {
         // Unique per Git and never created; the drop removes it should anything make it.
-        Git { home: std::env::temp_dir().join(format!("alethio-git-home-{}", ulid::Ulid::generate())) }
+        Git { home: std::env::temp_dir().join(format!("alethio-git-home-{}", ulid::Ulid::generate())), root: None }
+    }
+
+    pub fn rooted(root: &Path) -> Git {
+        let mut git = Git::new();
+        git.root = Some(root.to_path_buf());
+        git
     }
 
     pub fn env(&self) -> Vec<(String, String)> {
@@ -93,35 +150,98 @@ impl Git {
         .collect()
     }
 
-    pub fn run(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
-        self.run_env(dir, args, &[])
+    /// The anchors recorded for the session worktree `dir`. `None` for any other dir. A worktree
+    /// with no record is an error: the node never falls back to the paths its `.git` names.
+    pub fn anchors(&self, dir: &Path) -> Result<Option<Anchors>, String> {
+        let Some(record) = self.root.as_deref().and_then(|r| Anchors::record_path(r, dir)) else { return Ok(None) };
+        Anchors::load(&record)?.map(Some).ok_or_else(|| format!("{} has no recorded git anchors", dir.display()))
     }
 
-    pub fn run_env(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Result<String, String> {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .env_clear()
-            .envs(self.env())
-            .envs(extra.iter().copied())
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.attributesFile=/dev/null"])
-            .args(args)
-            .output()
-            .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    /// Records the anchors of the worktree `wt` just after the node created it, from the paths git
+    /// itself reports then. A record already there is returned unchanged, never re-read from `wt`.
+    pub fn record_anchors(&self, wt: &Path, origin: Option<&str>) -> Result<Anchors, String> {
+        let root = self.root.as_deref().ok_or("no work root")?;
+        let record = Anchors::record_path(root, wt).ok_or_else(|| format!("{} is not a session worktree", wt.display()))?;
+        if let Some(a) = Anchors::load(&record)? {
+            return Ok(a);
+        }
+        let path = |flag: &str| self.output(self.plain(wt, &["rev-parse", "--path-format=absolute", flag])).map(PathBuf::from);
+        let anchors = Anchors { work_tree: wt.to_path_buf(), git_dir: path("--absolute-git-dir")?, common_dir: path("--git-common-dir")?, origin: origin.map(str::to_string) };
+        anchors.store(&record)?;
+        Ok(anchors)
+    }
+
+    fn plain(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new("git");
+        c.current_dir(dir).env_clear().envs(self.env());
+        for o in OVERRIDES {
+            c.args(["-c", o]);
+        }
+        c.args(args);
+        c
+    }
+
+    /// The command for `git <args>` in `dir`. Every node git call is built here, the raw ones
+    /// that read stdout bytes or pipe stdin included.
+    pub fn command(&self, dir: &Path, args: &[&str]) -> Result<Command, String> {
+        let mut c = self.plain(dir, args);
+        if let Some(a) = self.anchors(dir)? {
+            c.envs(a.env());
+        }
+        Ok(c)
+    }
+
+    fn output(&self, mut cmd: Command) -> Result<String, String> {
+        let out = cmd.output().map_err(|e| format!("git: {e}"))?;
         if !out.status.success() {
+            let args: Vec<_> = cmd.get_args().skip(OVERRIDES.len() * 2).map(|a| a.to_string_lossy().into_owned()).collect();
             return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     }
 
-    /// The first config key in `dir`'s repo or worktree config that the deny list refuses.
+    pub fn run(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        self.run_env(dir, args, &[])
+    }
+
+    pub fn run_env(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Result<String, String> {
+        let mut cmd = self.command(dir, args)?;
+        cmd.envs(extra.iter().copied());
+        self.output(cmd)
+    }
+
+    /// The first key in `dir`'s repo or worktree config that is not one the node itself writes.
+    /// A worktree recorded with an origin (the `repo` provider's clone) also carries the node's
+    /// credential helper for that origin and its author, with exactly the node's values.
     pub fn audit(&self, dir: &Path) -> Result<Option<String>, String> {
-        let list = self.run(dir, &["config", "--list", "--show-scope"])?;
-        Ok(list.lines().find_map(|line| {
-            let (scope, kv) = line.split_once('\t')?;
-            let key = kv.split_once('=').map_or(kv, |(k, _)| k).to_ascii_lowercase();
-            let denied = DENY_PREFIXES.iter().any(|p| key.starts_with(p)) || DENY_KEYS.contains(&key.as_str());
-            (scope != "command" && denied).then_some(key)
-        }))
+        let anchors = self.anchors(dir)?;
+        if let Some(file) = anchors.as_ref().and_then(Anchors::commondir_problem) {
+            return Ok(Some(file.display().to_string()));
+        }
+        let origin = anchors.and_then(|a| a.origin);
+        let helper_key = origin.as_ref().map(|o| format!("credential.{o}.helper"));
+        let list = self.run(dir, &["config", "--list", "--show-scope", "-z"])?;
+        let mut helpers = Vec::new();
+        let fields: Vec<&str> = list.split('\0').collect();
+        for pair in fields.chunks_exact(2) {
+            let (scope, kv) = (pair[0], pair[1]);
+            let (raw, value) = kv.split_once('\n').unwrap_or((kv, ""));
+            let key = normal_key(raw);
+            if scope == "command" {
+                continue;
+            }
+            match key.as_str() {
+                _ if Some(&key) == helper_key.as_ref() => helpers.push(value.to_string()),
+                "user.name" if origin.is_some() && value == AUTHOR_NAME => {}
+                "user.email" if origin.is_some() && value == AUTHOR_EMAIL => {}
+                _ if allowed(&key) => {}
+                _ => return Ok(Some(key)),
+            }
+        }
+        if helpers.is_empty() || helpers == ["", repo::HELPER] {
+            return Ok(None);
+        }
+        Ok(helper_key)
     }
 }
 
