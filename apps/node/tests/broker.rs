@@ -350,4 +350,223 @@ mod signin {
             assert_eq!(r.sign_in().await, Err((SignInError::IdTokenInvalid, false)), "an azp that is there is checked before L1 has run");
         }
     }
+
+    mod attempt {
+        use super::*;
+
+        fn host_ids(r: &Rig) -> Vec<String> {
+            r.authorizes().iter().map(|a| a.params["ext_agent_host_id"].clone()).collect()
+        }
+
+        fn port_of(uri: &str) -> u16 {
+            url::Url::parse(uri).unwrap().port().unwrap()
+        }
+
+        #[tokio::test]
+        async fn the_first_sign_in_sends_dynamic_agent_client_agent_name_hint_alethio_and_the_host_id() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            let a = &r.authorizes()[0].params;
+            let port = port_of(&a["redirect_uri"]);
+            assert_eq!(a["client_id"], PLACEHOLDER);
+            assert_eq!(a["agent_name_hint"], "Alethio");
+            let host = &a["ext_agent_host_id"];
+            assert!(host.starts_with("urn:uuid:") && host.len() == 45 && host.as_bytes()[23] == b'4', "{host}");
+            assert_eq!(a["redirect_uri"], format!("http://127.0.0.1:{port}/auth/callback"));
+            assert_eq!(a["response_type"], "code");
+            assert_eq!(a["code_challenge_method"], "S256");
+            assert_eq!(a["scope"], "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct");
+            assert_eq!(a["resource"], "https://api.openai.com/v1");
+            assert!(a["state"].len() >= 43 && a["nonce"].len() >= 43 && a["state"] != a["nonce"]);
+        }
+
+        #[tokio::test]
+        async fn a_later_sign_in_reuses_the_issued_client_id_and_omits_agent_name_hint() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            let later = &r.authorizes()[1].params;
+            assert_eq!(later["client_id"], "oaiapp_fake1");
+            assert_eq!(later.get("agent_name_hint"), None);
+            assert_eq!(later.get("id_token_hint"), None);
+            assert_eq!(host_ids(&r)[0], host_ids(&r)[1]);
+            assert_eq!(r.fake.seen("/oauth/token")[1].params["client_id"], "oaiapp_fake1");
+        }
+
+        #[tokio::test]
+        async fn a_first_callback_without_an_issued_id_exchanges_nothing() {
+            let r = rig().await;
+            for callback in [CallbackId::Omit, CallbackId::Give("not_issued".into())] {
+                r.fake.script(|s| s.callback_id = callback);
+                assert_eq!(r.sign_in().await, Err((exchange("no_issued_id"), false)));
+                assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            }
+            assert!(r.fake.seen("/oauth/token").is_empty());
+            assert!(r.fake.seen("/oauth/revoke").is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_reauthorization_callback_without_client_id_uses_the_saved_one_and_a_different_one_is_refused() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.callback_id = CallbackId::Omit);
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.fake.seen("/oauth/token")[1].params["client_id"], "oaiapp_fake1");
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.callback_id = CallbackId::Give("oaiapp_other".into()));
+            assert_eq!(r.sign_in().await, Err((SignInError::StateMismatch, false)));
+            assert_eq!(r.fake.seen("/oauth/token").len(), 2, "nothing exchanged");
+        }
+
+        #[tokio::test]
+        async fn the_code_exchange_carries_the_issued_client_id_the_attempts_redirect_uri_and_resource() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            let (a, t) = (&r.authorizes()[0].params, &r.fake.seen("/oauth/token")[0].params);
+            assert_eq!(t["grant_type"], "authorization_code");
+            assert_eq!(t["client_id"], "oaiapp_fake1");
+            assert_eq!(t["redirect_uri"], a["redirect_uri"]);
+            assert_eq!(t["resource"], "https://api.openai.com/v1");
+            assert!(t["code"].starts_with("eyJcode."));
+            let challenge = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, <sha2::Sha256 as sha2::Digest>::digest(t["code_verifier"].as_bytes()));
+            assert_eq!(challenge, a["code_challenge"], "PKCE S256");
+            assert_eq!(t.keys().collect::<Vec<_>>(), ["client_id", "code", "code_verifier", "grant_type", "redirect_uri", "resource"]);
+        }
+
+        #[tokio::test]
+        async fn a_later_callback_with_another_client_id_is_refused_and_exchanges_nothing() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.callback_id = CallbackId::Give("oaiapp_fake9".into()));
+            assert_eq!(r.sign_in().await, Err((SignInError::StateMismatch, false)));
+            assert_eq!(r.fake.seen("/oauth/token").len(), 1);
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            r.fake.script(|s| s.callback_id = CallbackId::Issue);
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.authorizes()[2].params["client_id"], "oaiapp_fake1", "the saved id stays");
+        }
+
+        #[tokio::test]
+        async fn the_exchange_uses_the_callbacks_issued_id() {
+            let r = rig().await;
+            r.fake.script(|s| s.callback_id = CallbackId::Give("oaiapp_given".into()));
+            assert_eq!(r.sign_in().await, Err((exchange("invalid_grant"), false)), "the fake issued its code to oaiapp_fake1");
+            assert_eq!(r.authorizes()[0].params["client_id"], PLACEHOLDER);
+            assert_eq!(r.fake.seen("/oauth/token")[0].params["client_id"], "oaiapp_given");
+            r.fake.script(|s| s.callback_id = CallbackId::Issue);
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.fake.seen("/oauth/token")[1].params["client_id"], "oaiapp_fake2");
+        }
+
+        #[tokio::test]
+        async fn dynamic_agent_client_is_never_saved() {
+            let r = rig().await;
+            r.fake.script(|s| s.callback_id = CallbackId::Give(PLACEHOLDER.into()));
+            assert_eq!(r.sign_in().await, Err((exchange("no_issued_id"), false)));
+            assert!(r.fake.seen("/oauth/token").is_empty());
+            r.fake.script(|s| s.callback_id = CallbackId::Issue);
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            let asked: Vec<String> = r.authorizes().iter().map(|a| a.params["client_id"].clone()).collect();
+            assert_eq!(asked, [PLACEHOLDER, PLACEHOLDER, "oaiapp_fake2"]);
+            let exchanged: Vec<String> = r.fake.seen("/oauth/token").iter().map(|t| t.params["client_id"].clone()).collect();
+            assert_eq!(exchanged, ["oaiapp_fake2", "oaiapp_fake2"]);
+        }
+
+        #[tokio::test]
+        async fn the_host_id_is_made_once_and_survives_sign_out() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts { forget_registration: true, without_revoking: false }).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            let ids = host_ids(&r);
+            assert_eq!(ids.len(), 3);
+            assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+            assert_eq!(r.authorizes()[2].params["client_id"], PLACEHOLDER, "the forgotten registration registers again");
+        }
+
+        #[tokio::test]
+        async fn a_failed_first_attempt_and_its_retry_use_the_same_host_id() {
+            let r = rig().await;
+            let (mut steps, _) = r.begin().await;
+            r.broker.cancel().await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+            r.fake.script(|s| s.callback_id = CallbackId::Omit);
+            assert_eq!(r.sign_in().await, Err((exchange("no_issued_id"), false)));
+            r.fake.script(|s| s.callback_id = CallbackId::Issue);
+            assert_eq!(r.sign_in().await, Ok(()));
+            let ids = host_ids(&r);
+            assert_eq!(ids.len(), 2, "the cancelled attempt's URL never reached the fake");
+            assert_eq!(ids[0], ids[1]);
+        }
+
+        #[tokio::test]
+        async fn a_registering_sign_in_the_first_or_after_reregister_binds_first_callback_port_and_a_later_one_an_ephemeral_port() {
+            let fixed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let r = rig_with(config(|c| c.first_callback_port = fixed)).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.token_error = Some("invalid_client".into()));
+            assert_eq!(r.sign_in().await, Err((exchange("invalid_client"), false)));
+            assert_eq!(r.broker.login_state(), LoginState::Expired);
+            r.fake.script(|s| s.token_error = None);
+            assert_eq!(r.sign_in().await, Ok(()));
+            let ports: Vec<u16> = r.authorizes().iter().map(|a| port_of(&a.params["redirect_uri"])).collect();
+            assert_eq!(ports[0], fixed, "the first registers");
+            assert_ne!(ports[1], fixed, "a later one is ephemeral");
+            assert_ne!(ports[2], fixed);
+            assert_eq!(ports[3], fixed, "after reregister it registers again");
+            let asked: Vec<String> = r.authorizes().iter().map(|a| a.params["client_id"].clone()).collect();
+            assert_eq!(asked, [PLACEHOLDER, "oaiapp_fake1", "oaiapp_fake1", PLACEHOLDER]);
+            assert_eq!(r.fake.seen("/oauth/token")[3].params["client_id"], "oaiapp_fake2");
+        }
+
+        #[tokio::test]
+        async fn with_first_callback_port_1455_taken_the_attempt_fails_port_busy_and_changes_nothing() {
+            let _held = std::net::TcpListener::bind("127.0.0.1:1455");
+            assert!(std::net::TcpListener::bind("127.0.0.1:1455").is_err(), "1455 is taken, by this test or another program");
+            let r = rig_with(config(|c| c.first_callback_port = 1455)).await;
+            let mut steps = r.steps().await.expect("the attempt starts");
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::PortBusy, false)));
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            assert!(!r.broker.on());
+            assert!(r.authorizes().is_empty());
+            assert_eq!(r.adm.admits(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_callback_with_the_wrong_state_is_refused_and_the_attempt_continues() {
+            let r = rig().await;
+            let (mut steps, url) = r.begin().await;
+            let redirect = url::Url::parse(&url).unwrap().query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+            let browser = browser();
+            for wrong in [format!("{redirect}?code=c&state=wrong"), format!("{redirect}?code=c"), redirect.replace("/auth/callback", "/other")] {
+                assert_eq!(browser.get(&wrong).send().await.unwrap().status().as_u16(), 400, "{wrong}");
+            }
+            assert!(r.broker.on(), "the attempt still runs");
+            assert_eq!(r.fake.approve(&url).await, 200);
+            assert_eq!(outcome(next(&mut steps).await), Ok(()));
+            assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        }
+
+        #[tokio::test]
+        async fn without_chatgpt_tokens_use_direct_the_state_is_not_eligible() {
+            let r = rig().await;
+            r.fake.script(|s| s.scope = "openid profile email offline_access resource.invoke".into());
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.broker.login_state(), LoginState::NotEligible);
+            assert!(r.broker.on());
+            assert!(r.fake.seen("/oauth/revoke").is_empty(), "kept to revoke at sign-out");
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.assert_revoked_last("oaiapp_fake1");
+        }
+    }
 }
