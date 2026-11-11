@@ -180,6 +180,7 @@ describe("pairing", () => {
         "UPDATE pairing_codes SET closed_by = 'burned'",
         "ALTER TABLE sessions DROP COLUMN tree",
         "ALTER TABLE sessions DROP COLUMN conversation",
+        "ALTER TABLE sessions DROP COLUMN source",
         "ALTER TABLE create_requests DROP COLUMN tree",
         "DROP TABLE a2a_tokens",
         "DROP TABLE a2a_tasks",

@@ -16,6 +16,7 @@ import type {
   NodeEvent,
   NodeId,
   NodeAllow,
+  ModelSource,
   NodeSeq,
   OnOffline,
   PlacementPayload,
@@ -33,6 +34,7 @@ import type {
 import { DurableObject } from "cloudflare:workers";
 import { nodeBatchViolation, originOf } from "./allow.ts";
 import { node, swarm, user, type Env } from "./env.ts";
+import { loginOf } from "./logins.ts";
 import { needOf, place, type Need } from "./placement.ts";
 import { snapshotOf } from "./registry-do.ts";
 import { EMPTY, isTerminal, step, type Fold } from "./summary.ts";
@@ -92,6 +94,8 @@ export interface InitArgs {
   allowed?: NodeAllow;
   /** M5.1: a conversation root's limits, for its summary and its messages; absent for any other session. */
   conversation?: { max_turns: number; wall_ms: number };
+  /** M5.2: what the create request named; absent is the gateway. Only a login reaches the job. */
+  source?: ModelSource;
 }
 
 type Info = Omit<InitArgs, "prompt" | "device" | "registry" | "prompt_actor" | "prompt_origin" | "placement" | "rejected"> & { registry_version: number };
@@ -320,7 +324,7 @@ export class SessionDO extends DurableObject<Env> {
       effort: info.effort ?? null,
       registry_version: (info.registry_version ?? 0) as RegistryVersion,
       spend_nanousd: f.spend_nanousd,
-      source: null,
+      source: info.source ?? null,
       ...(info.tree ? { tree: info.tree } : {}),
       ...(info.conversation
         ? { conversation: { turn: this.turns(), max_turns: info.conversation.max_turns, ends_at: iso(Date.parse(info.created_at) + info.conversation.wall_ms) } }
@@ -482,11 +486,15 @@ export class SessionDO extends DurableObject<Env> {
     const info = this.info();
     if (!info || (asker !== null && asker !== info.node)) return null;
     const agents = features.includes("agents") && info.agent !== undefined;
+    const login = loginOf(info.source);
+    // A login session never starts on a node that does not name the feature: it would run on the gateway.
+    const blocked = login !== null && !features.includes("logins");
     for (let from = after; ; ) {
       const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, from).toArray()[0];
       if (!r) return null;
       const payload = JSON.parse(r.payload);
       const turn = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
+      if (blocked && r.type === "prompt" && turn === 1) return null;
       const jobs: Record<string, () => Promise<Job | null>> = {
         prompt: async () =>
           turn === 1
@@ -499,6 +507,7 @@ export class SessionDO extends DurableObject<Env> {
                 repo: info.repo,
                 registry: await this.registry(),
                 ...(agents ? { agent: info.agent } : {}),
+                ...(login ? { source: login } : {}),
               }
             : agents
               ? { kind: "prompt", text: payload.text, turn }
@@ -733,7 +742,7 @@ export class SessionDO extends DurableObject<Env> {
     if (Date.now() < due) return this.armMove(due);
     const again = Date.now() + (info.move_after_ms ?? 60_000);
     if ((await node(this.env, info.node).status()).online) return this.armMove(again);
-    const need: Need = { harness: info.harness, model: info.model, provider: "repo", pinned: null, spawner: null, allowed: info.allowed ?? [info.node], exclude: [info.node], agents: info.conversation !== undefined };
+    const need: Need = { harness: info.harness, model: info.model, provider: "repo", pinned: null, spawner: null, allowed: info.allowed ?? [info.node], exclude: [info.node], agents: info.conversation !== undefined, ...(info.source ? { source: info.source } : {}) };
     const placed = place(need, await user(this.env).placementNodes());
     if (!placed.ok || !(await node(this.env, info.node).release(info.session))) return this.armMove(again);
     const moves = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'placement'").one().n;

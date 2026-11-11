@@ -1,3 +1,5 @@
+import type { LoginProvider } from "@alethio/protocol";
+import { parseLoginsOff } from "./logins.ts";
 import type { NodeDO } from "./node-do.ts";
 import { parseBootstrap, type BootstrapCode } from "./pairing.ts";
 import type { RegistryDO } from "./registry-do.ts";
@@ -38,6 +40,8 @@ export interface Env {
   ALETHIO_REPL_TICK_MS?: string;
   /** The egress relay other deployments are reached through, as `<relay>/<encoded URL>`. */
   ALETHIO_OUTBOUND_VIA?: string;
+  /** M5.2: login providers turned off for every node, comma separated (docs/M5.2-PLAN.md §1.2). Only narrows. */
+  LOGINS_OFF?: string;
 }
 
 export interface Config {
@@ -53,6 +57,7 @@ export interface Config {
   forceAfterMs: number;
   replTickMs: number;
   outboundVia: string | null;
+  loginsOff: LoginProvider[];
 }
 
 function ms(v: string | undefined, fallback: number): number {
@@ -74,6 +79,7 @@ export function config(env: Env): Config {
     forceAfterMs: ms(env.ALETHIO_FORCE_AFTER_MS, 30_000),
     replTickMs: ms(env.ALETHIO_REPL_TICK_MS, 1_000),
     outboundVia: env.ALETHIO_OUTBOUND_VIA || null,
+    loginsOff: parseLoginsOff(env.LOGINS_OFF),
   };
 }
 
