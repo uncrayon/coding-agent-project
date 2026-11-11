@@ -180,12 +180,12 @@ export const CASES = {
 
 const sse = (res, ev) => res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
 
-function streamResponse(res, body, reply, { truncate = false, failCode = null } = {}) {
+function streamResponse(res, body, reply, { truncate = false, failCode = null, failAfterText = false } = {}) {
   const respId = id("resp");
   const model = body?.model ?? "fake";
   let seq = 0;
   const base = { id: respId, object: "response", created_at: Math.floor(Date.now() / 1000), model, status: "in_progress", store: false, output: [], usage: null };
-  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": id("req"), "openai-organization": "org-fake", "x-codex-primary-used-percent": "1" });
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": id("req"), "openai-organization": "org-fake", "x-codex-primary-used-percent": "1", ...(reply.headers ?? {}) });
   sse(res, { type: "response.created", sequence_number: seq++, response: base });
   sse(res, { type: "response.in_progress", sequence_number: seq++, response: base });
   const output = [];
@@ -194,7 +194,7 @@ function streamResponse(res, body, reply, { truncate = false, failCode = null } 
   sse(res, { type: "response.output_item.added", sequence_number: seq++, output_index: 0, item: { ...reasoning, encrypted_content: undefined } });
   sse(res, { type: "response.output_item.done", sequence_number: seq++, output_index: 0, item: reasoning });
   output.push(reasoning);
-  if (failCode) {
+  if (failCode && !failAfterText) {
     sse(res, { type: "response.failed", sequence_number: seq++, response: { ...base, status: "failed", error: { code: failCode, message: "fake failure" } } });
     return res.end();
   }
@@ -216,6 +216,10 @@ function streamResponse(res, body, reply, { truncate = false, failCode = null } 
     sse(res, { type: "response.content_part.added", sequence_number: seq++, item_id: msg.id, output_index: idx, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
     sse(res, { type: "response.output_text.delta", sequence_number: seq++, item_id: msg.id, output_index: idx, content_index: 0, delta: text });
     if (truncate) return res.end();
+    if (failCode) {
+      sse(res, { type: "response.failed", sequence_number: seq++, response: { ...base, status: "failed", error: { code: failCode, message: "fake failure" } } });
+      return res.end();
+    }
     sse(res, { type: "response.output_text.done", sequence_number: seq++, item_id: msg.id, output_index: idx, content_index: 0, text });
     sse(res, { type: "response.content_part.done", sequence_number: seq++, item_id: msg.id, output_index: idx, content_index: 0, part: msg.content[0] });
     sse(res, { type: "response.output_item.done", sequence_number: seq++, output_index: idx, item: msg });
@@ -227,11 +231,12 @@ function streamResponse(res, body, reply, { truncate = false, failCode = null } 
   res.end();
 }
 
-function errorBody(res, status, code, { type = "invalid_request_error", param = null, retryAfter = null, message = "fake error" } = {}) {
-  const headers = { "content-type": "application/json" };
+function errorBody(res, status, code, { type = "invalid_request_error", param = null, retryAfter = null, message = "fake error", headers: extra = {}, json = null, location = null } = {}) {
+  const headers = { "content-type": "application/json", ...extra };
   if (retryAfter !== null) headers["retry-after"] = String(retryAfter);
+  if (location !== null) headers.location = location;
   res.writeHead(status, headers);
-  res.end(JSON.stringify({ error: { type, code, param, message } }));
+  res.end(location !== null ? "" : JSON.stringify(json ?? { error: { type, code, param, message } }));
 }
 
 /** Rule check of the strict mode; returns the first refusal or null. */
@@ -266,7 +271,15 @@ function decodeBody(buf, encoding) {
  * Starts the fake. `reply(body, entry)` overrides the default script; `oauth` is the OAuth half
  * (fake-openai-oauth.mjs), which serves its own paths and says which bearers are current.
  */
-export async function startFakeOpenai({ port = 0, mode = "record", log = null, reply = defaultReply, oauth = null, rules = {}, bodyLimit = null } = {}) {
+export async function startFakeOpenai({ port = 0, mode = "record", log = null, reply: baseReply = defaultReply, oauth = null, rules = {}, bodyLimit = null } = {}) {
+  const queue = [];
+  let refuseAll = null;
+  let modelsFailing = false;
+  const reply = async (body, entry) => {
+    const next = queue.shift();
+    if (next === undefined) return baseReply(body, entry);
+    return typeof next === "function" ? next(body, entry) : next;
+  };
   const strictRules = { strip: rules.strip ?? DOCUMENTED_STRIP, dropToolTypes: rules.dropToolTypes ?? DOCUMENTED_DROP_TOOL_TYPES, headers: rules.headers ?? PLAN_HEADERS };
   const requests = [];
   const inflight = new Map();
@@ -294,7 +307,18 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
       record(entry);
       return errorBody(res, 401, null, { type: "invalid_request_error", message: "bad bearer" });
     }
+    if (refuseAll !== null) {
+      entry.status = refuseAll;
+      entry.refused = "refuse_all";
+      record(entry);
+      return errorBody(res, refuseAll, "refused_by_test");
+    }
     if (m[2] === "models" && req.method === "GET") {
+      if (modelsFailing) {
+        entry.status = 503;
+        record(entry);
+        return errorBody(res, 503, "usage_unavailable", { type: "server_error" });
+      }
       entry.status = 200;
       record(entry);
       res.writeHead(200, { "content-type": "application/json" });
@@ -366,7 +390,17 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
     if (r.kind === "status") {
       entry.status = r.status;
       record(entry);
-      return errorBody(res, r.status, r.code ?? null, { param: r.param ?? null, retryAfter: r.retryAfter ?? null, type: r.type });
+      return errorBody(res, r.status, r.code ?? null, { param: r.param ?? null, retryAfter: r.retryAfter ?? null, type: r.type, message: r.message, headers: r.headers, json: r.json ?? null, location: r.location ?? null });
+    }
+    if (r.kind === "midstream") {
+      entry.status = 200;
+      record(entry);
+      return streamResponse(res, body, { kind: "text", text: r.text ?? "partial", headers: r.headers }, { failCode: r.code, failAfterText: r.afterText === true });
+    }
+    if (r.kind === "truncate") {
+      entry.status = 200;
+      record(entry);
+      return streamResponse(res, body, { kind: "text", text: "partial" }, { truncate: true });
     }
     entry.status = 200;
     record(entry);
@@ -380,6 +414,15 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
     port: actual,
     requests,
     maxInflight: (prefix) => maxInflight.get(prefix) ?? 0,
+    /** Replies for the next /v1/responses calls, in order; each is a reply object or `(body, entry) => reply`. */
+    script: (...replies) => queue.push(...replies.flat()),
+    /** Every later request answers `status` until `refuse(null)`: the stand-in for a signed-out grant. */
+    refuse: (status) => {
+      refuseAll = status;
+    },
+    failModels: (on) => {
+      modelsFailing = on;
+    },
     close: () => new Promise((ok) => { server.closeAllConnections?.(); server.close(() => ok()); }),
   };
 }

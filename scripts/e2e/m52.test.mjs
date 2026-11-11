@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { needleForms, searchTrees } from "./canaries.mjs";
+import { startFakeAnthropic } from "./fake-anthropic.mjs";
+import { acceptedGaps, applicableGaps, checkGaps, printGapLines } from "./m52-gap.mjs";
+import { isLoopback, logViolations, outboundViolations, parseLsof } from "./m52-guards.mjs";
+
+const P0 = "GATE G1=GO_GAP accepted: plan_calls_by_agent, tool_shape_gap\n| 9 | x | GAP row_recorded_gap | y |\n";
+
+test("the accepted set is the standing ids, the GATE line's and the rows'", () => {
+  const a = acceptedGaps(P0);
+  assert.equal(a.gate, "GO_GAP");
+  assert.deepEqual([...a.gateListed].sort(), ["plan_calls_by_agent", "tool_shape_gap"]);
+  assert.deepEqual([...a.rowRecorded], ["row_recorded_gap"]);
+  assert.equal(a.ids.size, 13 + 2);
+});
+
+test("grant_plaintext_same_uid applies only on plain storage", () => {
+  const a = acceptedGaps(P0);
+  assert.equal(applicableGaps(a, { storage: "plain" }).size, 15);
+  assert.equal(applicableGaps(a, { storage: "wrapped" }).size, 14);
+  assert.equal(applicableGaps(a, { storage: null }).has("grant_plaintext_same_uid"), false);
+});
+
+test("a run fails on a GAP outside the set, on a missing one and on an unmet condition", () => {
+  const a = acceptedGaps(P0);
+  const applies = applicableGaps(a, { storage: "wrapped" });
+  const out = printGapLines(applies).join("\n");
+  assert.equal(checkGaps({ accepted: a, applies, output: out }).ok, true);
+  assert.deepEqual(checkGaps({ accepted: a, applies, output: `${out}\nGAP made_up` }).unexpected, ["made_up"]);
+  assert.deepEqual(checkGaps({ accepted: a, applies, output: out.replace("GAP shared_gitdir_refs\n", "") }).missing, ["shared_gitdir_refs"]);
+  assert.deepEqual(checkGaps({ accepted: a, applies, output: `${out}\nGAP grant_plaintext_same_uid` }).inapplicable, ["grant_plaintext_same_uid"]);
+});
+
+test("lsof's machine output yields the non-loopback remotes only", () => {
+  const text = ["p101", "cnode", "f20", "PTCP", "n127.0.0.1:8890->127.0.0.1:50000", "TST=ESTABLISHED", "f21", "PTCP", "n192.168.0.5:50001->203.0.113.9:443", "TST=ESTABLISHED", "f22", "PTCP", "n*:8892", "TST=LISTEN", "f23", "PTCP", "n[::1]:50002->[::1]:8890", "TST=ESTABLISHED"].join("\n");
+  const conns = parseLsof(text);
+  assert.equal(conns.length, 4);
+  assert.deepEqual(outboundViolations(conns).map((c) => c.remote), ["203.0.113.9:443"]);
+  assert.equal(isLoopback("[::1]"), true);
+  assert.equal(isLoopback("::ffff:127.0.0.1"), true);
+  assert.equal(isLoopback("10.0.0.1"), false);
+});
+
+test("the node's outbound log names its non-loopback hosts", () => {
+  const text = ['{"host":"127.0.0.1"}', "not json", '{"url":"https://api.openai.com/v1/responses"}'].join("\n");
+  assert.deepEqual(logViolations(text), [{ host: "api.openai.com", path: null }]);
+});
+
+test("the byte search finds a value raw and inside any base64 alignment", () => {
+  const dir = mkdtempSync(join(tmpdir(), "m52-test-"));
+  try {
+    const value = "0123456789abcdef0123456789abcdef";
+    for (const pad of ["", "a", "ab"]) writeFileSync(join(dir, `b64-${pad.length}`), Buffer.from(`${pad}${value}zz`).toString("base64"));
+    writeFileSync(join(dir, "raw"), `x ${value} y`);
+    writeFileSync(join(dir, "clean"), "0123456789abcdef");
+    const hits = searchTrees([dir], [{ id: "c1", value }]).map((h) => h.file.split("/").at(-1)).sort();
+    assert.deepEqual(hits, ["b64-0", "b64-1", "b64-2", "raw"]);
+    assert.equal(needleForms("short").length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the fake Anthropic answers a marker with a Bash tool call and keeps tool output out of its log", async () => {
+  const fake = await startFakeAnthropic();
+  try {
+    const body = { model: "m", stream: false, tools: [{ name: "Bash" }], messages: [{ role: "user", content: "[[fake:bash=ls /]]" }] };
+    const first = await (await fetch(`${fake.url}/v1/messages`, { method: "POST", body: JSON.stringify(body) })).json();
+    assert.deepEqual(first.content.map((b) => [b.type, b.name, b.input]), [["tool_use", "Bash", { command: "ls /" }]]);
+    const again = { ...body, messages: [...body.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0].id, content: "SECRET-OUTPUT" }] }] };
+    const second = await (await fetch(`${fake.url}/v1/messages`, { method: "POST", body: JSON.stringify(again) })).json();
+    assert.deepEqual(second.content, [{ type: "text", text: "done after 1 tool calls" }]);
+    assert.equal(JSON.stringify(fake.requests).includes("SECRET-OUTPUT"), false);
+  } finally {
+    await fake.close();
+  }
+});
