@@ -3,6 +3,7 @@
 
 mod attempt;
 mod idtoken;
+mod keys;
 mod pinned;
 
 use std::net::Ipv4Addr;
@@ -25,35 +26,12 @@ use super::{Consent, LaunchGuard, SignInAdmission, SignInError, SignInStep, Sign
 use crate::gateway::plan::{AccountBinding, PlanConfig, Reregistration};
 use crate::redact::Redactor;
 use crate::test_hooks::TestOpenai;
+pub use keys::{KeyError, KeyStore, Keychain};
 use pinned::{Endpoints, PinnedClient};
 
 /// Where the grant rests: the data dir that holds the broker's own SQLite file.
 pub struct BrokerStore {
     pub dir: PathBuf,
-}
-
-/// The grant's wrapping key (§1.7 Storage): the Keychain item `Alethio node grant key` on macOS,
-/// or a test fake. Blocking: the broker calls it on a blocking task under its own deadline.
-pub trait KeyStore: Send + Sync {
-    /// The 32-byte key, made and stored first when none exists and `create` is set.
-    fn key(&self, create: bool) -> Result<[u8; 32], KeyError>;
-}
-
-pub enum KeyError {
-    /// Cannot be read now: locked, access denied, or a prompt dismissed (`Locked { gone: false }`).
-    Locked,
-    /// The item is confirmed missing (`Locked { gone: true }`).
-    Gone,
-}
-
-/// The login keychain. This U0-S stub reads no key.
-#[derive(Default)]
-pub struct Keychain;
-
-impl KeyStore for Keychain {
-    fn key(&self, _create: bool) -> Result<[u8; 32], KeyError> {
-        Err(KeyError::Locked)
-    }
 }
 
 /// What `begin_sign_out` hands `finish_sign_out`.
@@ -224,7 +202,8 @@ enum BrokerState {
     Expired { registration: Registration, reregister: bool },
     /// The refresh token is kept only to revoke it at sign-out.
     NotEligible { registration: Registration, refresh: Secret },
-    #[allow(dead_code, reason = "B1b2's wrapped grant makes it")]
+    /// A wrapped refresh token is stored but its key cannot be read now. `gone` only when the
+    /// key item is confirmed missing or this build cannot read a wrapped row.
     Locked { registration: Registration, gone: bool },
 }
 
@@ -341,6 +320,7 @@ struct Inner {
     dir: PathBuf,
     cfg: &'static PlanConfig,
     redactor: Arc<Redactor>,
+    keys: Arc<dyn KeyStore>,
     pinned: PinnedClient,
     agent_name: String,
     /// `--registration`'s client id and host id, seeded into the row at `start`.
@@ -386,8 +366,6 @@ fn exchange(code: &str) -> SignInError {
 
 pub struct ChatgptBroker {
     inner: Arc<Inner>,
-    #[allow(dead_code, reason = "B1b2 wraps the grant with it")]
-    keys: Box<dyn KeyStore>,
 }
 
 impl ChatgptBroker {
@@ -410,37 +388,37 @@ impl ChatgptBroker {
             dir: store.dir,
             cfg,
             redactor,
+            keys: Arc::from(keys),
             pinned,
             agent_name: product.name,
             seed,
         };
-        Self { inner: Arc::new(inner), keys }
+        Self { inner: Arc::new(inner) }
     }
 
     /// Boot (§1.6): loads the row, gives its token to the redactor, finishes a marked sign-out.
     pub async fn start(&self) -> GrantPresence {
         let inner = &self.inner;
-        let loaded = inner.load();
-        let mut core = inner.core.lock().await;
-        match loaded {
-            Err(store::Unreadable) => core.state = BrokerState::Unreadable,
-            Ok(None) => core.state = BrokerState::SignedOut { registration: None },
+        let (read, state) = match inner.load() {
+            Err(store::Unreadable) => (None, BrokerState::Unreadable),
+            Ok(None) => (None, BrokerState::SignedOut { registration: None }),
             Ok(Some(row)) => {
                 let store::Row { identity, registration, grant, generation, status, .. } = row;
-                core.identity = Some(identity);
-                core.generation = generation;
-                core.state = match grant {
-                    Some(store::Stored { sealed, scopes }) => {
-                        let store::Sealed::Plain(refresh) = sealed;
-                        inner.redactor.add(refresh.expose());
-                        eprintln!("GAP grant_plaintext_same_uid");
-                        core.storage = StorageKind::Plain;
-                        boot_state(registration, Some(TokenFamily { access: None, refresh, generation, scopes }), status)
-                    }
-                    None => boot_state(registration, None, status),
+                let (opened, scopes) = match grant {
+                    Some(store::Stored { sealed, scopes }) => (inner.unseal(&identity.host_id, generation, sealed).await, scopes),
+                    None => (Unsealed::None, vec![]),
                 };
+                let kind = opened.kind();
+                (Some((identity, generation, kind)), boot_state(registration, opened, scopes, generation, status))
             }
+        };
+        let mut core = inner.core.lock().await;
+        if let Some((identity, generation, kind)) = read {
+            core.identity = Some(identity);
+            core.generation = generation;
+            core.storage = kind.unwrap_or(core.storage);
         }
+        core.state = state;
         inner.publish(&core);
         self.grant()
     }
@@ -613,8 +591,21 @@ impl ChatgptBroker {
     }
 
     /// Retries a `Locked { gone: false }` key, then makes one refresh if no access token is held
-    /// and one models fetch.
+    /// and one models fetch (B1c). The key is read with no lock held.
     pub async fn check(&self) -> LoginState {
+        let inner = &self.inner;
+        if matches!(inner.core.lock().await.state, BrokerState::Locked { gone: false, .. })
+            && let Ok(Ok(Some(row))) = inner.store(store::load)
+            && let store::Row { identity, grant: Some(store::Stored { sealed, scopes }), generation, status, .. } = row
+        {
+            let opened = inner.unseal(&identity.host_id, generation, sealed).await;
+            let mut core = inner.core.lock().await;
+            if let BrokerState::Locked { gone: false, .. } = core.state {
+                let registration = std::mem::replace(&mut core.state, BrokerState::Loading).registration();
+                core.state = boot_state(registration, opened, scopes, generation, status);
+                inner.publish(&core);
+            }
+        }
         self.login_state()
     }
 
@@ -637,15 +628,36 @@ impl ChatgptBroker {
     }
 }
 
-/// What a row without a held token reads as at boot; a row that fits none of them is unreadable.
-fn boot_state(registration: Option<Registration>, family: Option<TokenFamily>, status: store::Status) -> BrokerState {
+/// What a stored grant's refresh token became once its key was read.
+enum Unsealed {
+    None,
+    Token(Secret, StorageKind),
+    Locked { gone: bool },
+    Unreadable,
+}
+
+impl Unsealed {
+    fn kind(&self) -> Option<StorageKind> {
+        match self {
+            Self::Token(_, kind) => Some(*kind),
+            Self::Locked { .. } => Some(StorageKind::Wrapped),
+            Self::None | Self::Unreadable => None,
+        }
+    }
+}
+
+/// What a stored row reads as at boot; a row that fits none of these is unreadable.
+fn boot_state(registration: Option<Registration>, opened: Unsealed, scopes: Vec<String>, generation: u64, status: store::Status) -> BrokerState {
     use store::Status;
-    match (registration, family, status) {
-        (registration, None, Status::Ok) => BrokerState::SignedOut { registration },
-        (Some(registration), None, Status::Expired) => BrokerState::Expired { registration, reregister: false },
-        (Some(registration), None, Status::Reregister) => BrokerState::Expired { registration, reregister: true },
-        (Some(registration), Some(family), Status::Ok | Status::RefreshStopped) => BrokerState::SignedIn { registration, family },
-        (Some(registration), Some(family), Status::NotEligible) => BrokerState::NotEligible { registration, refresh: family.refresh },
+    match (registration, opened, status) {
+        (registration, Unsealed::None, Status::Ok) => BrokerState::SignedOut { registration },
+        (Some(registration), Unsealed::None, Status::Expired) => BrokerState::Expired { registration, reregister: false },
+        (Some(registration), Unsealed::None, Status::Reregister) => BrokerState::Expired { registration, reregister: true },
+        (Some(registration), Unsealed::Token(refresh, _), Status::Ok | Status::RefreshStopped) => {
+            BrokerState::SignedIn { registration, family: TokenFamily { access: None, refresh, generation, scopes } }
+        }
+        (Some(registration), Unsealed::Token(refresh, _), Status::NotEligible) => BrokerState::NotEligible { registration, refresh },
+        (Some(registration), Unsealed::Locked { gone }, Status::Ok | Status::RefreshStopped | Status::NotEligible) => BrokerState::Locked { registration, gone },
         _ => BrokerState::Unreadable,
     }
 }
@@ -664,6 +676,29 @@ impl Inner {
     fn store<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> Result<T, store::Unreadable> {
         let db = self.db.lock().expect("the store lock is never poisoned");
         db.as_ref().ok_or(store::Unreadable).and_then(|c| f(c).map_err(|_| store::Unreadable))
+    }
+
+    /// The stored refresh token, given to the redactor before anything uses it. A wrapped one
+    /// needs this build to wrap (a plain build cannot read it at all) and the key, read on a
+    /// blocking task with no lock held.
+    async fn unseal(&self, host_id: &HostId, generation: u64, sealed: store::Sealed) -> Unsealed {
+        let (refresh, kind) = match sealed {
+            store::Sealed::Plain(refresh) => {
+                eprintln!("GAP grant_plaintext_same_uid");
+                (refresh, StorageKind::Plain)
+            }
+            store::Sealed::Wrapped(_) if self.cfg.refresh_token_storage == StorageKind::Plain => return Unsealed::Locked { gone: true },
+            store::Sealed::Wrapped(blob) => match keys::read(&self.keys, false).await {
+                Err(KeyError::Locked) => return Unsealed::Locked { gone: false },
+                Err(KeyError::Gone) => return Unsealed::Locked { gone: true },
+                Ok(key) => match keys::open(&key, &host_id.0, generation, &blob) {
+                    Some(refresh) => (refresh, StorageKind::Wrapped),
+                    None => return Unsealed::Unreadable,
+                },
+            },
+        };
+        self.redactor.add(refresh.expose());
+        Unsealed::Token(refresh, kind)
     }
 
     /// Opens `login.sqlite` and reads its row, seeding `--registration`'s identity first.
@@ -787,6 +822,13 @@ impl Inner {
         let Some(sub) = sub else { return abandon(SignInError::IdTokenInvalid).await };
         let scopes: Vec<String> = body["scope"].as_str().unwrap_or_default().split_whitespace().map(String::from).collect();
         let expires_in = body["expires_in"].as_i64().unwrap_or(0);
+        let key = match cfg.refresh_token_storage {
+            StorageKind::Plain => None,
+            StorageKind::Wrapped => match keys::read(&self.keys, true).await {
+                Ok(key) => Some(key),
+                Err(_) => return abandon(SignInError::Refused(LoginRefusal::Locked)).await,
+            },
+        };
         let gate = match admission.admit().await {
             Ok(gate) => gate,
             Err(why) => return abandon(SignInError::Refused(why)).await,
@@ -808,11 +850,16 @@ impl Inner {
         let registration = Registration { client_id: client_id.clone(), issuer: Issuer(self.pinned.issuer().to_string()) };
         let eligible = scopes.contains(&cfg.plan_scope);
         let generation = core.generation + 1;
+        let wrapped = key.map(|key| keys::seal(&key, &identity.host_id.0, generation, &refresh));
+        let (blob, storage) = match &wrapped {
+            Some(sealed) => (sealed.as_slice(), StorageKind::Wrapped),
+            None => (refresh.expose().as_bytes(), StorageKind::Plain),
+        };
         let grant = store::Grant {
             account: &digest,
             registration: &registration,
-            refresh: refresh.expose().as_bytes(),
-            storage: StorageKind::Plain,
+            refresh: blob,
+            storage,
             generation,
             scopes: &scopes,
             consent_at,
@@ -823,10 +870,12 @@ impl Inner {
             drop(gate);
             return abandon(SignInError::Refused(LoginRefusal::Unavailable)).await;
         }
-        eprintln!("GAP grant_plaintext_same_uid");
+        if storage == StorageKind::Plain {
+            eprintln!("GAP grant_plaintext_same_uid");
+        }
         core.identity.as_mut().expect("made before the URL went out").account = Some(digest);
         core.generation = generation;
-        core.storage = StorageKind::Plain;
+        core.storage = storage;
         core.state = if eligible {
             let access = Access { token: access, expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(expires_in), earliest_refresh_at: None };
             BrokerState::SignedIn { registration, family: TokenFamily { access: Some(access), refresh, generation, scopes } }
@@ -905,6 +954,8 @@ mod store {
 
     pub(super) enum Sealed {
         Plain(Secret),
+        /// A nonce, the ciphertext and its tag (`keys::seal`).
+        Wrapped(Vec<u8>),
     }
 
     pub(super) struct Stored {
@@ -1029,10 +1080,14 @@ mod store {
             };
             let grant = match (self.refresh, self.storage.as_deref()) {
                 (None, None) => None,
-                (Some(refresh), Some("plain")) => {
-                    let refresh = String::from_utf8(refresh).map_err(|_| Unreadable)?;
+                (Some(refresh), Some(storage)) => {
+                    let sealed = match storage {
+                        "plain" => Sealed::Plain(Secret::new(String::from_utf8(refresh).map_err(|_| Unreadable)?)),
+                        "wrapped" => Sealed::Wrapped(refresh),
+                        _ => return Err(Unreadable),
+                    };
                     let scopes = self.scopes.unwrap_or_default().split_whitespace().map(String::from).collect();
-                    Some(Stored { sealed: Sealed::Plain(Secret::new(refresh)), scopes })
+                    Some(Stored { sealed, scopes })
                 }
                 _ => return Err(Unreadable),
             };
@@ -1116,9 +1171,63 @@ mod store {
 #[cfg(test)]
 mod storage {
     use super::*;
+    use zeroize::Zeroizing;
 
-    fn broker(dir: &Path, cfg: PlanConfig) -> ChatgptBroker {
-        ChatgptBroker::new(BrokerStore { dir: dir.into() }, Box::new(Keychain::default()), Box::leak(Box::new(cfg)), Arc::default(), None)
+    /// A plain build's tests never read a key.
+    pub(super) struct NoKey;
+
+    impl KeyStore for NoKey {
+        fn key(&self, _create: bool) -> Result<Zeroizing<[u8; 32]>, KeyError> {
+            Err(KeyError::Locked)
+        }
+    }
+
+    pub(super) fn broker(dir: &Path, cfg: PlanConfig) -> ChatgptBroker {
+        ChatgptBroker::new(BrokerStore { dir: dir.into() }, Box::new(NoKey), Box::leak(Box::new(cfg)), Arc::default(), None)
+    }
+
+    #[test]
+    fn a_wrapped_ciphertext_copied_from_another_row_or_generation_fails_to_open() {
+        let key = attempt::random::<32>();
+        let host = attempt::host_id();
+        let sealed = keys::seal(&key, &host, 7, &Secret::new("eyJrefresh.fake".into()));
+        assert_eq!(keys::open(&key, &host, 7, &sealed).map(|s| s.expose().to_string()), Some("eyJrefresh.fake".into()));
+        assert!(keys::open(&key, &attempt::host_id(), 7, &sealed).is_none(), "another row's host id");
+        assert!(keys::open(&key, &host, 8, &sealed).is_none(), "another generation");
+        assert!(keys::open(&attempt::random::<32>(), &host, 7, &sealed).is_none(), "another key");
+        let again = keys::seal(&key, &host, 7, &Secret::new("eyJrefresh.fake".into()));
+        assert_ne!(again[..12], sealed[..12], "a fresh nonce on every write");
+        let mut flipped = sealed.clone();
+        flipped[20] ^= 1;
+        assert!(keys::open(&key, &host, 7, &flipped).is_none(), "the tag covers the ciphertext");
+    }
+
+    /// Row 20's throwaway item, in a keychain file this test makes with a random password and
+    /// deletes; the user's keychains are never searched. User interaction is off, so a call that
+    /// would prompt fails at once, and every call also runs under a deadline.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_keychain_makes_reads_and_misses_its_key_in_a_keychain_file_the_test_made() {
+        use security_framework::os::macos::keychain::{CreateOptions, SecKeychain};
+        let _no_prompt = SecKeychain::disable_user_interaction().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alethio-grant-test.keychain-db");
+        let file = CreateOptions::new().password(&attempt::random_text()).create(&path).unwrap();
+        let keys = Arc::new(Keychain::in_file(file.clone()));
+        let read = |create: bool| {
+            let (keys, (tx, rx)) = (keys.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || tx.send(keys.key(create).map(|k| *k)));
+            rx.recv_timeout(Duration::from_secs(10)).expect("the Keychain answered without a prompt")
+        };
+        assert_eq!(read(false), Err(KeyError::Gone), "no item yet");
+        let made = read(true).unwrap();
+        assert_eq!(read(false), Ok(made));
+        assert_eq!(read(true), Ok(made), "create reads the item it finds");
+        let (_, item) = file.find_generic_password("Alethio node grant key", "alethio-node").unwrap();
+        item.delete();
+        assert_eq!(read(false), Err(KeyError::Gone));
+        let deleted = std::process::Command::new("security").arg("delete-keychain").arg(&path).status().unwrap();
+        assert!(deleted.success() && !path.exists());
     }
 
     #[tokio::test]

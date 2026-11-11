@@ -287,7 +287,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let plan_gateway = local.gateway.clone();
     let sup = Supervisor::new(store.clone(), Config { data_dir: data.clone(), work_root, paths, policy: Policy::AskUser, local });
     sup.set_max_live(max_live);
-    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain), plan, store.redactor.clone(), hooks.openai()));
+    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain::default()), plan, store.redactor.clone(), hooks.openai()));
     plan_gateway.set_plan(PlanDeps { broker: broker.clone(), plan, turns: sup.clone() });
     let sandbox = node_sandbox(&data, &work_root_for_providers, &harness_dir_for_providers);
     match &sandbox {

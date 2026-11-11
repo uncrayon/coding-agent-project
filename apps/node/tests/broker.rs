@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alethio_node::gateway::plan::{AccountBinding, PlanConfig, Reregistration};
-use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, GrantPresence, Keychain, StorageKind};
+use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, GrantPresence, KeyError, KeyStore, StorageKind};
 use alethio_node::logins::{Consent, LaunchGuard, SignInError, SignInStep, SignOutError, SignOutOpts};
 use alethio_node::redact::Redactor;
 use alethio_node::test_hooks::TestOpenai;
-use alethio_protocol::{LoginRefusal, LoginState};
+use alethio_protocol::{LoginDetail, LoginRefusal, LoginState};
 use common::fake_oauth::*;
 use common::seams::RecordingAdmission;
 use serde_json::{Value, json};
@@ -26,13 +26,59 @@ fn config(f: impl FnOnce(&mut PlanConfig)) -> &'static PlanConfig {
     Box::leak(Box::new(c))
 }
 
+/// A build that wraps the refresh token (§1.7 Storage, row 20's other outcome).
+fn wrapped() -> &'static PlanConfig {
+    config(|c| c.refresh_token_storage = StorageKind::Wrapped)
+}
+
 type Steps<'a> = Pin<Box<dyn Stream<Item = SignInStep> + 'a>>;
+
+/// Every test's `KeyStore`: the key it makes on the first `create`, an answer the test forces,
+/// and a switch that holds every read until cleared.
+#[derive(Default)]
+struct FakeKeys {
+    key: std::sync::Mutex<Option<[u8; 32]>>,
+    answer: std::sync::Mutex<Option<KeyError>>,
+    blocked: std::sync::atomic::AtomicBool,
+}
+
+impl FakeKeys {
+    fn answer(&self, a: Option<KeyError>) {
+        *self.answer.lock().unwrap() = a;
+    }
+}
+
+struct Keys(Arc<FakeKeys>);
+
+impl KeyStore for Keys {
+    fn key(&self, create: bool) -> Result<zeroize::Zeroizing<[u8; 32]>, KeyError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        while self.0.blocked.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(a) = *self.0.answer.lock().unwrap() {
+            return Err(a);
+        }
+        let mut key = self.0.key.lock().unwrap();
+        match (*key, create) {
+            (Some(k), _) => Ok(zeroize::Zeroizing::new(k)),
+            (None, true) => {
+                let mut k = [0u8; 32];
+                getrandom::fill(&mut k).unwrap();
+                *key = Some(k);
+                Ok(zeroize::Zeroizing::new(k))
+            }
+            (None, false) => Err(KeyError::Gone),
+        }
+    }
+}
 
 struct Rig {
     fake: FakeOauth,
     broker: ChatgptBroker,
     adm: Arc<RecordingAdmission>,
     redactor: Arc<Redactor>,
+    keys: Arc<FakeKeys>,
     cfg: &'static PlanConfig,
     dir: tempfile::TempDir,
 }
@@ -42,24 +88,32 @@ async fn rig() -> Rig {
 }
 
 async fn rig_with(cfg: &'static PlanConfig) -> Rig {
+    rig_with_keys(cfg, Arc::default()).await
+}
+
+async fn rig_with_keys(cfg: &'static PlanConfig, keys: Arc<FakeKeys>) -> Rig {
     let fake = FakeOauth::start().await;
     let dir = tempfile::tempdir().unwrap();
     let redactor = Arc::new(Redactor::default());
-    let broker = broker_in(dir.path(), &fake.url, cfg, redactor.clone()).await;
-    Rig { broker, fake, adm: RecordingAdmission::new(), redactor, cfg, dir }
+    let broker = broker_in(dir.path(), &fake.url, cfg, redactor.clone(), &keys).await;
+    Rig { broker, fake, adm: RecordingAdmission::new(), redactor, keys, cfg, dir }
 }
 
-/// A started broker on `dir`, talking to the fake at `openai`.
-async fn broker_in(dir: &Path, openai: &str, cfg: &'static PlanConfig, redactor: Arc<Redactor>) -> ChatgptBroker {
+/// A broker on `dir`, talking to the fake at `openai`, not yet started.
+fn new_broker(dir: &Path, openai: &str, cfg: &'static PlanConfig, redactor: Arc<Redactor>, keys: &Arc<FakeKeys>) -> ChatgptBroker {
     let test = TestOpenai { openai: Some(openai.to_string()), registration: None };
-    let broker = ChatgptBroker::new(BrokerStore { dir: dir.into() }, Box::new(Keychain::default()), cfg, redactor, Some(test));
+    ChatgptBroker::new(BrokerStore { dir: dir.into() }, Box::new(Keys(keys.clone())), cfg, redactor, Some(test))
+}
+
+async fn broker_in(dir: &Path, openai: &str, cfg: &'static PlanConfig, redactor: Arc<Redactor>, keys: &Arc<FakeKeys>) -> ChatgptBroker {
+    let broker = new_broker(dir, openai, cfg, redactor, keys);
     broker.start().await;
     broker
 }
 
 async fn broker_for(openai: &str, cfg: &'static PlanConfig) -> (ChatgptBroker, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    (broker_in(dir.path(), openai, cfg, Arc::default()).await, dir)
+    (broker_in(dir.path(), openai, cfg, Arc::default(), &Arc::default()).await, dir)
 }
 
 async fn sign_out(broker: &ChatgptBroker, o: SignOutOpts) -> Result<(), SignOutError> {
@@ -83,7 +137,7 @@ fn discovery(base: &str) -> Value {
 }
 
 async fn next(steps: &mut Steps<'_>) -> SignInStep {
-    tokio::time::timeout(Duration::from_secs(10), steps.next()).await.expect("a step in time").expect("the attempt ends with a step")
+    tokio::time::timeout(Duration::from_secs(15), steps.next()).await.expect("a step in time").expect("the attempt ends with a step")
 }
 
 fn outcome(step: SignInStep) -> Result<(), (SignInError, bool)> {
@@ -97,8 +151,14 @@ fn outcome(step: SignInStep) -> Result<(), (SignInError, bool)> {
 impl Rig {
     /// The node restarts: a new broker on the same data dir, started.
     async fn restart(&mut self) {
+        self.restart_as(self.cfg).await;
+    }
+
+    /// The node restarts as another build.
+    async fn restart_as(&mut self, cfg: &'static PlanConfig) {
+        self.cfg = cfg;
         self.redactor = Arc::default();
-        self.broker = broker_in(self.dir.path(), &self.fake.url, self.cfg, self.redactor.clone()).await;
+        self.broker = broker_in(self.dir.path(), &self.fake.url, cfg, self.redactor.clone(), &self.keys).await;
     }
 
     fn login_db(&self) -> PathBuf {
@@ -606,9 +666,10 @@ mod signin {
             std::fs::write(&file, json!({"client_id": "oaiapp_dev", "host_id": host}).to_string()).unwrap();
             let test = TestOpenai { openai: Some(fake.url.clone()), registration: Some(file) };
             let cfg = config(|_| {});
-            let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain::default()), cfg, Arc::default(), Some(test));
+            let keys = Arc::<FakeKeys>::default();
+            let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keys(keys.clone())), cfg, Arc::default(), Some(test));
             broker.start().await;
-            let r = Rig { fake, broker, adm: RecordingAdmission::new(), redactor: Arc::default(), cfg, dir };
+            let r = Rig { fake, broker, adm: RecordingAdmission::new(), redactor: Arc::default(), keys, cfg, dir };
             assert_eq!(r.sign_in().await, Ok(()));
             let a = &r.authorizes()[0].params;
             assert_eq!((a["client_id"].as_str(), a["ext_agent_host_id"].as_str(), a.get("agent_name_hint")), ("oaiapp_dev", host, None));
@@ -684,6 +745,16 @@ mod signin {
             assert_eq!(r.refused().await, LoginRefusal::AlreadySignedIn);
             assert_eq!(r.fake.seen("/.well-known/openid-configuration").len(), fetched, "refused before any request");
             assert_eq!(r.adm.admits(), 4, "refused before admission");
+
+            let mut r = rig_with(wrapped()).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            for (key, detail) in [(KeyError::Locked, LoginDetail::Locked), (KeyError::Gone, LoginDetail::KeyGone)] {
+                r.keys.answer(Some(key));
+                r.restart().await;
+                assert_eq!(r.broker.detail(), Some(detail));
+                assert_eq!(r.refused().await, LoginRefusal::AlreadySignedIn, "locked, {detail:?}");
+            }
+            assert_eq!(r.adm.admits(), 2, "the wrapped rig's one sign-in");
         }
 
         #[tokio::test]
@@ -1136,6 +1207,206 @@ mod storage {
         for t in &tokens {
             assert!(!printed.contains(t.as_str()), "the node log holds a token");
             assert!(events.iter().all(|e| !e.contains(t.as_str())), "an event holds a token");
+        }
+    }
+
+    mod keys {
+        use super::*;
+        use rusqlite::types::Value::{Blob, Integer, Null};
+
+        async fn within<F: Future>(what: &str, f: F) -> F::Output {
+            tokio::time::timeout(Duration::from_secs(1), f).await.unwrap_or_else(|_| panic!("{what} waited"))
+        }
+
+        #[tokio::test]
+        async fn the_wrapped_path_stores_ciphertext_only_and_the_plain_path_prints_gap_grant_plaintext_same_uid() {
+            let test = "storage::keys::the_wrapped_path_stores_ciphertext_only_and_the_plain_path_prints_gap_grant_plaintext_same_uid";
+            let Some(log) = node_log_in_child(test) else { return };
+            let mut r = rig_with(wrapped()).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            let [_, refresh, _] = newest(&r);
+            assert_eq!(holders(r.dir.path(), &refresh), Vec::<String>::new(), "no file holds it");
+            assert_eq!(column(&r.login_db(), "storage"), text("wrapped"));
+            let Blob(sealed) = column(&r.login_db(), "refresh") else { panic!("a blob") };
+            assert_eq!(sealed.len(), 12 + refresh.len() + 16, "a nonce, the ciphertext and the tag");
+            assert_eq!(r.broker.grant(), GrantPresence::Stored(StorageKind::Wrapped));
+            r.restart().await;
+            assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh, "the key opened the stored token");
+            assert!(!std::fs::read_to_string(&log).unwrap().contains("GAP grant_plaintext_same_uid"), "the wrapped path is no GAP");
+
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            let [_, refresh, _] = newest(&r);
+            assert_eq!(holders(r.dir.path(), &refresh), ["login.sqlite"]);
+            assert_eq!(std::fs::read_to_string(&log).unwrap().matches("GAP grant_plaintext_same_uid\n").count(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_wrapped_row_is_never_rewritten_plain() {
+            let mut r = rig_with(wrapped()).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            let sealed = column(&r.login_db(), "refresh");
+            r.restart_as(config(|_| {})).await;
+            assert_eq!((r.broker.login_state(), r.broker.detail()), (LoginState::Unavailable, Some(LoginDetail::KeyGone)), "a plain build cannot read it");
+            assert_eq!(r.broker.grant(), GrantPresence::Stored(StorageKind::Wrapped));
+            assert_eq!(r.refused().await, LoginRefusal::AlreadySignedIn);
+            assert_eq!(r.broker.check().await, LoginState::Unavailable);
+            assert_eq!((column(&r.login_db(), "storage"), column(&r.login_db(), "refresh")), (text("wrapped"), sealed));
+            r.restart_as(wrapped()).await;
+            assert_eq!(r.broker.login_state(), LoginState::SignedIn, "the wrapping build reads it intact");
+
+            let mut r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            r.restart_as(wrapped()).await;
+            assert_eq!((r.broker.login_state(), r.broker.grant()), (LoginState::SignedIn, GrantPresence::Stored(StorageKind::Plain)), "a wrapping build reads a plain row");
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(column(&r.login_db(), "storage"), text("wrapped"), "and wraps its next grant write");
+        }
+
+        #[tokio::test]
+        async fn a_locked_denied_or_missing_key_reads_unavailable_and_keeps_the_row_with_detail_locked_or_key_gone() {
+            let mut r = rig_with(wrapped()).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            let sealed = column(&r.login_db(), "refresh");
+            let cases = [("locked or denied", KeyError::Locked, LoginDetail::Locked), ("missing", KeyError::Gone, LoginDetail::KeyGone)];
+            for (why, key, detail) in cases {
+                r.keys.answer(Some(key));
+                r.restart().await;
+                let seen = (r.broker.login_state(), r.broker.detail(), r.broker.on(), r.broker.grant());
+                assert_eq!(seen, (LoginState::Unavailable, Some(detail), true, GrantPresence::Stored(StorageKind::Wrapped)), "{why}");
+                assert_eq!(r.broker.check().await, LoginState::Unavailable, "{why}");
+                assert_eq!(column(&r.login_db(), "refresh"), sealed, "{why}: the row is kept");
+            }
+            assert!(r.fake.seen("/oauth/revoke").is_empty());
+            r.keys.answer(None);
+            r.restart().await;
+            assert_eq!((r.broker.login_state(), r.broker.detail()), (LoginState::SignedIn, None));
+        }
+
+        /// One refresh and one models fetch follow in B1c's `check`.
+        #[tokio::test]
+        async fn a_check_that_reads_the_key_again_goes_to_signed_in() {
+            let mut r = rig_with(wrapped()).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            let [_, refresh, _] = newest(&r);
+            r.keys.answer(Some(KeyError::Locked));
+            r.restart().await;
+            assert_eq!(r.broker.check().await, LoginState::Unavailable);
+            assert_eq!(r.broker.detail(), Some(LoginDetail::Locked));
+            r.keys.answer(None);
+            assert_eq!(r.broker.check().await, LoginState::SignedIn);
+            assert_eq!((r.broker.detail(), r.broker.grant()), (None, GrantPresence::Stored(StorageKind::Wrapped)));
+            assert_eq!(r.redactor.text(&refresh).0, alethio_node::redact::SECRET, "the opened token went to the redactor");
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh);
+
+            assert_eq!(r.sign_in().await, Ok(()));
+            r.keys.answer(Some(KeyError::Locked));
+            r.restart().await;
+            r.keys.answer(Some(KeyError::Gone));
+            assert_eq!(r.broker.check().await, LoginState::Unavailable);
+            assert_eq!(r.broker.detail(), Some(LoginDetail::KeyGone), "a check that finds the item gone");
+        }
+
+        #[tokio::test]
+        async fn a_key_store_that_blocks_past_the_deadline_reads_locked_and_holds_neither_the_gate_nor_the_state_mutex() {
+            let r = rig_with(wrapped()).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+            let booting = new_broker(r.dir.path(), &r.fake.url, wrapped(), Arc::default(), &r.keys);
+            let signing = rig_with_keys(wrapped(), r.keys.clone()).await;
+            r.keys.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+            let begun = std::time::Instant::now();
+            let (boot, signed, ()) = tokio::join!(booting.start(), signing.sign_in(), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let gate = tokio::sync::Mutex::new(());
+                let guard = LaunchGuard(gate.lock().await);
+                let begin = booting.begin_sign_out(SignOutOpts::default(), &guard);
+                assert_eq!(within("sign-out during the boot's key read", begin).await.err(), Some(SignOutError::Busy));
+                assert_eq!((booting.login_state(), booting.on(), booting.grant()), (LoginState::Unavailable, true, GrantPresence::Unreadable));
+                assert_eq!(signing.fake.seen("/jwks").len(), 1, "the attempt reached its commit");
+                assert_eq!(signing.adm.admits(), 1, "the commit reads the key before admit takes the gate");
+                assert!(signing.adm.gate.try_lock().is_ok(), "the gate is free");
+                assert_eq!(within("a second sign-in", signing.refused()).await, LoginRefusal::Busy, "the state mutex is free");
+            });
+            r.keys.blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+            let waited = begun.elapsed();
+            assert!(waited >= Duration::from_secs(10) && waited < Duration::from_secs(15), "{waited:?}");
+            assert_eq!(boot, GrantPresence::Stored(StorageKind::Wrapped));
+            assert_eq!((booting.login_state(), booting.detail()), (LoginState::Unavailable, Some(LoginDetail::Locked)));
+            assert_eq!(signed, Err((SignInError::Refused(LoginRefusal::Locked), false)));
+            signing.assert_revoked_last("oaiapp_fake1");
+            assert_eq!((signing.broker.login_state(), column(&signing.login_db(), "refresh")), (LoginState::SignedOut, Null));
+        }
+
+        #[tokio::test]
+        async fn a_wrapped_ciphertext_copied_from_another_row_or_generation_fails_to_open() {
+            let keys = Arc::<FakeKeys>::default();
+            let (mut a, mut b) = (rig_with_keys(wrapped(), keys.clone()).await, rig_with_keys(wrapped(), keys).await);
+            assert_eq!(a.sign_in().await, Ok(()));
+            assert_eq!(b.sign_in().await, Ok(()));
+            let (a_sealed, b_sealed) = (column(&a.login_db(), "refresh"), column(&b.login_db(), "refresh"));
+            let set = |r: &Rig, v: &rusqlite::types::Value, generation: i64| {
+                let conn = rusqlite::Connection::open(r.login_db()).unwrap();
+                conn.execute("UPDATE chatgpt_login SET refresh = ?1, generation = ?2 WHERE id = 1", rusqlite::params![v, generation]).unwrap();
+            };
+            set(&b, &a_sealed, 1);
+            b.restart().await;
+            assert_eq!((b.broker.grant(), b.broker.login_state()), (GrantPresence::Unreadable, LoginState::Unavailable), "another node's row, same key");
+            set(&b, &b_sealed, 2);
+            b.restart().await;
+            assert_eq!(b.broker.grant(), GrantPresence::Unreadable, "another generation");
+            set(&b, &b_sealed, 1);
+            b.restart().await;
+            assert_eq!((b.broker.grant(), b.broker.login_state()), (GrantPresence::Stored(StorageKind::Wrapped), LoginState::SignedIn));
+            a.restart().await;
+            assert_eq!(a.broker.login_state(), LoginState::SignedIn);
+            assert_eq!(column(&a.login_db(), "generation"), Integer(1));
+        }
+
+        #[test]
+        fn the_keychain_is_reached_only_through_key_store_and_every_test_uses_its_fake() {
+            fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        rust_files(&path, out);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        out.push(path);
+                    }
+                }
+            }
+            let node = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut files = vec![];
+            rust_files(&node.join("src"), &mut files);
+            rust_files(&node.join("tests"), &mut files);
+            let naming = |needle: &str| -> Vec<String> {
+                let mut found: Vec<String> = files
+                    .iter()
+                    .filter(|f| std::fs::read_to_string(f).unwrap().contains(needle))
+                    .map(|f| f.strip_prefix(node).unwrap().display().to_string())
+                    .collect();
+                found.sort();
+                found
+            };
+            assert_eq!(naming(concat!("security", "_framework")), ["src/logins/chatgpt.rs", "src/logins/chatgpt/keys.rs"]);
+            let broker_rs = std::fs::read_to_string(node.join("src/logins/chatgpt.rs")).unwrap();
+            let tests_start = broker_rs.find("#[cfg(test)]
+mod storage").unwrap();
+            assert!(broker_rs.find(concat!("security", "_framework")).unwrap() > tests_start, "chatgpt.rs names it only in the Keychain's own test");
+            assert_eq!(naming(concat!("(Keychain", "::default()")), ["src/main.rs"], "the node itself, never a test");
+            assert_eq!(naming(concat!("Keychain", "::in_file(")), ["src/logins/chatgpt.rs"], "the Keychain's own test, on a keychain file it made");
+            let brokers = naming(concat!("ChatgptBroker", "::new("));
+            assert_eq!(brokers, ["src/logins/chatgpt.rs", "src/main.rs", "tests/broker.rs", "tests/secret_refresh.rs"]);
+            for f in brokers.iter().filter(|f| *f != "src/main.rs") {
+                let text = std::fs::read_to_string(node.join(f)).unwrap();
+                let calls: Vec<&str> = text.lines().filter(|l| l.contains(concat!("ChatgptBroker", "::new("))).collect();
+                assert!(!calls.is_empty() && calls.iter().all(|l| !l.contains("Keychain")), "{f} builds every broker on a fake: {calls:?}");
+            }
         }
     }
 }

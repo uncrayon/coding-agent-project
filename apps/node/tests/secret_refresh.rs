@@ -43,9 +43,17 @@ async fn a_secret_set_after_serve_starts_is_redacted_by_exact_value_within_2_s()
 /// secrets table, so neither `secrets list` nor the redactor's `all_values` sees it.
 #[tokio::test(flavor = "multi_thread")]
 async fn secrets_list_and_all_values_never_show_the_login_row() {
-    use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
+    use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, KeyError, KeyStore};
     use alethio_node::logins::{Consent, SignInStep};
     use futures::StreamExt;
+
+    /// The plain build never reads a key.
+    struct NoKey;
+    impl KeyStore for NoKey {
+        fn key(&self, _create: bool) -> Result<zeroize::Zeroizing<[u8; 32]>, KeyError> {
+            Err(KeyError::Locked)
+        }
+    }
 
     let dir = temp_dir("login-row");
     let db = dir.join("node.sqlite");
@@ -54,7 +62,7 @@ async fn secrets_list_and_all_values_never_show_the_login_row() {
     let fake = common::fake_oauth::FakeOauth::start().await;
     let test = alethio_node::test_hooks::TestOpenai { openai: Some(fake.url.clone()), registration: None };
     let cfg = Box::leak(Box::new(alethio_node::gateway::plan::PlanConfig::bundled()));
-    let broker = ChatgptBroker::new(BrokerStore { dir: dir.clone() }, Box::new(Keychain::default()), cfg, Arc::default(), Some(test));
+    let broker = ChatgptBroker::new(BrokerStore { dir: dir.clone() }, Box::new(NoKey), cfg, Arc::default(), Some(test));
     broker.start().await;
     let mut steps = Box::pin(broker.sign_in(Consent { background_use: true }, common::seams::RecordingAdmission::new()).await.unwrap());
     let Some(SignInStep::OpenBrowser { url }) = steps.next().await else { panic!("OpenBrowser first") };
