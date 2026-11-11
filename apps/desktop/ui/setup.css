@@ -50,3 +50,14 @@ button.small { min-height: 28px; font-size: 12px; }
 .switch { display: flex; gap: 8px; align-items: center; margin-top: 10px; font-size: 13px; }
 .confirm { margin-top: 8px; padding: 8px; border: 1px solid var(--status-failed); border-radius: var(--radius-sm); }
 .detail { font-size: 12px; color: var(--ink-muted); margin-top: 6px; }
+.login { display: grid; gap: 8px; }
+.login + .login { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.login h3 { font-size: 14px; margin: 0; }
+.login p { margin: 0; }
+.login .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.login[data-view=signed_in] .dot, .login[data-view=signing_in] .dot { --c: var(--status-done); }
+.login[data-view=signing_in] .dot { --c: var(--status-running); }
+.login[data-view=expired] .dot, .login[data-view=locked] .dot, .login[data-view=backoff] .dot, .login[data-view=refresh_stopped] .dot, .login[data-view=unavailable] .dot { --c: var(--status-waiting); }
+.login[data-view=not_eligible] .dot, .login[data-view=key_gone] .dot, .login[data-view=sandbox_failed] .dot { --c: var(--status-failed); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.link { background: none; border: 0; padding: 0; min-height: 0; color: var(--accent); text-decoration: underline; }

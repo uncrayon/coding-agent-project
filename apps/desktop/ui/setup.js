@@ -13,7 +13,7 @@ function h(tag, attrs, ...kids) {
     else if (k === "class") el.className = v;
     else el.setAttribute(k, v === true ? "" : String(v));
   }
-  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
+  for (const kid of kids.flat(Infinity)) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
   return el;
 }
 
@@ -241,6 +241,233 @@ function harnessChips(s) {
   });
 }
 
+// Your logins (docs/M5.2-PLAN.md §4). The words come from `login_labels` (login-policy.json); the
+// buttons call the shell, which runs the node's `logins` commands. The window never opens an
+// address: Manage and Open again name a link and the shell opens it.
+const BREAKS = "Agents cannot read your SSH keys, npm token or gh login, so git push over SSH and private package installs fail inside a session.";
+let loginLabels = null;
+const loginUi = {};
+const lui = (p) => (loginUi[p] ??= { consent: false, signingIn: false, confirmOut: null, confirmStop: false, failure: null });
+
+const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (m, k) => vars[k] ?? m);
+const list = (xs) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
+const errorText = (e) => String(e).replace(/^Error: /, "");
+
+/** The variant a row shows: `data-state` is the node's LoginState, `data-view` is what to say about it. */
+function loginViewName(l) {
+  if (l.sign_in?.t === "browser" || lui(l.provider).signingIn) return "signing_in";
+  if (l.state === "unavailable" && ["locked", "key_gone", "refresh_stopped", "backoff"].includes(l.detail)) return l.detail;
+  if (l.state === "signed_out" && l.detail === "revoke_failed") return "revoke_failed";
+  return l.state;
+}
+
+async function loginAct(cmd, args) {
+  $("login-error").textContent = "";
+  try {
+    await invoke(cmd, args);
+  } catch (e) {
+    $("login-error").textContent = errorText(e);
+  }
+  await poll();
+}
+
+async function startSignIn(l) {
+  const u = lui(l.provider);
+  u.failure = null;
+  u.signingIn = true;
+  $("login-error").textContent = "";
+  render();
+  try {
+    const r = await invoke("chatgpt_sign_in", { req: { consent_background_use: u.consent } });
+    if (r.t === "done") u.consent = false;
+    else if (r.t === "node_not_running") u.failure = { why: "node_not_running" };
+    else u.failure = { why: r.why, revoke_failed: r.revoke_failed ?? false };
+  } catch (e) {
+    $("login-error").textContent = errorText(e);
+  }
+  u.signingIn = false;
+  await poll();
+  render();
+}
+
+async function signOut(l, opts) {
+  const u = lui(l.provider);
+  u.confirmOut = null;
+  u.failure = null;
+  $("login-error").textContent = "";
+  try {
+    const r = await invoke("chatgpt_sign_out", { req: opts });
+    if (r.kind === "ok") u.failure = r.revoke_failed ? { why: "revoke_failed" } : null;
+    else if (r.why === "locked") u.confirmOut = { forget: opts.forget_registration, locked: true };
+    else u.failure = { why: `sign_out_${r.why}` };
+  } catch (e) {
+    $("login-error").textContent = errorText(e);
+  }
+  await poll();
+  render();
+}
+
+function failureNote(L, f) {
+  if (!f) return null;
+  const quiet = ["cancelled", "consent_required", "unsandboxed_sessions_live"];
+  const words = {
+    port_busy: L.port_busy,
+    other_account: L.other_account,
+    revoke_failed: L.revoke_failed,
+    "exchange:invalid_client": L.reregister,
+    timeout: "The sign-in timed out. Try again.",
+    denied: "The sign-in was not approved. Try again.",
+    node_not_running: "Alethio is still starting. Try again in a moment.",
+    unexpected_address: "The sign-in did not start: the address it gave was not one this window opens.",
+  };
+  const text = quiet.includes(f.why) ? null : (words[f.why] ?? `The sign-in did not finish (${f.why}).`);
+  const out = [];
+  if (text) out.push(h("p", { class: "warn", role: "alert", "data-testid": "login-openai-failure", "data-why": f.why }, text));
+  if (f.revoke_failed && f.why !== "revoke_failed") out.push(h("p", { class: "warn", "data-testid": "login-openai-revoke-failed" }, L.revoke_failed));
+  return out;
+}
+
+function unsandboxedNotice(l) {
+  const u = lui(l.provider);
+  const n = l.unsandboxed_live;
+  const text =
+    n === 1
+      ? "1 session on this computer started before any login was on and runs without the sandbox. Finish or stop it, then try again."
+      : `${n} sessions on this computer started before any login was on and run without the sandbox. Finish or stop them, then try again.`;
+  return [
+    h("p", { class: "warn", "data-testid": "login-unsandboxed-live" }, text),
+    u.confirmStop
+      ? h(
+          "div",
+          { class: "confirm" },
+          h("p", {}, "Stop these sessions? Whatever they are doing ends."),
+          h(
+            "div",
+            { class: "row" },
+            h("button", { "data-testid": "login-unsandboxed-stop-confirm", on: { click: () => ((u.confirmStop = false), loginAct("stop_unsandboxed")) } }, "Stop them"),
+            h("button", { "data-testid": "login-unsandboxed-stop-cancel", on: { click: () => ((u.confirmStop = false), render()) } }, "Cancel"),
+          ),
+        )
+      : h("button", { "data-testid": "login-unsandboxed-stop", class: "small", on: { click: () => ((u.confirmStop = true), render()) } }, "Stop them"),
+  ];
+}
+
+function signOutPanel(l, view) {
+  const u = lui(l.provider);
+  const c = u.confirmOut;
+  const locked = view === "locked" || c.locked;
+  const text = c.forget
+    ? "Sign out and forget this account? The entry you approved for this computer stays in the account's settings, Usage, for you to remove."
+    : c.locked
+      ? "Alethio still cannot read its key in your login keychain. Unlock the keychain and sign out again, or sign out anyway: the sign-in then stays listed in the account's settings, Usage, until you remove it."
+      : locked
+        ? "Unlock your login keychain first, so Alethio can disconnect this sign-in. If you cannot, sign out anyway: the sign-in then stays listed in the account's settings, Usage, until you remove it."
+        : view === "expired"
+          ? "Sign out? That turns the sandbox off on this computer."
+          : "Sign out? Sessions on this computer stop using your plan.";
+  return h(
+    "div",
+    { class: "confirm", "data-testid": "login-openai-sign-out-panel" },
+    h("p", {}, text),
+    h(
+      "div",
+      { class: "row" },
+      h("button", { "data-testid": "login-openai-sign-out-confirm", on: { click: () => signOut(l, { forget_registration: c.forget, without_revoking: false }) } }, c.forget ? "Sign out and forget" : "Sign out"),
+      locked ? h("button", { "data-testid": "login-openai-sign-out-anyway", on: { click: () => signOut(l, { forget_registration: c.forget, without_revoking: true }) } }, "Sign out anyway") : null,
+      h("button", { "data-testid": "login-openai-sign-out-cancel", on: { click: () => ((u.confirmOut = null), render()) } }, "Cancel"),
+    ),
+  );
+}
+
+function loginRow(l) {
+  const L = loginLabels?.[l.provider];
+  if (!L) return null;
+  const u = lui(l.provider);
+  const view = loginViewName(l);
+  const t = (id) => `login-${l.provider}-${id}`;
+  const btn = (id, label, fn, cls) => h("button", { "data-testid": t(id), class: cls ?? "small", on: { click: fn } }, label);
+  const manage = () => btn("manage", L.manage, () => loginAct("open_link", { req: { link: "manage" } }), "link");
+  const check = () => btn("check", "Check", () => loginAct("logins_check"));
+  const used = list(l.used_by);
+  const signInForm = () => {
+    const button = h("button", { "data-testid": t("sign-in"), class: "primary", disabled: !u.consent || l.unsandboxed_live > 0, on: { click: () => startSignIn(l) } }, L.button);
+    const box = h("input", { type: "checkbox", "data-testid": t("consent"), checked: u.consent });
+    box.addEventListener("change", () => {
+      u.consent = box.checked;
+      button.disabled = !u.consent || l.unsandboxed_live > 0;
+    });
+    return [l.unsandboxed_live > 0 ? unsandboxedNotice(l) : null, h("label", { class: "switch" }, box, L.consent), button];
+  };
+  const body = [];
+  const say = (text, attrs) => body.push(h("p", attrs ?? {}, text));
+  switch (view) {
+    case "signing_in":
+      say("Finish signing in in your browser.", { "data-testid": t("waiting") });
+      body.push(h("div", { class: "actions" }, btn("reopen", "Open again", () => loginAct("open_link", { req: { link: "sign_in" } })), btn("cancel", "Cancel", () => loginAct("chatgpt_cancel"))));
+      say("New sessions on this computer already run in the sandbox.", { class: "note" });
+      break;
+    case "signed_out":
+    case "revoke_failed":
+      if (view === "revoke_failed") say(L.revoke_failed, { class: "warn", "data-testid": t("revoke-failed") });
+      body.push(failureNote(L, u.failure));
+      say(fill(L.intro, { used_by: used }));
+      say(fill(L.sandbox_note, { breaks: BREAKS }), { class: "note", "data-testid": t("sandbox-note") });
+      body.push(signInForm());
+      if (u.failure?.why === "other_account") body.push(btn("forget", "Sign out and forget this account", () => ((u.confirmOut = { forget: true }), render())));
+      break;
+    case "signed_in":
+      say(fill(L.signed_in, { used_by: used }));
+      body.push(h("div", { class: "actions" }, manage()));
+      break;
+    case "expired":
+      say(L.expired);
+      body.push(failureNote(L, u.failure));
+      body.push(signInForm());
+      break;
+    case "not_eligible":
+      say(L.not_eligible);
+      body.push(h("div", { class: "actions" }, manage()));
+      break;
+    case "unavailable":
+      say(L.unavailable);
+      body.push(h("div", { class: "actions" }, manage(), check()));
+      break;
+    case "locked":
+    case "key_gone":
+    case "refresh_stopped":
+    case "backoff":
+      say(L[view], { "data-testid": t("detail") });
+      body.push(h("div", { class: "actions" }, check()));
+      break;
+    case "sandbox_failed":
+      say("The sandbox check failed on this computer, so logins are off and every session here is refused until a Check passes or you sign out.");
+      body.push(h("div", { class: "actions" }, check()));
+      break;
+    case "no_sandbox":
+      say("Not available on Linux yet.");
+      break;
+    default:
+      say(view);
+  }
+  if (view !== "signing_in" && view !== "no_sandbox" && l.sign_out_offered) {
+    if (!u.confirmOut) body.push(h("div", { class: "actions" }, btn("sign-out", "Sign out", () => ((u.confirmOut = { forget: false }), render()))));
+  }
+  if (u.confirmOut && view !== "signing_in") body.push(signOutPanel(l, view));
+  return h("div", { class: "login", "data-testid": `login-${l.provider}`, "data-state": l.state, "data-view": view }, h("h3", {}, h("span", { class: "dot" }), L.title), body);
+}
+
+function loginsKey(logins) {
+  const ui = Object.fromEntries(Object.entries(loginUi).map(([p, u]) => [p, { ...u, consent: undefined }]));
+  // The sign-in address is the shell's; the window needs only to know that one is waiting.
+  return JSON.stringify([logins.map((l) => ({ ...l, sign_in: l.sign_in?.t })), ui, loginLabels !== null]);
+}
+
+function loginsBlock(s) {
+  const logins = s.logins ?? [];
+  $("logins-section").hidden = logins.length === 0 || loginLabels === null;
+  put($("logins"), loginsKey(logins), () => logins.map(loginRow));
+}
+
 function render() {
   const s = status;
   if (!s) return;
@@ -254,6 +481,7 @@ function render() {
   put($("provider"), JSON.stringify(s.keys.map((k) => k.provider)), () => s.keys.map((k) => h("option", { value: k.provider }, k.provider)));
   put($("keys"), JSON.stringify(s.keys), () => s.keys.filter((k) => k.set).map((k) => h("p", { "data-testid": "key-saved", "data-provider": k.provider }, `Key saved for ${k.provider}`)));
   $("key-where").textContent = `Keys are stored in ${s.data_dir}, which any program you run as this user, agents included, can read.`;
+  loginsBlock(s);
   put($("claude"), JSON.stringify(s.claude), () => claudeBlock(s));
   put($("stack"), JSON.stringify([s.sidecars, s.node]), () => stackBlock(s));
   put($("harnesses"), JSON.stringify(s.harnesses), () => harnessChips(s));
@@ -283,6 +511,14 @@ $("key-form").addEventListener("submit", async (e) => {
 });
 $("lan").addEventListener("change", (e) => act("set_lan", { on: e.target.checked }));
 $("open-main").addEventListener("click", () => act("open_main"));
+
+invoke("login_labels").then(
+  (l) => {
+    loginLabels = l;
+    render();
+  },
+  (e) => ($("login-error").textContent = `login_labels: ${e}`),
+);
 
 setInterval(() => document.visibilityState === "visible" && poll(), 1000);
 poll();
