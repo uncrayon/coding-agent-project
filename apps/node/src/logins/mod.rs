@@ -91,7 +91,7 @@ pub enum SignInStep {
 
 /// The phone's `SetLogin` `sign_out` is `default()`. `without_revoking` is "Sign out anyway":
 /// node-local, it acts only from `Locked { gone: false }` and is ignored in every other state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SignOutOpts {
     pub forget_registration: bool,
@@ -239,8 +239,11 @@ impl Logins {
 
     /// The offer's state, or none while the provider is in the off list.
     pub fn offer(&self, p: LoginProvider) -> Option<LoginState> {
-        let off = matches!(&*self.off.borrow(), OffList::Read(l) if l.contains(&p));
-        (matches!(self.sandbox, Sandboxing::Absent) || !off).then(|| self.state(p))
+        (matches!(self.sandbox, Sandboxing::Absent) || !self.is_off(p)).then(|| self.state(p))
+    }
+
+    fn is_off(&self, p: LoginProvider) -> bool {
+        matches!(&*self.off.borrow(), OffList::Read(l) if l.contains(&p))
     }
 
     /// Decides the profile for every launch. Fails closed: an off list that cannot be read, or a
@@ -346,7 +349,7 @@ impl Logins {
         let login = LoginStatus {
             provider: p,
             state: self.state(p),
-            off: self.offer(p).is_none(),
+            off: self.is_off(p),
             detail: self.chatgpt.detail(),
             sign_out_offered: self.chatgpt.sign_out_offered(),
             unsandboxed_live: self.sessions().map_or(0, |s| s.unsandboxed_live()),

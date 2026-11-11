@@ -106,7 +106,7 @@ export const untilOffers = (ctx, harnesses, state, ms = 30_000) =>
     return harnesses.every((h) => o[h]?.state === state) && o;
   });
 
-/** `logins chatgpt sign-in --consent-background-use` against the fake: prints the URL, the fake approves, the node's listener completes it. */
+/** `logins chatgpt sign-in --consent-background-use` against the fake: its `open_browser` JSON line carries the URL, the fake approves, the node's listener completes it. */
 export async function signInThroughFake(ctx, { hold = false } = {}) {
   const { nodeBin, stack } = ctx;
   const proc = spawn(nodeBin, ["logins", "chatgpt", "sign-in", "--consent-background-use", "--data", stack.dirs.data], { env: stack.env, stdio: ["ignore", "pipe", "pipe"] });
@@ -114,7 +114,14 @@ export async function signInThroughFake(ctx, { hold = false } = {}) {
   proc.stdout.on("data", (d) => (out += d));
   proc.stderr.on("data", (d) => (out += d));
   const done = new Promise((r) => proc.on("exit", r));
-  const url = await until("the authorize URL", 20_000, () => out.match(/https?:\/\/\S+/)?.[0]);
+  const step = (line) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return null;
+    }
+  };
+  const url = await until("the authorize URL", 20_000, () => out.split("\n").map(step).find((s) => s?.step === "open_browser")?.url);
   const approve = async () => {
     const auth = await fetch(url, { redirect: "manual" });
     const back = auth.headers.get("location");

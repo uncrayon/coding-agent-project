@@ -7,10 +7,9 @@ mod common;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use alethio_node::gateway::{Gateway, GatewayProfile, pricing::PriceTable};
-use alethio_node::local_http::{Admin, PeerCheck, admin_routes, bind_node};
+use alethio_node::local_http::{PeerCheck, admin_routes};
 use alethio_node::tokens::{Grant, Tokens};
-use alethio_protocol::{HarnessId, NodeId, SessionId};
+use alethio_protocol::{HarnessId, SessionId};
 use common::logins::{Host, LoginsRig};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,15 +25,8 @@ struct Server {
 /// A loopback server with the admin routes; `peers` as the node passes them.
 async fn server(name: &str, peers: Option<PeerCheck>) -> Server {
     let rig = LoginsRig::new(name, Host::NoSandbox).await;
-    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
-    let store = Arc::new(alethio_node::outbox::Store::open(&rig.node_db(), node).unwrap());
-    let (providers, mcp) = alethio_node::secrets::open(&rig.node_db()).unwrap();
-    let tokens = Arc::new(Tokens::default());
-    let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, None, tokens.clone());
-    let hub = alethio_node::hub::Hub::new(store, mcp, alethio_node::hub::trust::TrustTable::new(&rig.node_db()));
-    let admin = Admin { node_token: NODE_TOKEN.into(), logins: rig.logins.clone() };
-    let s = bind_node(0, tokens.clone(), gateway, hub, peers, None, Some(admin)).await.unwrap();
-    Server { addr: s.addr, tokens, _rig: rig }
+    let (addr, tokens) = rig.admin_server(NODE_TOKEN, peers).await;
+    Server { addr, tokens, _rig: rig }
 }
 
 fn every_peer() -> [(&'static str, Option<PeerCheck>); 3] {

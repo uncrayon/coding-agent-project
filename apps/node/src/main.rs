@@ -19,13 +19,14 @@ use alethio_node::hub::trust::{TrustTable, launch_sha256};
 use alethio_node::launch::probe::{ProbeSchedule, Prober};
 use alethio_node::launch::{HarnessPaths, ProxyEnv};
 use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
-use alethio_node::logins::{Logins, Sandboxing};
+use alethio_node::logins::{Logins, Sandboxing, SignOutOpts};
 use alethio_node::peer::PeerSupport;
 use alethio_node::outbox::{Identity, Result, Store, open_db, read_identity, write_identity};
 use alethio_node::supervisor::{self, Config, Local, Policy, Supervisor};
 use alethio_node::test_hooks::{TestHooks, gateway_profile, plan_config, refuse_to_start};
 use alethio_node::tokens::Tokens;
 use alethio_node::{local_http, secrets};
+use alethio_protocol::login_policy::login_policy;
 use alethio_protocol::*;
 use futures::FutureExt;
 
@@ -50,6 +51,11 @@ const USAGE: &str = "usage:
   alethio-node endpoints list --data <dir>
   alethio-node repo push <repo> --dir <git dir> [--trunk main] --data <dir>
   alethio-node repo clone <repo> <dest> --data <dir>
+  alethio-node logins status [--json] --data <dir>
+  alethio-node logins check [chatgpt] --data <dir>
+  alethio-node logins chatgpt sign-in --consent-background-use --data <dir>
+  alethio-node logins chatgpt cancel --data <dir>
+  alethio-node logins chatgpt sign-out [--forget-registration] [--without-revoking] [--offline] --data <dir>
   alethio-node guard --parent <pid> --grace-ms <n> -- <program> <args…>
   alethio-node guard --self-test --node-pid <pid> --user-home <dir> --canary <file> --outside <file> --socket <path> --session-home <dir>";
 
@@ -368,6 +374,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
     opts.current = current_cp;
     opts.harnesses = harness_updates;
     opts.models = Some(models_rx);
+    opts.logins = Some(logins);
     let repush_store = store.clone();
     opts.on_moved = Some(Arc::new(move |reason| {
         if reason == MovedReason::Force {
@@ -525,6 +532,139 @@ fn endpoints_cmd(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// The running node's admin routes (M5.2 §1.6), found through `node.lock`: held means a node runs
+/// and the file names its loopback port once the server is bound.
+struct NodeAdmin {
+    base: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl NodeAdmin {
+    async fn find(data: &Path) -> Result<NodeAdmin> {
+        let lock = std::fs::File::open(data.join("node.lock")).map_err(|_| "node not running")?;
+        match lock.try_lock() {
+            Ok(()) => return Err("node not running".into()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let t = std::time::Instant::now();
+        let port: u16 = loop {
+            if let Ok(p) = std::fs::read_to_string(data.join("node.lock")).unwrap_or_default().trim().parse() {
+                break p;
+            }
+            if t.elapsed() > Duration::from_secs(10) {
+                return Err("the node is starting; try again".into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let token = read_identity(&open_db(&data.join("node.sqlite"))?)?.ok_or("not enrolled")?.token;
+        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+        Ok(NodeAdmin { base: format!("http://127.0.0.1:{port}"), token, http })
+    }
+
+    async fn call(&self, method: reqwest::Method, path: &str, body: serde_json::Value) -> Result<reqwest::Response> {
+        let r = self.http.request(method, format!("{}{path}", self.base)).bearer_auth(&self.token).json(&body).send().await?;
+        match r.status().as_u16() {
+            200 | 409 => Ok(r),
+            s => Err(format!("{path} answered {s}: {}", r.text().await.unwrap_or_default()).into()),
+        }
+    }
+}
+
+/// Prints a sign-out's outcome; a failed or unproven revocation also prints its label.
+fn print_sign_out(outcome: &SetLoginOutcome) -> Result<ExitCode> {
+    println!("{}", serde_json::to_string(outcome)?);
+    Ok(match outcome {
+        SetLoginOutcome::Ok { revoke_failed } => {
+            if *revoke_failed {
+                let label = login_policy().labels.get(&LoginProvider::Openai).and_then(|l| l.get("revoke_failed")).and_then(|v| v.as_str()).unwrap_or_default();
+                eprintln!("{label}");
+            }
+            ExitCode::SUCCESS
+        }
+        SetLoginOutcome::Refused { why } => {
+            eprintln!("alethio-node: chatgpt sign-out refused: {}", alethio_node::logins::refusal_name(*why));
+            ExitCode::FAILURE
+        }
+    })
+}
+
+/// `logins chatgpt sign-out --offline`: the node is down, so this command takes its lock and
+/// runs the same sign-out on the broker itself.
+async fn offline_sign_out(args: &Args, data: &Path, o: SignOutOpts) -> Result<ExitCode> {
+    let _lock = lock_data_dir(data).map_err(|e| format!("sign-out --offline refused: {e}"))?;
+    let hooks = TestHooks::parse(&args.0, |k| std::env::var(k).ok())?;
+    if refuse_to_start(&hooks) {
+        return Err("a test-only switch is set without the fake OpenAI issuer; refusing to start".into());
+    }
+    let plan: &'static PlanConfig = Box::leak(Box::new(plan_config(&hooks)?));
+    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.to_path_buf() }, Box::new(Keychain::default()), plan, Arc::default(), hooks.openai()));
+    broker.start().await;
+    let logins = Logins::new(broker, Sandboxing::Absent, &data.join("node.sqlite"));
+    let mut outcome = alethio_node::logins::sign_out_outcome(logins.chatgpt_sign_out(o).await);
+    if let SetLoginOutcome::Ok { revoke_failed } = &mut outcome {
+        *revoke_failed |= logins.status().logins.iter().any(|l| l.detail == Some(LoginDetail::RevokeFailed));
+    }
+    print_sign_out(&outcome)
+}
+
+async fn logins_cmd(args: Args) -> Result<ExitCode> {
+    use futures::StreamExt as _;
+    use reqwest::Method;
+    let data = PathBuf::from(args.need("--data")?);
+    let words: Vec<&str> = args.0.iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
+    let opts = SignOutOpts { forget_registration: args.flag("--forget-registration"), without_revoking: args.flag("--without-revoking") };
+    if words == ["chatgpt", "sign-out"] && args.flag("--offline") {
+        return offline_sign_out(&args, &data, opts).await;
+    }
+    let node = NodeAdmin::find(&data).await?;
+    let none = serde_json::json!({});
+    match words.as_slice() {
+        ["status"] => {
+            let status: serde_json::Value = node.call(Method::GET, "/admin/logins/status", none).await?.json().await?;
+            if args.flag("--json") {
+                println!("{status}");
+            } else {
+                for l in status["logins"].as_array().into_iter().flatten() {
+                    println!("LOGIN {} state={} storage={} off={}", l["provider"].as_str().unwrap_or(""), l["state"].as_str().unwrap_or(""), status["storage"].as_str().unwrap_or(""), l["off"]);
+                }
+            }
+        }
+        ["check"] | ["check", "chatgpt"] => println!("{}", node.call(Method::POST, "/admin/logins/chatgpt/check", none).await?.text().await?),
+        ["chatgpt", "cancel"] => {
+            node.call(Method::POST, "/admin/logins/chatgpt/cancel", none).await?;
+        }
+        ["chatgpt", "sign-out"] => {
+            let outcome: SetLoginOutcome = parse_json(&node.call(Method::POST, "/admin/logins/chatgpt/sign-out", serde_json::to_value(opts)?).await?.text().await?)?;
+            return print_sign_out(&outcome);
+        }
+        ["chatgpt", "sign-in"] => {
+            let body = serde_json::json!({ "consent_background_use": args.flag("--consent-background-use") });
+            let r = node.call(Method::POST, "/admin/logins/chatgpt/sign-in", body).await?;
+            if r.status() == 409 {
+                let refused: serde_json::Value = r.json().await?;
+                println!("{refused}");
+                eprintln!("alethio-node: chatgpt sign-in refused: {}", refused["refused"].as_str().unwrap_or(""));
+                return Ok(ExitCode::FAILURE);
+            }
+            let (mut stream, mut pending, mut last) = (r.bytes_stream(), Vec::new(), String::new());
+            while let Some(chunk) = stream.next().await {
+                pending.extend_from_slice(&chunk?);
+                while let Some(i) = pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=i).collect();
+                    last = String::from_utf8_lossy(&line).trim().to_string();
+                    println!("{last}");
+                }
+            }
+            let done = serde_json::from_str::<serde_json::Value>(&last).is_ok_and(|v| v["step"] == "done");
+            return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
+        _ => return Err(format!("usage: alethio-node logins status|check|chatgpt sign-in|cancel|sign-out\n{USAGE}").into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn dolt_cmd(args: Args) -> Result<()> {
     if args.0.first().map(String::as_str) != Some("install") {
         return Err(format!("usage: alethio-node dolt install --from-image <ref> --data <dir>\n{USAGE}").into());
@@ -660,6 +800,7 @@ async fn async_main(mut os_argv: Vec<std::ffi::OsString>) -> ExitCode {
         "dolt" => dolt_cmd(args).map(|_| ExitCode::SUCCESS),
         "endpoints" => endpoints_cmd(args).map(|_| ExitCode::SUCCESS),
         "repo" => repo_cmd(args).map(|_| ExitCode::SUCCESS),
+        "logins" => logins_cmd(args).await,
         #[cfg(feature = "test-auto-allow")]
         "run-once" => run_once(args).await.map(|_| ExitCode::SUCCESS),
         other => Err(format!("unknown command {other:?}\n{USAGE}").into()),

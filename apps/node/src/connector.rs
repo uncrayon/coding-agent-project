@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    CpId, CpToNode, EventId, GatewayModel, HarnessInfo, Job, JobResult, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities, PROTOCOL_VERSION,
-    RejectReason, Seq, SessionId, parse_cp_to_node,
+    CpId, CpToNode, EventId, GatewayModel, HarnessInfo, Job, JobResult, LoginRefusal, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities,
+    NodeToCp, PROTOCOL_VERSION, RejectReason, Seq, SessionId, SetLoginOutcome, parse_cp_to_node,
 };
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
@@ -79,6 +79,9 @@ pub struct Opts {
     /// `Link::capabilities.gateway.models` the same way: a key set while the node runs makes
     /// its models available on every client.
     pub models: Option<tokio::sync::watch::Receiver<Vec<GatewayModel>>>,
+    /// Answers `SetLogin` and takes `LoginsOff` (M5.2 §1.6). Without it a `SetLogin` is refused
+    /// `unavailable`.
+    pub logins: Option<Arc<crate::logins::Logins>>,
 }
 
 /// How long harness changes are gathered before the link reconnects to report them.
@@ -90,7 +93,7 @@ const NOT_YET_RETRY: Duration = Duration::from_millis(250);
 
 impl Opts {
     pub fn new(cps: Option<Arc<CpUrls>>) -> Self {
-        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default(), harnesses: None, models: None }
+        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default(), harnesses: None, models: None, logins: None }
     }
 }
 
@@ -332,8 +335,22 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
                             c.on_grant(&root, &lease);
                         }
                     }
-                    // The control plane sends these only to a node whose hello names `logins`, which no node does yet.
-                    CpToNode::SetLogin { .. } | CpToNode::LoginsOff { .. } => {}
+                    CpToNode::SetLogin { call, provider, action } => {
+                        let (logins, tx) = (opts.logins.clone(), coord_tx.clone());
+                        tokio::spawn(async move {
+                            let outcome = match logins {
+                                Some(l) => l.set_login(provider, action).await,
+                                None => SetLoginOutcome::Refused { why: LoginRefusal::Unavailable },
+                            };
+                            let frame = serde_json::to_string(&NodeToCp::SetLoginResult { call, outcome }).expect("a frame serializes");
+                            let _ = tx.send(frame);
+                        });
+                    }
+                    CpToNode::LoginsOff { providers } => {
+                        if let Some(l) = &opts.logins {
+                            l.set_off(providers);
+                        }
+                    }
                     CpToNode::Moved { to, reason, url } => {
                         if let (Some(c), Some(u)) = (opts.cps.as_deref(), url.as_deref()) {
                             c.on_moved(&to, u);

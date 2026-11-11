@@ -3,6 +3,7 @@
 //! whose `sandbox-exec` a test can break and mend.
 #![allow(dead_code)]
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,11 +11,14 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use alethio_node::gateway::plan::PlanConfig;
+use alethio_node::gateway::{Gateway, GatewayProfile, pricing::PriceTable};
+use alethio_node::local_http::{Admin, PeerCheck, bind_node};
+use alethio_node::tokens::Tokens;
 use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, KeyError, KeyStore, StorageKind};
 use alethio_node::logins::{Consent, LoginSessions, Logins, Sandboxing, SignInError, SignInStep};
 use alethio_node::process::sandbox::{NodeDirs, Sandbox, SandboxData, SandboxHealth};
 use alethio_node::test_hooks::TestOpenai;
-use alethio_protocol::{LoginFailure, LoginProvider, LoginRefusal, LoginState};
+use alethio_protocol::{LoginFailure, LoginProvider, LoginRefusal, LoginState, NodeId};
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 
@@ -165,6 +169,19 @@ impl LoginsRig {
 
     pub fn node_db(&self) -> PathBuf {
         self.data.join("node.sqlite")
+    }
+
+    /// The node's loopback server over this rig's `Logins`, with the admin routes on `token`.
+    pub async fn admin_server(&self, token: &str, peers: Option<PeerCheck>) -> (SocketAddr, Arc<Tokens>) {
+        let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+        let store = Arc::new(alethio_node::outbox::Store::open(&self.node_db(), node).unwrap());
+        let (providers, mcp) = alethio_node::secrets::open(&self.node_db()).unwrap();
+        let tokens = Arc::new(Tokens::default());
+        let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, None, tokens.clone());
+        let hub = alethio_node::hub::Hub::new(store, mcp, alethio_node::hub::trust::TrustTable::new(&self.node_db()));
+        let admin = Admin { node_token: token.into(), logins: self.logins.clone() };
+        let s = bind_node(0, tokens.clone(), gateway, hub, peers, None, Some(admin)).await.unwrap();
+        (s.addr, tokens)
     }
 
     pub async fn steps(&self) -> Result<Steps<'_>, LoginRefusal> {

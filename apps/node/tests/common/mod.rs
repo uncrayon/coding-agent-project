@@ -38,6 +38,10 @@ pub struct CpLog {
     pub jobs: HashMap<String, VecDeque<(u64, String, Value)>>,
     pub job_acks: Vec<Value>,
     pub claims: Vec<Value>,
+    /// Node-level frames to send once welcomed (M5.2 `set_login`, `logins_off`), in order.
+    pub to_node: VecDeque<Value>,
+    /// Every `set_login_result` frame, as sent.
+    pub login_results: Vec<Value>,
     /// Wakes every connection to deliver newly pushed jobs, as the SessionDO's kick does.
     pub kick: Arc<tokio::sync::Notify>,
     /// Upgrades accepted, whatever happened after.
@@ -139,6 +143,13 @@ impl FakeCp {
         for e in lost {
             l.seq_by_eid.remove(e["eid"].as_str().unwrap());
         }
+    }
+
+    /// Sends `frame` to the connected node, as NodeDO sends `SetLogin` and `LoginsOff`.
+    pub fn send_node(&self, frame: Value) {
+        let mut l = self.log.lock().unwrap();
+        l.to_node.push_back(frame);
+        l.kick.notify_waiters();
     }
 
     pub fn push_job(&self, session: &str, seq: u64, eid: &str, body: Value) {
@@ -262,6 +273,7 @@ async fn connection(stream: tokio::net::TcpStream, token: String, node: String, 
                 replies.push(welcome);
             }
             "capabilities" => log.lock().unwrap().capabilities.push(frame.clone()),
+            "set_login_result" => log.lock().unwrap().login_results.push(frame.clone()),
             "events" => replies.push(append(&log, frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap())),
             "job_ack" => {
                 let s = frame["session"].as_str().unwrap().to_string();
@@ -275,7 +287,8 @@ async fn connection(stream: tokio::net::TcpStream, token: String, node: String, 
             other => panic!("unexpected frame {other}"),
         }
         if welcomed {
-            let l = log.lock().unwrap();
+            let mut l = log.lock().unwrap();
+            replies.extend(l.to_node.drain(..));
             for (s, q) in &l.jobs {
                 if let Some((seq, eid, body)) = q.front()
                     && !in_flight_job.contains_key(s)

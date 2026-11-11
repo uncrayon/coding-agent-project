@@ -352,3 +352,274 @@ mod state {
         assert_eq!(tmp, std::fs::canonicalize(data.join("tmp")).unwrap());
     }
 }
+
+/// The CLI against the running node it finds through `node.lock`.
+async fn cli(data: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String, String) {
+    let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_alethio-node"));
+    c.args(args).arg("--data").arg(data).env_clear().env("PATH", std::env::var("PATH").unwrap());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(60), c.output()).await.expect("the command ends").unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+/// This process as the running node: the rig's `Logins` behind the loopback server, the node
+/// token in `node.sqlite`, and `node.lock` held with the server's port, so the CLI finds it.
+async fn in_process(r: &LoginsRig) -> std::fs::File {
+    use std::io::Write as _;
+    let conn = alethio_node::outbox::open_db(&r.node_db()).unwrap();
+    let id = alethio_node::outbox::Identity {
+        node: alethio_protocol::NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap(),
+        token: TOKEN.into(),
+        cp_url: "http://127.0.0.1:9".into(),
+        name: "test".into(),
+        work_root: "/w".into(),
+        node_bin: "/n".into(),
+        harness_dir: "/h".into(),
+        claude_bin: "none".into(),
+        models: "deepseek-flash".into(),
+    };
+    alethio_node::outbox::write_identity(&conn, &id).unwrap();
+    let (addr, _) = r.admin_server(TOKEN, None).await;
+    let mut lock = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(r.data.join("node.lock")).unwrap();
+    lock.try_lock().unwrap();
+    write!(lock, "{}", addr.port()).unwrap();
+    lock
+}
+
+fn files_holding(root: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() && !path.is_symlink() {
+            found.extend(files_holding(&path, needle));
+        } else if std::fs::read(&path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+fn param(url: &str, key: &str) -> String {
+    url::Url::parse(url).unwrap().query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.to_string()).unwrap()
+}
+
+mod cli {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cli_fails_when_no_node_runs() {
+        let data = temp_dir("l-nonode");
+        for args in [&["logins", "status", "--json"][..], &["logins", "check"], &["logins", "chatgpt", "sign-in", "--consent-background-use"], &["logins", "chatgpt", "sign-out"]] {
+            let (ok, _, stderr) = cli(&data, args, &[]).await;
+            assert!(!ok && stderr.contains("node not running"), "{args:?}: {stderr}");
+        }
+        std::fs::write(data.join("node.lock"), "4242").unwrap();
+        let (ok, _, stderr) = cli(&data, &["logins", "status", "--json"], &[]).await;
+        assert!(!ok && stderr.contains("node not running"), "a lock file nobody holds: {stderr}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offline_sign_out_works_with_the_node_down_and_is_refused_while_it_runs() {
+        let mut r = LoginsRig::new("l-offline", Host::Sandboxed).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let url = r.fake.url.clone();
+        let fake = [("ALETHIO_TEST_OPENAI", url.as_str())];
+        let offline = ["logins", "chatgpt", "sign-out", "--offline"];
+        let (ok, stdout, stderr) = cli(&r.data, &offline, &fake).await;
+        assert!(ok, "{stderr}");
+        assert_eq!(stdout, r#"{"kind":"ok","revoke_failed":false}"#);
+        assert_eq!(r.fake.seen("/oauth/revoke").last().unwrap().params.get("token"), r.fake.refresh_tokens().last());
+        assert_eq!(login_column(&r.data, "SELECT refresh IS NULL FROM chatgpt_login"), rusqlite::types::Value::Integer(1));
+
+        r.restart().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let _node = in_process(&r).await;
+        let (ok, _, stderr) = cli(&r.data, &offline, &fake).await;
+        assert!(!ok && stderr.contains("another node runs on this data dir"), "{stderr}");
+        assert_eq!(login_column(&r.data, "SELECT refresh IS NOT NULL FROM chatgpt_login"), rusqlite::types::Value::Integer(1), "the grant stays");
+        assert_eq!(r.fake.seen("/oauth/revoke").len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sign_out_without_revoking_reaches_the_broker_only_from_the_setup_window_and_the_cli() {
+        use alethio_node::logins::chatgpt::KeyError;
+        let mut r = LoginsRig::with("l-anyway", Host::Sandboxed, wrapped()).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        *r.keys.answer.lock().unwrap() = Some(KeyError::Locked);
+        r.restart().await;
+        assert_eq!(r.broker.detail(), Some(alethio_protocol::LoginDetail::Locked));
+        let _node = in_process(&r).await;
+        let (cp, _link) = setlogin::linked(&r).await;
+
+        assert_eq!(setlogin::set_login(&cp, "sign_out").await, serde_json::json!({"kind": "refused", "why": "locked"}), "the phone cannot sign out anyway");
+        let (ok, stdout, _) = cli(&r.data, &["logins", "chatgpt", "sign-out"], &[]).await;
+        assert_eq!((ok, stdout.as_str()), (false, r#"{"kind":"refused","why":"locked"}"#));
+        assert!(matches!(r.broker.grant(), GrantPresence::Stored(_)), "the grant stays");
+
+        let (ok, stdout, stderr) = cli(&r.data, &["logins", "chatgpt", "sign-out", "--without-revoking"], &[]).await;
+        assert!(ok, "{stderr}");
+        assert_eq!(stdout, r#"{"kind":"ok","revoke_failed":true}"#);
+        assert!(stderr.contains("ChatGPT settings"), "the revoke_failed label: {stderr}");
+        assert_eq!((r.broker.grant(), r.logins.state(Openai)), (GrantPresence::None, LoginState::SignedOut));
+        assert!(r.fake.seen("/oauth/revoke").is_empty(), "nothing could be revoked");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sign_in_url_is_not_in_run_state_json_the_log_or_any_child_argv() {
+        use tokio::io::AsyncBufReadExt;
+        let root = std::fs::canonicalize(temp_dir("l-url")).unwrap();
+        let (data, home) = (root.join("data"), root.join("home"));
+        std::fs::create_dir_all(&home).unwrap();
+        let cp = FakeCp::start(TOKEN).await;
+        enroll(&cp, &root, &data);
+        let fake = common::fake_oauth::FakeOauth::start().await;
+        let log = std::fs::File::create(root.join("node.log")).unwrap();
+        let mut node = serve(&data, Some(&fake.url)).env("HOME", &home).stderr(log).spawn().unwrap();
+        until("the node serves", Duration::from_secs(30), || !lock_text(&data).is_empty()).await;
+        let (ok, stdout, _) = cli(&data, &["logins", "status", "--json"], &[]).await;
+        let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert!(ok && status["logins"][0]["state"] == "signed_out", "{stdout}");
+
+        let mut sign_in = tokio::process::Command::new(env!("CARGO_BIN_EXE_alethio-node"))
+            .args(["logins", "chatgpt", "sign-in", "--consent-background-use", "--data"])
+            .arg(&data)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(sign_in.stdout.take().unwrap()).lines();
+        let first: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["step"], "open_browser", "{first}");
+        let url = first["url"].as_str().unwrap().to_string();
+        let state = param(&url, "state");
+        let ps = std::process::Command::new("ps").args(["-A", "-ww", "-o", "command="]).output().unwrap();
+        assert!(!String::from_utf8_lossy(&ps.stdout).contains(&state), "no process's argv holds the attempt's state");
+        assert_eq!(fake.approve(&url).await, 200);
+        let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(last, serde_json::json!({"step": "done"}));
+        assert!(sign_in.wait().await.unwrap().success());
+
+        let (_, stdout, _) = cli(&data, &["logins", "status", "--json"], &[]).await;
+        let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!((status["storage"].as_str(), status["logins"][0]["state"].as_str(), status["any_on"].as_bool()), (Some("plain"), Some("signed_in"), Some(true)));
+        let (ok, stdout, _) = cli(&data, &["logins", "check", "chatgpt"], &[]).await;
+        assert!(ok && stdout.contains("\"state\":\"signed_in\""), "{stdout}");
+        node.kill().await.unwrap();
+        assert_eq!(files_holding(&root, &state), Vec::<PathBuf>::new(), "no file under the node's dirs or its log holds the URL's state");
+    }
+}
+
+mod setlogin {
+    use super::*;
+    use alethio_node::connector::{self, Link};
+    use alethio_protocol::{GatewayInfo, JobResult, NodeCapabilities};
+    use futures::FutureExt as _;
+    use serde_json::{Value, json};
+
+    /// The rig's `Logins` on a node link to a fake control plane.
+    pub(super) async fn linked(r: &LoginsRig) -> (FakeCp, tokio::task::JoinHandle<connector::Stop>) {
+        let cp = FakeCp::start(TOKEN).await;
+        let store = std::sync::Arc::new(alethio_node::outbox::Store::open(&r.node_db(), alethio_protocol::NodeId::parse(cp.node.clone()).unwrap()).unwrap());
+        let capabilities = NodeCapabilities { os: "test".into(), harnesses: vec![], gateway: GatewayInfo { models: vec![] }, workspaces: None, features: None, max_live_sessions: None };
+        let link = Link { coord: None, cp_url: cp.url(), token: TOKEN.into(), name: "t".into(), version: "0".into(), capabilities, ping_every: Duration::from_millis(100) };
+        let mut opts = connector::Opts::new(None);
+        opts.logins = Some(r.logins.clone());
+        let jobs: connector::JobHandler = std::sync::Arc::new(|_, _, _| async { JobResult::Ok }.boxed());
+        let h = tokio::spawn(connector::run_with(store, link, jobs, opts));
+        until("hello", Duration::from_secs(10), || cp.log.lock().unwrap().hellos > 0).await;
+        (cp, h)
+    }
+
+    /// One `SetLogin`; its `SetLoginResult`'s outcome.
+    pub(super) async fn set_login(cp: &FakeCp, action: &str) -> Value {
+        let call = ulid::Ulid::generate().to_string();
+        cp.send_node(json!({"t": "set_login", "call": call, "provider": "openai", "action": {"kind": action}}));
+        let answered = |cp: &FakeCp| cp.log.lock().unwrap().login_results.iter().find(|f| f["call"] == call.as_str()).cloned();
+        until("set_login_result", Duration::from_secs(20), || answered(cp).is_some()).await;
+        answered(cp).unwrap()["outcome"].clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cp_to_node_set_login_calls_the_same_function_as_the_cli_and_answers_set_login_result_with_its_refusal() {
+        let r = LoginsRig::new("l-setlogin", Host::Sandboxed).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let _node = in_process(&r).await;
+        let (cp, _link) = linked(&r).await;
+        r.fake.script(|s| s.revoke_hold_ms = 1500);
+        let data = r.data.clone();
+        let by_cli = tokio::spawn(async move { cli(&data, &["logins", "chatgpt", "sign-out"], &[]).await });
+        until("the CLI's revocation", Duration::from_secs(20), || !r.fake.seen("/oauth/revoke").is_empty()).await;
+        assert_eq!(set_login(&cp, "sign_out").await, json!({"kind": "refused", "why": "busy"}), "the phone's sign-out while the CLI's runs");
+        let (ok, stdout, _) = by_cli.await.unwrap();
+        assert_eq!((ok, stdout.as_str()), (true, r#"{"kind":"ok","revoke_failed":false}"#));
+        assert_eq!(r.sessions.stops.lock().unwrap().len(), 1, "the CLI's chatgpt_sign_out stopped the plan sessions; the refused one stopped none");
+        assert_eq!(set_login(&cp, "sign_out").await, json!({"kind": "ok", "revoke_failed": false}));
+        assert_eq!(r.sessions.stops.lock().unwrap().len(), 2, "SetLogin runs the same chatgpt_sign_out");
+        assert_eq!((r.logins.state(Openai), r.fake.seen("/oauth/revoke").len()), (LoginState::SignedOut, 1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_set_login_answers_ok() {
+        let r = LoginsRig::new("l-repeat", Host::Sandboxed).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let (cp, _link) = linked(&r).await;
+        for _ in 0..2 {
+            assert_eq!(set_login(&cp, "sign_out").await, json!({"kind": "ok", "revoke_failed": false}));
+        }
+        assert_eq!(r.fake.seen("/oauth/revoke").len(), 1, "one revocation");
+        assert_eq!(set_login(&cp, "check").await, json!({"kind": "ok", "revoke_failed": false}));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_set_login_sign_out_whose_revocation_failed_answers_ok_with_revoke_failed_and_one_with_a_locked_key_is_refused_locked() {
+        use alethio_node::logins::chatgpt::KeyError;
+        let r = LoginsRig::new("l-revokefail", Host::Sandboxed).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.fake.script(|s| s.revoke_status = 503);
+        let (cp, _link) = linked(&r).await;
+        assert_eq!(set_login(&cp, "sign_out").await, json!({"kind": "ok", "revoke_failed": true}));
+        assert_eq!(r.broker.grant(), GrantPresence::None, "deleted whatever the revocation returned");
+
+        let mut r = LoginsRig::with("l-locked", Host::Sandboxed, wrapped()).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        *r.keys.answer.lock().unwrap() = Some(KeyError::Locked);
+        r.restart().await;
+        let (cp, _link) = linked(&r).await;
+        assert_eq!(set_login(&cp, "sign_out").await, json!({"kind": "refused", "why": "locked"}));
+        assert!(matches!(r.broker.grant(), GrantPresence::Stored(_)));
+        assert!(r.fake.seen("/oauth/revoke").is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_login_check_runs_logins_check() {
+        let r = LoginsRig::new("l-check", Host::Sandboxed).await;
+        r.sandbox_works(false);
+        r.sandbox.as_ref().unwrap().self_test().await;
+        assert_eq!(r.logins.state(Openai), LoginState::SandboxFailed);
+        r.sandbox_works(true);
+        let (cp, _link) = linked(&r).await;
+        assert_eq!(set_login(&cp, "check").await, json!({"kind": "ok", "revoke_failed": false}));
+        assert_eq!(r.logins.state(Openai), LoginState::SignedOut, "the check reran the self-test");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logins_off_frame_replaces_the_off_list() {
+        let r = LoginsRig::new("l-offframe", Host::NoSandbox).await;
+        let (cp, _link) = linked(&r).await;
+        cp.send_node(json!({"t": "logins_off", "providers": ["openai"]}));
+        until("the off list", Duration::from_secs(10), || r.logins.status().logins[0].off).await;
+        cp.send_node(json!({"t": "logins_off", "providers": []}));
+        until("an empty list", Duration::from_secs(10), || !r.logins.status().logins[0].off).await;
+    }
+}
