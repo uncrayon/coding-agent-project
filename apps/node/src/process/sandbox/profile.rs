@@ -7,12 +7,11 @@ use std::path::{Path, PathBuf};
 
 use super::{LoginGrant, Network, SandboxSpec};
 
-const KEYCHAINS: &str = "/Library/Keychains";
 /// The files git reads its own pointers and config from in each worktree admin dir.
 const ADMIN_FILES: &str = r"/[^/]+/(commondir|gitdir|config|config\.worktree)$";
 
 /// Pure: the SBPL text for `sandbox-exec -p`, plus its `-D` parameters. Paths only; no secret
-/// ever enters it. The order: (1) deny reads under HOME and /Library/Keychains; (2) allow
+/// ever enters it. The order: (1) deny reads under HOME; (2) allow
 /// `home_readable`; (3) deny `denied_anywhere`; (4) allow `carve_outs`, and the metadata (not
 /// the listing) of every ancestor of a `home_readable` or `carve_outs` path, since realpath
 /// stats each parent (P0-A: Codex on CODEX_HOME, node on ~/.nvm); (5) deny the re-denied credential names inside
@@ -23,11 +22,10 @@ pub fn profile(spec: &SandboxSpec) -> (String, Vec<(String, PathBuf)>) {
     let LoginGrant::None = spec.grant;
     let mut p = Params::default();
     let mut t = String::from("(version 1)\n(allow default)\n");
-    let keychains = PathBuf::from(KEYCHAINS);
-    let read_denied: Vec<&PathBuf> = [&spec.home, &keychains].into_iter().chain(&spec.denied_anywhere).collect();
+    let read_denied: Vec<&PathBuf> = [&spec.home].into_iter().chain(&spec.denied_anywhere).collect();
 
-    t.push_str(";; (1) reads under HOME and /Library/Keychains\n");
-    rule(&mut t, "deny file-read*", subpaths(&mut p, [&spec.home, &keychains]));
+    t.push_str(";; (1) reads under HOME\n");
+    rule(&mut t, "deny file-read*", subpaths(&mut p, [&spec.home]));
     t.push_str(";; (2) home_readable\n");
     rule(&mut t, "allow file-read*", subpaths(&mut p, &spec.home_readable));
     t.push_str(";; (3) denied_anywhere\n");
@@ -141,6 +139,7 @@ mod tests {
             fixed_dirs: vec![pb("/w/homes/s")],
             mach_allow: vec!["com.apple.logd".into()],
             unix_socket_allow: vec![pb("/private/var/run/syslog")],
+            env: vec![],
             network: Network::Any,
             grant: LoginGrant::None,
         }
@@ -177,7 +176,7 @@ mod tests {
         assert_eq!(
             values,
             [
-                "/Users/u", "/Library/Keychains", "/Users/u/.cargo/bin", "/w", "/d", "/Volumes", "/w/homes/s", "/w/worktrees/s",
+                "/Users/u", "/Users/u/.cargo/bin", "/w", "/d", "/Volumes", "/w/homes/s", "/w/worktrees/s",
                 "/dev/null", "/w/homes/s/.codex/config.toml", "/w/repos/r/.git/worktrees", "com.apple.logd", "/private/var/run/syslog",
             ]
         );
@@ -185,7 +184,7 @@ mod tests {
             assert!(!text.contains(&format!("\"{v}\"")), "{v} spliced into the text");
         }
         assert!(text.contains(
-            "(allow file-read-metadata\n  (path-ancestors (param \"P2\"))\n  (path-ancestors (param \"P6\"))\n  (path-ancestors (param \"P7\")))"
+            "(allow file-read-metadata\n  (path-ancestors (param \"P1\"))\n  (path-ancestors (param \"P5\"))\n  (path-ancestors (param \"P6\")))"
         ));
     }
 

@@ -38,6 +38,12 @@ pub struct SandboxPaths {
     pub writable_system: Vec<PathBuf>,
     pub mach_allow: Vec<String>,
     pub unix_socket_allow: Vec<PathBuf>,
+    /// Fixed values set in every sandboxed launch.
+    pub env_set: std::collections::BTreeMap<String, String>,
+    /// Names set to a dir in the session home.
+    pub cache_vars: Vec<String>,
+    /// Names the node passes on from its own env when set.
+    pub locator_vars: Vec<String>,
 }
 
 impl SandboxData {
@@ -218,6 +224,10 @@ pub fn spec(data: &SandboxData, node: &NodeDirs, session: &SessionRef, network: 
         fixed.add(d.clone());
     }
 
+    let mut env: Vec<(String, String)> = data.paths.env_set.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    env.extend(data.paths.cache_vars.iter().map(|n| (n.clone(), s.home.join(".cache").display().to_string())));
+    env.extend(data.paths.locator_vars.iter().filter_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()).map(|v| (n.clone(), v))));
+
     Ok(SandboxSpec {
         home,
         home_readable: readable.0,
@@ -230,6 +240,7 @@ pub fn spec(data: &SandboxData, node: &NodeDirs, session: &SessionRef, network: 
         fixed_dirs: fixed.0,
         mach_allow: data.paths.mach_allow.clone(),
         unix_socket_allow: data.paths.unix_socket_allow.clone(),
+        env,
         network,
         grant: LoginGrant::None,
     })
@@ -339,8 +350,8 @@ mod tests {
         let denied = rel(&root, &s.denied_anywhere);
         assert_eq!(&denied[..3], ["home/.claude", "home/.claude.json", "home/.claudeX"]);
         assert_eq!(
-            &denied[denied.len() - 8..],
-            ["/Library/Keychains", "codex-home", "data", "work", "T", "C", "cp", "/Volumes"]
+            &denied[denied.len() - 10..],
+            ["/Library/Keychains", "/private/var/db/diagnostics", "/private/var/db/uuidtext", "codex-home", "data", "work", "T", "C", "cp", "/Volumes"]
         );
         assert_eq!(
             rel(&root, &s.read_only),

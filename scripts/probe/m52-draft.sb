@@ -36,6 +36,8 @@
   (subpath (param "USER_TEMP"))
   (subpath (param "USER_CACHE"))
   (subpath (param "CP_DIR"))
+  (subpath "/private/var/db/diagnostics")
+  (subpath "/private/var/db/uuidtext")
   (subpath "/Volumes"))
 ;; (4) carve_outs, and the metadata of their ancestors, which path canonicalization needs
 (allow file-read*
@@ -87,6 +89,8 @@
   (subpath (param "USER_TEMP"))
   (subpath (param "USER_CACHE"))
   (subpath (param "CP_DIR"))
+  (subpath "/private/var/db/diagnostics")
+  (subpath "/private/var/db/uuidtext")
   (subpath "/Volumes"))
 (allow file-link file-clone
   (subpath (param "SESSION_HOME"))

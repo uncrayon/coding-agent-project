@@ -103,7 +103,7 @@ export async function startStack({ run, port, nodeBin, log = false, withNode = t
   writeFileSync(planPath, planDataText());
 
   const env = nodeEnvFor({ home: dirs.home, openaiUrl: openai.url });
-  const enroll = `env -i PATH=${JSON.stringify(process.env.PATH)} HOME=${JSON.stringify(dirs.home)} ${nodeBin} enroll --cp http://127.0.0.1:${port} --data ${dirs.data} --work-root ${dirs.work} --code-stdin --name e2e --node-bin ${process.execPath} --claude-bin /nonexistent/claude`;
+  const enroll = `env -i PATH=${JSON.stringify(process.env.PATH)} HOME=${JSON.stringify(dirs.home)} ${nodeBin} enroll --cp http://127.0.0.1:${port} --data ${JSON.stringify(dirs.data)} --work-root ${JSON.stringify(dirs.work)} --code-stdin --name e2e --node-bin ${JSON.stringify(process.execPath)} --claude-bin /nonexistent/claude`;
   const cp = new ControlPlane({ data: dirs.cp, port, listen: `127.0.0.1:${port + 3}`, enrollCmd: withNode ? enroll : null, log });
   const stack = { dirs, anthropic, openai, oauth, minted, cp, canaries: null, port, nodeBin, env, profilePath, planPath, node: null, observer: null };
   stack.stop = () => stopStack(stack);

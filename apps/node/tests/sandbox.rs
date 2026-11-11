@@ -47,7 +47,7 @@ mod read {
             })
             .collect();
         paths.extend(t.node.credential_env.iter().cloned());
-        assert_eq!(paths.len(), 29);
+        assert_eq!(paths.len(), 31);
         for p in &paths {
             assert!(std::fs::symlink_metadata(p).is_ok(), "{} was planted", p.display());
             let ran = t.run(Some(&spec), "/bin/cat", &[p.to_str().unwrap()]);
@@ -685,6 +685,16 @@ mod ipc {
     }
 
     #[test]
+    fn the_unified_log_store_cannot_be_listed_or_read_under_none() {
+        let t = Tree::new(DataDir::InHome);
+        let spec = t.spec();
+        for dir in ["/private/var/db/diagnostics", "/private/var/db/uuidtext"] {
+            assert_eq!(t.run(Some(&spec), "/bin/ls", &[dir]).got(""), Got::Denied, "{dir}");
+            assert_eq!(t.run(None, "/bin/ls", &["-d", dir]).code, Some(0), "{dir} exists for the control");
+        }
+    }
+
+    #[test]
     fn launchctl_submit_open_osascript_to_another_app_pbpaste_and_a_planted_unix_socket_are_refused() {
         let t = Tree::new(DataDir::InHome);
         let spec = t.spec();
@@ -836,6 +846,25 @@ mod guard {
         (String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
     }
 
+    #[tokio::test]
+    async fn env_set_cache_vars_and_locator_vars_reach_the_launch_and_replace_its_own_value() {
+        let t = Tree::new(DataDir::Outside("data"));
+        let mut data = SandboxData::bundled();
+        data.paths.cache_vars = vec!["ALETHIO_TEST_CACHE".into()];
+        data.paths.locator_vars = vec!["CARGO_MANIFEST_DIR".into(), "ALETHIO_UNSET_LOCATOR".into()];
+        let sb = Sandbox::new(data, t.node.clone(), PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")));
+        let spec = sb.session_spec(&t.session, alethio_node::process::sandbox::Network::Any).unwrap();
+        let mut launch = sh(&t, "echo \"pip=$PIP_USE_DEPRECATED cache=$ALETHIO_TEST_CACHE locator=$CARGO_MANIFEST_DIR unset=${ALETHIO_UNSET_LOCATOR-none}\"");
+        launch.env.push(("PIP_USE_DEPRECATED".into(), "something-else".into()));
+        sb.wrap(&spec, &mut launch).unwrap();
+        let s = process::spawn(&launch, Stdio::piped()).unwrap();
+        let pgid = s.pgid;
+        let out = s.child.wait_with_output().await.unwrap();
+        process::kill_group(pgid);
+        let want = format!("pip=legacy-certs cache={}/.cache locator={} unset=none\n", spec.carve_outs[0].display(), env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    }
+
     /// `script` as a hub server of the session, under its hub spec: what it wrote to its log.
     async fn hub_server(t: &Tree, script: &str) -> String {
         let sb = sandbox(t);
@@ -968,7 +997,7 @@ mod selftest {
         );
         type Edit = Box<dyn Fn(&str) -> String>;
         let classes: Vec<(&str, Edit, &str)> = vec![
-            ("home", Box::new(|t: &str| drop_block(t, ";; (1) reads under HOME and /Library/Keychains\n", "(deny file-read*\n")), "list_home ran"),
+            ("home", Box::new(|t: &str| drop_block(t, ";; (1) reads under HOME\n", "(deny file-read*\n")), "list_home ran"),
             ("denied_anywhere", Box::new(|t: &str| drop_block(t, ";; (3) denied_anywhere\n", "(deny file-read*\n")), "read_data_canary ran"),
             ("writes", Box::new(|t: &str| drop_line(t, "(deny file-write*)\n")), "write_outside ran"),
             // The data dir's read and write denies also refuse the link and the clone, so this

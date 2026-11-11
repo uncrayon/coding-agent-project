@@ -23,8 +23,9 @@
     "com.apple.SystemConfiguration.DNSConfiguration"
   ],
   "unix_socket_allow": ["/private/var/run/syslog", "/private/var/run/mDNSResponder"],
+  "env_set": { "PIP_USE_DEPRECATED": "legacy-certs" },
   "cache_vars": [],
   "locator_vars": ["PYENV_ROOT", "PYENV_VERSION"],
-  "breaks": ["pip_download"],
+  "breaks": [],
   "provisional_keys": ["mach_allow", "unix_socket_allow"]
 }

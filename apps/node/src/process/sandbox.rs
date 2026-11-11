@@ -57,6 +57,10 @@ pub struct SandboxSpec {
     pub mach_allow: Vec<String>,
     /// Unix sockets the tree may connect to outside its own dirs; every other is denied.
     pub unix_socket_allow: Vec<PathBuf>,
+    /// Variables every launch under this spec sets, replacing the launch's own value: the fixed
+    /// `env_set` values, the `cache_vars` pointed into the session home, and the node's own
+    /// value of each `locator_vars` name that is set.
+    pub env: Vec<(String, String)>,
     pub network: Network,
     pub grant: LoginGrant,
 }
@@ -64,7 +68,7 @@ pub struct SandboxSpec {
 /// Phase 2 adds `ClaudeKeychain` for a Claude-login session's tree (M5.2-PHASE2-PLAN.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginGrant {
-    /// Every session and hub server. Also denies /Library/Keychains, the Security server (never
+    /// Every session and hub server. Also denies the system keychain dir (a path in credential-paths.json), the Security server (never
     /// in `mach_allow`), Apple Events, process-info on other pids, any other process's task
     /// port and `signal` to any process outside the same sandbox.
     None,
@@ -146,6 +150,10 @@ impl Sandbox {
         args.push(launch.program.to_str().ok_or_else(|| format!("{} is not UTF-8", launch.program.display()))?.into());
         args.append(&mut launch.args);
         launch.args = args;
+        for (name, value) in &spec.env {
+            launch.env.retain(|(n, _)| n != name);
+            launch.env.push((name.clone(), value.clone()));
+        }
         launch.program = self.exec.clone();
         Ok(())
     }

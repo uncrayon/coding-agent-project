@@ -201,7 +201,10 @@ mod launch {
         let (off, on) = (&got[0], &got[1]);
         assert!(off.0.contains(" guard --parent ") && !off.0.contains("sandbox-exec"), "{}", off.0);
         assert!(on.0.contains(" -- /usr/bin/sandbox-exec -p (version 1)"), "{}", on.0);
-        assert_eq!(off.1, on.1, "the profile adds and changes no variable");
+        let (added, same): (Vec<&String>, Vec<&String>) = on.1.iter().partition(|kv| kv.starts_with("PIP_USE_DEPRECATED=") || kv.starts_with("PYENV_ROOT=") || kv.starts_with("PYENV_VERSION="));
+        assert_eq!(off.1.iter().collect::<Vec<_>>(), same, "the profile changes no other variable");
+        assert!(added.iter().any(|kv| *kv == "PIP_USE_DEPRECATED=legacy-certs"), "{added:?}");
+        assert!(off.1.iter().all(|kv| !kv.starts_with("PIP_USE_DEPRECATED=")));
         assert!(off.1.iter().any(|kv| kv == "HOME=<dir>/work/homes/<ulid>"), "{:?}", off.1);
     }
 

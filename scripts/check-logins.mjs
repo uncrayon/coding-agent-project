@@ -3,6 +3,7 @@
 // `--gates [--final] [--printed-gaps <file>]` checks G1's GATE line and the data keys, and
 // `--self-test` runs this script's own negative cases. U5 adds --distribution and --live-proof.
 import { readFileSync, readdirSync, existsSync, realpathSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join, relative, sep, basename } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -40,6 +41,7 @@ const LOGIN_STORE_HOME = "apps/node/src/logins/chatgpt.rs";
 const BROKER_STUBS = new Set([
   "new", "start", "grant", "on", "login_state", "sign_in", "cancel", "begin_sign_out",
   "finish_sign_out", "changes", "check", "models", "refresh_models", "send",
+  "sign_out_offered", "detail",
 ]);
 
 const SCAN_ROOTS = ["apps", "packages"];
@@ -54,7 +56,7 @@ const posix = (p) => p.split(sep).join("/");
 function isTestPath(path) {
   const parts = path.split("/");
   if (parts.slice(0, -1).some((s) => TEST_DIRS.has(s))) return true;
-  return /\.(test|spec)\.[a-z]+$/.test(parts.at(-1));
+  return /\.(test|spec)\.[a-z]+$/.test(parts.at(-1)) || /^smoke-[^/]*\.mjs$/.test(parts.at(-1));
 }
 
 function isDataFile(path) {
@@ -71,9 +73,21 @@ function walk(dir, out) {
   }
 }
 
+function trackedPaths() {
+  try {
+    const out = execFileSync("git", ["ls-files", "-z", "--", ...SCAN_ROOTS], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    return out.split("\0").filter((p) => p && SOURCE_EXT.test(p) && !p.split("/").some((s) => SKIP_DIRS.has(s)) && existsSync(join(ROOT, p)));
+  } catch {
+    return null;
+  }
+}
+
 function readTree() {
-  const paths = [];
-  for (const r of SCAN_ROOTS) if (existsSync(join(ROOT, r))) walk(join(ROOT, r), paths);
+  let paths = trackedPaths();
+  if (!paths) {
+    paths = [];
+    for (const r of SCAN_ROOTS) if (existsSync(join(ROOT, r))) walk(join(ROOT, r), paths);
+  }
   return new Map(paths.sort().map((p) => [p, readFileSync(join(ROOT, p), "utf8")]));
 }
 
@@ -147,8 +161,9 @@ export function lintTree(files, credentialPaths) {
       for (const at of hits) found.push(`${path}:${lineOf(text, at)}: a string names ChatGPT outside the policy labels (naming rule, §1.2)`);
     }
     if (path === LOGIN_STORE_HOME) {
+      const brokerText = text.replace(/^mod store \{[\s\S]*?^\}/m, (m) => m.replace(/[^\n]/g, " "));
       const re = /^\s*pub(?:\([a-z]+\))?\s+(?:async\s+)?(?:const\s+)?(?:unsafe\s+)?fn\s+([A-Za-z0-9_]+)/gm;
-      for (const m of text.matchAll(re)) {
+      for (const m of brokerText.matchAll(re)) {
         if (!BROKER_STUBS.has(m[1])) found.push(`${path}:${lineOf(text, m.index)}: pub fn ${m[1]} is not on the U0-S stub list`);
       }
     }
@@ -254,6 +269,7 @@ const KEY_CHECKS = [
   ["sandbox", "mach_allow", isNameList, "a list of names"],
   ["sandbox", "unix_socket_allow", (v) => isNameList(v) && v.every((p) => p.startsWith("/")), "a list of absolute paths"],
   ["sandbox", "cache_vars", isNameList, "a list"],
+  ["sandbox", "env_set", (v) => v && typeof v === "object" && !Array.isArray(v) && Object.entries(v).every(([k, s]) => /^[A-Z_][A-Z0-9_]*$/.test(k) && typeof s === "string"), "an object of NAME: value"],
   ["sandbox", "redenied_names", isNameList, "a list"],
   ["sandbox", "locator_vars", isNameList, "a list"],
   // Row 17's {breaks}: the plan's table files it under policy labels, U0-A put it in sandbox-paths.
@@ -368,7 +384,7 @@ const GOOD_DATA = () => ({
     provisional_keys: ["allow"],
   },
   sandbox: {
-    mach_allow: ["com.apple.logd"], unix_socket_allow: ["/private/var/run/syslog"], cache_vars: [],
+    mach_allow: ["com.apple.logd"], unix_socket_allow: ["/private/var/run/syslog"], cache_vars: [], env_set: { PIP_USE_DEPRECATED: "legacy-certs" },
     redenied_names: [".npmrc"], locator_vars: ["PYENV_ROOT"], breaks: ["pip_download"], provisional_keys: [],
   },
   policy: { providers: { openai: { harnesses: ["codex", "pi", "dsh"] } }, labels: {} },
@@ -403,6 +419,8 @@ function selfTest() {
   check("naming rule leaves policy labels alone", lintOf({ "packages/protocol/data/login-policy.json": `"Sign in with ChatGPT"` }).length === 0);
   check("login store names only in logins/chatgpt.rs", lintOf({ "apps/node/src/outbox.rs": `"chatgpt_login"`, [LOGIN_STORE_HOME]: `"login.sqlite"` }).length === 1);
   check("pub fn off the stub list is flagged", lintOf({ [LOGIN_STORE_HOME]: "impl B {\n    pub fn token(&self) {}\n    pub(crate) async fn send(&self) {}\n}" }).length === 1);
+  check("pub fns inside mod store are not the broker's", lintOf({ [LOGIN_STORE_HOME]: "impl B {\n    pub fn send(&self) {}\n}\nmod store {\n    pub fn open() {}\n}\nimpl C {\n    pub fn raw() {}\n}" }).length === 1);
+  check("a smoke script is a test path", lintOf({ "apps/desktop/smoke-app.mjs": "find-generic-password" }).length === 0);
   check("pub(crate) fn off the stub list is flagged", lintOf({ [LOGIN_STORE_HOME]: "    pub(crate) fn raw() {}" }).length === 1);
 
   check("a good provisional line passes", ok(gates()));
@@ -443,7 +461,7 @@ function selfTest() {
     ["plan", "unavailable_fail_after", 0], ["plan", "strip", "client_metadata"], ["plan", "dsh_patch_path", "/tmp/x"],
     ["plan", "tool_shape_flags", { s: ["bogus"] }], ["plan", "helper_models", { gemini: [] }],
     ["plan", "model_defaults", { "gpt-5.5": { context_window: 1, max_output: 1 } }], ["plan", "encode_over_bytes", 0],
-    ["sandbox", "unix_socket_allow", ["relative"]], ["sandbox", "mach_allow", "all"],
+    ["sandbox", "unix_socket_allow", ["relative"]], ["sandbox", "mach_allow", "all"], ["sandbox", "env_set", ["PIP_USE_DEPRECATED"]], ["sandbox", "env_set", { pip: "x" }],
   ].every(([f, k, v]) => bad(f, k, v, new RegExp(`data key ${k} .* is not`))));
   check("a bad cap fails", (() => { const d = GOOD_DATA(); d.plan.caps.max_calls_per_turn = 0; return flagged(gates({ data: d }), /max_calls_per_turn/); })());
   check("breaks is found in sandbox-paths or in the policy", (() => {
