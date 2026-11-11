@@ -118,6 +118,7 @@ export const IGNORED_TESTIDS: Record<string, string> = {
   "stream-retry": "reconnects the stream after it gave up",
   "kill-confirm": "the second tap of kill-agent",
   "repl-confirm": "the second tap of repl-handoff and repl-force",
+  "login-first-use-confirm": "the confirming tap of start on a plan model, once per device",
   "login-link-url": "the link mint-login-link made",
   "pair-link": "the link mint-pair-link made",
 };

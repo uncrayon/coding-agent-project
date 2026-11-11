@@ -1,13 +1,14 @@
 import type { ApprovalFloor, HarnessId, NodeId, NodeView, RepoRef, WorkspaceProviderId } from "@alethio/protocol";
 import { useState } from "preact/hooks";
 import type { Effort, HarnessInfo } from "@alethio/protocol";
-import { api, requestId, ulidOf, type RepoSummary } from "../api.ts";
+import { api, requestId, ulidOf, type Failure, type RepoSummary } from "../api.ts";
+import { firstUseSeen, label, markFirstUse, modelGroups, readLast, refusalWords, selectModel, sourceOf, writeLast, type Group, type Selected } from "../logins.ts";
 import { usePoll } from "../poll.ts";
 import type { Navigate } from "../main.tsx";
 
 interface Picks {
   harness: HarnessId | null;
-  model: string | null;
+  model: Selected | null;
   effort: Effort | null;
   /** "any": the control plane places it (§1.6); null: the first online machine. */
   machine: NodeId | "any" | null;
@@ -20,10 +21,10 @@ interface Choice {
   workspaces: WorkspaceProviderId[];
   workspace: WorkspaceProviderId | null;
   harness: HarnessInfo | null;
-  model: string | null;
+  groups: Group[];
+  /** The chip that is picked, in whichever group it is. */
+  model: Selected | null;
   effort: Effort | null;
-  /** Models the gateway knows but cannot call (no key on the node). */
-  unavailable: Set<string>;
 }
 
 /**
@@ -40,13 +41,13 @@ function choose(nodes: NodeView[], want: Picks): Choice {
   const unavailable = new Set(pool.flatMap((n) => n.capabilities.gateway.models.filter((m) => !m.available).map((m) => m.id)));
   const ready = [...new Map(pool.flatMap((n) => n.capabilities.harnesses.filter((h) => h.state === "ready")).map((h) => [h.id, h])).values()];
   const harness = ready.find((h) => h.id === want.harness) ?? ready[0] ?? null;
-  const models = harness?.models.filter((m) => !unavailable.has(m)) ?? [];
-  const model = models.find((m) => m === want.model) ?? models[0] ?? null;
+  const groups = harness ? modelGroups({ harness: harness.id, gateway: harness.models, keyless: unavailable, pool, any, paired: nodes.length }) : [];
+  const model = harness ? selectModel(groups, want.model, readLast(harness.id)) : null;
   const effort = want.effort && harness?.efforts.includes(want.effort) ? want.effort : null;
   // Only the repo remote is not bound to a machine, so "any capable machine" offers only it.
   const workspaces = any ? (pool.some((n) => readyWorkspaces(n).includes("repo")) ? ["repo" as const] : []) : node ? readyWorkspaces(node) : [];
   const workspace = workspaces.find((w) => w === want.workspace) ?? workspaces[0] ?? null;
-  return { node, any, workspaces, workspace, harness, model, effort, unavailable };
+  return { node, any, workspaces, workspace, harness, groups, model, effort };
 }
 
 const WORKSPACE_LABEL: Record<WorkspaceProviderId, string> = { "git-worktree": "local repo", repo: "repo remote", container: "container", dolt: "Dolt database" };
@@ -105,6 +106,52 @@ function Picker({ testid, label, options, value, onPick }: { testid: string; lab
 
 const DEFAULT_EFFORT = "default";
 
+function ModelGroups({ groups, model, onPick }: { groups: Group[]; model: Selected | null; onPick: (s: Selected) => void }) {
+  return (
+    <div class="picker" data-testid="pick-model">
+      <span class="picker-label">Model</span>
+      {groups.map((g) => (
+        <div key={g.source} class="model-group" data-testid="model-group" data-source={g.source} data-enabled={String(g.enabled)}>
+          <span class="group-title">{g.title}</span>
+          {g.chips.length > 0 && (
+            <div class="chips" role="radiogroup" aria-label={g.title}>
+              {g.chips.map((c) => (
+                <button
+                  key={c.slug}
+                  type="button"
+                  role="radio"
+                  class="chip pick mono"
+                  aria-checked={model?.source === g.source && model.model === c.slug}
+                  data-value={c.slug}
+                  data-source={g.source}
+                  disabled={!c.enabled}
+                  onClick={() => onPick({ source: g.source, model: c.slug })}
+                >
+                  {c.slug}
+                </button>
+              ))}
+            </div>
+          )}
+          {g.note && (
+            <span class="muted small" data-testid="model-group-note">
+              {g.note}
+            </span>
+          )}
+          {g.reasons.map((r) => (
+            <p key={r.text} class="muted small" data-testid="model-group-reason" data-reason={r.code}>
+              {r.text}
+            </p>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function createFailure(f: Failure, where: string): string {
+  return f.error === "login_unavailable" ? refusalWords(f.provider, f.why, where) : `Could not start the session (${f.error}).`;
+}
+
 /** Which floors each harness's launch config can enforce (M3 P0); the control plane checks again. */
 const FLOORS: Record<string, ApprovalFloor[]> = { "claude-code": ["per_tool", "escalation", "none"], codex: ["escalation", "none"], dsh: ["none"], pi: ["none"] };
 const FLOOR_LABEL: Record<ApprovalFloor, string> = { per_tool: "ask for every tool", escalation: "ask outside the sandbox", none: "never ask" };
@@ -118,6 +165,7 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
   const [clientRequestId] = useState(requestId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const [want, setWant] = useState<Picks>({ harness: null, model: null, effort: null, machine: null, workspace: null });
   const [allowOthers, setAllowOthers] = useState(false);
   const [followUps, setFollowUps] = useState(true);
@@ -132,6 +180,13 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
   const start = async (e: Event) => {
     e.preventDefault();
     if (busy || !ready || !prompt.trim()) return;
+    if (ready.model.source !== "gateway" && !firstUseSeen(ready.model.source)) return setConfirming(true);
+    await submit();
+  };
+
+  const submit = async () => {
+    if (busy || !ready) return;
+    setConfirming(false);
     setBusy(true);
     setError(null);
     const r = await api.create({
@@ -139,16 +194,20 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
       prompt,
       node: pick!.any ? null : ready.node.node,
       harness: ready.harness.id,
-      model: ready.model,
+      model: ready.model.model,
+      source: sourceOf(ready.model.source),
       effort: pick!.effort,
       repo: repoOf(ready.workspace, ready.node.node, repos ?? []),
       approval_floor: effectiveFloor,
       conversation: followUps,
       ...(allowOthers ? { nodes: "any" } : {}),
     });
-    if (r.ok) return nav(`/s/${ulidOf(r.value.session)}`);
+    if (r.ok) {
+      writeLast(ready.harness.id, ready.model);
+      return nav(`/s/${ulidOf(r.value.session)}`);
+    }
     setBusy(false);
-    setError(`Could not start the session (${r.failure.error}).`);
+    setError(createFailure(r.failure, pick!.any ? "your computers" : ready.node.name));
   };
 
   const hint =
@@ -235,13 +294,7 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
             )}
             {pick.harness && (
               <>
-                <Picker
-                  testid="pick-model"
-                  label="Model"
-                  value={pick.model}
-                  options={pick.harness.models.map((m) => ({ value: m, label: m, disabled: pick.unavailable.has(m) }))}
-                  onPick={(v) => setWant({ ...want, model: v })}
-                />
+                <ModelGroups groups={pick.groups} model={pick.model} onPick={(m) => setWant({ ...want, model: m })} />
                 <Picker
                   testid="pick-floor"
                   label="Approvals for the whole agent tree"
@@ -264,12 +317,30 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
           <input type="checkbox" data-testid="new-task-follow-ups" checked={followUps} onChange={(e) => setFollowUps(e.currentTarget.checked)} /> Keep it open for follow-ups
         </label>
         {hint && <p class="muted small">{hint}</p>}
+        {confirming && ready && ready.model.source !== "gateway" && (
+          <section class="first-use" role="alertdialog" aria-labelledby="first-use-title" data-testid="login-first-use">
+            <h3 id="first-use-title">{label(ready.model.source, "first_use")}</h3>
+            <p>{label(ready.model.source, "first_use_body")}</p>
+            <p class="muted small">{label(ready.model.source, "spend")}</p>
+            <button
+              type="button"
+              class="btn primary wide"
+              data-testid="login-first-use-confirm"
+              onClick={() => {
+                if (ready.model.source !== "gateway") markFirstUse(ready.model.source);
+                void submit();
+              }}
+            >
+              {label(ready.model.source, "first_use_ok")}
+            </button>
+          </section>
+        )}
         {error && (
           <p class="form-error" role="alert">
             {error}
           </p>
         )}
-        <button data-testid="start" class="btn primary wide" type="submit" disabled={busy || !ready || !prompt.trim()}>
+        <button data-testid="start" class="btn primary wide" type="submit" disabled={busy || !ready || !prompt.trim() || confirming}>
           {busy ? "Starting" : "Start"}
         </button>
       </form>

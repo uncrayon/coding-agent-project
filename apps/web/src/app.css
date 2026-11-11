@@ -258,3 +258,16 @@ a.card { display: grid; color: inherit; text-decoration: none; }
 .composer { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; padding: 8px 16px 16px; }
 .composer textarea { min-height: 44px; resize: vertical; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; }
 .composer .form-error { grid-column: 1 / -1; margin: 0; }
+
+/* M5.2: model groups by source, the first-use confirmation, plan logins and their failures. */
+.model-group { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-md); }
+.model-group[data-enabled="false"] { background: var(--sunken); }
+.group-title { font-size: 13px; font-weight: 500; }
+.first-use { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--accent); border-radius: var(--radius-md); background: var(--raised); }
+.first-use h3 { margin: 0; font-size: 16px; font-weight: 600; }
+.plan-line { grid-column: 1 / -1; }
+.manage { text-decoration: underline; text-underline-offset: 2px; }
+.session-sub { flex-wrap: wrap; }
+.login-failure { margin: 0 16px; padding: 10px 12px; border: 1px solid var(--status-failed); border-radius: var(--radius-md); font-size: 14px; overflow-wrap: anywhere; }
+.request-id { display: block; color: var(--ink-muted); font-size: 12px; }
+.machine-login { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
