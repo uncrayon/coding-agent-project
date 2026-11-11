@@ -15,6 +15,13 @@
         "openai_responses": "https://openrouter.ai/api/v1"
       },
       "auth": "bearer"
+    },
+    {
+      "id": "openai-chatgpt",
+      "base": {
+        "openai_responses": "https://api.openai.com/v1"
+      },
+      "auth": "brokered"
     }
   ],
   "models": [

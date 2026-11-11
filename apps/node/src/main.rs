@@ -21,7 +21,7 @@ use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
 use alethio_node::peer::PeerSupport;
 use alethio_node::outbox::{Identity, Result, Store, open_db, read_identity, write_identity};
 use alethio_node::supervisor::{self, Config, Local, Policy, Supervisor};
-use alethio_node::test_hooks::{TestHooks, plan_config, refuse_to_start};
+use alethio_node::test_hooks::{TestHooks, gateway_profile, plan_config, refuse_to_start};
 use alethio_node::tokens::Tokens;
 use alethio_node::{local_http, secrets};
 use alethio_protocol::*;
@@ -132,7 +132,7 @@ async fn enroll(args: Args) -> Result<()> {
 /// The gateway, the hub and the loopback server they share.
 /// `peer_ok` false (the peer self-test failed) makes every session token's peer `Unknown`, so the
 /// loopback server refuses them all, as it must when it cannot tell who connected.
-async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, git: Option<alethio_node::gitproxy::GitUpstream>, peer_ok: bool) -> Result<Local> {
+async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: GatewayProfile, git: Option<alethio_node::gitproxy::GitUpstream>, peer_ok: bool) -> Result<Local> {
     let db = data.join("node.sqlite");
     let (providers, mcp) = secrets::open(&db)?;
     let limits = args.opt("--gateway-test-limits").map(|s| s.parse::<TestLimits>()).transpose()?;
@@ -146,7 +146,7 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, git: Optio
     }
     secrets::watch(&db, store.redactor.clone(), Duration::from_millis(500));
     let tokens = Arc::new(Tokens::new(store.redactor.clone()));
-    let gateway = Gateway::new(store.clone(), GatewayProfile::bundled(), PriceTable::bundled(), providers, limits, tokens.clone());
+    let gateway = Gateway::new(store.clone(), profile, PriceTable::bundled(), providers, limits, tokens.clone());
     let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
     let port: u16 = args.opt("--local-port").map(|p| p.parse()).transpose()?.unwrap_or(0);
     let trusted_pid: Option<i32> = args.opt("--unsafe-trust-peer-pid").map(|p| p.parse()).transpose()?;
@@ -201,7 +201,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
         PeerSupport::Verified => eprintln!("serve: peer binding verified"),
         PeerSupport::Unavailable(reason) => eprintln!("serve: peer binding unavailable: {reason}; every session token is refused, agents and leases are off"),
     }
-    let local = local_services(&args, &data, &store, Some(upstream.clone()), peer == PeerSupport::Verified).await?;
+    let local = local_services(&args, &data, &store, gateway_profile(&hooks)?, Some(upstream.clone()), peer == PeerSupport::Verified).await?;
     let mut paths = HarnessPaths { node_bin: id.node_bin.into(), harness_dir: id.harness_dir.into(), claude_bin: id.claude_bin.into() };
     for (flag, slot) in [("--node-bin", &mut paths.node_bin), ("--claude-bin", &mut paths.claude_bin), ("--harness-dir", &mut paths.harness_dir)] {
         if let Some(v) = args.opt(flag) {
@@ -487,7 +487,7 @@ async fn run_once(args: Args) -> Result<()> {
     let paths = paths_from(&args)?;
     let model = args.opt("--model").unwrap_or_else(|| "deepseek-flash".into());
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate()))?;
-    let local = local_services(&args, &data, &store, None, true).await?;
+    let local = local_services(&args, &data, &store, GatewayProfile::bundled(), None, true).await?;
     let registry = match args.opt("--registry") {
         Some(f) => parse_json::<RegistrySnapshot>(&std::fs::read_to_string(f)?)?,
         None => RegistrySnapshot::empty(),

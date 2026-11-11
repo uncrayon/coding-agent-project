@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderRoute};
+use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderAuth, ProviderRoute};
 use alethio_node::outbox::Store;
 use alethio_node::tokens::{Grant, Tokens};
 use alethio_node::{local_http, secrets};
@@ -86,7 +86,7 @@ pub async fn gateway(delay: Duration, statuses: Vec<u16>) -> Budgeted {
     base.insert(Wire::AnthropicMessages, format!("{up}/anthropic"));
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let profile = GatewayProfile {
-        providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: KeyHeader::Bearer }],
+        providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: ProviderAuth::Key(KeyHeader::Bearer) }],
         models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: None, max_output_tokens: None }],
         helper_models: vec![],
     };

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alethio_node::gateway::pricing::{PriceTable, nanousd, tier_at};
-use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderRoute, TestLimits};
+use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderAuth, ProviderRoute, TestLimits};
 use alethio_node::hub::Hub;
 use alethio_node::hub::trust::TrustTable;
 use alethio_node::outbox::Store;
@@ -106,7 +106,7 @@ async fn rig(c: Canned, limits: Option<TestLimits>) -> Rig {
     base.insert(Wire::OpenaiResponses, upstream.clone());
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let profile = GatewayProfile {
-        providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: KeyHeader::Bearer }],
+        providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: ProviderAuth::Key(KeyHeader::Bearer) }],
         models: vec![
             ModelRoute { id: "deepseek-flash".into(), provider: deepseek.clone(), upstream_model: "deepseek-flash".into(), price_id: Some("deepseek-flash".into()), context_window: Some(1_000_000), max_output_tokens: Some(384_000) },
             ModelRoute { id: "alias".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: None, max_output_tokens: None },
@@ -434,7 +434,7 @@ fn pricing_non_integer_price_rejected_at_load() {
 fn openrouter_route_builds_url_and_bearer_without_a_call() {
     let p = GatewayProfile::bundled();
     let or = p.providers.iter().find(|x| x.id.as_str() == "openrouter").unwrap();
-    assert_eq!(or.auth, KeyHeader::Bearer);
+    assert_eq!(or.auth, ProviderAuth::Key(KeyHeader::Bearer));
     assert_eq!(or.base[&Wire::AnthropicMessages], "https://openrouter.ai/api");
     assert_eq!(or.base[&Wire::OpenaiResponses], "https://openrouter.ai/api/v1");
     let m = p.models.iter().find(|m| m.provider.as_str() == "openrouter").unwrap();

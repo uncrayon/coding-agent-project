@@ -36,11 +36,38 @@ pub enum KeyHeader {
     XApiKey,
 }
 
+/// How a provider's calls are authorized: a stored key in a header, or the ChatGPT broker's
+/// bearer (`openai-chatgpt`, M5.2 §1.8), which no keyed send ever adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(from = "AuthName")]
+pub enum ProviderAuth {
+    Key(KeyHeader),
+    Brokered,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthName {
+    Bearer,
+    XApiKey,
+    Brokered,
+}
+
+impl From<AuthName> for ProviderAuth {
+    fn from(n: AuthName) -> Self {
+        match n {
+            AuthName::Bearer => ProviderAuth::Key(KeyHeader::Bearer),
+            AuthName::XApiKey => ProviderAuth::Key(KeyHeader::XApiKey),
+            AuthName::Brokered => ProviderAuth::Brokered,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProviderRoute {
     pub id: ProviderId,
     pub base: BTreeMap<Wire, String>,
-    pub auth: KeyHeader,
+    pub auth: ProviderAuth,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -73,7 +100,11 @@ pub struct GatewayProfile {
 
 impl GatewayProfile {
     pub fn bundled() -> Self {
-        serde_json::from_str(include_str!("../../data/gateway-profile.json")).expect("bundled gateway-profile.json loads")
+        Self::parse(include_str!("../../data/gateway-profile.json")).expect("bundled gateway-profile.json loads")
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| e.to_string())
     }
 
     fn provider(&self, id: &ProviderId) -> Option<&ProviderRoute> {
@@ -504,8 +535,9 @@ impl Gateway {
             }
         }
         up = match provider.auth {
-            KeyHeader::Bearer => up.bearer_auth(key),
-            KeyHeader::XApiKey => up.header("x-api-key", key),
+            ProviderAuth::Key(KeyHeader::Bearer) => up.bearer_auth(key),
+            ProviderAuth::Key(KeyHeader::XApiKey) => up.header("x-api-key", key),
+            ProviderAuth::Brokered => return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "provider_key_missing"),
         };
 
         calls.inflight.fetch_add(1, Ordering::SeqCst);
@@ -625,5 +657,15 @@ mod tests {
         assert_eq!("max_calls=40,max_output_tokens=4096".parse::<TestLimits>(), Ok(TestLimits { max_calls: 40, max_output_tokens: 4096 }));
         assert!("max_calls=x".parse::<TestLimits>().is_err());
         assert!("other=1".parse::<TestLimits>().is_err());
+    }
+
+    #[test]
+    fn the_bundled_profile_has_openai_chatgpt_brokered_with_no_static_models() {
+        let p = GatewayProfile::bundled();
+        let plan = p.providers.iter().find(|x| x.id.as_str() == "openai-chatgpt").unwrap();
+        assert_eq!(plan.auth, ProviderAuth::Brokered);
+        assert_eq!(plan.base, BTreeMap::from([(Wire::OpenaiResponses, "https://api.openai.com/v1".to_string())]));
+        assert!(p.models.iter().all(|m| m.provider.as_str() != "openai-chatgpt"));
+        assert!(GatewayProfile::parse(r#"{"providers":[{"id":"x","base":{},"auth":"other"}],"models":[],"helper_models":[]}"#).unwrap_err().contains("unknown variant `other`"));
     }
 }

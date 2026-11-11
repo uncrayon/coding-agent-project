@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use crate::gateway::GatewayProfile;
 use crate::gateway::plan::PlanConfig;
 
 /// The one inventory of the switches, read by `ci-mac-check.sh` and V0.
@@ -66,6 +67,17 @@ impl TestHooks {
 pub fn refuse_to_start(h: &TestHooks) -> bool {
     let TestHooks { gateway_profile, no_sandbox, registration: _, plan_data, openai, redact_off, plant_token } = h;
     openai.is_none() && (gateway_profile.is_some() || *no_sandbox || plan_data.is_some() || *redact_off || plant_token.is_some())
+}
+
+/// `GatewayProfile::bundled()`, or `--gateway-profile`'s file in a `test-fake-upstream` build.
+pub fn gateway_profile(h: &TestHooks) -> Result<GatewayProfile, String> {
+    #[cfg(feature = "test-fake-upstream")]
+    if let Some(path) = &h.gateway_profile {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("--gateway-profile {}: {e}", path.display()))?;
+        return GatewayProfile::parse(&text).map_err(|e| format!("--gateway-profile: {e}"));
+    }
+    let _ = h;
+    Ok(GatewayProfile::bundled())
 }
 
 /// `PlanConfig::bundled()`, with `--plan-data`'s caps and top-level `*_s` timings over it.
@@ -178,6 +190,24 @@ mod tests {
         assert!(!refuse_to_start(&hooks));
         assert_eq!(hooks.openai(), Some(TestOpenai { openai: Some("http://127.0.0.1:9/".into()), registration: Some("/r.json".into()) }));
         assert!(refuse_to_start(&TestHooks { openai: None, ..hooks }));
+    }
+
+    #[test]
+    fn gateway_profile_is_read_from_its_switch_only_under_test_fake_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.json");
+        std::fs::write(&path, r#"{"providers":[{"id":"fake","base":{"openai_responses":"http://127.0.0.1:9/v1"},"auth":"brokered"}],"models":[],"helper_models":[]}"#).unwrap();
+        let ids = |h: &TestHooks| gateway_profile(h).map(|p| p.providers.into_iter().map(|p| p.id.as_str().to_string()).collect::<Vec<_>>());
+        let set = TestHooks { gateway_profile: Some(path), ..TestHooks::default() };
+        let bundled = ["deepseek", "openrouter", "openai-chatgpt"].map(String::from).to_vec();
+        assert_eq!(ids(&TestHooks::default()), Ok(bundled.clone()));
+        if cfg!(feature = "test-fake-upstream") {
+            assert_eq!(ids(&set), Ok(vec!["fake".to_string()]));
+            let missing = TestHooks { gateway_profile: Some(dir.path().join("none.json")), ..TestHooks::default() };
+            assert!(ids(&missing).unwrap_err().starts_with("--gateway-profile "));
+        } else {
+            assert_eq!(ids(&set), Ok(bundled));
+        }
     }
 
     #[test]

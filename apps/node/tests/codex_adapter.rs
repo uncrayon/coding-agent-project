@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderRoute, pricing::PriceTable};
+use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderAuth, ProviderRoute, pricing::PriceTable};
 use alethio_node::launch::{HarnessPaths, ProxyEnv};
 use alethio_node::outbox::Store;
 use alethio_node::supervisor::{Config, Local, Policy, Start, Supervisor};
@@ -58,7 +58,7 @@ async fn local(dir: &Path, store: &Arc<Store>) -> Local {
     let (providers, mcp) = secrets::open(&db).unwrap();
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let profile = GatewayProfile {
-        providers: vec![ProviderRoute { id: deepseek.clone(), base: BTreeMap::from([(Wire::OpenaiResponses, up)]), auth: KeyHeader::Bearer }],
+        providers: vec![ProviderRoute { id: deepseek.clone(), base: BTreeMap::from([(Wire::OpenaiResponses, up)]), auth: ProviderAuth::Key(KeyHeader::Bearer) }],
         models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
         helper_models: vec![],
     };
