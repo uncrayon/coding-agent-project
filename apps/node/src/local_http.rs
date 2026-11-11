@@ -124,14 +124,16 @@ enum AdminRoute {
     SignIn,
     Cancel,
     SignOut,
+    StopUnsandboxed,
 }
 
-const ADMIN_ROUTES: [(&str, Method, AdminRoute); 5] = [
+const ADMIN_ROUTES: [(&str, Method, AdminRoute); 6] = [
     ("/admin/logins/status", Method::GET, AdminRoute::Status),
     ("/admin/logins/chatgpt/check", Method::POST, AdminRoute::Check),
     ("/admin/logins/chatgpt/sign-in", Method::POST, AdminRoute::SignIn),
     ("/admin/logins/chatgpt/cancel", Method::POST, AdminRoute::Cancel),
     ("/admin/logins/chatgpt/sign-out", Method::POST, AdminRoute::SignOut),
+    ("/admin/logins/stop-unsandboxed", Method::POST, AdminRoute::StopUnsandboxed),
 ];
 
 /// Every admin path with its method.
@@ -262,6 +264,7 @@ async fn admin(ctx: &Ctx, parts: &http::request::Parts, body: Incoming) -> Respo
             Err(_) => full(StatusCode::BAD_REQUEST, "forget_registration and without_revoking are booleans"),
         },
         AdminRoute::SignIn => sign_in(logins.clone(), body["consent_background_use"] == Value::Bool(true)).await,
+        AdminRoute::StopUnsandboxed => json(serde_json::json!({ "stopped": logins.stop_unsandboxed().await })),
     }
 }
 

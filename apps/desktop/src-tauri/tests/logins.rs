@@ -168,6 +168,16 @@ fn cancel_runs_logins_chatgpt_cancel() {
 }
 
 #[test]
+fn stop_them_runs_logins_stop_unsandboxed() {
+    let f = fixture();
+    let app = f.app();
+    assert_eq!(app.logins().stop_unsandboxed(), Ok(()));
+    assert_eq!(argv(&f), [format!("stop-unsandboxed --data {}", app.dirs.node.display())]);
+    std::fs::write(f.fake("node-down"), "").unwrap();
+    assert_eq!(app.logins().stop_unsandboxed(), Err("the node is not running".to_string()));
+}
+
+#[test]
 fn sign_out_runs_logins_chatgpt_sign_out_with_the_flags_it_was_given() {
     let f = fixture();
     let app = f.app();

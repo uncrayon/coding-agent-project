@@ -56,6 +56,7 @@ const USAGE: &str = "usage:
   alethio-node logins chatgpt sign-in --consent-background-use --data <dir>
   alethio-node logins chatgpt cancel --data <dir>
   alethio-node logins chatgpt sign-out [--forget-registration] [--without-revoking] [--offline] --data <dir>
+  alethio-node logins stop-unsandboxed --data <dir>
   alethio-node guard --parent <pid> --grace-ms <n> -- <program> <args…>
   alethio-node guard --self-test --node-pid <pid> --user-home <dir> --canary <file> --outside <file> --socket <path> --session-home <dir>";
 
@@ -227,6 +228,10 @@ async fn serve(args: Args) -> Result<ExitCode> {
     eprintln!("serve: temp dir {}", std::env::temp_dir().display());
     let id = read_identity(&open_db(&data.join("node.sqlite"))?)?.ok_or("not enrolled; run alethio-node enroll first")?;
     let store = Arc::new(Store::open(&data.join("node.sqlite"), id.node.clone())?);
+    store.redactor.apply_test_hooks(&hooks);
+    if let Some(line) = alethio_node::redact::planted(&hooks) {
+        eprintln!("{line}");
+    }
     let work_root = PathBuf::from(&id.work_root);
     supervisor::recover(&store, &work_root)?;
     let mut paths = HarnessPaths { node_bin: id.node_bin.into(), harness_dir: id.harness_dir.into(), claude_bin: id.claude_bin.into() };
@@ -636,6 +641,7 @@ async fn logins_cmd(args: Args) -> Result<ExitCode> {
         ["chatgpt", "cancel"] => {
             node.call(Method::POST, "/admin/logins/chatgpt/cancel", none).await?;
         }
+        ["stop-unsandboxed"] => println!("{}", node.call(Method::POST, "/admin/logins/stop-unsandboxed", none).await?.text().await?),
         ["chatgpt", "sign-out"] => {
             let outcome: SetLoginOutcome = parse_json(&node.call(Method::POST, "/admin/logins/chatgpt/sign-out", serde_json::to_value(opts)?).await?.text().await?)?;
             return print_sign_out(&outcome);
@@ -661,7 +667,7 @@ async fn logins_cmd(args: Args) -> Result<ExitCode> {
             let done = serde_json::from_str::<serde_json::Value>(&last).is_ok_and(|v| v["step"] == "done");
             return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
-        _ => return Err(format!("usage: alethio-node logins status|check|chatgpt sign-in|cancel|sign-out\n{USAGE}").into()),
+        _ => return Err(format!("usage: alethio-node logins status|check|chatgpt sign-in|cancel|sign-out|stop-unsandboxed\n{USAGE}").into()),
     }
     Ok(ExitCode::SUCCESS)
 }

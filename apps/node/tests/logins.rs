@@ -909,3 +909,428 @@ mod offers {
         assert_eq!(r.broker.grant(), GrantPresence::None);
     }
 }
+
+/// The refusals and stops that need the real supervisor (§1.6, unit L1b): S2b's `Supervisor`
+/// over the real `Logins`, broker and sandbox, against the fake OAuth.
+#[cfg(target_os = "macos")]
+mod stops {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, Weak};
+
+    use alethio_node::auth::{LiveLogins, Resolved};
+    use alethio_node::gateway::PlanDeps;
+    use alethio_node::launch::HarnessPaths;
+    use alethio_node::logins::LoginSessions;
+    use alethio_node::logins::chatgpt::PlanModel;
+    use alethio_node::outbox::Store;
+    use alethio_node::process::sandbox::LaunchGate;
+    use alethio_node::supervisor::{Config, Confine, Local, LoginGate, Policy, Start, Supervisor, TurnReport};
+    use alethio_node::tokens::{TokenRoute, TokenState};
+    use alethio_protocol::{
+        AgentName, AgentSetup, ApprovalFloor, EventBody, HarnessId, Job, JobResult, LoginProvider, ModelSource, NodeId, RegistrySnapshot, RepoRef, SessionId, SessionLimits,
+        StatusChange, StatusState,
+    };
+    use common::fake_oauth::{ApiAnswer, RefreshAnswer};
+    use futures::future::BoxFuture;
+    use serde_json::json;
+
+    use super::*;
+
+    const CODEX: &str = "codex";
+
+    /// The real `Logins` as the supervisor's gate. A `test-panic` launch is checked as the next
+    /// harness in `next` (Codex when it is empty): Codex's, Pi's and dsh's plan profiles land in
+    /// S2d, and `test-panic` is the one profile that launches on a login before them.
+    struct AsPair {
+        logins: Arc<alethio_node::logins::Logins>,
+        next: Mutex<VecDeque<&'static str>>,
+        checked: Mutex<Vec<(String, Result<Resolved, LoginRefusal>)>>,
+    }
+
+    impl LaunchGate for AsPair {
+        fn decide<'a>(&'a self, register: Box<dyn FnOnce(bool) + Send + 'a>) -> BoxFuture<'a, bool> {
+            self.logins.decide(register)
+        }
+    }
+
+    impl LoginGate for AsPair {
+        fn check(&self, start: &Start, models: &[PlanModel], live: &LiveLogins) -> Result<Resolved, LoginRefusal> {
+            let mut start = start.clone();
+            if start.harness.as_str() == "test-panic" {
+                start.harness = HarnessId::parse(self.next.lock().unwrap().pop_front().unwrap_or(CODEX)).unwrap();
+            }
+            let r = LoginGate::check(&*self.logins, &start, models, live);
+            self.checked.lock().unwrap().push((start.harness.to_string(), r));
+            r
+        }
+
+        fn models(&self, p: LoginProvider) -> Vec<PlanModel> {
+            LoginGate::models(&*self.logins, p)
+        }
+    }
+
+    struct Node {
+        rig: LoginsRig,
+        sup: Arc<Supervisor>,
+        store: Arc<Store>,
+        node: NodeId,
+        root: PathBuf,
+        gate: Arc<AsPair>,
+        local: Local,
+    }
+
+    impl Node {
+        async fn new(name: &str) -> Node {
+            let rig = LoginsRig::unattached(name).await;
+            let root = rig.data.parent().unwrap().to_path_buf();
+            let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+            let store = Arc::new(Store::open(&rig.node_db(), node.clone()).unwrap());
+            let paths = HarnessPaths { node_bin: common::node_bin(), harness_dir: common::fake_harness_dir(&root), claude_bin: "/bin/false".into() };
+            let local = common::local(&root, &store).await;
+            let cfg = Config { data_dir: rig.data.clone(), work_root: root.join("work"), paths, policy: Policy::AskUser, local: local.clone() };
+            let sup = Supervisor::new(store.clone(), cfg);
+            local.gateway.set_plan(PlanDeps { broker: rig.broker.clone(), plan: rig.cfg, turns: sup.clone() });
+            let sessions: Weak<dyn LoginSessions> = Arc::downgrade(&sup) as _;
+            rig.logins.attach(sessions);
+            let gate = Arc::new(AsPair { logins: rig.logins.clone(), next: Mutex::default(), checked: Mutex::default() });
+            sup.set_confine(Confine { logins: gate.clone(), sandbox: Ok(rig.sandbox.clone().unwrap()), no_sandbox: false, env_capture: Some(root.join("env")) });
+            Node { rig, sup, store, node, root, gate, local }
+        }
+
+        fn scratch(&self) -> RepoRef {
+            RepoRef::NodeLocal { node: self.node.clone(), name: "scratch".into() }
+        }
+
+        fn start(&self, s: Start) -> (SessionId, tokio::task::JoinHandle<TurnReport>) {
+            let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+            let h = self.sup.start(session.clone(), s).unwrap().unwrap();
+            (session, h)
+        }
+
+        /// A plan session that runs turn after turn until a close, as the PWA's are.
+        fn plan(&self, prompt: &str) -> (SessionId, tokio::task::JoinHandle<TurnReport>) {
+            let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+            let start = Start {
+                prompt: prompt.into(),
+                harness: HarnessId::parse("test-panic").unwrap(),
+                model: "gpt-5.5".into(),
+                effort: None,
+                repo: self.scratch(),
+                registry: RegistrySnapshot::empty(),
+                agent: Some(setup(&session)),
+                source: ModelSource::Login { provider: Openai },
+            };
+            let h = self.sup.start(session.clone(), start).unwrap().unwrap();
+            (session, h)
+        }
+
+        /// A gateway session that waits on its approval.
+        fn gateway(&self) -> (SessionId, tokio::task::JoinHandle<TurnReport>) {
+            self.start(common::sandboxed::start("create hello.txt", self.scratch()))
+        }
+
+        fn statuses(&self, s: &SessionId) -> Vec<StatusChange> {
+            self.store.events(s).unwrap().into_iter().filter_map(|e| if let EventBody::Status(st) = e.body { Some(st) } else { None }).collect()
+        }
+
+        fn last(&self, s: &SessionId) -> StatusChange {
+            self.statuses(s).pop().expect("a status")
+        }
+
+        fn ended(&self, s: &SessionId) -> bool {
+            self.statuses(s).iter().any(terminal)
+        }
+
+        fn waits_on_approval(&self, s: &SessionId) -> bool {
+            self.store.events(s).unwrap().iter().any(|e| e.body.type_name() == "approval_request")
+        }
+
+        async fn approval(&self, s: &SessionId) {
+            until("the session waits on its approval", Duration::from_secs(30), || self.waits_on_approval(s)).await;
+        }
+
+        async fn end(&self, s: &SessionId) {
+            until("the session ends", Duration::from_secs(30), || self.ended(s)).await;
+        }
+
+        async fn close(&self, s: &SessionId) {
+            let _ = self.sup.handle_job(s.clone(), Job::Close { reason: alethio_protocol::CloseReason::Done }).await;
+            self.end(s).await;
+        }
+
+        /// Signs in, then makes the broker's next refresh end the grant: `expired`.
+        async fn expire(&self) {
+            self.rig.fake.script(|s| {
+                s.api.push_back(ApiAnswer::Status(401, json!({})));
+                s.refresh.push_back(RefreshAnswer::Status(400, json!({"error": "invalid_grant"})));
+            });
+            assert!(self.rig.broker.refresh_models().await.is_err());
+            assert_eq!(self.rig.logins.state(Openai), LoginState::Expired);
+        }
+
+        fn checked(&self) -> Vec<(String, Result<Resolved, LoginRefusal>)> {
+            self.gate.checked.lock().unwrap().clone()
+        }
+    }
+
+    fn setup(root: &SessionId) -> AgentSetup {
+        AgentSetup {
+            root: root.clone(),
+            depth: 0,
+            parent: None,
+            name: AgentName::parse("root").unwrap(),
+            profile: None,
+            role: None,
+            skills: None,
+            brief_md: None,
+            checks: vec![],
+            limits: SessionLimits::default(),
+            floor: ApprovalFloor::Escalation,
+            deny: vec![],
+            tools: vec![],
+        }
+    }
+
+    fn terminal(st: &StatusChange) -> bool {
+        matches!(st.state, StatusState::Done | StatusState::Failed | StatusState::Cancelled)
+    }
+
+    fn failed(login: LoginFailure) -> (StatusState, Option<LoginFailure>) {
+        (StatusState::Failed, Some(login))
+    }
+
+    fn outcome_of(st: &StatusChange) -> (StatusState, Option<LoginFailure>) {
+        (st.state, st.login.clone())
+    }
+
+    const OPENAI_PLAN: Resolved = Resolved::Login(Openai);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logins_off_stops_live_sessions_on_that_provider_drops_its_offers_and_refuses_its_starts_forbidden_by_policy_and_an_empty_list_restores_the_releases_pairs() {
+        let n = Node::new("l-stops-off").await;
+        assert_eq!(n.rig.sign_in().await, Ok(()));
+        let (a, _) = n.plan("create hello.txt");
+        n.approval(&a).await;
+        let (g, hg) = n.gateway();
+        n.approval(&g).await;
+        assert_eq!(n.sup.login_live(Openai), 1);
+
+        n.rig.logins.set_off(vec![Openai]);
+        n.end(&a).await;
+        assert_eq!(outcome_of(&n.last(&a)), failed(LoginFailure::Off));
+        assert!(!n.ended(&g), "the gateway session runs on");
+        assert_eq!(n.rig.logins.offers(), vec![], "no offer while off");
+
+        let (b, hb) = n.plan("create hello.txt");
+        hb.await.unwrap();
+        assert_eq!((n.last(&b).state, n.last(&b).detail.as_deref()), (StatusState::Failed, Some("login_unavailable forbidden_by_policy")));
+
+        n.rig.logins.set_off(vec![]);
+        let offer = alethio_protocol::LoginOffer { provider: Openai, state: LoginState::SignedIn, models: vec!["gpt-5.5".into()] };
+        assert_eq!(n.rig.logins.offers(), vec![offer], "the release's pairs are back");
+        let (c, _) = n.plan("create hello.txt");
+        n.approval(&c).await;
+        assert_eq!(n.sup.login_live(Openai), 1);
+        let checks: Vec<Result<Resolved, LoginRefusal>> = n.checked().into_iter().map(|(_, r)| r).collect();
+        assert_eq!(checks, [Ok(OPENAI_PLAN), Ok(Resolved::Gateway), Err(LoginRefusal::ForbiddenByPolicy), Ok(OPENAI_PLAN)]);
+        n.close(&c).await;
+        n.sup.handle_job(g.clone(), Job::Cancel).await;
+        hg.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sign_in_is_refused_after_a_failed_self_test_and_while_an_unsandboxed_session_is_live() {
+        let n = Node::new("l-stops-refused").await;
+        let (u, hu) = n.gateway();
+        n.approval(&u).await;
+        assert_eq!(n.sup.unsandboxed_live(), 1, "launched before any login was on");
+        assert_eq!(n.rig.steps().await.err(), Some(LoginRefusal::UnsandboxedSessionsLive));
+        n.sup.handle_job(u.clone(), Job::Cancel).await;
+        hu.await.unwrap();
+        assert_eq!(n.sup.unsandboxed_live(), 0);
+
+        let (mut steps, _) = n.rig.begin().await;
+        n.rig.sandbox_works(false);
+        let (s, hs) = n.gateway();
+        hs.await.unwrap();
+        assert_eq!(outcome_of(&n.last(&s)), failed(LoginFailure::SandboxFailed), "the launch's self-test failed");
+        assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Refused(LoginRefusal::SandboxFailed), false)), "and ended the waiting attempt");
+        drop(steps);
+        assert_eq!(n.rig.steps().await.err(), Some(LoginRefusal::SandboxFailed));
+        assert!(n.rig.fake.seen("/oauth/token").is_empty(), "nothing was exchanged");
+
+        n.rig.sandbox_works(true);
+        assert_eq!(n.rig.logins.check(Openai).await, LoginState::SignedOut);
+        assert_eq!(n.rig.sign_in().await, Ok(()), "a passing Check lifts the refusal");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sign_out_stops_plan_sessions_on_every_harness() {
+        let n = Node::new("l-stops-signout").await;
+        assert_eq!(n.rig.sign_in().await, Ok(()));
+        n.gate.next.lock().unwrap().extend(["codex", "pi", "dsh"]);
+        let mut plans = vec![];
+        for _ in 0..3 {
+            let (s, _) = n.plan("create hello.txt");
+            n.approval(&s).await;
+            plans.push(s);
+        }
+        let (g, hg) = n.gateway();
+        n.approval(&g).await;
+        let harnesses: Vec<(String, Result<Resolved, LoginRefusal>)> = n.checked();
+        assert_eq!(harnesses[..3], [("codex".into(), Ok(OPENAI_PLAN)), ("pi".into(), Ok(OPENAI_PLAN)), ("dsh".into(), Ok(OPENAI_PLAN))]);
+        assert_eq!(n.sup.login_live(Openai), 3);
+
+        assert_eq!(n.rig.logins.chatgpt_sign_out(SignOutOpts::default()).await, Ok(()));
+        for s in &plans {
+            n.end(s).await;
+            assert_eq!(outcome_of(&n.last(s)), failed(LoginFailure::SignedOut), "{s}");
+        }
+        assert!(!n.ended(&g), "the gateway session runs on");
+        until("no plan session is live", Duration::from_secs(10), || n.sup.login_live(Openai) == 0).await;
+        n.sup.handle_job(g.clone(), Job::Cancel).await;
+        hg.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edge_from_signed_in_to_expired_or_not_eligible_stops_every_plan_session_with_that_reason() {
+        for (name, why) in [("l-stops-expired", LoginFailure::Expired), ("l-stops-noteligible", LoginFailure::NotEligible)] {
+            let n = Node::new(name).await;
+            assert_eq!(n.rig.sign_in().await, Ok(()));
+            n.gate.next.lock().unwrap().extend(["codex", "pi"]);
+            let (a, _) = n.plan("create hello.txt");
+            n.approval(&a).await;
+            let (b, _) = n.plan("noperm idle");
+            until("the second plan session idles between turns", Duration::from_secs(30), || n.statuses(&b).iter().any(|st| st.state == StatusState::Idle)).await;
+            let (g, hg) = n.gateway();
+            n.approval(&g).await;
+
+            match why {
+                LoginFailure::Expired => n.expire().await,
+                _ => {
+                    n.rig.fake.script(|s| s.api.push_back(ApiAnswer::Status(403, json!({"error": {"code": "subscription_sharing_user_not_eligible"}}))));
+                    assert!(n.rig.broker.refresh_models().await.is_err());
+                    assert_eq!(n.rig.logins.state(Openai), LoginState::NotEligible);
+                }
+            }
+            for s in [&a, &b] {
+                n.end(s).await;
+                assert_eq!(outcome_of(&n.last(s)), failed(why.clone()), "{name}: {s}, the idle one included");
+            }
+            assert!(!n.ended(&g), "{name}: the gateway session runs on");
+            n.sup.handle_job(g.clone(), Job::Cancel).await;
+            hg.await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_launched_after_an_expiry_is_sandboxed_and_the_next_sign_in_is_not_refused_unsandboxed_sessions_live() {
+        let n = Node::new("l-stops-after-expiry").await;
+        assert_eq!(n.rig.sign_in().await, Ok(()));
+        n.expire().await;
+        assert!(n.rig.logins.any_on(), "an expired grant keeps every launch under the profile");
+        let (g, hg) = n.gateway();
+        n.approval(&g).await;
+        assert_eq!(n.sup.unsandboxed_live(), 0, "sandboxed");
+        assert_eq!(n.rig.sign_in().await, Ok(()), "not refused unsandboxed_sessions_live");
+        assert_eq!(n.rig.logins.state(Openai), LoginState::SignedIn);
+        n.sup.handle_job(g.clone(), Job::Cancel).await;
+        hg.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_racing_a_sign_out_in_a_forced_interleaving_is_stopped_by_it_or_sees_signed_out() {
+        let n = Node::new("l-stops-race-a").await;
+        assert_eq!(n.rig.sign_in().await, Ok(()));
+        let held = n.rig.logins.launch_gate().await;
+        let (p, _) = n.plan("create hello.txt");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let logins = n.rig.logins.clone();
+        let out = tokio::spawn(async move { logins.chatgpt_sign_out(SignOutOpts::default()).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(n.rig.logins.state(Openai), LoginState::SignedIn, "both wait on the gate, the launch first");
+        drop(held);
+        assert_eq!(out.await.unwrap(), Ok(()));
+        n.end(&p).await;
+        assert_eq!(n.checked(), [(CODEX.to_string(), Ok(OPENAI_PLAN))], "the launch registered before the flip");
+        assert_eq!(outcome_of(&n.last(&p)), failed(LoginFailure::SignedOut), "and the sign-out stopped it");
+
+        let n = Node::new("l-stops-race-b").await;
+        assert_eq!(n.rig.sign_in().await, Ok(()));
+        let held = n.rig.logins.launch_gate().await;
+        let logins = n.rig.logins.clone();
+        let out = tokio::spawn(async move { logins.chatgpt_sign_out(SignOutOpts::default()).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (p, hp) = n.plan("create hello.txt");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+        assert_eq!(out.await.unwrap(), Ok(()));
+        hp.await.unwrap();
+        assert_eq!(n.checked(), [(CODEX.to_string(), Err(LoginRefusal::SignedOut))], "the flip came first: the launch saw signed_out");
+        assert_eq!((n.last(&p).state, n.last(&p).detail.as_deref()), (StatusState::Failed, Some("login_unavailable signed_out")));
+        assert_eq!(n.sup.login_live(Openai), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_unsandboxed_stops_only_the_unsandboxed_sessions() {
+        let n = Node::new("l-stops-unsandboxed").await;
+        let (mut steps, _) = n.rig.begin().await;
+        let (sandboxed, hs) = n.gateway();
+        n.approval(&sandboxed).await;
+        n.rig.logins.chatgpt_cancel().await;
+        assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+        drop(steps);
+        let mut unsandboxed = vec![];
+        for _ in 0..2 {
+            let (u, _) = n.gateway();
+            n.approval(&u).await;
+            unsandboxed.push(u);
+        }
+        assert_eq!(n.sup.unsandboxed_live(), 2, "launched while no login was on");
+        assert_eq!(n.rig.steps().await.err(), Some(LoginRefusal::UnsandboxedSessionsLive));
+
+        let _node = in_process(&n.rig).await;
+        let (ok, stdout, stderr) = cli(&n.rig.data, &["logins", "stop-unsandboxed"], &[]).await;
+        assert!(ok, "{stderr}");
+        assert_eq!(stdout, r#"{"stopped":2}"#);
+        for u in &unsandboxed {
+            n.end(u).await;
+            assert_eq!(n.last(u).state, StatusState::Cancelled, "{u}");
+        }
+        assert!(!n.ended(&sandboxed), "the sandboxed session runs on");
+        assert_eq!(n.sup.unsandboxed_live(), 0);
+        assert_eq!(n.rig.sign_in().await, Ok(()), "the sign-in is no longer blocked");
+        n.sup.handle_job(sandboxed.clone(), Job::Cancel).await;
+        hs.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rate_limit_ends_the_turn_and_not_the_session() {
+        let n = Node::new("l-stops-rate-limit").await;
+        assert_eq!(n.rig.sign_in().await, Ok(()));
+        let (t, _) = n.plan("create hello.txt");
+        n.approval(&t).await;
+        let env = std::fs::read(n.root.join("env").join(format!("{}.env", &t.as_str()["session:".len()..]))).unwrap();
+        let token = env
+            .split(|b| *b == 0)
+            .filter_map(|kv| String::from_utf8_lossy(kv).split_once('=').map(|(_, v)| v.to_string()))
+            .find(|v| matches!(n.local.tokens.lookup(v), Some(TokenState::Live(g)) if g.route == TokenRoute::Plan))
+            .expect("the session's plan token");
+
+        n.rig.fake.script(|s| s.api.push_back(ApiAnswer::Status(429, json!({"error": {"message": "m", "type": "invalid_request_error", "code": "subscription_sharing_usage_limit_exceeded"}}))));
+        let body = json!({"model": "gpt-5.5", "stream": true, "input": [{"type": "message", "role": "user", "content": "hi"}]});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.post(format!("{}/openai/v1/responses", n.local.url)).bearer_auth(&token).json(&body).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 429);
+        until("turn 1 ends", Duration::from_secs(30), || n.statuses(&t).iter().any(|st| st.state == StatusState::Idle && st.turn == Some(1))).await;
+        let ended = n.statuses(&t).into_iter().find(|st| st.state == StatusState::Idle && st.turn == Some(1)).unwrap();
+        assert_eq!(ended.login, Some(LoginFailure::RateLimited { until: None }), "the turn failed rate_limited");
+        assert!(!n.ended(&t), "the session stays open");
+
+        assert_eq!(n.sup.handle_job(t.clone(), Job::Prompt { text: "noperm next".into(), turn: 2 }).await, JobResult::Ok);
+        until("turn 2 ends", Duration::from_secs(30), || n.statuses(&t).iter().any(|st| st.state == StatusState::Idle && st.turn == Some(2))).await;
+        let next = n.statuses(&t).into_iter().find(|st| st.state == StatusState::Idle && st.turn == Some(2)).unwrap();
+        assert_eq!((next.stop_reason.as_deref(), next.login), (Some("end_turn"), None), "the next turn runs as usual");
+        n.close(&t).await;
+    }
+}

@@ -138,12 +138,12 @@ pub async fn chatgpt_sign_out<R: Runtime>(window: WebviewWindow<R>, core: Core<'
     blocking(move || core.logins().sign_out(&req)).await?
 }
 
-/// "Stop them" for sessions launched before any login was on. The node has no route for it
-/// until M5.2 L1b, so the shell answers that it is not there yet.
+/// "Stop them" for sessions launched before any login was on.
 #[tauri::command]
-pub async fn stop_unsandboxed<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+pub async fn stop_unsandboxed<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>) -> Result<(), String> {
     guard(&window)?;
-    Err("not yet: the node cannot stop these sessions from here until M5.2 L1b lands".into())
+    let core = core.inner().clone();
+    blocking(move || core.logins().stop_unsandboxed()).await?
 }
 
 /// `labels` from `login-policy.json`, the only place the login strings live.

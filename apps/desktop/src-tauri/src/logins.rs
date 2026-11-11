@@ -275,6 +275,17 @@ impl Logins {
         if out.node_down() { Err("the node is not running".into()) } else { Ok(()) }
     }
 
+    /// `logins stop-unsandboxed`: "Stop them" for the sessions that block a sign-in.
+    pub fn stop_unsandboxed(&self) -> Result<(), String> {
+        let out = self.run(&["stop-unsandboxed"]).map_err(|e| e.to_string())?;
+        self.invalidate();
+        if out.node_down() {
+            return Err("the node is not running".into());
+        }
+        let answer: serde_json::Value = serde_json::from_str(out.stdout.trim()).map_err(|_| format!("stop-unsandboxed: {}", out.stderr.lines().next().unwrap_or("no answer").trim()))?;
+        answer["stopped"].as_u64().map(|_| ()).ok_or_else(|| "stop-unsandboxed: no count in the answer".into())
+    }
+
     /// Online when a node holds the data directory, else `--offline`, which runs the same
     /// sign-out on the broker in this process's child.
     pub fn sign_out(&self, req: &ChatgptSignOutRequest) -> Result<SetLoginOutcome, String> {

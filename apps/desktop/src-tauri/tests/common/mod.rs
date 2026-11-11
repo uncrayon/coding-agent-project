@@ -43,6 +43,7 @@ logins)
   case "$1 $2" in
   "status --json") cat "$fake/logins-status" ;;
   "check chatgpt") echo '{}' ;;
+  "stop-unsandboxed --data") echo '{"stopped":2}' ;;
   "chatgpt cancel") echo '{"step":"failed","why":"cancelled","revoke_failed":false}' >> "$fake/sign-in-end"; touch "$fake/sign-in-release" ;;
   "chatgpt sign-out") if [ -f "$fake/sign-out-outcome" ]; then cat "$fake/sign-out-outcome"; else echo '{"kind":"ok","revoke_failed":false}'; fi ;;
   "chatgpt sign-in")
