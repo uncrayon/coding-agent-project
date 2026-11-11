@@ -100,6 +100,21 @@ pub async fn retry_credential<R: Runtime>(window: WebviewWindow<R>, core: Core<'
     blocking(move || core.retry_credential(&windows)).await?
 }
 
+const NOT_BUILT: &str = "not built: the logins commands land with the setup window (M5.2 D1)";
+
+/// The logins commands' names, registered so the setup page can address them; D1 gives each its body.
+macro_rules! logins_stub {
+    ($($name:ident),*) => {$(
+        #[tauri::command]
+        pub async fn $name<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+            guard(&window)?;
+            Err(NOT_BUILT.into())
+        }
+    )*};
+}
+
+logins_stub!(set_login, logins_check, chatgpt_sign_in, chatgpt_cancel, chatgpt_sign_out, stop_unsandboxed);
+
 #[macro_export]
 macro_rules! setup_commands {
     () => {
@@ -112,7 +127,13 @@ macro_rules! setup_commands {
             $crate::ipc::open_main,
             $crate::ipc::claim_code,
             $crate::ipc::set_view_only,
-            $crate::ipc::retry_credential
+            $crate::ipc::retry_credential,
+            $crate::ipc::set_login,
+            $crate::ipc::logins_check,
+            $crate::ipc::chatgpt_sign_in,
+            $crate::ipc::chatgpt_cancel,
+            $crate::ipc::chatgpt_sign_out,
+            $crate::ipc::stop_unsandboxed
         ]
     };
 }
@@ -125,7 +146,7 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    const COMMANDS: [(&str, &str); 9] = [
+    const COMMANDS: [(&str, &str); 15] = [
         ("desktop_status", "{}"),
         ("set_provider_key", r#"{"req":{"provider":"deepseek","key":"sk-test"}}"#),
         ("pair_phone", "{}"),
@@ -135,6 +156,12 @@ mod tests {
         ("claim_code", r#"{"req":{"code":"0421-123456789012"}}"#),
         ("set_view_only", r#"{"on":true}"#),
         ("retry_credential", "{}"),
+        ("set_login", "{}"),
+        ("logins_check", "{}"),
+        ("chatgpt_sign_in", "{}"),
+        ("chatgpt_cancel", "{}"),
+        ("chatgpt_sign_out", "{}"),
+        ("stop_unsandboxed", "{}"),
     ];
 
     #[test]
@@ -191,10 +218,10 @@ mod tests {
         get_ipc_response(w, req).map(|b| b.deserialize::<serde_json::Value>().unwrap()).map_err(|e| e.to_string())
     }
 
-    /// A capability that grants the six commands to every window and to the PWA's origin: with it
+    /// A capability that grants the commands to every window and to the PWA's origin: with it
     /// the ACL no longer refuses, so what refuses is the guard.
     const WIDENED: &str = r#"{"identifier":"widened","windows":["*"],"webviews":["*"],"remote":{"urls":["http://127.0.0.1:*"]},
-        "permissions":["allow-desktop-status","allow-set-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-claim-code","allow-set-view-only","allow-retry-credential"]}"#;
+        "permissions":["allow-desktop-status","allow-set-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-stop-unsandboxed"]}"#;
 
     #[test]
     fn each_command_from_a_main_window_or_an_off_bundle_setup_window_is_refused() {
