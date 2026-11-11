@@ -79,3 +79,31 @@ test("the fake Anthropic answers a marker with a Bash tool call and keeps tool o
     await fake.close();
   }
 });
+
+test("nodeHttp sends the Host it is given, and adminRoutes reads the routes from the node's sources", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdirSync } = await import("node:fs");
+  const { adminRoutes, nodeHttp } = await import("./m52-steps.mjs");
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push(req.headers.host);
+    res.writeHead(req.headers.host === "evil.example" ? 403 : 401).end();
+  });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const ctx = { stack: { port: server.address().port - 4 } };
+  try {
+    assert.equal((await nodeHttp(ctx, "/admin/logins/status")).status, 401);
+    assert.equal((await nodeHttp(ctx, "/admin/logins/status", { host: "evil.example" })).status, 403);
+    assert.deepEqual(seen, [`127.0.0.1:${server.address().port}`, "evil.example"]);
+  } finally {
+    server.close();
+  }
+  const dir = mkdtempSync(join(tmpdir(), "m52-routes-"));
+  try {
+    mkdirSync(join(dir, "apps/node/src"), { recursive: true });
+    writeFileSync(join(dir, "apps/node/src/local_http.rs"), 'm.get("/admin/logins/status"); m.post("/admin/logins/chatgpt/sign-in"); m.get("/openai/v1/models");');
+    assert.deepEqual(adminRoutes(dir), ["/admin/logins/chatgpt/sign-in", "/admin/logins/status"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -81,7 +81,7 @@ export function verdictOf(report, { gapCheck, violations, extra = [] }) {
   if (violations?.length) reasons.push(`non-loopback outbound: ${violations.map((v) => `${v.command}->${v.remote}`).join(", ")}`);
   reasons.push(...extra.filter((e) => e.startsWith("FAIL")).map((e) => e.slice(5)));
   if (reasons.length) return { word: "FAIL", reason: reasons.join("; ") };
-  if (report.pending.length) return { word: "INCONCLUSIVE", reason: `${report.pending.length} step${report.pending.length > 1 ? "s" : ""} pending on ${[...new Set(report.pending.map((p) => p.unit))].join(", ")}` };
+  if (report.pending.length) return { word: "INCONCLUSIVE", reason: `${report.pending.length} step${report.pending.length > 1 ? "s" : ""} pending on ${[...new Set(report.pending.flatMap((p) => p.unit.split("+")))].join(", ")}` };
   return { word: "PASS", reason: "every scenario step ran and passed" };
 }
 

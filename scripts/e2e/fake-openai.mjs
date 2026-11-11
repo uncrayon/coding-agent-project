@@ -271,7 +271,7 @@ function decodeBody(buf, encoding) {
  * Starts the fake. `reply(body, entry)` overrides the default script; `oauth` is the OAuth half
  * (fake-openai-oauth.mjs), which serves its own paths and says which bearers are current.
  */
-export async function startFakeOpenai({ port = 0, mode = "record", log = null, reply: baseReply = defaultReply, oauth = null, rules = {}, bodyLimit = null } = {}) {
+export async function startFakeOpenai({ port = 0, mode = "record", log = null, reply: baseReply = defaultReply, oauth = null, rules = {}, bodyLimit = null, strictFor = () => true } = {}) {
   const queue = [];
   let refuseAll = null;
   let modelsFailing = false;
@@ -302,7 +302,7 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
       record(entry);
       return errorBody(res, 404, "not_found");
     }
-    if (mode === "strict" && entry.bearer !== "current" && oauth) {
+    if (mode === "strict" && strictFor(entry.prefix) && entry.bearer !== "current" && oauth) {
       entry.status = 401;
       record(entry);
       return errorBody(res, 401, null, { type: "invalid_request_error", message: "bad bearer" });
@@ -355,7 +355,7 @@ export async function startFakeOpenai({ port = 0, mode = "record", log = null, r
       record(entry);
       return errorBody(res, 413, "request_too_large");
     }
-    if (mode === "strict") {
+    if (mode === "strict" && strictFor(entry.prefix)) {
       const refusal = strictRefusal(body, headerNames, strictRules);
       if (refusal) {
         entry.status = refusal.status;

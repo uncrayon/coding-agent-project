@@ -16,6 +16,9 @@ import { startFakeOpenai } from "./fake-openai.mjs";
 import { ControlPlane, root, sleep } from "./lib.mjs";
 import { OutboundObserver, processTree } from "./m52-guards.mjs";
 
+/** The keyed providers' Responses bases on the fake OpenAI: not the plan route, so no bearer or shaping rules apply. */
+const KEYED_PREFIX = /^\/(deepseek|openrouter)$/;
+
 /** B's and Q's small caps and short pauses (§1.7 `--plan-data`): the node takes `caps` and the top-level `*_s` timings only. */
 export const PLAN_DATA = Object.freeze({
   caps: { max_calls_per_turn: 3, max_inflight_per_session: 2, max_calls_per_hour_node: 5 },
@@ -86,11 +89,12 @@ export function nodeCapabilities(cpDir) {
 }
 
 export async function startStack({ run, port, nodeBin, log = false, withNode = true }) {
-  const dirs = Object.fromEntries(["home", "data", "work", "cp", "logs", "outside", "other-home", "harnesses"].map((d) => [d, join(run, d)]));
+  const dirs = Object.fromEntries(["home", "data", "work", "cp", "logs", "outside", "other-home"].map((d) => [d, join(run, d)]));
   for (const [name, d] of Object.entries(dirs)) if (name !== "cp") mkdirSync(d, { recursive: true });
   const anthropic = await startFakeAnthropic({ port: port + 1, log: join(dirs.logs, "fake-anthropic.jsonl") });
-  const oauth = createOauthHalf();
-  const openai = await startFakeOpenai({ port: port + 2, mode: "strict", log: join(dirs.logs, "fake-openai.jsonl"), oauth });
+  const minted = [];
+  const oauth = createOauthHalf({ onMint: (kind, value) => minted.push({ kind, value }) });
+  const openai = await startFakeOpenai({ port: port + 2, mode: "strict", strictFor: (prefix) => !KEYED_PREFIX.test(prefix ?? ""), log: join(dirs.logs, "fake-openai.jsonl"), oauth });
   oauth.setOrigin(openai.url);
 
   const profilePath = join(dirs.logs, "gateway-profile.json");
@@ -99,9 +103,9 @@ export async function startStack({ run, port, nodeBin, log = false, withNode = t
   writeFileSync(planPath, planDataText());
 
   const env = nodeEnvFor({ home: dirs.home, openaiUrl: openai.url });
-  const enroll = `env -i PATH=${JSON.stringify(process.env.PATH)} HOME=${JSON.stringify(dirs.home)} ${nodeBin} enroll --cp http://127.0.0.1:${port} --data ${dirs.data} --work-root ${dirs.work} --code-stdin --name e2e --harness-dir ${dirs.harnesses} --node-bin ${nodeBin} --claude-bin /nonexistent/claude`;
+  const enroll = `env -i PATH=${JSON.stringify(process.env.PATH)} HOME=${JSON.stringify(dirs.home)} ${nodeBin} enroll --cp http://127.0.0.1:${port} --data ${dirs.data} --work-root ${dirs.work} --code-stdin --name e2e --node-bin ${process.execPath} --claude-bin /nonexistent/claude`;
   const cp = new ControlPlane({ data: dirs.cp, port, listen: `127.0.0.1:${port + 3}`, enrollCmd: withNode ? enroll : null, log });
-  const stack = { dirs, anthropic, openai, oauth, cp, canaries: null, port, nodeBin, env, profilePath, planPath, node: null, observer: null };
+  const stack = { dirs, anthropic, openai, oauth, minted, cp, canaries: null, port, nodeBin, env, profilePath, planPath, node: null, observer: null };
   stack.stop = () => stopStack(stack);
   try {
     await cp.start();

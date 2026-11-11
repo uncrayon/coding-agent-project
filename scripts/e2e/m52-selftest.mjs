@@ -18,6 +18,7 @@ import { Report, acquireLock, verdictOf } from "./m52-core.mjs";
 import { STANDING_GAPS, acceptedGaps, applicableGaps, checkGaps, printGapLines } from "./m52-gap.mjs";
 import { LiveCapWatchdog, OutboundObserver, countPlanCalls, isLoopback, logViolations, ownNonLoopbackAddress, plantConnection } from "./m52-guards.mjs";
 import { SCENARIOS } from "./m52-scenarios.mjs";
+import { step } from "./m52-steps.mjs";
 import { PLAN_DATA, planDataText } from "./m52-stack.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -293,6 +294,18 @@ function checkRunCore(tmp) {
   must("verdict: all steps run and pass is PASS", verdictOf(new Report(() => {}), {}).word === "PASS");
 }
 
+async function checkSteps() {
+  const r = new Report(() => {});
+  const ctx = { report: r, units: { built: true, missing: false }, platform: "linux" };
+  let ran = 0;
+  await step(ctx, "s.runs", { needs: ["built"] }, async () => { ran++; });
+  await step(ctx, "s.pending", { needs: ["built", "missing", "missing"] }, async () => { ran++; });
+  await step(ctx, "s.mac", { macOnly: true }, async () => { ran++; });
+  await step(ctx, "s.throws", {}, async () => { throw new Error("boom"); });
+  must("steps: only the built, non-mac step runs", ran === 1);
+  must("steps: an unbuilt unit is one PENDING, a Linux sandbox step a SKIP, a throw a failed check", r.pending.length === 1 && r.pending[0].unit === "missing" && r.lines.includes("SKIP s.mac linux_no_sandbox") && r.failures.join() === "s.throws ran to its end");
+}
+
 export async function selfTest({ root, nodeBin, build }) {
   const tmp = mkdtempSync(join(tmpdir(), "m52-self-"));
   const report = new Report();
@@ -306,6 +319,7 @@ export async function selfTest({ root, nodeBin, build }) {
     await checkWatchdog(tmp);
     const gate = checkGapPrinter(root);
     checkRunCore(tmp);
+    await checkSteps();
     for (const [k, s] of Object.entries(SCENARIOS)) must(`scenario ${k} is defined`, typeof s.run === "function" && !!s.title);
     report.observe("self.gate_line", gate);
     report.observe("self.keychain_canary", canaries.keychain ? "yes" : "no");

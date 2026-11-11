@@ -1,0 +1,164 @@
+// Helpers the scenarios share (docs/M5.2-PLAN.md §6): the step runner that turns an unbuilt unit into a
+// PENDING line, the node CLI, raw HTTP to the node's loopback port, the fake sign-in, scripted sessions.
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { request } from "node:http";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { api, nodeCapabilities } from "./m52-stack.mjs";
+
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The OpenAI harnesses of `login-policy.json`, so no count assumes a harness the user dropped at G1. */
+export const openaiHarnesses = (root) => JSON.parse(readFileSync(join(root, "packages/protocol/data/login-policy.json"), "utf8")).providers.openai.harnesses;
+
+export const labels = (root) => JSON.parse(readFileSync(join(root, "packages/protocol/data/login-policy.json"), "utf8")).labels.openai;
+
+/**
+ * Runs `fn` as step `id`, or prints why it cannot: PENDING for each `needs` unit not in the tree,
+ * SKIP on Linux for a `macOnly` step, and a failed check for an exception.
+ */
+export async function step(ctx, id, { needs = [], macOnly = false }, fn) {
+  const { report, units, platform } = ctx;
+  if (macOnly && platform !== "mac") return report.skip(id, "linux_no_sandbox");
+  const missing = [...new Set(needs)].filter((u) => !units[u]);
+  if (missing.length) return report.waiting(id, missing.join("+"));
+  try {
+    await fn();
+  } catch (e) {
+    report.expect(`${id} ran to its end`, false, String(e?.message ?? e).slice(0, 240));
+  }
+}
+
+export async function until(what, ms, f, every = 250) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await f();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out after ${ms / 1000} s waiting for ${what}`);
+    await sleep(every);
+  }
+}
+
+/** `alethio-node <args> --data <dir>` with the node's env; stdout, stderr and the exit status. */
+export function cli(ctx, args, { input } = {}) {
+  const { nodeBin, stack } = ctx;
+  const r = spawnSync(nodeBin, [...args, "--data", stack.dirs.data], { env: stack.env, input, encoding: "utf8", timeout: 60_000 });
+  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+const nodeDb = (ctx) => new DatabaseSync(join(ctx.stack.dirs.data, "node.sqlite"), { readOnly: true });
+
+/** The node's identity row values by key; the token is the test's own enrollment token. */
+export function identity(ctx, key) {
+  const db = nodeDb(ctx);
+  try {
+    return db.prepare("SELECT value FROM identity WHERE key = ?").get(key)?.value ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+/** The names of the node's stored secrets (never values). */
+export function secretNames(ctx) {
+  const db = nodeDb(ctx);
+  try {
+    return db.prepare("SELECT name FROM secrets").all().map((r) => r.name);
+  } finally {
+    db.close();
+  }
+}
+
+/** A raw HTTP call to the node's loopback port, with any Host header. */
+export function nodeHttp(ctx, path, { method = "GET", headers = {}, host } = {}) {
+  return new Promise((ok, fail) => {
+    const req = request({ host: "127.0.0.1", port: ctx.stack.port + 4, path, method, headers: { ...(host ? { host } : {}), ...headers } }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => ok({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", fail);
+    req.setTimeout(10_000, () => req.destroy(new Error("timeout")));
+    req.end();
+  });
+}
+
+/** `/admin/logins/...` paths named in the node's sources, so the route list is the code's, not a copy. */
+export function adminRoutes(root) {
+  const text = ["apps/node/src/local_http.rs", "apps/node/src/logins/mod.rs"].map((f) => (existsSync(join(root, f)) ? readFileSync(join(root, f), "utf8") : "")).join("\n");
+  return [...new Set([...text.matchAll(/"(\/admin\/logins(?:\/[a-z_-]+)*)"/g)].map((m) => m[1]))].sort();
+}
+
+/** The offers of the named harnesses for `openai`, from the capabilities `NodeDO` holds. */
+export function offers(ctx, harnesses) {
+  const caps = nodeCapabilities(ctx.stack.dirs.cp);
+  return Object.fromEntries(harnesses.map((h) => {
+    const info = caps?.harnesses?.find((x) => x.id === h);
+    return [h, info?.logins?.find((l) => l.provider === "openai") ?? null];
+  }));
+}
+
+/** Waits until every harness' `openai` offer reads `state`. */
+export const untilOffers = (ctx, harnesses, state, ms = 30_000) =>
+  until(`every openai offer ${state}`, ms, () => {
+    const o = offers(ctx, harnesses);
+    return harnesses.every((h) => o[h]?.state === state) && o;
+  });
+
+/** `logins chatgpt sign-in --consent-background-use` against the fake: prints the URL, the fake approves, the node's listener completes it. */
+export async function signInThroughFake(ctx, { hold = false } = {}) {
+  const { nodeBin, stack } = ctx;
+  const proc = spawn(nodeBin, ["logins", "chatgpt", "sign-in", "--consent-background-use", "--data", stack.dirs.data], { env: stack.env, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  proc.stdout.on("data", (d) => (out += d));
+  proc.stderr.on("data", (d) => (out += d));
+  const done = new Promise((r) => proc.on("exit", r));
+  const url = await until("the authorize URL", 20_000, () => out.match(/https?:\/\/\S+/)?.[0]);
+  const approve = async () => {
+    const auth = await fetch(url, { redirect: "manual" });
+    const back = auth.headers.get("location");
+    if (!back) throw new Error(`the fake answered ${auth.status} with no redirect`);
+    await fetch(back).catch(() => {});
+    return await done;
+  };
+  return { url, approve: hold ? approve : null, result: hold ? null : await approve(), cancel: () => proc.kill("SIGTERM") };
+}
+
+/** A scripted session through the API: one shell script run by the harness' own shell tool. */
+export async function scriptedSession(ctx, { harness, plan = false, script, model, conversation = false }) {
+  const { stack, cookie } = ctx;
+  const node = identity(ctx, "node");
+  const b64 = Buffer.from(script).toString("base64");
+  const cmd = `echo ${b64} | base64 -d | sh`;
+  const prompt = harness === "claude-code" ? `[[fake:bash=${cmd}]]` : `[[fake:tool=1]][[fake:cmd=${cmd}]]`;
+  const body = {
+    client_request_id: `e2e-${randomBytes(6).toString("hex")}`, prompt, node, harness, model: model ?? (plan ? "gpt-5.5" : "deepseek-flash"), effort: null,
+    repo: { provider: "node_local", node, name: "scratch" }, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null, ...(conversation ? { conversation } : {}),
+    ...(plan ? { source: { kind: "login", provider: "openai" } } : {}),
+  };
+  const created = await api(stack, cookie, "/api/sessions", body);
+  return { created, session: created.body?.session ?? null, prompt };
+}
+
+export async function untilSessionEnds(ctx, session, ms = 120_000) {
+  return until(`${session} to end its turn`, ms, async () => {
+    const list = (await api(ctx.stack, ctx.cookie, "/api/sessions")).body ?? [];
+    const s = list.find((x) => x.session === session);
+    return s && ["idle", "done", "failed", "cancelled"].includes(s.state) ? s : null;
+  }, 1000);
+}
+
+/** Every event of a session as one JSON string, for byte searches and `rc_` markers. */
+export async function eventsText(ctx, session) {
+  const ulid = session.slice(session.indexOf(":") + 1);
+  let text = "";
+  for (let after = 0; ; ) {
+    const { status, body } = await api(ctx.stack, ctx.cookie, `/api/sessions/${ulid}/events?after=${after}&limit=1000`);
+    if (status !== 200) throw new Error(`events answered ${status}`);
+    text += JSON.stringify(body.events);
+    if (!body.events.length || body.events.at(-1).seq >= body.last_seq) return text;
+    after = body.events.at(-1).seq;
+  }
+}
+
