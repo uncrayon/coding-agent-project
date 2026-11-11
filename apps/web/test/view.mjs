@@ -975,10 +975,15 @@ async function picker(browser) {
     const job = await fake.job(undefined, 10_000);
     fake.ack(job);
     await page.getByTestId("session").waitFor();
+    await fake.emit(job.session, [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running", turn: 1 } }]);
+    await page.getByTestId("session-source").waitFor();
+    const head = await page.getByTestId("session-head").innerText();
+    await page.screenshot({ path: join(shots, "14-session-plan.png") });
     const source = job.body.kind === "start_session" ? job.body.source : undefined;
-    observe("picker_start", `job source ${JSON.stringify(source)}, asked first_use ${asked.includes("You're using your ChatGPT plan") && asked.includes("Got it")}`);
+    observe("picker_start", `job source ${JSON.stringify(source)}, asked first_use ${asked.includes("You're using your ChatGPT plan") && asked.includes("Got it")}, header ${JSON.stringify(head.replace(/\s+/g, " "))}`);
     expect("picker_job_source", JSON.stringify(source) === JSON.stringify({ kind: "login", provider: "openai" }) && job.body.model === "gpt-5", JSON.stringify(job.body));
     expect("picker_first_use", asked.includes("You're using your ChatGPT plan") && asked.includes("Eligible usage in this app uses your ChatGPT plan.") && asked.includes("Got it"), asked);
+    expect("picker_session_header", head.includes("Using ChatGPT plan") && head.includes("Manage usage") && head.includes("0 plan calls"), head);
     fake.close();
     await context.close();
   } finally {
@@ -1027,7 +1032,7 @@ async function parity(browser) {
 
     const { node, token } = await L.claimNode("laptop");
     const fake = await FakeNode.connect(L.url, token, node);
-    await fake.hello("laptop", agentCaps(["claude-code", "codex", "pi", "dsh"]));
+    await fake.hello("laptop", withLogins(agentCaps(["claude-code", "codex", "pi", "dsh"]), { codex: [loginOffer("unavailable")] }));
     const work = await pendingSession(L, phoneCookie, fake, node, { file_path: `${HOSTILE_IMG}.md`, content: `content ${HOSTILE}` }, {
       prompt: `prompt ${HOSTILE}`,
       conversation: true,
@@ -1047,7 +1052,7 @@ async function parity(browser) {
 
     const total = emptyTotal();
     const params = { session: work.ulid, tree: work.ulid };
-    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item"];
+    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login"];
     const run = async (label, page, o = {}) => {
       await page.goto("/");
       const me = o.unpaired ? null : await page.evaluate(async () => (await fetch("/api/me")).json());

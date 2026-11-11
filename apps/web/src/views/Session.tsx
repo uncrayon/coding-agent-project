@@ -3,6 +3,8 @@ import type { ConversationInfo, SessionSummary } from "@alethio/protocol";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, requestId, ulidOf, type Failure } from "../api.ts";
 import { tokens } from "../format.ts";
+import { failureWords, label, sourceKey, type SourceKey } from "../logins.ts";
+import { ManageLink } from "./ManageLink.tsx";
 import type { Navigate } from "../main.tsx";
 import { usd } from "../spend.ts";
 import { endedReason, initialStream, openStream, streamUrl, type Ended, type RawRow, type Stream, type StreamState } from "../store.ts";
@@ -438,6 +440,22 @@ function Composer({ ulid, c, idle, descendants, readOnly }: { ulid: string; c: C
   );
 }
 
+/** The session's source in the header: provider keys, or the plan with its manage link. */
+function Source({ source }: { source: SourceKey }) {
+  return source === "gateway" ? (
+    <span class="tag" data-testid="session-source" data-source="gateway">
+      Provider keys
+    </span>
+  ) : (
+    <>
+      <span class="tag" data-testid="session-source" data-source={source}>
+        {label(source, "picker_note")}
+      </span>
+      <ManageLink provider={source} />
+    </>
+  );
+}
+
 const ENDED: Record<Exclude<Ended, "unauthorized">, string> = {
   not_found: "Session not found",
   forbidden: "Not allowed",
@@ -482,6 +500,9 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
   const v = s.view;
   const pending = pendingApprovals(v);
   const live = !TERMINAL.has(v.state);
+  const source = sourceKey(summary?.source);
+  const plan = source === "gateway" ? null : source;
+  const machine = names.get((v.node ?? summary?.node) ?? "") ?? "this computer";
 
   const stop = async () => {
     const id = stopId ?? requestId();
@@ -536,7 +557,16 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
               {summary.harness} · {v.usage?.served_model ?? summary.model} · {summary.effort ?? "default"}
             </span>
           )}
+          {summary && <Source source={source} />}
         </div>
+        {plan && (
+          <p class="plan-line muted small" data-testid="plan-line">
+            {label(plan, "spend")}{" "}
+            <span data-testid="session-plan-calls" data-calls={v.spend.calls}>
+              {v.spend.calls} plan {v.spend.calls === 1 ? "call" : "calls"}
+            </span>
+          </p>
+        )}
       </header>
       {ended && ended !== "unauthorized" && (
         <div class="stream-ended" data-testid="stream-ended" data-reason={ended} role="alert">
@@ -559,11 +589,25 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} />
         ))}
       </section>
+      {s.logins.map((n) => {
+        const w = failureWords(plan ?? "openai", n, machine);
+        return (
+          <p key={n.seq} class="login-failure" role="alert" data-testid="login-failure" data-code={w.code} data-seq={n.seq}>
+            {w.manage && <ManageLink provider={plan ?? "openai"} />} {w.text}
+            {w.requestId && (
+              <small class="request-id mono" data-testid="login-request-id">
+                {" "}
+                Request {w.requestId}
+              </small>
+            )}
+          </p>
+        );
+      })}
       {(v.usage || v.spend.calls > 0) && (
         <p class="usage" data-testid="usage">
           {v.usage && `${tokens(v.usage.used)} / ${tokens(v.usage.size)} tokens`}
-          {v.usage && v.spend.calls > 0 && " · "}
-          {v.spend.calls > 0 && (
+          {v.usage && v.spend.calls > 0 && !plan && " · "}
+          {v.spend.calls > 0 && !plan && (
             <span data-testid="spend" data-nanousd={v.spend.nanousd} title={`${v.spend.priced_calls} of ${v.spend.calls} calls priced`}>
               {usd(v.spend.nanousd)} gateway
             </span>

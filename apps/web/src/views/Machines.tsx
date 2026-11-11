@@ -1,17 +1,84 @@
 // The user's machines (docs/M4-PLAN.md §4.1): online state, the deployment each is linked to, its
 // harnesses and workspace providers, live sessions out of its maximum, and its live agents.
-import type { NodeView } from "@alethio/protocol";
+import type { LoginState, NodeView } from "@alethio/protocol";
 import { useState } from "preact/hooks";
 import { api, ulidOf } from "../api.ts";
 import { relTime } from "../format.ts";
+import { callWords, canCheck, canSignOut, label, machineLogins, STATE_WORDS, type CallWords, type MachineLogin } from "../logins.ts";
+import { ManageLink } from "./ManageLink.tsx";
 import type { Navigate } from "../main.tsx";
-import { usePoll } from "../poll.ts";
+import { usePoll, useReplication } from "../poll.ts";
 import { Tabs } from "./SessionList.tsx";
-import { harnessView, HARNESS_VIEW_LABEL, type Harness } from "../scope.ts";
+import { harnessView, HARNESS_VIEW_LABEL, useCan, type Harness } from "../scope.ts";
+
+const LOGIN_PILL: Record<LoginState, string> = {
+  signed_in: "ready",
+  signed_out: "not_installed",
+  no_sandbox: "not_installed",
+  expired: "broken",
+  not_eligible: "broken",
+  unavailable: "broken",
+  sandbox_failed: "broken",
+};
+
+/** One plan login on a machine: its state, the harnesses it serves, Check and sign-out. Sign-in runs only in the machine's own window. */
+function Login({ n, l }: { n: NodeView; l: MachineLogin }) {
+  const can = useCan();
+  const { readOnly } = useReplication();
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<CallWords | null>(null);
+  const run = async (action: "sign_out" | "check") => {
+    if (busy) return;
+    setBusy(true);
+    setResult(null);
+    const r = await api.setLogin(n.node, { provider: l.provider, action: { kind: action } });
+    setResult(callWords(action, r, l.provider, n.name));
+    setBusy(false);
+  };
+  const acts = can("act");
+  return (
+    <div class="machine-login" data-testid="machine-login" data-provider={l.provider} data-state={l.state} data-harnesses={l.harnesses.join(",")}>
+      <div class="setting-head">
+        <span>{label(l.provider, "title")}</span>
+        <span class="pill" data-state={LOGIN_PILL[l.state]}>
+          {STATE_WORDS[l.state]}
+        </span>
+      </div>
+      <span class="muted small">Used by {l.harnesses.join(", ")}</span>
+      {(l.state === "signed_out" || l.state === "expired") && <p class="muted small">Sign in from {n.name}'s Alethio window</p>}
+      {acts && (canCheck(l.state) || canSignOut(l.state)) && (
+        <div class="chips">
+          {canCheck(l.state) && (
+            <button type="button" class="btn secondary small-btn" data-testid="machine-login-check" disabled={busy || readOnly} onClick={() => run("check")}>
+              Check
+            </button>
+          )}
+          {canSignOut(l.state) && (
+            <button type="button" class="btn secondary small-btn" data-testid="machine-login-sign-out" disabled={busy || readOnly} onClick={() => run("sign_out")}>
+              Sign out
+            </button>
+          )}
+        </div>
+      )}
+      {result && (
+        <p class={`small ${result.ok ? "muted" : "form-error"}`} role="status" data-testid="machine-login-result" data-code={result.code}>
+          {result.text}
+          {result.manage && (
+            <>
+              {" "}
+              <ManageLink provider={l.provider} />
+            </>
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
 
 function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<string | null>(null);
+  const logins = machineLogins(n);
   const workspaces = n.capabilities.workspaces ?? [{ provider: "git-worktree", ready: true, detail: null }];
   return (
     <li
@@ -58,6 +125,9 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
           </button>
         ))}
       </div>
+      {logins.map((l) => (
+        <Login key={`${l.provider}:${l.state}`} n={n} l={l} />
+      ))}
       {detail && <p class="muted small detail">{workspaces.find((w) => w.provider === detail)?.detail ?? (workspaces.find((w) => w.provider === detail)?.ready ? "ready" : "not ready")}</p>}
       {open &&
         (n.agents.length === 0 ? (

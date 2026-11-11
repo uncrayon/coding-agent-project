@@ -5,7 +5,7 @@
 import type { Permission } from "@alethio/protocol";
 
 /** A data condition an action needs on the page, which a seeded run provides and the walker reports when it does not. */
-export type When = "pending approval" | "conversation" | "live agent" | "replicated" | "peer replica" | "sync replica" | "claims paused" | "work item";
+export type When = "pending approval" | "conversation" | "live agent" | "replicated" | "peer replica" | "sync replica" | "claims paused" | "work item" | "unavailable login";
 
 export interface Action {
   testid: string;
@@ -56,7 +56,15 @@ export const SCREENS: Screen[] = [
   },
   { id: "new", path: "/new", root: "new-task-sheet", needs: "act", actions: [{ testid: "start", needs: "act" }] },
   { id: "tree", path: "/trees/:tree", root: "tree", actions: [{ testid: "kill-agent", needs: "act", when: "live agent" }] },
-  { id: "machines", path: "/machines", root: "machines", actions: [] },
+  {
+    id: "machines",
+    path: "/machines",
+    root: "machines",
+    actions: [
+      { testid: "machine-login-check", needs: "act", when: "unavailable login" },
+      { testid: "machine-login-sign-out", needs: "act", when: "unavailable login" },
+    ],
+  },
   {
     id: "settings",
     path: "/settings",
@@ -119,6 +127,7 @@ export const IGNORED_TESTIDS: Record<string, string> = {
   "kill-confirm": "the second tap of kill-agent",
   "repl-confirm": "the second tap of repl-handoff and repl-force",
   "login-first-use-confirm": "the confirming tap of start on a plan model, once per device",
+  "manage-link": "opens the plan's usage page in another tab",
   "login-link-url": "the link mint-login-link made",
   "pair-link": "the link mint-pair-link made",
 };
