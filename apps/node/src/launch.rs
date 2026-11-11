@@ -404,8 +404,13 @@ fn codex_config(i: &LaunchInput, effort: Option<&str>, catalog: bool, plan: bool
     let mut providers = toml::Table::new();
     providers.insert("alethio".into(), provider.into());
     t.insert("model_providers".into(), providers.into());
+    // Codex 0.165 otherwise exports metrics to ab.chatgpt.com once analytics is on, and syncs
+    // OpenAI's curated plugins from chatgpt.com and github.com at startup, on any provider.
+    t.insert("analytics".into(), toml::Table::from_iter([("enabled".to_string(), false.into())]).into());
     let mut features = toml::Table::new();
-    features.insert("shell_snapshot".into(), false.into());
+    for f in ["shell_snapshot", "plugins"] {
+        features.insert(f.into(), false.into());
+    }
     t.insert("features".into(), features.into());
     if catalog {
         t.insert("model_catalog_json".into(), s(&i.home.join(".codex/model-catalog.json")).into());
