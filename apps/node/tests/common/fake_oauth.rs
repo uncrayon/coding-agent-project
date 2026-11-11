@@ -17,6 +17,8 @@ use tokio::net::TcpListener;
 
 pub const PLACEHOLDER: &str = "dynamic_agent_client";
 pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+/// The ID token's `email` claim, which the node must never store.
+pub const EMAIL: &str = "plan-user@example.test";
 
 /// What the callback's `client_id` carries.
 #[derive(Clone, Debug, Default)]
@@ -97,6 +99,8 @@ pub struct FakeState {
     pub script: OauthScript,
     /// Every refresh token the token endpoint handed out, in order.
     pub refresh_tokens: Vec<String>,
+    /// Every token of every kind it handed out: access, refresh and ID tokens.
+    pub tokens: Vec<String>,
     codes: HashMap<String, Issued>,
     clients: u32,
 }
@@ -194,6 +198,10 @@ impl FakeOauth {
 
     pub fn refresh_tokens(&self) -> Vec<String> {
         self.state.lock().unwrap().refresh_tokens.clone()
+    }
+
+    pub fn tokens(&self) -> Vec<String> {
+        self.state.lock().unwrap().tokens.clone()
     }
 
     /// The browser's part: the authorize request, then its redirect to the node's callback.
@@ -314,13 +322,11 @@ fn answer(base: &str, state: &Mutex<FakeState>, method: &str, target: &str, body
             if !ok {
                 return json(400, json!({"error": "invalid_grant"}));
             }
-            let refresh = fake_token("refresh");
+            let (access, refresh) = (fake_token("access"), fake_token("refresh"));
             s.refresh_tokens.push(refresh.clone());
             let id_token = id_token(base, &issued, &s.script.fault);
-            json(
-                200,
-                json!({"access_token": fake_token("access"), "refresh_token": refresh, "id_token": id_token, "token_type": "Bearer", "expires_in": 3600, "scope": s.script.scope}),
-            )
+            s.tokens.extend([access.clone(), refresh.clone(), id_token.clone()]);
+            json(200, json!({"access_token": access, "refresh_token": refresh, "id_token": id_token, "token_type": "Bearer", "expires_in": 3600, "scope": s.script.scope}))
         }
         "/oauth/revoke" => (s.script.revoke_status, vec![], String::new()),
         _ => json(404, json!({"error": "not_found"})),
@@ -329,7 +335,7 @@ fn answer(base: &str, state: &Mutex<FakeState>, method: &str, target: &str, body
 
 fn id_token(base: &str, issued: &Issued, fault: &Fault) -> String {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let mut claims = json!({"iss": base, "aud": issued.client_id, "sub": issued.sub, "nonce": issued.nonce, "iat": now, "exp": now + 3600});
+    let mut claims = json!({"iss": base, "aud": issued.client_id, "sub": issued.sub, "email": EMAIL, "nonce": issued.nonce, "iat": now, "exp": now + 3600});
     let mut alg = "RS256";
     match fault {
         Fault::Issuer => claims["iss"] = json!("https://elsewhere.example"),

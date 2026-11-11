@@ -2,6 +2,8 @@
 //! shaping and the outcome table.
 
 use alethio_protocol::LoginFailure;
+
+use crate::logins::chatgpt::StorageKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -38,6 +40,8 @@ pub struct PlanConfig {
     pub id_token_azp: bool,
     pub same_host_reregistration: Reregistration,
     pub account_binding: AccountBinding,
+    /// P0-A row 20: how a new grant's refresh token rests (B1b).
+    pub refresh_token_storage: StorageKind,
 }
 
 /// P0-A row L6: whether a second registration from one host id is accepted.

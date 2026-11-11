@@ -1,14 +1,16 @@
-//! The ChatGPT broker's sign-in (M5.2 §1.7, unit B1a) against the in-process fake OAuth server.
+//! The ChatGPT broker (M5.2 §1.7): sign-in (unit B1a), storage and sign-out (B1b) against the
+//! in-process fake OAuth server.
 #![cfg(feature = "test-fake-upstream")]
 
 mod common;
 
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use alethio_node::gateway::plan::{AccountBinding, PlanConfig, Reregistration};
-use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
+use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, GrantPresence, Keychain, StorageKind};
 use alethio_node::logins::{Consent, LaunchGuard, SignInError, SignInStep, SignOutError, SignOutOpts};
 use alethio_node::redact::Redactor;
 use alethio_node::test_hooks::TestOpenai;
@@ -30,7 +32,9 @@ struct Rig {
     fake: FakeOauth,
     broker: ChatgptBroker,
     adm: Arc<RecordingAdmission>,
-    _dir: tempfile::TempDir,
+    redactor: Arc<Redactor>,
+    cfg: &'static PlanConfig,
+    dir: tempfile::TempDir,
 }
 
 async fn rig() -> Rig {
@@ -39,14 +43,23 @@ async fn rig() -> Rig {
 
 async fn rig_with(cfg: &'static PlanConfig) -> Rig {
     let fake = FakeOauth::start().await;
-    let broker = broker_for(&fake.url, cfg);
-    Rig { broker: broker.0, fake, adm: RecordingAdmission::new(), _dir: broker.1 }
+    let dir = tempfile::tempdir().unwrap();
+    let redactor = Arc::new(Redactor::default());
+    let broker = broker_in(dir.path(), &fake.url, cfg, redactor.clone()).await;
+    Rig { broker, fake, adm: RecordingAdmission::new(), redactor, cfg, dir }
 }
 
-fn broker_for(openai: &str, cfg: &'static PlanConfig) -> (ChatgptBroker, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
+/// A started broker on `dir`, talking to the fake at `openai`.
+async fn broker_in(dir: &Path, openai: &str, cfg: &'static PlanConfig, redactor: Arc<Redactor>) -> ChatgptBroker {
     let test = TestOpenai { openai: Some(openai.to_string()), registration: None };
-    (ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain), cfg, Arc::new(Redactor::default()), Some(test)), dir)
+    let broker = ChatgptBroker::new(BrokerStore { dir: dir.into() }, Box::new(Keychain::default()), cfg, redactor, Some(test));
+    broker.start().await;
+    broker
+}
+
+async fn broker_for(openai: &str, cfg: &'static PlanConfig) -> (ChatgptBroker, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    (broker_in(dir.path(), openai, cfg, Arc::default()).await, dir)
 }
 
 async fn sign_out(broker: &ChatgptBroker, o: SignOutOpts) -> Result<(), SignOutError> {
@@ -82,6 +95,16 @@ fn outcome(step: SignInStep) -> Result<(), (SignInError, bool)> {
 }
 
 impl Rig {
+    /// The node restarts: a new broker on the same data dir, started.
+    async fn restart(&mut self) {
+        self.redactor = Arc::default();
+        self.broker = broker_in(self.dir.path(), &self.fake.url, self.cfg, self.redactor.clone()).await;
+    }
+
+    fn login_db(&self) -> PathBuf {
+        self.dir.path().join("login.sqlite")
+    }
+
     async fn steps(&self) -> Result<Steps<'_>, LoginRefusal> {
         let steps = self.broker.sign_in(Consent { background_use: true }, self.adm.clone()).await?;
         Ok(Box::pin(steps))
@@ -216,7 +239,7 @@ mod signin {
                 .build()
                 .unwrap();
             let control = trusting.get(format!("{base}/.well-known/openid-configuration")).send().await.map(|r| r.status().as_u16());
-            let (broker, _data) = broker_for(&base, config(|_| {}));
+            let (broker, _data) = broker_for(&base, config(|_| {})).await;
             let refused = broker.sign_in(Consent { background_use: true }, RecordingAdmission::new()).await.err();
             let _ = server.kill();
             assert_eq!(control.ok(), Some(200), "a client given SSL_CERT_FILE's certificate trusts the server");
@@ -582,8 +605,10 @@ mod signin {
             let host = "urn:uuid:0d6f3a52-1c2b-4e7f-9a10-5b2c8d9e0f11";
             std::fs::write(&file, json!({"client_id": "oaiapp_dev", "host_id": host}).to_string()).unwrap();
             let test = TestOpenai { openai: Some(fake.url.clone()), registration: Some(file) };
-            let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain), config(|_| {}), Arc::new(Redactor::default()), Some(test));
-            let r = Rig { fake, broker, adm: RecordingAdmission::new(), _dir: dir };
+            let cfg = config(|_| {});
+            let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain::default()), cfg, Arc::default(), Some(test));
+            broker.start().await;
+            let r = Rig { fake, broker, adm: RecordingAdmission::new(), redactor: Arc::default(), cfg, dir };
             assert_eq!(r.sign_in().await, Ok(()));
             let a = &r.authorizes()[0].params;
             assert_eq!((a["client_id"].as_str(), a["ext_agent_host_id"].as_str(), a.get("agent_name_hint")), ("oaiapp_dev", host, None));
@@ -835,6 +860,282 @@ mod signin {
             assert_eq!(r.sign_in().await, Err((SignInError::OtherAccount, true)));
             assert_eq!(r.broker.login_state(), LoginState::SignedOut);
             assert_eq!(r.fake.seen("/oauth/revoke").len(), 4);
+        }
+    }
+}
+
+mod storage {
+    use super::*;
+
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(files(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    /// The names of the files under `dir` that hold `needle`'s bytes.
+    pub(super) fn holders(dir: &Path, needle: &str) -> Vec<String> {
+        let mut out: Vec<String> = files(dir)
+            .into_iter()
+            .filter(|f| std::fs::read(f).unwrap_or_default().windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .map(|f| f.strip_prefix(dir).unwrap().display().to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub(super) fn column(db: &Path, name: &str) -> rusqlite::types::Value {
+        let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        conn.query_row(&format!("SELECT {name} FROM chatgpt_login WHERE id = 1"), [], |r| r.get(0)).unwrap()
+    }
+
+    pub(super) fn set_column(db: &Path, name: &str, value: &str) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(&format!("UPDATE chatgpt_login SET {name} = ?1 WHERE id = 1"), [value]).unwrap();
+    }
+
+    pub(super) fn text(v: &str) -> rusqlite::types::Value {
+        rusqlite::types::Value::Text(v.into())
+    }
+
+    /// The access, refresh and ID token of the newest exchange.
+    pub(super) fn newest(r: &Rig) -> [String; 3] {
+        let tokens = r.fake.tokens();
+        tokens[tokens.len() - 3..].to_vec().try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_refresh_token_is_stored_in_login_sqlite_and_no_id_token_subject_or_email() {
+        let mut r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [access, refresh, id_token] = newest(&r);
+        assert_eq!(holders(r.dir.path(), &refresh), ["login.sqlite"]);
+        for kept_out in [access.as_str(), id_token.as_str(), "user-a", EMAIL] {
+            assert_eq!(holders(r.dir.path(), kept_out), Vec::<String>::new(), "{kept_out} is stored");
+        }
+        r.restart().await;
+        assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh, "the stored token is the refresh token");
+    }
+
+    #[tokio::test]
+    async fn login_sqlite_is_mode_0600_with_a_rollback_journal_and_secure_delete_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [_, refresh, _] = newest(&r);
+        assert_eq!(std::fs::metadata(r.login_db()).unwrap().permissions().mode() & 0o777, 0o600);
+        let header = std::fs::read(r.login_db()).unwrap();
+        assert_eq!((header[18], header[19]), (1, 1), "the file format's legacy rollback journal, not WAL");
+        assert!(!r.dir.path().join("login.sqlite-wal").exists());
+        assert_eq!(holders(r.dir.path(), &refresh), ["login.sqlite"]);
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(holders(r.dir.path(), &refresh), Vec::<String>::new(), "no freed cell keeps it");
+        assert_eq!(column(&r.login_db(), "refresh"), rusqlite::types::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn after_a_grant_write_and_after_sign_out_no_byte_of_the_old_refresh_token_is_in_login_sqlite_a_journal_node_sqlite_wal_or_shm() {
+        let r = rig().await;
+        let _node = alethio_node::outbox::open_db(&r.dir.path().join("node.sqlite")).unwrap();
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [_, first, _] = newest(&r);
+        assert_eq!(holders(r.dir.path(), &first), ["login.sqlite"]);
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(holders(r.dir.path(), &first), Vec::<String>::new(), "after sign-out");
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [_, second, _] = newest(&r);
+        assert_eq!(holders(r.dir.path(), &first), Vec::<String>::new(), "after the next grant write");
+        assert_eq!(holders(r.dir.path(), &second), ["login.sqlite"]);
+        let names: Vec<String> = files(r.dir.path()).iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().any(|n| n == "node.sqlite-wal") && names.iter().any(|n| n == "node.sqlite-shm"), "{names:?}");
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(holders(r.dir.path(), &second), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn consent_at_is_stored_and_survives_a_restart() {
+        let mut r = rig().await;
+        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(r.sign_in().await, Ok(()));
+        let after = time::OffsetDateTime::now_utc().unix_timestamp();
+        let rusqlite::types::Value::Integer(at) = column(&r.login_db(), "consent_at") else { panic!("consent_at is stored") };
+        assert!((before..=after).contains(&at), "{before} <= {at} <= {after}");
+        r.restart().await;
+        assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        assert_eq!(column(&r.login_db(), "consent_at"), rusqlite::types::Value::Integer(at));
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(column(&r.login_db(), "consent_at"), rusqlite::types::Value::Null, "it goes with the grant");
+    }
+
+    #[tokio::test]
+    async fn expired_and_reregister_survive_a_restart_and_a_sign_in_from_reregister_forgets_the_client_id() {
+        let mut r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        set_column(&r.login_db(), "status", "expired");
+        r.restart().await;
+        assert_eq!((r.broker.login_state(), r.broker.on()), (LoginState::Expired, true));
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.authorizes()[1].params["client_id"], "oaiapp_fake1", "expired keeps the client id");
+        assert_eq!(column(&r.login_db(), "status"), text("ok"));
+
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        r.fake.script(|s| s.token_error = Some("invalid_client".into()));
+        assert_eq!(r.sign_in().await, Err((exchange("invalid_client"), false)));
+        r.fake.script(|s| s.token_error = None);
+        assert_eq!(column(&r.login_db(), "status"), text("reregister"));
+        r.restart().await;
+        assert_eq!((r.broker.login_state(), r.broker.on()), (LoginState::Expired, true));
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.authorizes()[3].params["client_id"], PLACEHOLDER, "reregister registers again");
+        assert_eq!(column(&r.login_db(), "client_id"), text("oaiapp_fake2"));
+
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        r.fake.script(|s| s.token_error = Some("invalid_client".into()));
+        assert_eq!(r.sign_in().await, Err((exchange("invalid_client"), false)));
+        r.restart().await;
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(column(&r.login_db(), "client_id"), rusqlite::types::Value::Null, "a sign-out from reregister drops the refused id");
+        assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn not_eligible_survives_a_restart_and_makes_no_refresh() {
+        let mut r = rig().await;
+        r.fake.script(|s| s.scope = "openid offline_access".into());
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(column(&r.login_db(), "status"), text("not_eligible"));
+        r.restart().await;
+        assert_eq!((r.broker.login_state(), r.broker.on(), r.broker.grant()), (LoginState::NotEligible, true, GrantPresence::Stored(StorageKind::Plain)));
+        assert_eq!(r.broker.check().await, LoginState::NotEligible);
+        assert_eq!(r.fake.seen("/oauth/token").len(), 1, "only the sign-in's exchange");
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        r.assert_revoked_last("oaiapp_fake1");
+    }
+
+    #[tokio::test]
+    async fn grant_reads_none_stored_with_its_kind_or_unreadable_for_a_corrupt_row() {
+        let mut r = rig().await;
+        assert_eq!(r.broker.grant(), GrantPresence::None);
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.broker.grant(), GrantPresence::Stored(StorageKind::Plain));
+        r.restart().await;
+        assert_eq!(r.broker.grant(), GrantPresence::Stored(StorageKind::Plain));
+        set_column(&r.login_db(), "storage", "rot13");
+        r.restart().await;
+        assert_eq!((r.broker.grant(), r.broker.login_state(), r.broker.on()), (GrantPresence::Unreadable, LoginState::Unavailable, true));
+        assert_eq!(r.refused().await, LoginRefusal::AlreadySignedIn);
+        set_column(&r.login_db(), "storage", "plain");
+        r.restart().await;
+        assert_eq!(r.broker.grant(), GrantPresence::Stored(StorageKind::Plain));
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(r.broker.grant(), GrantPresence::None);
+        std::fs::write(r.login_db(), b"not a database, only junk bytes of the right sort of length......................................").unwrap();
+        r.restart().await;
+        assert_eq!((r.broker.grant(), r.broker.login_state(), r.broker.on()), (GrantPresence::Unreadable, LoginState::Unavailable, true));
+    }
+
+    #[tokio::test]
+    async fn each_token_is_added_to_the_redactor_before_its_first_use_at_boot_sign_in_and_refresh() {
+        let mut r = rig().await;
+        let scrubbed = |redactor: &Redactor, t: &str| redactor.text(&format!("a {t} b")).0 == format!("a {} b", alethio_node::redact::SECRET);
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [access, refresh, id_token] = newest(&r);
+        for t in [&access, &refresh, &id_token] {
+            assert!(scrubbed(&r.redactor, t), "sign-in gave the redactor {t}");
+        }
+        r.restart().await;
+        assert!(scrubbed(&r.redactor, &refresh), "boot gave the new redactor the stored refresh token");
+        assert!(!scrubbed(&r.redactor, &access), "and nothing it does not hold");
+    }
+
+    #[test]
+    fn no_file_but_logins_chatgpt_rs_names_login_sqlite_or_chatgpt_login() {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let skip = ["node_modules", "target", "tests", "dist", "build", "fixtures"];
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if !skip.contains(&name.as_str()) && !name.starts_with('.') {
+                        walk(&path, out);
+                    }
+                } else if ["rs", "ts", "tsx", "js", "mjs", "sh", "json", "html"].iter().any(|e| name.ends_with(&format!(".{e}"))) {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let mut sources = vec![];
+        for top in ["apps", "packages"] {
+            walk(&root.join(top), &mut sources);
+        }
+        assert!(sources.len() > 100, "the walk found the sources: {}", sources.len());
+        let naming: Vec<String> = sources
+            .iter()
+            .filter(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains("login.sqlite") || s.contains("chatgpt_login")))
+            .map(|f| f.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(naming, ["apps/node/src/logins/chatgpt.rs"]);
+    }
+
+    const NODE_LOG: &str = "BROKER_NODE_LOG";
+
+    /// In the parent, runs `test` again in a child process of this binary whose stderr, the
+    /// node log, is a file, and returns `None` once the child passed. In the child, returns
+    /// that file, which the test reads back itself, so no token leaves the child.
+    pub(super) fn node_log_in_child(test: &str) -> Option<PathBuf> {
+        if let Some(log) = std::env::var_os(NODE_LOG) {
+            return Some(log.into());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stderr");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+            .env(NODE_LOG, &log)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "child: {stdout}{}", std::fs::read_to_string(&log).unwrap_or_default());
+        None
+    }
+
+    #[tokio::test]
+    async fn no_fake_token_appears_in_the_node_log_or_any_event() {
+        let Some(log) = node_log_in_child("storage::no_fake_token_appears_in_the_node_log_or_any_event") else { return };
+        let mut r = rig().await;
+        let mut events = vec![];
+        let mut changes = r.broker.changes();
+        for fault in [Fault::BadSignature, Fault::None] {
+            r.fake.script(|s| s.fault = fault);
+            let (mut steps, url) = r.begin().await;
+            events.push(url.clone());
+            r.fake.approve(&url).await;
+            events.push(format!("{:?}", outcome(next(&mut steps).await)));
+            events.push(format!("{:?}", *changes.borrow_and_update()));
+        }
+        r.fake.script(|s| s.fault = Fault::None);
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.restart().await;
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        let printed = std::fs::read_to_string(log).unwrap();
+        assert!(printed.contains("GAP grant_plaintext_same_uid"), "the log was captured: {printed}");
+        let tokens = r.fake.tokens();
+        assert_eq!(tokens.len(), 9);
+        for t in &tokens {
+            assert!(!printed.contains(t.as_str()), "the node log holds a token");
+            assert!(events.iter().all(|e| !e.contains(t.as_str())), "an event holds a token");
         }
     }
 }

@@ -1,5 +1,5 @@
 //! The ChatGPT broker (M5.2 §1.7), the one holder and refresher of the node's ChatGPT grant.
-//! B1a builds sign-in; storage, refresh and send arrive with B1b to B2b.
+//! B1a builds sign-in and B1b its storage; refresh and send arrive with B1c to B2b.
 
 mod attempt;
 mod idtoken;
@@ -8,10 +8,9 @@ mod pinned;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use alethio_protocol::{LoginRefusal, LoginState};
+use alethio_protocol::{LoginDetail, LoginRefusal, LoginState};
 use bytes::Bytes;
 use futures::Stream;
 use futures::channel::mpsc;
@@ -48,6 +47,7 @@ pub enum KeyError {
 }
 
 /// The login keychain. This U0-S stub reads no key.
+#[derive(Default)]
 pub struct Keychain;
 
 impl KeyStore for Keychain {
@@ -57,9 +57,12 @@ impl KeyStore for Keychain {
 }
 
 /// What `begin_sign_out` hands `finish_sign_out`.
-pub struct SignOutTicket {
-    revoke: bool,
-    forget: bool,
+pub struct SignOutTicket(Finish);
+
+enum Finish {
+    /// Nothing was held to revoke; `begin_sign_out` already did all there was.
+    Done,
+    Revoke { forget: bool },
 }
 
 /// The request headers the plan route lets through to OpenAI (§1.8).
@@ -96,7 +99,10 @@ pub enum GrantPresence {
     Unreadable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the refresh token rests: `chatgpt-plan.json`'s `refresh_token_storage` for new grants,
+/// and the `storage` column of a stored one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StorageKind {
     Plain,
     Wrapped,
@@ -126,10 +132,10 @@ pub struct IssuedClientId(String);
 pub struct HostId(String);
 
 /// The verified ID token's `iss`, which equals the pinned issuer.
-pub struct Issuer(#[allow(dead_code, reason = "B1b stores it")] String);
+pub struct Issuer(String);
 
 /// HMAC-SHA256 of the verified ID token's `sub` under `HostIdentity`'s `digest_key`.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AccountDigest([u8; 32]);
 
 impl IssuedClientId {
@@ -161,6 +167,15 @@ impl Secret {
     fn expose(&self) -> &str {
         &self.0
     }
+
+    /// The `Authorization` value, marked sensitive so the HTTP stack keeps it out of its debug
+    /// output and its header compression tables.
+    #[cfg_attr(not(test), expect(dead_code, reason = "B1c's send is its caller"))]
+    fn bearer(&self) -> Option<http::HeaderValue> {
+        let mut v = http::HeaderValue::try_from(format!("Bearer {}", self.expose())).ok()?;
+        v.set_sensitive(true);
+        Some(v)
+    }
 }
 
 impl Drop for Secret {
@@ -168,6 +183,8 @@ impl Drop for Secret {
         self.0.zeroize();
     }
 }
+
+impl zeroize::ZeroizeOnDrop for Secret {}
 
 /// The broker's own token set. The access token lives only here, in memory.
 #[allow(dead_code, reason = "B1c's refresh and send read the family")]
@@ -193,6 +210,10 @@ struct Attempt {
 }
 
 enum BrokerState {
+    /// Before `start` has read `login.sqlite`. Sign-in and sign-out are `busy`.
+    Loading,
+    /// `login.sqlite` or its row cannot be read or makes no sense. Nothing is sent from it.
+    Unreadable,
     SignedOut { registration: Option<Registration> },
     /// `prior` is the whole state the attempt came from; a cancel, timeout or failure restores it.
     SigningIn { prior: Box<BrokerState>, attempt: Attempt },
@@ -203,7 +224,7 @@ enum BrokerState {
     Expired { registration: Registration, reregister: bool },
     /// The refresh token is kept only to revoke it at sign-out.
     NotEligible { registration: Registration, refresh: Secret },
-    #[allow(dead_code, reason = "B1b's storage makes it")]
+    #[allow(dead_code, reason = "B1b2's wrapped grant makes it")]
     Locked { registration: Registration, gone: bool },
 }
 
@@ -215,15 +236,15 @@ impl BrokerState {
             Self::SignedIn { .. } => LoginState::SignedIn,
             Self::Expired { .. } => LoginState::Expired,
             Self::NotEligible { .. } => LoginState::NotEligible,
-            Self::Locked { .. } => LoginState::Unavailable,
+            Self::Loading | Self::Unreadable | Self::Locked { .. } => LoginState::Unavailable,
         }
     }
 
     fn refusal(&self) -> Result<(), LoginRefusal> {
         match self {
             Self::SignedOut { .. } | Self::Expired { .. } => Ok(()),
-            Self::SignedIn { .. } | Self::NotEligible { .. } | Self::Locked { .. } => Err(LoginRefusal::AlreadySignedIn),
-            Self::SigningIn { .. } | Self::SigningOut { .. } => Err(LoginRefusal::Busy),
+            Self::SignedIn { .. } | Self::NotEligible { .. } | Self::Locked { .. } | Self::Unreadable => Err(LoginRefusal::AlreadySignedIn),
+            Self::Loading | Self::SigningIn { .. } | Self::SigningOut { .. } => Err(LoginRefusal::Busy),
         }
     }
 
@@ -237,6 +258,7 @@ impl BrokerState {
 
     fn registration(self) -> Option<Registration> {
         match self {
+            Self::Loading | Self::Unreadable => None,
             Self::SignedOut { registration } => registration,
             Self::SigningIn { prior, .. } => prior.registration(),
             Self::SignedIn { registration, .. }
@@ -248,11 +270,25 @@ impl BrokerState {
     }
 }
 
+/// §1.7's state table: what every reader of the broker sees, published on each change.
+#[derive(Clone, Copy)]
+struct View {
+    on: bool,
+    grant: GrantPresence,
+    sign_out_offered: bool,
+    detail: Option<LoginDetail>,
+}
+
 struct Core {
     state: BrokerState,
     /// Beside the state, not inside it: no state change replaces it.
     identity: Option<HostIdentity>,
     attempts: u64,
+    /// The newest grant's generation. A new grant takes the next one, so the associated data
+    /// of a wrapped grant never repeats.
+    generation: u64,
+    /// How the held grant rests.
+    storage: StorageKind,
 }
 
 impl Core {
@@ -265,22 +301,50 @@ impl Core {
         if !self.current(id) {
             return false;
         }
-        let BrokerState::SigningIn { prior, .. } = std::mem::replace(&mut self.state, BrokerState::SignedOut { registration: None }) else {
+        let BrokerState::SigningIn { prior, .. } = std::mem::replace(&mut self.state, BrokerState::Loading) else {
             unreachable!("current() matched SigningIn")
         };
         self.state = then(*prior);
         true
+    }
+
+    fn view(&self) -> View {
+        let shown = match &self.state {
+            BrokerState::SigningIn { prior, .. } => prior,
+            s => s,
+        };
+        let grant = match shown {
+            BrokerState::SignedOut { .. } | BrokerState::Expired { .. } => GrantPresence::None,
+            BrokerState::Loading | BrokerState::Unreadable => GrantPresence::Unreadable,
+            _ => GrantPresence::Stored(self.storage),
+        };
+        let detail = match shown {
+            BrokerState::Locked { gone: false, .. } => Some(LoginDetail::Locked),
+            BrokerState::Locked { gone: true, .. } => Some(LoginDetail::KeyGone),
+            _ => None,
+        };
+        View {
+            on: !matches!(self.state, BrokerState::SignedOut { .. }),
+            grant,
+            sign_out_offered: !matches!(self.state, BrokerState::SignedOut { .. } | BrokerState::SigningIn { .. } | BrokerState::SigningOut { .. }),
+            detail,
+        }
     }
 }
 
 struct Inner {
     core: Mutex<Core>,
     snapshot: watch::Sender<LoginState>,
-    on: AtomicBool,
+    view: std::sync::RwLock<View>,
+    /// `login.sqlite`'s one connection, opened by `start`. Lock order: the state mutex, then this.
+    db: std::sync::Mutex<Option<rusqlite::Connection>>,
+    dir: PathBuf,
     cfg: &'static PlanConfig,
     redactor: Arc<Redactor>,
     pinned: PinnedClient,
     agent_name: String,
+    /// `--registration`'s client id and host id, seeded into the row at `start`.
+    seed: Option<(IssuedClientId, String)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -290,10 +354,10 @@ struct RegistrationFile {
 }
 
 /// `--registration <file>`: the issued client id and the host id the probe and live leg share.
-fn read_registration(path: &Path) -> Option<(IssuedClientId, HostId)> {
+fn read_registration(path: &Path) -> Option<(IssuedClientId, String)> {
     let file: RegistrationFile = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let client_id = IssuedClientId::parse(&file.client_id)?;
-    file.host_id.starts_with("urn:uuid:").then_some((client_id, HostId(file.host_id)))
+    file.host_id.starts_with("urn:uuid:").then_some((client_id, file.host_id))
 }
 
 /// Everything one attempt's task owns.
@@ -309,6 +373,7 @@ struct Run {
     reused: Option<IssuedClientId>,
     deadline: Instant,
     stopped: oneshot::Receiver<()>,
+    consent_at: i64,
 }
 
 fn failed(why: SignInError) -> SignInStep {
@@ -321,9 +386,7 @@ fn exchange(code: &str) -> SignInError {
 
 pub struct ChatgptBroker {
     inner: Arc<Inner>,
-    #[allow(dead_code, reason = "B1b's login.sqlite lives here")]
-    store: BrokerStore,
-    #[allow(dead_code, reason = "B1b wraps the grant with it")]
+    #[allow(dead_code, reason = "B1b2 wraps the grant with it")]
     keys: Box<dyn KeyStore>,
 }
 
@@ -332,44 +395,78 @@ impl ChatgptBroker {
     /// release build. `keys` is the macOS Keychain or a test fake.
     pub fn new(store: BrokerStore, keys: Box<dyn KeyStore>, cfg: &'static PlanConfig, redactor: Arc<Redactor>, test: Option<TestOpenai>) -> Self {
         let pinned = PinnedClient::new(&cfg.issuer, &cfg.api_base, test.as_ref().and_then(|t| t.openai.as_deref()));
-        let (registration, identity) = match test.as_ref().and_then(|t| t.registration.as_deref()).and_then(read_registration) {
-            Some((client_id, host_id)) => (Some(Registration { client_id, issuer: Issuer(pinned.issuer().to_string()) }), Some(HostIdentity::new(host_id))),
-            None => (None, None),
-        };
+        let seed = test.as_ref().and_then(|t| t.registration.as_deref()).and_then(read_registration);
         #[derive(serde::Deserialize)]
         struct Product {
             name: String,
         }
         let product: Product = serde_json::from_str(include_str!("../../../../product.json")).expect("product.json parses");
+        let core = Core { state: BrokerState::Loading, identity: None, attempts: 0, generation: 0, storage: cfg.refresh_token_storage };
         let inner = Inner {
-            core: Mutex::new(Core { state: BrokerState::SignedOut { registration }, identity, attempts: 0 }),
-            snapshot: watch::channel(LoginState::SignedOut).0,
-            on: AtomicBool::new(false),
+            snapshot: watch::channel(core.state.login_state()).0,
+            view: std::sync::RwLock::new(core.view()),
+            core: Mutex::new(core),
+            db: std::sync::Mutex::new(None),
+            dir: store.dir,
             cfg,
             redactor,
             pinned,
             agent_name: product.name,
+            seed,
         };
-        Self { inner: Arc::new(inner), store, keys }
+        Self { inner: Arc::new(inner), keys }
     }
 
     /// Boot (§1.6): loads the row, gives its token to the redactor, finishes a marked sign-out.
     pub async fn start(&self) -> GrantPresence {
-        GrantPresence::None
+        let inner = &self.inner;
+        let loaded = inner.load();
+        let mut core = inner.core.lock().await;
+        match loaded {
+            Err(store::Unreadable) => core.state = BrokerState::Unreadable,
+            Ok(None) => core.state = BrokerState::SignedOut { registration: None },
+            Ok(Some(row)) => {
+                let store::Row { identity, registration, grant, generation, status, .. } = row;
+                core.identity = Some(identity);
+                core.generation = generation;
+                core.state = match grant {
+                    Some(store::Stored { sealed, scopes }) => {
+                        let store::Sealed::Plain(refresh) = sealed;
+                        inner.redactor.add(refresh.expose());
+                        eprintln!("GAP grant_plaintext_same_uid");
+                        core.storage = StorageKind::Plain;
+                        boot_state(registration, Some(TokenFamily { access: None, refresh, generation, scopes }), status)
+                    }
+                    None => boot_state(registration, None, status),
+                };
+            }
+        }
+        inner.publish(&core);
+        self.grant()
     }
 
     pub fn grant(&self) -> GrantPresence {
-        GrantPresence::None
+        self.inner.view().grant
     }
 
     /// Sync, like `login_state()`: the "on" column of §1.7's state table.
     pub fn on(&self) -> bool {
-        self.inner.on.load(Ordering::SeqCst)
+        self.inner.view().on
     }
 
     /// Sync: reads a `watch` snapshot the state mutex publishes on every change.
     pub fn login_state(&self) -> LoginState {
         *self.inner.snapshot.borrow()
+    }
+
+    /// The "Sign out offered" column of §1.7's state table, for `LoginView.sign_out_offered`.
+    pub fn sign_out_offered(&self) -> bool {
+        self.inner.view().sign_out_offered
+    }
+
+    /// Why the state reads `unavailable`, for `LoginView.detail`.
+    pub fn detail(&self) -> Option<LoginDetail> {
+        self.inner.view().detail
     }
 
     /// Admits, enters `SigningIn` with the listener bound and the host identity made, and
@@ -380,6 +477,7 @@ impl ChatgptBroker {
             let _ = tx.unbounded_send(failed(SignInError::Denied));
             return Ok(rx);
         }
+        let consent_at = OffsetDateTime::now_utc().unix_timestamp();
         let inner = &self.inner;
         let cfg = inner.cfg;
         inner.core.lock().await.state.refusal()?;
@@ -394,7 +492,12 @@ impl ChatgptBroker {
             return Ok(rx);
         };
         let port = listener.local_addr().map_err(|_| LoginRefusal::Unavailable)?.port();
-        let host_id = core.identity.get_or_insert_with(|| HostIdentity::new(HostId(attempt::host_id()))).host_id.0.clone();
+        if core.identity.is_none() {
+            let identity = HostIdentity::new(HostId(attempt::host_id()));
+            inner.store(|db| store::save_identity(db, &identity)).map_err(|_| LoginRefusal::Unavailable)?;
+            core.identity = Some(identity);
+        }
+        let host_id = core.identity.as_ref().expect("made above").host_id.0.clone();
         let verifier = Secret::new(attempt::random_text());
         let (state, nonce) = (attempt::random_text(), attempt::random_text());
         let redirect_uri = format!("http://127.0.0.1:{port}{}", cfg.callback_path);
@@ -420,13 +523,13 @@ impl ChatgptBroker {
         let id = core.attempts;
         let deadline = Instant::now() + Duration::from_secs(cfg.sign_in_timeout_s);
         let (stop, stopped) = oneshot::channel();
-        let prior = std::mem::replace(&mut core.state, BrokerState::SignedOut { registration: None });
+        let prior = std::mem::replace(&mut core.state, BrokerState::Loading);
         core.state = BrokerState::SigningIn { prior: Box::new(prior), attempt: Attempt { id, _stop: stop } };
         inner.publish(&core);
         drop(core);
         drop(gate);
         let _ = tx.unbounded_send(SignInStep::OpenBrowser { url });
-        let run = Run { id, admission, listener, endpoints, verifier, state, nonce, redirect_uri, reused, deadline, stopped };
+        let run = Run { id, admission, listener, endpoints, verifier, state, nonce, redirect_uri, reused, deadline, stopped, consent_at };
         let inner = inner.clone();
         tokio::spawn(async move {
             let step = inner.attempt(run).await;
@@ -446,56 +549,60 @@ impl ChatgptBroker {
 
     /// Sign-out step 1 (§1.6), called with `launch_gate` held: the flip to `SigningOut` and the
     /// marker. No network call and no Keychain call. `Locked` and `Busy` are answered here.
-    /// B1a's in-memory form; B1b adds the store, the marker and Sign out anyway.
     pub async fn begin_sign_out(&self, o: SignOutOpts, gate: &LaunchGuard<'_>) -> Result<SignOutTicket, SignOutError> {
         let _ = gate;
-        let mut core = self.inner.core.lock().await;
+        let inner = &self.inner;
+        let mut core = inner.core.lock().await;
         if let BrokerState::SigningIn { attempt, .. } = &core.state {
             let id = attempt.id;
             core.end_attempt(id, |prior| prior);
         }
-        let state = std::mem::replace(&mut core.state, BrokerState::SignedOut { registration: None });
+        let forget = o.forget_registration;
+        let state = std::mem::replace(&mut core.state, BrokerState::Loading);
         let (state, result) = match state {
-            BrokerState::SignedIn { registration, family } => (BrokerState::SigningOut { registration, refresh: family.refresh }, Ok(true)),
-            BrokerState::NotEligible { registration, refresh } => (BrokerState::SigningOut { registration, refresh }, Ok(true)),
-            BrokerState::Expired { registration, reregister } => (BrokerState::SignedOut { registration: (!reregister).then_some(registration) }, Ok(false)),
-            s @ BrokerState::SignedOut { .. } => (s, Ok(false)),
-            s @ BrokerState::SigningOut { .. } => (s, Err(SignOutError::Busy)),
-            s @ BrokerState::Locked { .. } => (s, Err(SignOutError::Locked)),
+            BrokerState::SignedIn { registration, family } => (BrokerState::SigningOut { registration, refresh: family.refresh }, Ok(Finish::Revoke { forget })),
+            BrokerState::NotEligible { registration, refresh } => (BrokerState::SigningOut { registration, refresh }, Ok(Finish::Revoke { forget })),
+            BrokerState::Expired { registration, reregister } => {
+                inner.delete(&mut core, reregister || forget, forget);
+                (BrokerState::SignedOut { registration: (!reregister && !forget).then_some(registration) }, Ok(Finish::Done))
+            }
+            BrokerState::SignedOut { registration } => {
+                if forget {
+                    inner.delete(&mut core, true, true);
+                }
+                (BrokerState::SignedOut { registration: registration.filter(|_| !forget) }, Ok(Finish::Done))
+            }
+            s @ (BrokerState::Loading | BrokerState::SigningOut { .. }) => (s, Err(SignOutError::Busy)),
+            s @ (BrokerState::Locked { .. } | BrokerState::Unreadable) => (s, Err(SignOutError::Locked)),
             BrokerState::SigningIn { .. } => unreachable!("ended above"),
         };
         core.state = state;
-        if o.forget_registration && result.is_ok() {
-            forget(&mut core);
-        }
-        self.inner.publish(&core);
-        result.map(|revoke| SignOutTicket { revoke, forget: o.forget_registration })
+        inner.publish(&core);
+        result.map(SignOutTicket)
     }
 
-    /// Steps 2 to 5 after the sessions stopped: revoke, then forget the tokens. No gate held.
+    /// Steps 2 to 5 after the sessions stopped: revoke the refresh token, then delete the grant.
+    /// No gate held.
     pub async fn finish_sign_out(&self, t: SignOutTicket) -> Result<(), SignOutError> {
-        if !t.revoke {
-            return Ok(());
-        }
-        let held = match &self.inner.core.lock().await.state {
+        let Finish::Revoke { forget } = t.0 else { return Ok(()) };
+        let inner = &self.inner;
+        let held = match &inner.core.lock().await.state {
             BrokerState::SigningOut { registration, refresh } => Some((registration.client_id.clone(), Secret::new(refresh.expose().to_string()))),
             _ => None,
         };
         let revoked = match &held {
-            Some((client_id, refresh)) => match self.inner.pinned.endpoints().await {
-                Ok(endpoints) => self.inner.revoke(&endpoints, client_id, refresh).await,
+            Some((client_id, refresh)) => match inner.pinned.endpoints().await {
+                Ok(endpoints) => inner.revoke(&endpoints, client_id, refresh).await,
                 Err(_) => false,
             },
             None => false,
         };
-        let mut core = self.inner.core.lock().await;
+        let mut core = inner.core.lock().await;
         if let BrokerState::SigningOut { .. } = core.state {
-            let registration = std::mem::replace(&mut core.state, BrokerState::SignedOut { registration: None }).registration();
-            core.state = BrokerState::SignedOut { registration };
-            if t.forget {
-                forget(&mut core);
-            }
-            self.inner.publish(&core);
+            inner.delete(&mut core, forget, forget);
+            let registration = std::mem::replace(&mut core.state, BrokerState::Loading).registration();
+            core.state = BrokerState::SignedOut { registration: registration.filter(|_| !forget) };
+            inner.publish(&core);
         }
         if revoked { Ok(()) } else { Err(SignOutError::RevokeFailed) }
     }
@@ -530,20 +637,55 @@ impl ChatgptBroker {
     }
 }
 
-/// `--forget-registration`: the client id and the bound account.
-fn forget(core: &mut Core) {
-    if let BrokerState::SignedOut { registration } = &mut core.state {
-        *registration = None;
-    }
-    if let Some(identity) = &mut core.identity {
-        identity.account = None;
+/// What a row without a held token reads as at boot; a row that fits none of them is unreadable.
+fn boot_state(registration: Option<Registration>, family: Option<TokenFamily>, status: store::Status) -> BrokerState {
+    use store::Status;
+    match (registration, family, status) {
+        (registration, None, Status::Ok) => BrokerState::SignedOut { registration },
+        (Some(registration), None, Status::Expired) => BrokerState::Expired { registration, reregister: false },
+        (Some(registration), None, Status::Reregister) => BrokerState::Expired { registration, reregister: true },
+        (Some(registration), Some(family), Status::Ok | Status::RefreshStopped) => BrokerState::SignedIn { registration, family },
+        (Some(registration), Some(family), Status::NotEligible) => BrokerState::NotEligible { registration, refresh: family.refresh },
+        _ => BrokerState::Unreadable,
     }
 }
 
 impl Inner {
+    fn view(&self) -> View {
+        *self.view.read().expect("the view lock is never poisoned")
+    }
+
     fn publish(&self, core: &Core) {
-        self.on.store(!matches!(core.state, BrokerState::SignedOut { .. }), Ordering::SeqCst);
+        *self.view.write().expect("the view lock is never poisoned") = core.view();
         self.snapshot.send_replace(core.state.login_state());
+    }
+
+    /// Runs `f` on `login.sqlite`'s connection.
+    fn store<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> Result<T, store::Unreadable> {
+        let db = self.db.lock().expect("the store lock is never poisoned");
+        db.as_ref().ok_or(store::Unreadable).and_then(|c| f(c).map_err(|_| store::Unreadable))
+    }
+
+    /// Opens `login.sqlite` and reads its row, seeding `--registration`'s identity first.
+    fn load(&self) -> Result<Option<store::Row>, store::Unreadable> {
+        let conn = store::open(&self.dir)?;
+        *self.db.lock().expect("the store lock is never poisoned") = Some(conn);
+        if let Some((client_id, host_id)) = &self.seed {
+            let issuer = self.pinned.issuer();
+            self.store(|db| store::seed(db, host_id, &attempt::random(), client_id, issuer))?;
+        }
+        self.store(store::load)?
+    }
+
+    /// Deletes the held grant (and the client id and account where asked) in one transaction.
+    /// A failure is logged; the next start reads the row again.
+    fn delete(&self, core: &mut Core, client: bool, account: bool) {
+        if account && let Some(identity) = &mut core.identity {
+            identity.account = None;
+        }
+        if self.store(|db| store::delete(db, client, account)).is_err() {
+            eprintln!("chatgpt: the login row could not be updated at sign-out");
+        }
     }
 
     async fn end(&self, id: u64, then: impl FnOnce(BrokerState) -> BrokerState) {
@@ -567,7 +709,7 @@ impl Inner {
     /// The attempt after its URL went out: the callback, the exchange, the ID token, the second
     /// admission and the commit. Every grant received but not committed is revoked.
     async fn attempt(&self, run: Run) -> SignInStep {
-        let Run { id, admission, listener, endpoints, verifier, state, nonce, redirect_uri, reused, deadline, stopped } = run;
+        let Run { id, admission, listener, endpoints, verifier, state, nonce, redirect_uri, reused, deadline, stopped, consent_at } = run;
         let cfg = self.cfg;
         let callback = tokio::select! {
             c = attempt::serve(listener, &cfg.callback_path, &state) => c,
@@ -655,7 +797,7 @@ impl Inner {
             drop(gate);
             return abandon(SignInError::Cancelled).await;
         }
-        let identity = core.identity.as_mut().expect("made before the URL went out");
+        let identity = core.identity.as_ref().expect("made before the URL went out");
         let digest = identity.digest(&sub);
         let rebinds = reused.is_none() && cfg.account_binding == AccountBinding::PerClient;
         if !rebinds && identity.account.as_ref().is_some_and(|bound| *bound != digest) {
@@ -663,11 +805,31 @@ impl Inner {
             drop(gate);
             return abandon(SignInError::OtherAccount).await;
         }
-        identity.account = Some(digest);
         let registration = Registration { client_id: client_id.clone(), issuer: Issuer(self.pinned.issuer().to_string()) };
-        core.state = if scopes.contains(&cfg.plan_scope) {
+        let eligible = scopes.contains(&cfg.plan_scope);
+        let generation = core.generation + 1;
+        let grant = store::Grant {
+            account: &digest,
+            registration: &registration,
+            refresh: refresh.expose().as_bytes(),
+            storage: StorageKind::Plain,
+            generation,
+            scopes: &scopes,
+            consent_at,
+            status: if eligible { store::Status::Ok } else { store::Status::NotEligible },
+        };
+        if self.store(|db| store::save_grant(db, &grant)).is_err() {
+            drop(core);
+            drop(gate);
+            return abandon(SignInError::Refused(LoginRefusal::Unavailable)).await;
+        }
+        eprintln!("GAP grant_plaintext_same_uid");
+        core.identity.as_mut().expect("made before the URL went out").account = Some(digest);
+        core.generation = generation;
+        core.storage = StorageKind::Plain;
+        core.state = if eligible {
             let access = Access { token: access, expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(expires_in), earliest_refresh_at: None };
-            BrokerState::SignedIn { registration, family: TokenFamily { access: Some(access), refresh, generation: 0, scopes } }
+            BrokerState::SignedIn { registration, family: TokenFamily { access: Some(access), refresh, generation, scopes } }
         } else {
             BrokerState::NotEligible { registration, refresh }
         };
@@ -690,39 +852,297 @@ impl Inner {
         {
             identity.host_id = HostId(attempt::host_id());
         }
+        let saved = self.store(|db| {
+            store::save_status(db, store::Status::Reregister)?;
+            core.identity.as_ref().map_or(Ok(()), |identity| store::save_identity(db, identity))
+        });
+        if saved.is_err() {
+            eprintln!("chatgpt: the login row could not record reregister");
+        }
         self.publish(&core);
     }
 }
 
-/// `Locked` needs B1b's stored row to reach from outside, so its part of this item is here.
-#[cfg(test)]
-mod signin {
-    use super::*;
-    use crate::logins::AdmitGuard;
-    use futures::future::BoxFuture;
+/// `login.sqlite` (§1.7 Storage), the grant's one file. Only this file names it or its table.
+mod store {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
 
-    struct NeverAdmits;
+    use rusqlite::{Connection, OptionalExtension, params};
 
-    impl SignInAdmission for NeverAdmits {
-        fn admit(&self) -> BoxFuture<'_, Result<AdmitGuard, LoginRefusal>> {
-            Box::pin(async { Err(LoginRefusal::Unavailable) })
+    use super::{AccountDigest, HostId, HostIdentity, IssuedClientId, Issuer, Registration, Secret, StorageKind};
+
+    /// The file or its row cannot be read, or the row makes no sense. Carries no detail, so
+    /// nothing from the row reaches a log.
+    pub(super) struct Unreadable;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Status {
+        Ok,
+        RefreshStopped,
+        NotEligible,
+        Expired,
+        Reregister,
+    }
+
+    impl Status {
+        const ALL: [(Status, &str); 5] = [
+            (Status::Ok, "ok"),
+            (Status::RefreshStopped, "refresh_stopped"),
+            (Status::NotEligible, "not_eligible"),
+            (Status::Expired, "expired"),
+            (Status::Reregister, "reregister"),
+        ];
+
+        fn name(self) -> &'static str {
+            Self::ALL.iter().find(|(s, _)| *s == self).expect("every status is named").1
         }
 
-        fn cancelled(&self) -> BoxFuture<'static, LoginRefusal> {
-            Box::pin(futures::future::pending())
+        fn parse(name: &str) -> Option<Self> {
+            Self::ALL.iter().find(|(_, n)| *n == name).map(|(s, _)| *s)
         }
     }
 
-    #[tokio::test]
-    async fn sign_in_from_signed_in_not_eligible_or_locked_is_already_signed_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain), Box::leak(Box::new(PlanConfig::bundled())), Arc::default(), None);
-        for gone in [false, true] {
-            let registration = Registration { client_id: IssuedClientId("oaiapp_x".into()), issuer: Issuer(broker.inner.pinned.issuer().into()) };
-            broker.inner.core.lock().await.state = BrokerState::Locked { registration, gone };
-            let refused = broker.sign_in(Consent { background_use: true }, Arc::new(NeverAdmits)).await.err();
-            assert_eq!(refused, Some(LoginRefusal::AlreadySignedIn), "locked, gone {gone}");
+    pub(super) enum Sealed {
+        Plain(Secret),
+    }
+
+    pub(super) struct Stored {
+        pub sealed: Sealed,
+        pub scopes: Vec<String>,
+    }
+
+    /// The row as the broker reads it back.
+    pub(super) struct Row {
+        pub identity: HostIdentity,
+        pub registration: Option<Registration>,
+        pub grant: Option<Stored>,
+        pub generation: u64,
+        pub status: Status,
+        #[allow(dead_code, reason = "B1b3 finishes a marked sign-out at start")]
+        pub pending_sign_out: bool,
+        #[allow(dead_code, reason = "B1b3 marks a boot sign-out unproven by it")]
+        pub refresh_in_flight: bool,
+    }
+
+    /// One grant write: everything a new grant replaces, in one statement.
+    pub(super) struct Grant<'a> {
+        pub account: &'a AccountDigest,
+        pub registration: &'a Registration,
+        pub refresh: &'a [u8],
+        pub storage: StorageKind,
+        pub generation: u64,
+        pub scopes: &'a [String],
+        pub consent_at: i64,
+        pub status: Status,
+    }
+
+    pub(super) const FILE: &str = "login.sqlite";
+
+    const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS chatgpt_login (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        host_id TEXT NOT NULL,
+        digest_key BLOB NOT NULL,
+        account BLOB,
+        client_id TEXT,
+        issuer TEXT,
+        refresh BLOB,
+        storage TEXT,
+        generation INTEGER NOT NULL DEFAULT 0,
+        scopes TEXT,
+        consent_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'ok',
+        pending_sign_out INTEGER NOT NULL DEFAULT 0,
+        refresh_in_flight TEXT
+    )";
+
+    /// Mode 0600, a rollback journal, and every page a write frees zeroed and flushed to the
+    /// drive (`fullfsync`: macOS `fsync` alone leaves the drive's cache), so a committed grant
+    /// write leaves no older token in the file, a journal or a temp file.
+    pub(super) fn open(dir: &Path) -> Result<Connection, Unreadable> {
+        let path = dir.join(FILE);
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path).map_err(|_| Unreadable)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|_| Unreadable)?;
+        let conn = Connection::open(&path).map_err(|_| Unreadable)?;
+        let pragmas = [("journal_mode", "DELETE"), ("secure_delete", "ON"), ("temp_store", "MEMORY"), ("synchronous", "FULL"), ("fullfsync", "ON"), ("checkpoint_fullfsync", "ON")];
+        for (pragma, value) in pragmas {
+            conn.pragma_update(None, pragma, value).map_err(|_| Unreadable)?;
         }
+        conn.execute_batch(SCHEMA).map_err(|_| Unreadable)?;
+        Ok(conn)
+    }
+
+    /// The row, parsed whole: `Err` when any column is out of shape.
+    pub(super) fn load(db: &Connection) -> rusqlite::Result<Result<Option<Row>, Unreadable>> {
+        let raw = db
+            .query_row(
+                "SELECT host_id, digest_key, account, client_id, issuer, refresh, storage, generation, scopes, status, pending_sign_out, refresh_in_flight FROM chatgpt_login WHERE id = 1",
+                [],
+                |r| {
+                    Ok(Raw {
+                        host_id: r.get(0)?,
+                        digest_key: r.get(1)?,
+                        account: r.get(2)?,
+                        client_id: r.get(3)?,
+                        issuer: r.get(4)?,
+                        refresh: r.get(5)?,
+                        storage: r.get(6)?,
+                        generation: r.get(7)?,
+                        scopes: r.get(8)?,
+                        status: r.get(9)?,
+                        pending_sign_out: r.get(10)?,
+                        refresh_in_flight: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(raw.map(Raw::parse).transpose())
+    }
+
+    struct Raw {
+        host_id: String,
+        digest_key: Vec<u8>,
+        account: Option<Vec<u8>>,
+        client_id: Option<String>,
+        issuer: Option<String>,
+        refresh: Option<Vec<u8>>,
+        storage: Option<String>,
+        generation: i64,
+        scopes: Option<String>,
+        status: String,
+        pending_sign_out: bool,
+        refresh_in_flight: Option<String>,
+    }
+
+    impl Raw {
+        fn parse(self) -> Result<Row, Unreadable> {
+            let digest_key = self.digest_key.as_slice().try_into().map_err(|_| Unreadable)?;
+            let account = self.account.map(|a| a.as_slice().try_into().map(AccountDigest).map_err(|_| Unreadable)).transpose()?;
+            if !self.host_id.starts_with("urn:uuid:") {
+                return Err(Unreadable);
+            }
+            let identity = HostIdentity { host_id: HostId(self.host_id), digest_key, account };
+            let registration = match (self.client_id, self.issuer) {
+                (Some(c), Some(issuer)) => Some(Registration { client_id: IssuedClientId::parse(&c).ok_or(Unreadable)?, issuer: Issuer(issuer) }),
+                (None, None) => None,
+                _ => return Err(Unreadable),
+            };
+            let grant = match (self.refresh, self.storage.as_deref()) {
+                (None, None) => None,
+                (Some(refresh), Some("plain")) => {
+                    let refresh = String::from_utf8(refresh).map_err(|_| Unreadable)?;
+                    let scopes = self.scopes.unwrap_or_default().split_whitespace().map(String::from).collect();
+                    Some(Stored { sealed: Sealed::Plain(Secret::new(refresh)), scopes })
+                }
+                _ => return Err(Unreadable),
+            };
+            Ok(Row {
+                identity,
+                registration,
+                grant,
+                generation: u64::try_from(self.generation).map_err(|_| Unreadable)?,
+                status: Status::parse(&self.status).ok_or(Unreadable)?,
+                pending_sign_out: self.pending_sign_out,
+                refresh_in_flight: self.refresh_in_flight.is_some(),
+            })
+        }
+    }
+
+    /// The host identity, written at the first attempt and when a re-registration replaces the
+    /// host id. The rest of the row is kept.
+    pub(super) fn save_identity(db: &Connection, i: &HostIdentity) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO chatgpt_login (id, host_id, digest_key, account) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET host_id = excluded.host_id, digest_key = excluded.digest_key, account = excluded.account",
+            params![i.host_id.0, i.digest_key, i.account.map(|a| a.0)],
+        )?;
+        Ok(())
+    }
+
+    /// `--registration`: its host id and issued client id, unless the row already holds that
+    /// client id.
+    pub(super) fn seed(db: &Connection, host_id: &str, digest_key: &[u8; 32], client_id: &IssuedClientId, issuer: &str) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO chatgpt_login (id, host_id, digest_key, client_id, issuer) VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET host_id = excluded.host_id, client_id = excluded.client_id, issuer = excluded.issuer
+             WHERE client_id IS NOT excluded.client_id",
+            params![host_id, digest_key, client_id.0, issuer],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn save_grant(db: &Connection, g: &Grant) -> rusqlite::Result<()> {
+        let storage = match g.storage {
+            StorageKind::Plain => "plain",
+            StorageKind::Wrapped => "wrapped",
+        };
+        let changed = db.execute(
+            "UPDATE chatgpt_login SET account = ?1, client_id = ?2, issuer = ?3, refresh = ?4, storage = ?5, generation = ?6, scopes = ?7,
+             consent_at = ?8, status = ?9, pending_sign_out = 0, refresh_in_flight = NULL WHERE id = 1",
+            params![
+                g.account.0,
+                g.registration.client_id.0,
+                g.registration.issuer.0,
+                g.refresh,
+                storage,
+                i64::try_from(g.generation).expect("a generation fits i64"),
+                g.scopes.join(" "),
+                g.consent_at,
+                g.status.name(),
+            ],
+        )?;
+        if changed == 1 { Ok(()) } else { Err(rusqlite::Error::QueryReturnedNoRows) }
+    }
+
+    pub(super) fn save_status(db: &Connection, status: Status) -> rusqlite::Result<()> {
+        db.execute("UPDATE chatgpt_login SET status = ?1 WHERE id = 1", [status.name()])?;
+        Ok(())
+    }
+
+    /// Clears the grant's columns, and with `client` the registration and with `account` the
+    /// bound account. The host identity stays.
+    pub(super) fn delete(db: &Connection, client: bool, account: bool) -> rusqlite::Result<()> {
+        db.execute(
+            "UPDATE chatgpt_login SET refresh = NULL, storage = NULL, scopes = NULL, consent_at = NULL, status = 'ok',
+             pending_sign_out = 0, refresh_in_flight = NULL,
+             client_id = CASE WHEN ?1 THEN NULL ELSE client_id END, issuer = CASE WHEN ?1 THEN NULL ELSE issuer END,
+             account = CASE WHEN ?2 THEN NULL ELSE account END WHERE id = 1",
+            params![client, account],
+        )?;
+        Ok(())
     }
 }
 
+#[cfg(test)]
+mod storage {
+    use super::*;
+
+    fn broker(dir: &Path, cfg: PlanConfig) -> ChatgptBroker {
+        ChatgptBroker::new(BrokerStore { dir: dir.into() }, Box::new(Keychain::default()), Box::leak(Box::new(cfg)), Arc::default(), None)
+    }
+
+    #[tokio::test]
+    async fn the_brokers_connection_has_fullfsync_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = broker(dir.path(), PlanConfig::bundled());
+        assert_eq!(b.start().await, GrantPresence::None);
+        let pragma = |name: &str| b.inner.store(|db| db.pragma_query_value(None, name, |r| r.get::<_, rusqlite::types::Value>(0))).ok();
+        use rusqlite::types::Value::{Integer, Text};
+        assert_eq!(pragma("fullfsync"), Some(Integer(1)));
+        assert_eq!(pragma("checkpoint_fullfsync"), Some(Integer(1)));
+        assert_eq!(pragma("secure_delete"), Some(Integer(1)));
+        assert_eq!(pragma("journal_mode"), Some(Text("delete".into())));
+        assert_eq!(pragma("synchronous"), Some(Integer(2)), "FULL");
+        assert_eq!(pragma("temp_store"), Some(Integer(2)), "MEMORY");
+    }
+
+    #[test]
+    fn the_bearer_header_is_marked_sensitive_and_secret_is_zeroize_on_drop() {
+        fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroized_on_drop::<Secret>();
+        let bearer = Secret::new("eyJaccess.fake".into()).bearer().unwrap();
+        assert_eq!(bearer, "Bearer eyJaccess.fake");
+        assert!(bearer.is_sensitive());
+        assert!(format!("{bearer:?}").contains("Sensitive") && !format!("{bearer:?}").contains("eyJaccess"));
+    }
+}
