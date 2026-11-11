@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { FAKE_PATHS } from "./fake-openai-oauth.mjs";
 import { PLAN_FULL, PLAN_RUN, capturedEnv, descendants, foundIn, homeHashes, loginRow, planRequests, revocations, tokenRecords } from "./m52-observe.mjs";
 import { PLAN_DATA, restartNode } from "./m52-stack.mjs";
-import { cli, cliAsync, eventsText, scriptedSession, signInThroughFake, sleep, step, until, untilSessionEnds } from "./m52-steps.mjs";
+import { asSession, cli, cliAsync, eventsText, planBody, scriptedSession, signInThroughFake, sleep, step, until, untilSessionEnds } from "./m52-steps.mjs";
 
 export const planData = (root) => JSON.parse(readFileSync(join(root, "apps/node/data/chatgpt-plan.json"), "utf8"));
 export const brokerStatus = (ctx) => JSON.parse(cli(ctx, ["logins", "status", "--json"]).stdout || "{}");
@@ -185,18 +185,18 @@ export const B = {
 
     await step(ctx, "b.refresh_under_load", { needs: PLAN_RUN, macOnly: true }, async () => {
       const arm = await armRefresh(ctx);
+      const armedAt = Date.now();
       report.expect("the arming sign-in exits 0", arm.signIn.result === 0);
       const sessions = [];
-      for (const harness of ["codex", "pi", "dsh"]) sessions.push(await scriptedSession(ctx, { harness, plan: true, script: "sleep 25", conversation: false }));
-      await until("three plan sessions to run a tool", 90_000, () => descendants(ctx).filter((r) => /sleep 25|base64 -d/.test(r.command)).length >= 3);
+      for (const harness of ["codex", "pi", "dsh"]) sessions.push(await scriptedSession(ctx, { harness, plan: true, script: "sleep 45", conversation: false }));
+      await until("three plan sessions to run a tool", 90_000, () => descendants(ctx).filter((r) => /^sleep 45/.test(r.command)).length >= 3);
       const live = sessions.map((s) => s.session);
       const before = harnessSnapshot(ctx, live);
+      await sleep(Math.max(0, armedAt + arm.waitMs - Date.now()));
       const refreshesBefore = tokenRecords(stack, "refresh_token").length;
-      const probe = '-d \'{"model":"gpt-5.5","stream":true,"store":false,"input":[{"role":"user","content":"x"}]}\'';
-      const burst = Array.from({ length: 7 }, () => `curl -s -o /dev/null -m 20 -H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN" -H "content-type: application/json" ${probe} http://127.0.0.1:${stack.port + 4}/openai/v1/responses &`).join("\n");
-      const burstSessions = [];
-      for (const harness of ["codex", "pi", "dsh"]) burstSessions.push(await scriptedSession(ctx, { harness, plan: true, script: `${burst}\nwait` }));
-      for (const s of burstSessions) await untilSessionEnds(ctx, s.session);
+      const calls = await Promise.all(live.flatMap((s) => Array.from({ length: 7 }, () => asSession(ctx, s, "/openai/v1/responses", { body: planBody() }))));
+      const codes = Object.entries(calls.reduce((a, c) => ((a[c.status] = (a[c.status] ?? 0) + 1), a), {})).map(([k, v]) => `${k}x${v}`).join(",");
+      report.observe("b.burst_codes", codes);
       await sleep(500);
       const refreshes = tokenRecords(stack, "refresh_token").length - refreshesBefore;
       report.expect("twenty-one parallel plan calls across Codex, Pi and dsh cause one refresh at the fake", refreshes === 1, `${refreshes}`);
@@ -235,18 +235,19 @@ export const B = {
 
     await step(ctx, "b.calls_during_wait", { needs: PLAN_RUN, macOnly: true }, async () => {
       const arm = await armRefresh(ctx);
+      const armedAt = Date.now();
       report.expect("the arming sign-in exits 0", arm.signIn.result === 0);
-      await sleep(arm.waitMs);
+      const s = await scriptedSession(ctx, { harness: "pi", plan: true, script: "sleep 40" });
+      await until("the plan session runs its tool", 60_000, () => descendants(ctx).some((r) => /^sleep 40/.test(r.command)));
+      await sleep(Math.max(0, armedAt + arm.waitMs - Date.now()));
       stack.oauth.once({ token_timeout: true });
       const held = cliAsync(ctx, ["logins", "check"]);
       await sleep(1500);
-      const call = `echo w_code=$(curl -s -o /tmp/m52-w-$$ -w '%{http_code}' -m 20 -H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN" -H 'content-type: application/json' -d '{"model":"gpt-5.5","stream":true,"store":false,"input":[]}' http://127.0.0.1:${stack.port + 4}/openai/v1/responses); echo w_body=$(head -c 160 /tmp/m52-w-$$ | tr -d ' \\n'); rm -f /tmp/m52-w-$$`;
-      const s = await scriptedSession(ctx, { harness: "pi", plan: true, script: call });
-      await untilSessionEnds(ctx, s.session).catch(() => {});
-      const ev = await eventsText(ctx, s.session);
+      const r = await asSession(ctx, s.session, "/openai/v1/responses", { body: planBody() });
       await held;
       stack.oauth.once({ token_timeout: false });
-      report.expect("plan calls during the refresh wait get 503 chatgpt_unavailable", /w_code=503/.test(ev) && /chatgpt_unavailable/.test(ev), ev.match(/w_code=\d+/)?.[0] ?? "no status");
+      report.expect("plan calls during the refresh wait get 503 chatgpt_unavailable", r.status === 503 && /chatgpt_unavailable/.test(r.body), `${r.status} ${r.body.slice(0, 80)}`);
+      await untilSessionEnds(ctx, s.session).catch(() => {});
     });
 
     await step(ctx, "b.reused_token", { needs: PLAN_FULL, macOnly: true }, async () => {

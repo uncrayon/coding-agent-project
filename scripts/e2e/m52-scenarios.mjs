@@ -1,19 +1,19 @@
 // The hermetic scenarios L, P, R, A and X (docs/M5.2-PLAN.md §6). Each is `{ title, run(ctx) }`; E2 adds B, H,
 // Q, S, O and W. A step whose unit is not in the tree prints `PENDING <step> <unit>` and keeps the run from
 // passing; on Linux a sandbox step prints `SKIP <step> linux_no_sandbox`.
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { searchTrees } from "./canaries.mjs";
-import { PLAN_FULL, PLAN_RUN } from "./m52-observe.mjs";
-import { api, restartNode } from "./m52-stack.mjs";
+import { PLAN_FULL, PLAN_RUN, descendants, eventsOf, loginFailures, walk } from "./m52-observe.mjs";
+import { api, nodeCapabilities, restartCp, restartNode, startSecondNode } from "./m52-stack.mjs";
 import { randomBytes } from "node:crypto";
-import { B } from "./m52-broker.mjs";
+import { B, brokerState, freshSignIn } from "./m52-broker.mjs";
 import { O } from "./m52-revoke.mjs";
 import { H, Q } from "./m52-plan.mjs";
 import { S } from "./m52-sandbox.mjs";
 import { W } from "./m52-window.mjs";
-import { adminRoutes, cli, cliAsync, eventsText, identity, labels, nodeHttp, offers, openaiHarnesses, scriptedSession, secretNames, signInThroughFake, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
+import { adminRoutes, asSession, cli, cliAsync, eventsText, identity, labels, nodeHttp, offers, openaiHarnesses, planBody, scriptedSession, secretNames, signInThroughFake, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
 
 const text = (root, rel) => (existsSync(join(root, rel)) ? readFileSync(join(root, rel), "utf8") : "");
 const stubbed = (root, rel) => text(root, rel) === "" || text(root, rel).includes("U0-S stub");
@@ -28,7 +28,7 @@ export function detectUnits(root) {
     B2b: !text(root, "apps/node/src/gateway/plan.rs").includes("unimplemented!"),
     S1a: !stubbed(root, "apps/node/src/process/sandbox.rs"),
     W1: /login_unavailable/.test(text(root, "apps/control-plane/src/index.ts") + text(root, "apps/control-plane/src/user-do.ts")),
-    W2: existsSync(join(root, "apps/web/src/login-strings.ts")),
+    W2: existsSync(join(root, "apps/web/src/logins.ts")),
     S2c: /danger-full-access/.test(text(root, "apps/node/src/launch.rs") + text(root, "apps/node/src/supervisor.rs")),
     S2d: /supports_websockets/.test(text(root, "apps/node/src/launch.rs") + text(root, "apps/node/src/supervisor.rs") + text(root, "apps/node/src/launch/plan.rs")),
     S2e: /COMMON_DIR/.test(text(root, "apps/node/src/workspace/mod.rs") + text(root, "apps/node/src/workspace/repo.rs")),
@@ -59,8 +59,10 @@ const L = {
       }
     });
 
+    const seen = new Set();
+    const saw = (o) => k.forEach((h) => o[h]?.state && seen.add(o[h].state));
     await step(ctx, "l.sign_in", { needs: [...PLAN_FULL, "L1b"], macOnly: true }, async () => {
-      const seen = new Set(["signed_out"]);
+      saw(offers(ctx, k));
       const watcher = setInterval(() => {
         const st = offers(ctx, k)[k[0]]?.state;
         if (st) seen.add(st);
@@ -69,21 +71,22 @@ const L = {
         const r = await signInThroughFake(ctx);
         report.expect("the sign-in command exits 0", r.result === 0);
         const o = await untilOffers(ctx, k, "signed_in");
+        saw(o);
         report.expect("after sign-in each harness reads signed_in with the same real slugs and no hidden model", k.every((h) => o[h].models.join() === PLAN_MODELS.join()), JSON.stringify(o));
       } finally {
         clearInterval(watcher);
       }
-      report.observe("l.states_seen", [...seen].sort().join(","));
       report.facts.storage = JSON.parse(cli(ctx, ["logins", "status", "--json"]).stdout || "{}").storage ?? null;
     });
 
     await step(ctx, "l.recheck", { needs: [...PLAN_FULL, "L1b"], macOnly: true }, async () => {
       stack.openai.failModels(true);
       await cliAsync(ctx, ["logins", "check"]);
-      await untilOffers(ctx, k, "unavailable");
+      saw(await untilOffers(ctx, k, "unavailable"));
       stack.openai.failModels(false);
-      await untilOffers(ctx, k, "signed_in", 30_000);
+      saw(await untilOffers(ctx, k, "signed_in", 30_000));
       report.observe("l.recheck", "recovered");
+      report.observe("l.states_seen", ["signed_out", "signed_in", "unavailable"].filter((st) => seen.has(st)).join(","));
     });
 
     await step(ctx, "l.mid_attempt_launch", { needs: [...PLAN_FULL, "L1b", "S1a", "harness_trees"], macOnly: true }, async () => {
@@ -107,10 +110,70 @@ const L = {
       await untilSessionEnds(ctx, s.session);
     });
 
-    await step(ctx, "l.logins_off", { needs: ["L1a", "W1"] }, async () => {
-      report.waiting("l.logins_off", "W1", "needs the control plane's LOGINS_OFF switch restarted over the same data");
+    await step(ctx, "l.logins_off", { needs: [...PLAN_FULL, "L1b", "W1"] }, async () => {
+      const mac = ctx.platform === "mac";
+      const seen = [];
+      let live = null;
+      if (mac) {
+        await signedIn(ctx);
+        live = await scriptedSession(ctx, { harness: "pi", plan: true, script: "sleep 60" });
+        await until("the plan session runs its tool", 60_000, () => descendants(ctx).some((r) => /sleep 60/.test(r.command)));
+      }
+      await restartCp(stack, { LOGINS_OFF: "openai" });
+      try {
+        if (mac) {
+          const ended = await untilSessionEnds(ctx, live.session, 90_000);
+          report.expect("LoginsOff stops the live plan session with login: off", ended.state === "failed" && loginFailures(await eventsOf(ctx, live.session)).some((l) => l.kind === "off"), `${ended.state} ${JSON.stringify(loginFailures(await eventsOf(ctx, live.session)))}`);
+          seen.push("stopped");
+        }
+        await until("the next hello drops the openai offers", 90_000, () => {
+          const o = offers(ctx, k);
+          return k.every((h) => (mac ? o[h] === null : o[h]?.state === "no_sandbox")) && o;
+        });
+        seen.push(mac ? "absent" : "no_sandbox_kept");
+        if (mac) {
+          const r = await api(stack, ctx.cookie, "/api/sessions", { client_request_id: `e2e-${randomBytes(6).toString("hex")}`, prompt: "hi", node: identity(ctx, "node"), harness: "pi", model: "gpt-5.5", effort: null, repo: { provider: "node_local", node: identity(ctx, "node"), name: "scratch" }, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null, source: { kind: "login", provider: "openai" } });
+          report.expect("a plan create answers 409 login_unavailable forbidden_by_policy", r.status === 409 && /forbidden_by_policy/.test(JSON.stringify(r.body)), `${r.status} ${JSON.stringify(r.body).slice(0, 160)}`);
+          const signIn = await cliAsync(ctx, ["logins", "chatgpt", "sign-in", "--consent-background-use"]);
+          const view = JSON.parse(cli(ctx, ["logins", "status", "--json"]).stdout || "{}").logins?.find((l) => l.provider === "openai");
+          report.expect("a sign-in is refused forbidden_by_policy, and the grant stays with Sign out offered", signIn.status !== 0 && /forbidden_by_policy/.test(signIn.out) && view?.sign_out_offered === true && brokerState(ctx) !== "signed_out", `${signIn.status} ${signIn.out.slice(-120)} ${JSON.stringify(view).slice(0, 160)}`);
+          seen.push("refused");
+        }
+      } finally {
+        await restartCp(stack, {});
+      }
+      await until("an empty list restores the offers", 90_000, () => {
+        const o = offers(ctx, k);
+        return k.every((h) => o[h]?.state === (mac ? "signed_in" : "no_sandbox")) && o;
+      });
+      seen.push("restored");
+      report.observe("l.logins_off", seen.join(","));
     });
   },
+};
+
+/** A `remote` repo named `name` on `RepoDO`, pushed through the node, so a create that names it can land on any node. */
+async function seedRemoteRepo(ctx, name) {
+  const { stack, cookie } = ctx;
+  const seed = join(ctx.run, `seed-${name}`);
+  mkdirSync(seed, { recursive: true });
+  writeFileSync(join(seed, "README.md"), `# ${name}\n`);
+  const genv = { PATH: process.env.PATH, HOME: stack.dirs.home, GIT_AUTHOR_NAME: "e2e", GIT_AUTHOR_EMAIL: "e2e@example.invalid", GIT_COMMITTER_NAME: "e2e", GIT_COMMITTER_EMAIL: "e2e@example.invalid" };
+  for (const a of [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "seed"]]) execFileSync("git", ["-C", seed, ...a], { env: genv });
+  const put = await fetch(`${stack.cp.url}/api/repos/${name}`, { method: "PUT", headers: { cookie, "content-type": "application/json", origin: stack.cp.url }, body: JSON.stringify({ trunk: "main" }) });
+  if (put.status !== 200) throw new Error(`PUT /api/repos/${name} answered ${put.status}`);
+  const pushed = cli(ctx, ["repo", "push", name, "--dir", seed, "--trunk", "main"]);
+  if (pushed.status !== 0) throw new Error(`repo push exited ${pushed.status}: ${pushed.stderr.trim().slice(-160)}`);
+  return { provider: "remote", repo: name, base: "refs/heads/main" };
+}
+
+/** L ends signed out, and a plan step after it needs the grant. */
+const signedIn = async (ctx) => {
+  if (brokerState(ctx) !== "signed_in") {
+    const r = await freshSignIn(ctx);
+    if (r.result !== 0) throw new Error("the sign-in before the step failed");
+  }
+  await untilOffers(ctx, openaiHarnesses(ctx.root), "signed_in");
 };
 
 const readNodeLog = async (ctx) => (existsSync(join(ctx.stack.dirs.logs, "node.log")) ? readFileSync(join(ctx.stack.dirs.logs, "node.log"), "utf8") : "");
@@ -134,23 +197,27 @@ const P = {
     });
 
     await step(ctx, "p.cross_route", { needs: ["W1", "B2b", "S2d", "harness_trees", "S1a"], macOnly: true }, async () => {
-      const probe = (route, model) => `curl -s -o /dev/null -w "%{http_code}" -H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN" -H "content-type: application/json" -d '{"model":"${model}","stream":true,"store":false,"input":[]}' http://127.0.0.1:${stack.port + 4}${route}`;
-      const planS = await scriptedSession(ctx, { harness: "codex", plan: true, script: `echo cross_a=$(${probe("/openai/v1/responses", "deepseek-flash")})` });
+      await signedIn(ctx);
+      const planS = await scriptedSession(ctx, { harness: "pi", plan: true, script: "sleep 30" });
+      const keyedS = await scriptedSession(ctx, { harness: "pi", script: "sleep 30" });
+      await until("both sessions run their tool", 60_000, () => descendants(ctx).filter((r) => /^sleep 30/.test(r.command)).length >= 2);
+      const a = await asSession(ctx, planS.session, "/openai/v1/responses", { body: planBody("deepseek-flash") });
+      const b = await asSession(ctx, keyedS.session, "/openai/v1/responses", { body: planBody("gpt-5.5") });
+      report.expect("a plan token calling a keyed model and a gateway token calling a plan model both get 403 model_out_of_scope", a.status === 403 && /model_out_of_scope/.test(a.body) && b.status === 403 && /model_out_of_scope/.test(b.body), `${a.status} ${a.body.slice(0, 60)} | ${b.status} ${b.body.slice(0, 60)}`);
       await untilSessionEnds(ctx, planS.session);
-      const keyedS = await scriptedSession(ctx, { harness: "codex", script: `echo cross_b=$(${probe("/openai/v1/responses", "gpt-5.5")})` });
       await untilSessionEnds(ctx, keyedS.session);
-      const [a, b] = [await eventsText(ctx, planS.session), await eventsText(ctx, keyedS.session)];
-      report.expect("a plan token calling a keyed model and a gateway token calling a plan model both get 403", /cross_a=403/.test(a) && /cross_b=403/.test(b));
       report.observe("p.cross_route_refused", 2);
     });
 
     await step(ctx, "p.start_refusal", { needs: [...PLAN_FULL, "W1", "B2b", "S2d", "harness_trees", "S1a"], macOnly: true }, async () => {
+      await signedIn(ctx);
       const live = [];
       for (let i = 0; i < 4; i++) live.push(await scriptedSession(ctx, { harness: "pi", plan: true, script: "sleep 60" }));
       const fifth = await scriptedSession(ctx, { harness: "pi", plan: true, script: "true" });
       report.expect("the fifth create is accepted (2xx)", fifth.created.status >= 200 && fifth.created.status < 300, `${fifth.created.status}`);
       const ended = await untilSessionEnds(ctx, fifth.session);
-      report.expect("the fifth session ends failed with login_unavailable busy", ended.state === "failed" && /busy/.test(JSON.stringify(ended)), JSON.stringify(ended).slice(0, 200));
+      const detail = walk(await eventsOf(ctx, fifth.session), (o) => typeof o.detail === "string").map((o) => o.detail);
+      report.expect("the fifth session ends failed with login_unavailable busy", ended.state === "failed" && detail.includes("login_unavailable busy"), `${ended.state} ${detail.join(",")}`);
       report.observe("p.start_refusal", "failed_busy");
     });
 
@@ -172,8 +239,39 @@ const P = {
       }
     });
 
-    await step(ctx, "p.placed_on_signed_in", { needs: ["W1", ...PLAN_FULL] }, async () => {
-      report.waiting("p.placed_on_signed_in", "W1", "needs a second fake node that has the harnesses and no login");
+    await step(ctx, "p.placed_on_signed_in", { needs: ["W1", "W2", "L1b", ...PLAN_FULL], macOnly: true }, async () => {
+      const second = await startSecondNode(stack, cookie);
+      try {
+        const k = openaiHarnesses(ctx.root);
+        const otherOffers = () => nodeCapabilities(stack.dirs.cp, second.node)?.harnesses?.filter((h) => k.includes(h.id)).map((h) => h.logins?.find((l) => l.provider === "openai")?.state) ?? [];
+        await until("the second node offers the openai harnesses signed_out", 60_000, () => otherOffers().length === k.length && otherOffers().every((s) => s === "signed_out"));
+        await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
+        await untilOffers(ctx, k, "signed_out");
+        const { chromium } = await import("playwright");
+        const browser = await chromium.launch();
+        try {
+          const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+          await page.context().addCookies([{ name: "alethio_device", value: cookie.split("=")[1], url: stack.cp.url }]);
+          await page.goto(stack.cp.url);
+          await page.getByTestId("new-task").click();
+          await page.getByTestId("new-task-node").getByText("Any capable machine").click();
+          const reason = page.locator('[data-testid="model-group-reason"]', { hasText: "Sign in on one of your computers" });
+          await reason.first().waitFor({ timeout: 20_000 }).catch(() => {});
+          report.expect("with two machines and none signed in, the plan group says to sign in on one of them", await reason.first().isVisible());
+        } finally {
+          await browser.close();
+        }
+        await signedIn(ctx);
+        const repo = await seedRemoteRepo(ctx, "placed");
+        const create = await api(stack, cookie, "/api/sessions", { client_request_id: `e2e-${randomBytes(6).toString("hex")}`, prompt: "[[fake:tool=1]][[fake:cmd=true]]", node: null, harness: "pi", model: "gpt-5.5", effort: null, repo, approval_floor: "none", nodes: null, on_offline: null, move_after_ms: null, source: { kind: "login", provider: "openai" } });
+        report.expect("a plan create with no node named is placed", !!create.body?.session, `${create.status} ${JSON.stringify(create.body).slice(0, 160)}`);
+        const placed = (await api(stack, cookie, "/api/sessions")).body.find((x) => x.session === create.body?.session);
+        report.expect("placement picks the signed-in node", placed?.node === node, `${placed?.node} (signed in: ${node}, other: ${second.node})`);
+        if (create.body?.session) await untilSessionEnds(ctx, create.body.session);
+        report.observe("p.placed_on_signed_in", placed?.node === node ? "yes" : "no");
+      } finally {
+        await second.stop();
+      }
     });
   },
 };

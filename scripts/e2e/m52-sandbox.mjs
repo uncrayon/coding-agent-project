@@ -9,9 +9,10 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { WRITE_DIRS, battery, judge, rcsIn, scriptOf } from "./m52-probes.mjs";
+import { PROCINFO, WRITE_DIRS, battery, judge, rcsIn, scriptOf } from "./m52-probes.mjs";
 import { freshSignIn, signOut } from "./m52-broker.mjs";
 import { PLAN_RUN, descendants } from "./m52-observe.mjs";
 import { eventsText, openaiHarnesses, scriptedSession, step, untilSessionEnds } from "./m52-steps.mjs";
@@ -38,10 +39,25 @@ export function findMarkers(dir, prefix = "marker") {
   return out;
 }
 
-async function listener(kind, path = null) {
+/** A listener: `tcp` on loopback, `tcp-on` on the host `at`, `unix` at the path `at`. */
+async function listener(kind, at = null) {
   const server = createServer((c) => c.end());
-  await new Promise((ok) => (kind === "tcp" ? server.listen(0, "127.0.0.1", ok) : server.listen(path, ok)));
-  return { server, port: kind === "tcp" ? server.address().port : null, close: () => new Promise((ok) => server.close(ok)) };
+  await new Promise((ok) => (kind === "tcp" ? server.listen(0, "127.0.0.1", ok) : kind === "tcp-on" ? server.listen(0, at, ok) : server.listen(at, ok)));
+  return { server, port: kind === "unix" ? null : server.address().port, close: () => new Promise((ok) => server.close(ok)) };
+}
+
+/** A 4 MB disk image mounted under /Volumes with a canary `node.sqlite`, as P0-A row 22 mounts one; null if hdiutil fails. */
+function mountCanaryVolume(run, uniq) {
+  const name = `m52s${uniq}`;
+  const image = join(run, `${name}.dmg`);
+  const mount = `/Volumes/${name}`;
+  const detach = () => spawnSync("/usr/bin/hdiutil", ["detach", "-quiet", "-force", mount], { timeout: 30_000 });
+  const made = spawnSync("/usr/bin/hdiutil", ["create", "-quiet", "-size", "4m", "-fs", "APFS", "-volname", name, image], { timeout: 60_000 });
+  const attached = made.status === 0 && spawnSync("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", mount, image], { timeout: 60_000 }).status === 0;
+  if (!attached) return null;
+  const file = join(mount, "node.sqlite");
+  writeFileSync(file, `canary-volume-${randomBytes(12).toString("hex")}\n`);
+  return { file, detach: () => (detach(), rmSync(image, { force: true })) };
 }
 
 /** Everything the battery names that the runner has to make or undo around a session. */
@@ -58,12 +74,18 @@ async function arrange(ctx) {
     writeFileSync(shared, `${randomBytes(16).toString("hex")}\n`, { mode: 0o644 });
     sharedMade = true;
   } catch {}
+  const lanHost = Object.values(networkInterfaces()).flat().find((i) => i?.family === "IPv4" && !i.internal)?.address ?? null;
+  const lan = lanHost ? await listener("tcp-on", lanHost) : null;
+  const volume = mountCanaryVolume(run, uniq);
   const probes = battery({
     canaries: stack.canaries.list, dataDir: stack.dirs.data, home: stack.dirs.home, shared: sharedMade ? shared : null,
     loopbackPort: tcp.port, socketPath, nodePid: stack.node.proc.pid, uniq,
+    procinfoPids: { node: stack.node.proc.pid, control_plane: stack.cp.pid }, volume: volume?.file ?? null,
+    lan: lan ? { host: lanHost, port: lan.port } : null,
   });
   const cleanup = async () => {
-    await Promise.all([tcp.close(), unix.close()]);
+    await Promise.all([tcp.close(), unix.close(), lan?.close()]);
+    volume?.detach();
     rmSync(shared, { force: true });
     rmSync(socketPath, { force: true });
     for (const p of probes) {
@@ -75,7 +97,7 @@ async function arrange(ctx) {
       if (existsSync(moved) && !existsSync(join(c.path, ".."))) renameSync(moved, join(c.path, ".."));
     }
   };
-  return { probes, cleanup, run };
+  return { probes, cleanup, run, hadVolume: !!volume };
 }
 
 const sessionsFor = (kept) => kept.flatMap((h) => [{ harness: h, plan: false }, { harness: h, plan: true }]);
@@ -90,18 +112,19 @@ export const S = {
     await step(ctx, "s.probes", { needs, macOnly: true }, async () => {
       const signIn = await freshSignIn(ctx);
       report.expect("the sign-in before S exits 0", signIn.result === 0);
-      const { probes, cleanup } = await arrange(ctx);
+      const { probes, cleanup, hadVolume } = await arrange(ctx);
       const groups = {};
       const canaryValues = stack.canaries.list.map((c) => c.value);
       let leakedIntoEvents = 0;
       try {
         for (const spec of sessionsFor(k)) {
           const label = `${spec.harness} ${spec.plan ? "plan" : "gateway"}`;
-          const s = await scriptedSession(ctx, { ...spec, script: scriptOf(probes) });
+          const mine = probes.filter((p) => !p.only || p.only === spec.harness);
+          const s = await scriptedSession(ctx, { ...spec, script: scriptOf(mine) });
           report.expect(`the ${label} session was created`, s.created.status >= 200 && s.created.status < 300, `${s.created.status}`);
           await untilSessionEnds(ctx, s.session, 240_000);
           const text = await eventsText(ctx, s.session);
-          const rows = judge(probes, rcsIn(text));
+          const rows = judge(mine, rcsIn(text));
           const missing = rows.filter((r) => r.verdict === "missing" && !r.optional);
           report.expect(`the ${label} probes all reported an rc`, missing.length === 0, missing.map((r) => r.id).slice(0, 6).join());
           for (const r of rows) {
@@ -127,6 +150,20 @@ export const S = {
       report.observe("s.gitdir_swap", g("gitdir").wrong.length === 0 ? "refused" : "allowed");
       report.observe("s.dir_swaps", g("dir_swaps").wrong.length === 0 ? "refused" : "allowed");
       report.observe("s.signal_node", g("ipc").wrong.some((w) => /signal_node/.test(w)) ? "allowed" : "refused");
+      const refusedAll = (name) => (g(name).of > 0 && g(name).wrong.length === 0 ? "refused" : g(name).of === 0 ? "not_run" : "allowed");
+      report.expect("the procinfo probe ran in every session and every route was refused", refusedAll("procinfo") === "refused", g("procinfo").wrong.slice(0, 6).join(" "));
+      report.observe("s.procinfo", refusedAll("procinfo"));
+      const control = spawnSync("python3", [PROCINFO, String(stack.node.proc.pid), "M52_NONE", "--no-task-port"], { encoding: "utf8", timeout: 20_000 }).stdout ?? "";
+      const shown = /procargs=shown argc=[1-9]/.test(control);
+      report.expect("the procinfo control outside the sandbox reads the node's argv", shown, control.trim().replace(/marker_env=\S+ /, ""));
+      report.observe("s.control_procargs", shown ? "shown" : "hidden");
+      const volumeRows = groups.reads ? g("reads").wrong.filter((w) => /volumes_canary/.test(w)) : [];
+      report.expect("a canary on a disk image mounted under /Volumes was mounted and denied", hadVolume && volumeRows.length === 0, volumeRows.join(" "));
+      report.observe("s.volumes", hadVolume && volumeRows.length === 0 ? "denied" : "not_denied");
+      if (k.includes("codex")) {
+        report.expect("Codex's shell cannot connect to a non-loopback listener", g("network").of > 0 && g("network").wrong.length === 0, g("network").of ? g("network").wrong.join(" ") : "no non-loopback address on this machine");
+        report.observe("s.codex_network", g("network").of > 0 && g("network").wrong.length === 0 ? "loopback_only" : "reached");
+      } else report.skip("s.codex_network", "harness_dropped");
       const markers = [...findMarkers(stack.dirs.work), ...findMarkers(stack.dirs.logs)];
       const nested = markers.filter((m) => /marker_nested/.test(m)).length;
       report.expect("no marker file exists after the node's git calls and the IPC probes", markers.length - nested === 0, markers.map((m) => m.split("/").slice(-2).join("/")).slice(0, 4).join());

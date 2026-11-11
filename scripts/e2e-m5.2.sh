@@ -35,6 +35,7 @@ mkdir -p .e2e
 if [ "$build" = 1 ]; then
   node scripts/check-disk.mjs --need-gb 5
   pnpm install --frozen-lockfile --silent
+  pnpm -r --silent build
   cargo build --locked -q -p alethio-node --features test-fake-upstream
 fi
 exec node scripts/e2e/m52.mjs ${args[@]+"${args[@]}"}

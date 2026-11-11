@@ -100,6 +100,28 @@ export function nodeHttp(ctx, path, { method = "GET", headers = {}, host } = {})
   });
 }
 
+/**
+ * A loopback call carrying a live session's own token, made from this process, which the stack's node trusts
+ * with `--unsafe-trust-peer-pid`. An agent's shell cannot make it: Pi's and Codex's shell calls run in process
+ * groups of their own, which peer binding refuses (`peer_mismatch`), and dsh's shell gets no token. The token
+ * comes from the env-capture leaf's output and stays in memory.
+ */
+export async function asSession(ctx, session, path, { method = "POST", body = null, headers = {} } = {}) {
+  const file = join(ctx.stack.dirs.envcap, `${session.slice(session.indexOf(":") + 1)}.env`);
+  const pair = existsSync(file) ? readFileSync(file, "latin1").split("\0").find((kv) => kv.startsWith("ALETHIO_GATEWAY_TOKEN=")) : null;
+  if (!pair) throw new Error(`no captured session token for ${session}`);
+  const r = await fetch(`http://127.0.0.1:${ctx.stack.port + 4}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${pair.slice(pair.indexOf("=") + 1)}`, ...(body === null ? {} : { "content-type": "application/json" }), ...headers },
+    body: body === null ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  }).catch((e) => ({ status: 0, text: async () => String(e?.message ?? e), headers: new Headers() }));
+  return { status: r.status, body: await r.text(), headers: r.headers };
+}
+
+/** A minimal streaming Responses body for the plan route. */
+export const planBody = (model = "gpt-5.5") => ({ model, stream: true, store: false, input: [{ role: "user", content: "x" }] });
+
 /** `/admin/logins/...` paths named in the node's sources, so the route list is the code's, not a copy. */
 export function adminRoutes(root) {
   const text = ["apps/node/src/local_http.rs", "apps/node/src/logins/mod.rs"].map((f) => (existsSync(join(root, f)) ? readFileSync(join(root, f), "utf8") : "")).join("\n");
@@ -108,7 +130,7 @@ export function adminRoutes(root) {
 
 /** The offers of the named harnesses for `openai`, from the capabilities `NodeDO` holds. */
 export function offers(ctx, harnesses) {
-  const caps = nodeCapabilities(ctx.stack.dirs.cp);
+  const caps = nodeCapabilities(ctx.stack.dirs.cp, identity(ctx, "node"));
   return Object.fromEntries(harnesses.map((h) => {
     const info = caps?.harnesses?.find((x) => x.id === h);
     return [h, info?.logins?.find((l) => l.provider === "openai") ?? null];
@@ -174,10 +196,12 @@ export async function scriptedSession(ctx, { harness, plan = false, script = "tr
     ...(plan ? { source: { kind: "login", provider: "openai" } } : {}),
   };
   const created = await api(stack, cookie, "/api/sessions", body);
+  if (!created.body?.session) ctx.refusedCreate = `${harness}${plan ? " plan" : ""} create answered ${created.status} ${JSON.stringify(created.body).slice(0, 160)}`;
   return { created, session: created.body?.session ?? null, prompt };
 }
 
 export async function untilSessionEnds(ctx, session, ms = 120_000) {
+  if (!session) throw new Error(`no session to wait for: ${ctx.refusedCreate ?? "no create was refused"}`);
   return until(`${session} to end its turn`, ms, async () => {
     const list = (await api(ctx.stack, ctx.cookie, "/api/sessions")).body ?? [];
     const s = list.find((x) => x.session === session);

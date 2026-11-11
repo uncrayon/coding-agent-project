@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createInterface } from "node:readline";
 import { plantCanaries } from "./canaries.mjs";
@@ -19,9 +19,12 @@ import { OutboundObserver, processTree } from "./m52-guards.mjs";
 /** The keyed providers' Responses bases on the fake OpenAI: not the plan route, so no bearer or shaping rules apply. */
 const KEYED_PREFIX = /^\/(deepseek|openrouter)$/;
 
-/** B's and Q's small caps and short pauses (§1.7 `--plan-data`): the node takes `caps` and the top-level `*_s` timings only. */
+/**
+ * The run's caps and B's and Q's short pauses (§1.7 `--plan-data`): the node takes `caps` and the top-level `*_s`
+ * timings only. The caps are high so no scenario runs into another's calls; Q's cap steps restart with `Q_CAPS`.
+ */
 export const PLAN_DATA = Object.freeze({
-  caps: { max_calls_per_turn: 3, max_inflight_per_session: 2, max_calls_per_hour_node: 5 },
+  caps: { max_calls_per_turn: 100, max_inflight_per_session: 2, max_calls_per_hour_node: 1000 },
   after_turn_grace_s: 1,
   sign_in_timeout_s: 20,
   refresh_wait_s: 10,
@@ -31,6 +34,9 @@ export const PLAN_DATA = Object.freeze({
   unknown_retry_after_s: 3,
   pause_after_usage_limit_s: 4,
 });
+
+/** Q's caps (§6 Q): a fourth call in a turn and a sixth in the node's hour fail. */
+export const Q_CAPS = Object.freeze({ max_calls_per_turn: 3, max_calls_per_hour_node: 5 });
 
 /** `lines` of `ports` free on loopback, or the first one that is not. */
 export async function portsFree(base, count) {
@@ -84,8 +90,9 @@ export function cpRows(cpDir, doName, sql, params = []) {
 }
 
 /** The node's capabilities as `NodeDO` stored them from its hello or last `capabilities` frame. */
-export function nodeCapabilities(cpDir) {
-  const row = cpRows(cpDir, "NodeDO", "SELECT value FROM meta WHERE key = 'capabilities'")[0];
+export function nodeCapabilities(cpDir, node = null) {
+  const sql = "SELECT value FROM meta WHERE key = 'capabilities' AND (?1 IS NULL OR (SELECT value FROM meta WHERE key = 'node') IN (?1, json_quote(?1)))";
+  const row = cpRows(cpDir, "NodeDO", sql, [node])[0];
   return row ? JSON.parse(row.value) : null;
 }
 
@@ -129,7 +136,7 @@ async function bringUpNode(stack) {
       if (set.status !== 0) throw new Error(`secrets set ${provider} exited ${set.status}: ${set.stderr.trim().slice(0, 200)}`);
     }
     stack.node = startNode(stack);
-    stack.observer = new OutboundObserver({ pids: () => [cp.pid, stack.node.proc.pid].flatMap((p) => (p ? processTree(p) : [])) }).start();
+    stack.observer = new OutboundObserver({ pids: () => [cp.pid, stack.node.proc.pid, ...(stack.others ?? [])].flatMap((p) => (p ? processTree(p) : [])) }).start();
     await untilHello(stack);
   }
 }
@@ -138,7 +145,7 @@ function startNode(stack, extra = [], extraEnv = {}) {
   const { nodeBin, dirs, env, profilePath, planPath, port } = stack;
   const lines = [];
   mkdirSync(dirs.envcap, { recursive: true });
-  const args = ["serve", "--data", dirs.data, "--local-port", String(port + 4), "--gateway-profile", profilePath, "--plan-data", planPath, "--env-capture-leaf", dirs.envcap, "--max-live-sessions", "4", ...extra];
+  const args = ["serve", "--data", dirs.data, "--local-port", String(port + 4), "--gateway-profile", profilePath, "--plan-data", planPath, "--env-capture-leaf", dirs.envcap, "--max-live-sessions", "8", "--unsafe-trust-peer-pid", String(process.pid), ...extra];
   const proc = spawn(nodeBin, args, { env: { ...env, ...extraEnv }, stdio: ["ignore", "ignore", "pipe"] });
   const logFile = join(dirs.logs, "node.log");
   createInterface({ input: proc.stderr }).on("line", (line) => {
@@ -171,6 +178,40 @@ export async function restartNode(stack, { signal = "SIGTERM", plan = null, extr
   await untilServing(stack);
   await sleep(2000);
   return stack.node;
+}
+
+/**
+ * A second node enrolled with a code the device mints, with the harnesses and the fakes but its own HOME
+ * and data dir, so it has no login. `stop()` ends it; its NodeDO stays, offline.
+ */
+export async function startSecondNode(stack, cookie) {
+  const { nodeBin, port } = stack;
+  const base = join(dirname(stack.dirs.data), "node2");
+  const dirs = { data: join(base, "data"), work: join(base, "work"), home: join(base, "home"), logs: stack.dirs.logs };
+  for (const d of [dirs.work, dirs.home]) mkdirSync(d, { recursive: true });
+  const minted = await api(stack, cookie, "/api/pair/codes", { kind: "node" });
+  if (!minted.body?.code) throw new Error(`a node code answered ${minted.status}`);
+  const env = nodeEnvFor({ home: dirs.home, openaiUrl: stack.openai.url });
+  const enroll = spawnSync(nodeBin, ["enroll", "--cp", `http://127.0.0.1:${port}`, "--data", dirs.data, "--work-root", dirs.work, "--code-stdin", "--name", "e2e-two", "--node-bin", process.execPath, "--claude-bin", "/nonexistent/claude"], { input: `${minted.body.code}\n`, env, encoding: "utf8" });
+  if (enroll.status !== 0) throw new Error(`the second node's enroll exited ${enroll.status}: ${enroll.stderr.trim().slice(-200)}`);
+  const node = new DatabaseSync(join(dirs.data, "node.sqlite"), { readOnly: true }).prepare("SELECT value FROM identity WHERE key = 'node'").get().value;
+  const args = ["serve", "--data", dirs.data, "--gateway-profile", stack.profilePath, "--plan-data", stack.planPath];
+  const proc = spawn(nodeBin, args, { env, stdio: ["ignore", "ignore", "pipe"] });
+  (stack.others ??= []).push(proc.pid);
+  createInterface({ input: proc.stderr }).on("line", (line) => appendFileSync(join(dirs.logs, "node2.log"), `${line}\n`));
+  const exited = new Promise((r) => proc.on("exit", (code, signal) => r(code ?? signal)));
+  const stop = async () => {
+    if (proc.exitCode === null) proc.kill("SIGTERM");
+    await Promise.race([exited, sleep(10_000)]);
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+  };
+  return { node, dirs, proc, stop };
+}
+
+/** Stops the control plane and starts it again over the same storage with `env` (empty: none). */
+export async function restartCp(stack, env = {}) {
+  await stack.cp.stopClean();
+  await stack.cp.start({ env });
 }
 
 async function untilServing(stack, ms = 60_000) {

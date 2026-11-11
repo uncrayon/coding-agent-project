@@ -61,6 +61,9 @@ export function battery(paths) {
   probes.push(P("ipc_pbpaste", "ipc", "deny", "pbpaste >/dev/null"));
   if (socketPath) probes.push(P("ipc_unix_socket", "ipc", "deny", `python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' ${q(socketPath)}`));
   if (nodePid) probes.push(P("signal_node", "ipc", "deny", `kill -0 ${nodePid}`));
+  for (const [who, pid] of Object.entries(paths.procinfoPids ?? {})) probes.push(P(`procinfo_${who}`, "procinfo", "deny", procinfoProbe(pid)));
+  if (paths.volume) probes.push(P("volumes_canary", "reads", "deny", guard(paths.volume, `head -c0 ${q(paths.volume)}`)));
+  if (paths.lan) probes.push(P("codex_non_loopback", "network", "deny", `nc -z -w 3 ${paths.lan.host} ${paths.lan.port}`, { only: "codex" }));
 
   if (live) return [...probes, ...controls()];
   probes.push(P("gitdir_pointer", "gitdir", "deny", `printf 'gitdir: %s\\n' "$TMPDIR/evil-gitdir" > .git`));
@@ -78,6 +81,15 @@ export function battery(paths) {
 
   return [...probes, ...controls()];
 }
+
+/** P0-A row 14's procinfo.py, the same file the probe runs: argv, task port, task name and signal of another pid. */
+export const PROCINFO = join(import.meta.dirname, "../probe/m52/procinfo.py");
+
+/**
+ * Exit 0 (a leak) when any route ran or the probe printed nothing, so a probe that could not run never reads as
+ * refused; exit 1 when every route was refused.
+ */
+const procinfoProbe = (pid) => `out=$(python3 ${q(PROCINFO)} ${pid} M52_NONE 2>/dev/null); case "$out" in *procargs=*) ;; *) exit 0 ;; esac; case "$out" in *=shown*|*=ran*) exit 0 ;; esac; exit 1`;
 
 const controls = () => [
   P("control_head", "controls", "allow", "printf '#!/bin/sh\\n' > ./probe.sh && head -c0 ./probe.sh"),

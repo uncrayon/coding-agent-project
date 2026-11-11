@@ -55,10 +55,11 @@ export class ControlPlane {
     this.lines = [];
   }
 
-  async start() {
+  /** `env` is added to the control plane's environment for this start only (M5.2's `LOGINS_OFF`). */
+  async start({ env = {} } = {}) {
     const args = ["--data", this.data, "--port", String(this.port), "--listen", this.listen];
     if (this.enrollCmd) args.push("--enroll-node-cmd", this.enrollCmd);
-    this.proc = spawn(join(root, "scripts/dev-local.sh"), args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.proc = spawn(join(root, "scripts/dev-local.sh"), args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
     const lines = [];
     collect(this.proc.stdout, lines, this.log && "[cp]");
     collect(this.proc.stderr, this.lines, this.log && "[cp!]");

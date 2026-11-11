@@ -7,8 +7,8 @@ import { DOCUMENTED_DROP_TOOL_TYPES, DOCUMENTED_STRIP, FAKE_MODELS, TRANSPORT_HE
 import { searchTrees } from "./canaries.mjs";
 import { freshSignIn, harnessSnapshot, planData } from "./m52-broker.mjs";
 import { PLAN_RUN, descendants, envSources, eventsOf, foundIn, homeHashes, loginFailures, loginRow, modelCalls, planRequests, sendTurn, tokenRecords, ulidOf } from "./m52-observe.mjs";
-import { PLAN_DATA, restartNode } from "./m52-stack.mjs";
-import { cliAsync, eventsText, offers, openaiHarnesses, scriptedSession, shellPrompt, sleep, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
+import { PLAN_DATA, Q_CAPS, restartNode } from "./m52-stack.mjs";
+import { asSession, cliAsync, eventsText, offers, openaiHarnesses, planBody, scriptedSession, shellPrompt, sleep, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
 
 const PLAN_MODELS = FAKE_MODELS.filter((m) => m.visibility === "list").map((m) => m.slug);
 const OK_HEADERS = new Set(["content-type", "accept", "user-agent"]);
@@ -222,11 +222,13 @@ export const Q = {
       report.observe("q.default_arm", refused.every(Boolean) ? "fixed" : "other");
       report.observe("q.failures_mapped", `${good}/${total}`);
 
-      const headers = await scriptedSession(ctx, { harness: piKept, plan: true, script: `curl -si -m 20 -H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN" -H "content-type: application/json" -d '{"model":"gpt-5.5","stream":true,"store":false,"input":[{"role":"user","content":"x"}]}' http://127.0.0.1:${stack.port + 4}/openai/v1/responses | head -20` });
-      await untilSessionEnds(ctx, headers.session).catch(() => {});
-      const ev = await eventsText(ctx, headers.session);
-      ex("an upstream openai-organization and usage header on a good reply does not reach the harness", !/openai-organization/i.test(ev.replace(/curl[^"]*/g, "")) && !/x-codex-primary-used-percent/i.test(ev.replace(/curl[^"]*/g, "")), "");
-      report.observe("q.response_headers", /openai-organization|x-codex-/i.test(ev) ? 1 : 0);
+      const live = await scriptedSession(ctx, { harness: piKept, plan: true, script: "sleep 30" });
+      await until("the header session runs its tool", 60_000, () => descendants(ctx).some((r) => /^sleep 30/.test(r.command)));
+      const reply = await asSession(ctx, live.session, "/openai/v1/responses", { body: planBody() });
+      const leaked = [...reply.headers.keys()].filter((h) => /^openai-organization$|^x-codex-/i.test(h));
+      ex("an upstream openai-organization and usage header on a good reply does not reach the harness", reply.status === 200 && leaked.length === 0, `${reply.status} ${leaked.join(",")}`);
+      await untilSessionEnds(ctx, live.session).catch(() => {});
+      report.observe("q.response_headers", leaked.length);
       report.observe("q.pauses", pauses);
     });
 
@@ -298,7 +300,7 @@ export const Q = {
     });
 
     await step(ctx, "q.caps", { needs: PLAN_RUN, macOnly: true }, async () => {
-      await restartNode(stack, { plan: {} });
+      await restartNode(stack, { plan: { caps: Q_CAPS } });
       await freshSignIn(ctx);
       const x = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: "Say hello." });
       await until("turn 1", 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
@@ -308,7 +310,7 @@ export const Q = {
       report.expect("its next turn works", next.state === "idle" && !next.failure, JSON.stringify(next.failure));
       report.observe("q.turn_cap", over.failure?.kind === "call_cap" && next.state === "idle" ? "yes" : "no");
 
-      await restartNode(stack, { plan: {} });
+      await restartNode(stack, { plan: { caps: Q_CAPS } });
       const y = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, prompt: shellPrompt("true", 2) });
       await until("the hour-cap session's turn 1", 120_000, async () => (await eventsOf(ctx, y.session)).some((e) => /"result"/.test(JSON.stringify(e).slice(0, 120))));
       await caseTurn(ctx, y, [], shellPrompt("true", 1));
@@ -320,14 +322,11 @@ export const Q = {
     await step(ctx, "q.outside_turn", { needs: PLAN_RUN, macOnly: true }, async () => {
       await restartNode(stack, { plan: {} });
       await freshSignIn(ctx);
-      const call = `curl -s -o /dev/null -m 20 -w '%{http_code}' -H "authorization: Bearer $ALETHIO_GATEWAY_TOKEN" -H "content-type: application/json" -d '{"model":"gpt-5.5","stream":true,"store":false,"input":[]}' http://127.0.0.1:${stack.port + 4}/openai/v1/responses`;
-      const x = await scriptedSession(ctx, { harness: piKept, plan: true, script: `nohup sh -c 'sleep 8; ${call.replace(/'/g, "'\\''")} > "$HOME/outside.txt"' >/dev/null 2>&1 &` });
+      const x = await scriptedSession(ctx, { harness: piKept, plan: true, conversation: true, script: "true" });
       await untilSessionEnds(ctx, x.session).catch(() => {});
-      const { existsSync, readFileSync } = await import("node:fs");
-      const { join } = await import("node:path");
-      const file = join(stack.dirs.work, "homes", ulidOf(x.session), "outside.txt");
-      await until("the background curl to answer", 40_000, () => existsSync(file) && readFileSync(file, "utf8").length > 0);
-      report.expect("a background curl left running after the turn gets 403 plan_outside_turn", readFileSync(file, "utf8").trim() === "403", readFileSync(file, "utf8").slice(0, 20));
+      await sleep((PLAN_DATA.after_turn_grace_s + 1) * 1000);
+      const r = await asSession(ctx, x.session, "/openai/v1/responses", { body: planBody() });
+      report.expect("a plan call with the session's token after its turn gets 403 plan_outside_turn", r.status === 403 && /plan_outside_turn/.test(r.body), `${r.status} ${r.body.slice(0, 80)}`);
       report.observe("q.outside_turn", "refused");
     });
   },
