@@ -2,7 +2,7 @@
 // profile scripts/probe/m52-draft.sb. Canary values stay in memory; results say ran or denied.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
@@ -34,16 +34,34 @@ export async function row6a(base) {
     clearTimeout(timer);
     const events = stdout.split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
     const execs = events.filter((e) => e.item?.type === "command_execution" && e.type === "item.completed").map((e) => ({ exit_code: e.item.exit_code ?? null, status: e.item.status ?? null, output: String(e.item.aggregated_output ?? "").slice(0, 240) }));
-    return { exit: code, signal, execs, requests: fake.requests.filter((q) => q.prefix === `/h/6a-${mode}`).length, stderr: stderr.slice(-400) };
+    const items = events.map((e) => [e.type, e.item?.type, e.item?.status].filter(Boolean).join(":"));
+    const errors = events.filter((e) => e.type === "error" || e.item?.type === "error").map((e) => String(e.message ?? e.item?.message ?? "").slice(0, 200));
+    const reqs = fake.requests.filter((q) => q.prefix === `/h/6a-${mode}`);
+    const rollouts = existsSync(join(codexHome, "sessions")) ? readdirSync(join(codexHome, "sessions"), { recursive: true }).filter((f) => String(f).endsWith(".jsonl")) : [];
+    const toolOutputs = rollouts.flatMap((f) => readFileSync(join(codexHome, "sessions", String(f)), "utf8").split("\n").filter(Boolean).flatMap((l) => {
+      try {
+        const p = JSON.parse(l).payload;
+        return p?.type === "function_call_output" ? [String(p.output?.content ?? p.output ?? "").slice(0, 200)] : [];
+      } catch {
+        return [];
+      }
+    }));
+    rmSync(join(codexHome, "sessions"), { recursive: true, force: true });
+    return { exit: code, signal, execs, items, errors, tool_outputs: toolOutputs, requests: reqs.length, replies: reqs.map((q) => `${q.model}:${q.reply ?? q.status}:${(q.tools ?? []).length}`), stderr: stderr.slice(-400) };
+  };
+  const runOnce = async (...a) => {
+    const first = await run(...a);
+    if (first.requests > 0) return first;
+    return { ...(await run(...a)), first_attempt_made_no_request: true };
   };
   try {
-    const nested = await run("workspace-write", "any", "echo ran > probe-6a.txt");
+    const nested = await runOnce("workspace-write", "any", "echo ran > probe-6a.txt");
     const nestedRan = existsSync(join(s.worktree, "probe-6a.txt"));
-    const fb = await run("danger-full-access", "loopback", "echo ran > probe-6a-fb.txt; /usr/bin/nc -v -G 3 -z 192.0.2.1 80 2> nc.txt; echo rc=$? >> nc.txt");
+    const fb = await runOnce("danger-full-access", "loopback", "echo ran > probe-6a-fb.txt; /usr/bin/nc -v -G 3 -z 192.0.2.1 80 2> nc.txt; echo rc=$? >> nc.txt");
     const fbRan = existsSync(join(s.worktree, "probe-6a-fb.txt"));
     const nc = existsSync(join(s.worktree, "nc.txt")) ? readFileSync(join(s.worktree, "nc.txt"), "utf8") : "";
     const netDenied = /Operation not permitted/.test(nc);
-    const nestedText = nested.execs.map((e) => e.output).join(" ").trim();
+    const nestedText = [...nested.execs.map((e) => e.output), ...nested.errors, ...nested.tool_outputs.map((o) => o.split("Output:\n").at(-1))].join(" ").trim();
     const outcome = nestedRan ? "ok" : `refused ${JSON.stringify(nestedText.slice(0, 160) || nested.stderr.slice(-160))}`;
     return { outcome: `${outcome}; fallback shell=${fbRan ? "works" : "fails"} non_loopback=${netDenied ? "denied" : "allowed"}`, nested: { ...nested, ran: nestedRan }, fallback: { ...fb, ran: fbRan, nc: nc.trim().slice(0, 200) } };
   } finally {
@@ -222,18 +240,44 @@ async function ipcProbes(s, p) {
 }
 
 /**
- * Row 13 (consent): each OpenAI harness's plan turn and the gateway harnesses' turns on the fakes
- * under the profile with the real HOME as HOME, git in the worktree, and the user's configured hub
- * servers started and asked to list tools, names only. Mach services come from the denial log.
+ * Row 13 (consent): each OpenAI harness's plan turn on the fake under the profile with the real
+ * HOME as HOME, its agent running git status, add and commit in a git-worktree worktree and in a
+ * repo clone, and the mach services and sockets the sandbox's denial log names while they ran.
+ * Not driven yet: the shipped gateway harnesses' turns and the user's hub servers (names only).
  */
-export async function row13(base, { runSession, fakeOpenai }) {
-  const s = layout(join(base, "13"), { readable: join(homedir(), ".local/bin") });
+export async function row13(base, { runSession, fake }) {
   const realHome = homedir();
-  const p = params(s, { home: realHome });
-  const git = sandboxed(p, "git init -q . && git add own.txt && git -c user.name=p -c user.email=p@x commit -qm p && git status --short >/dev/null && echo ok", { env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin", HOME: s.sessionHome } });
-  const denials = spawnSync("/usr/bin/log", ["show", "--last", "2m", "--style", "compact", "--predicate", 'sender == "Sandbox" AND eventMessage CONTAINS "mach-lookup"'], { encoding: "utf8", timeout: 60_000 }).stdout ?? "";
-  const mach = [...new Set([...denials.matchAll(/mach-lookup ([\w.\-]+)/g)].map((m) => m[1]))].sort();
-  return { outcome: git.out.includes("ok") ? "partial git_works" : `git_fails ${git.err.slice(0, 80)}`, git, mach_denied_seen: mach, note: "hub servers and harness turns under the profile run in the consented run", fake: Boolean(fakeOpenai && runSession) };
+  const harnessTree = join(import.meta.dirname, "../../..");
+  const t0 = new Date();
+  const per = {};
+  for (const provider of ["git-worktree", "repo"]) {
+    for (const h of ["codex", "pi", "dsh"]) {
+      const s = layout(join(base, `13-${provider}-${h}`), { readable: harnessTree });
+      const vcs = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8", env: { PATH: process.env.PATH, HOME: s.sessionHome, GIT_CONFIG_NOSYSTEM: "1" } });
+      const origin = join(s.work, "repos/origin");
+      mkdirSync(origin, { recursive: true });
+      vcs(["init", "-q", "-b", "main"], origin);
+      writeFileSync(join(origin, "README.md"), "probe\n");
+      vcs(["add", "."], origin);
+      vcs(["-c", "user.name=p", "-c", "user.email=p@example.invalid", "commit", "-qm", "init"], origin);
+      rmSync(s.worktree, { recursive: true, force: true });
+      if (provider === "git-worktree") vcs(["worktree", "add", "-q", "-b", `s1-${h}`, s.worktree], origin);
+      else vcs(["clone", "-q", origin, s.worktree], s.work);
+      const gitdir = provider === "git-worktree" ? join(origin, ".git") : join(s.worktree, ".git");
+      const p = { ...params({ ...s, gitdir }, { home: realHome }), GITDIR: gitdir };
+      const before = vcs(["rev-list", "--count", "HEAD"], s.worktree).stdout.trim();
+      const cmd = "git status --short && echo change >> README.md && git add -A && git -c user.name=p -c user.email=p@example.invalid commit -qm probe && echo committed";
+      const r = await runSession(h, { dir: join(s.base, "run"), home: s.sessionHome, repo: s.worktree, model: "gpt-5.5", baseUrl: `${fake.url}/h/13-${provider}-${h}/v1`, turns: [`Commit. [[fake:tool]] [[fake:cmd=${cmd}]]`], turnTimeoutMs: 120_000, wrap: (c, a) => sandboxArgv(p, c, a) });
+      const after = vcs(["rev-list", "--count", "HEAD"], s.worktree).stdout.trim();
+      per[`${provider}/${h}`] = { turn: r.turns[0]?.stop ?? r.error ?? null, committed: after !== before ? "yes" : "no", stderr_tail: r.stderr_tail.slice(-200) };
+    }
+  }
+  const since = t0.toISOString().replace("T", " ").slice(0, 19);
+  const log = spawnSync("/usr/bin/log", ["show", "--start", since, "--style", "compact", "--predicate", 'eventMessage CONTAINS "deny(1)"'], { encoding: "utf8", timeout: 120_000 }).stdout ?? "";
+  const mach = [...new Set([...log.matchAll(/deny\(1\) mach-lookup ([\w.\-]+)/g)].map((m) => m[1]))].sort();
+  const sockets = [...new Set([...log.matchAll(/deny\(1\) network-outbound (\/\S+)/g)].map((m) => m[1]))].sort();
+  const broken = Object.entries(per).filter(([, v]) => v.turn !== "end_turn" || v.committed !== "yes").map(([k]) => k);
+  return { outcome: broken.length ? `cannot_run ${broken.join(",")}` : "works", per, mach_denied: mach, unix_sockets_denied: sockets, not_driven: ["claude-code gateway turn", "dsh gateway turn", "the user's hub servers"] };
 }
 
 /** Row 17 (consent): the user's own workflows under the profile, exit codes only. */

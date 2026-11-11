@@ -39,6 +39,12 @@ export const FAKE_MODELS = [
 
 const id = (p) => `${p}_${randomBytes(12).toString("hex")}`;
 
+/** A short digest of the harness's own developer and system messages, to compare its prompt across configs. */
+function developerSha(input) {
+  const text = input.filter((i) => i?.role === "developer" || i?.role === "system").map((i) => (typeof i.content === "string" ? i.content : JSON.stringify(i.content ?? ""))).join("\n");
+  return text ? createHash("sha256").update(text).digest("hex").slice(0, 16) : null;
+}
+
 /** Names-only description of a Responses body. */
 export function describeBody(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { keys: [] };
@@ -70,20 +76,24 @@ export function describeBody(body) {
     client_metadata_keys: keysOf(body.client_metadata),
     instructions: typeof body.instructions === "string" ? "string" : body.instructions === undefined ? null : typeof body.instructions,
     instructions_sha256: typeof body.instructions === "string" ? createHash("sha256").update(body.instructions).digest("hex").slice(0, 16) : null,
+    developer_sha256: developerSha(input),
     reasoning: body.reasoning && typeof body.reasoning === "object" ? Object.fromEntries(Object.entries(body.reasoning).filter(([, v]) => typeof v === "string" || v === null)) : null,
   };
 }
 
-/** The text of the last user message, read in memory only to pick a scripted reply. */
+/**
+ * The text of this turn's user messages (every user message after the last assistant message,
+ * since dsh adds a context message after the prompt), read in memory only to pick a reply.
+ */
 function lastUserText(body) {
+  if (typeof body?.input === "string") return body.input;
   const input = Array.isArray(body?.input) ? body.input : [];
-  for (let i = input.length - 1; i >= 0; i--) {
-    const it = input[i];
-    if (it?.role !== "user") continue;
-    if (typeof it.content === "string") return it.content;
-    if (Array.isArray(it.content)) return it.content.map((c) => c?.text ?? "").join("\n");
-  }
-  return typeof body?.input === "string" ? body.input : "";
+  const from = input.findLastIndex((it) => it?.role === "assistant") + 1;
+  return input
+    .slice(from)
+    .filter((it) => it?.role === "user")
+    .map((it) => (typeof it.content === "string" ? it.content : Array.isArray(it.content) ? it.content.map((c) => c?.text ?? "").join("\n") : ""))
+    .join("\n");
 }
 
 /** Tool outputs since the last user message. */

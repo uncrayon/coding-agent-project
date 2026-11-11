@@ -114,26 +114,27 @@ export function launchSpec(harness, { home, model, baseUrl, token, shim, dshPatc
  * counts; never a prompt or reply body. `turnTimeoutMs` bounds each turn, after which the turn
  * is cancelled and recorded as `timeout`.
  */
-export async function runSession(harness, { dir, model, baseUrl, turns, turnTimeoutMs = 120_000, dshPatchAt, codexExtra, gapMs = 0 }) {
-  const home = join(dir, "home");
-  const repo = join(dir, "repo");
+export async function runSession(harness, { dir, model, baseUrl, turns, turnTimeoutMs = 120_000, dshPatchAt, codexExtra, gapMs = 0, home = join(dir, "home"), repo = join(dir, "repo"), wrap = null }) {
   mkdirSync(home, { recursive: true });
   mkdirSync(repo, { recursive: true });
   if (!existsSync(join(repo, "README.md"))) writeFileSync(join(repo, "README.md"), "probe repo\n");
   const { shim, marker } = shimDir(dir);
   const token = fakeToken();
   const spec = launchSpec(harness, { home, model, baseUrl, token, shim, dshPatchAt, codexExtra });
-  const child = spawnGroup(spec.cmd, spec.args, { env: spec.env, cwd: repo, stderrLog: join(dir, "stderr.log") });
+  const [cmd, args] = wrap ? wrap(spec.cmd, spec.args) : [spec.cmd, spec.args];
+  const child = spawnGroup(cmd, args, { env: spec.env, cwd: repo, stderrLog: join(dir, "stderr.log") });
   const rpc = new Rpc(child, join(dir, "wire.jsonl"));
   const out = { harness, model, turns: [], approvals: 0, authenticate: 0 };
   let text = [];
   let toolCalls = 0;
+  let kinds = new Set();
   rpc.listeners.push((m) => {
     if (m.method === "authenticate") out.authenticate++;
     if (m.method !== "session/update") return;
     const u = m.params?.update ?? {};
     if (u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text.push(u.content.text);
     if (u.sessionUpdate === "tool_call") toolCalls++;
+    if (u.sessionUpdate) kinds.add(u.sessionUpdate);
   });
   rpc.handlers["session/request_permission"] = async (p) => {
     out.approvals++;
@@ -161,6 +162,7 @@ export async function runSession(harness, { dir, model, baseUrl, turns, turnTime
     for (const prompt of turns) {
       text = [];
       toolCalls = 0;
+      kinds = new Set();
       const t0 = Date.now();
       const turn = { started: t0 };
       try {
@@ -180,6 +182,7 @@ export async function runSession(harness, { dir, model, baseUrl, turns, turnTime
       turn.ms = Date.now() - t0;
       turn.ended = Date.now();
       turn.tool_calls = toolCalls;
+      turn.update_kinds = [...kinds].sort();
       turn.text_tail = text.join("").slice(-300);
       out.turns.push(turn);
       if (gapMs) await new Promise((r) => setTimeout(r, gapMs));

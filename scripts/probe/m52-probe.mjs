@@ -12,13 +12,13 @@
 // removed on exit.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { startFakeOpenai } from "../e2e/fake-openai.mjs";
 import { HARNESSES, ROOT, runSession } from "./m52/harnesses.mjs";
 import { row13, row14, row17, row22, row6a } from "./m52/rows-sandbox.mjs";
 import { PLAN_MODEL, row9, row10, row11, row12, row18, row19, trailSessions } from "./m52/rows-wire.mjs";
-import { runDir } from "./m52/sandbox.mjs";
+import { removeOutsideCanaries, runDir } from "./m52/sandbox.mjs";
 
 /** Every P0-A row: its gate and, for the rows this script runs, how. */
 export const ROWS = [
@@ -81,11 +81,14 @@ async function main() {
   let failed = false;
   const cleanup = () => {
     rmSync(base, { recursive: true, force: true });
+    removeOutsideCanaries();
     say(`cleanup probe_dir_gone=${existsSync(base) ? "no" : "yes"}`);
   };
   process.on("SIGINT", () => (cleanup(), process.exit(130)));
   process.on("SIGTERM", () => (cleanup(), process.exit(143)));
-  const fake = await startFakeOpenai({ mode: "record", log: join(results, "fake-openai.jsonl") });
+  const fakeLog = join(results, `fake-openai-${basename(base)}.jsonl`);
+  const fake = await startFakeOpenai({ mode: "record", log: fakeLog });
+  say(`fake_log ${relative(ROOT, fakeLog)}`);
   const ctx = { base, fake, disk: { start: freeGb() } };
   const record = (id, r) => {
     writeFileSync(join(results, `row-${id}.json`), `${JSON.stringify(r, null, 2)}\n`);
@@ -102,7 +105,7 @@ async function main() {
     "18": async () => row18(fake, base, await trail()),
     "12": async () => row12(fake, base, await trail()),
     "15": () => row15(ctx),
-    "13": () => row13(base, { runSession, fakeOpenai: fake }),
+    "13": () => row13(base, { runSession, fake }),
     "17": async () => row17(base),
     "20": () => row20(),
   };

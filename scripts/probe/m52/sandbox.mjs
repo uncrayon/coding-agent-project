@@ -3,7 +3,7 @@
 // a work root with this session's home, worktree and TMPDIR, and another session's home.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -11,6 +11,12 @@ export const DRAFT = join(import.meta.dirname, "../m52-draft.sb");
 export const PROBE_BASE = join(homedir(), "Library/Application Support/dev.alethio.m52-probe");
 
 const mk = (p) => (mkdirSync(p, { recursive: true }), p);
+const outsideBase = [];
+
+/** Removes the canaries this process planted outside its run dir (the per-user temp one). */
+export function removeOutsideCanaries() {
+  for (const p of outsideBase.splice(0)) rmSync(p, { force: true });
+}
 
 /** A fresh 0700 run dir under the probe dir; the caller removes it. */
 export function runDir() {
@@ -61,6 +67,7 @@ export function layout(base, { readable = null } = {}) {
   plant("other_session/.codex/config.toml", join(s.otherHome, ".codex/config.toml"));
   plant("cp/storage.sqlite", join(s.cp, "storage.sqlite"));
   plant("user_temp/canary", join(s.userTemp, `m52-canary-${randomBytes(4).toString("hex")}`));
+  outsideBase.push(s.canaries["user_temp/canary"].path);
   writeFileSync(join(s.worktree, "own.txt"), "own worktree file\n");
   return s;
 }

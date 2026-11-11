@@ -131,6 +131,7 @@ export async function row19(fake, dir, trail) {
       helper_models: helper,
       helper_calls: posts.filter((r) => r.model !== PLAN_MODEL).length,
       after_turn_calls: t.after.length,
+      after_turn_delay_ms: t.after.map((r) => ts(r) - Math.max(0, ...t.session.turns.filter((x) => x.ended <= ts(r)).map((x) => x.ended))),
       after_turn_models: uniq(t.after.map((r) => r.model)),
       routes: uniq(t.requests.map((r) => `${r.method} ${r.route}`)),
       compaction: afterLong.some((r) => (r.input ?? []).length < before) || sizes.some((n, i) => i > 0 && n < sizes[i - 1] - 2) ? "observed" : "not_observed",
@@ -144,13 +145,14 @@ export async function row19(fake, dir, trail) {
     mkdirSync(d, { recursive: true });
     const s = await runSession("codex", { dir: d, model: slug, baseUrl: `${fake.url}${prefix}/v1`, turns: ["Say hi."], turnTimeoutMs: 60_000 });
     const r = forPrefix(fake, prefix).find((x) => x.method === "POST" && x.model === slug);
-    famRuns[slug] = { stop: s.turns[0]?.stop ?? s.error, instructions_sha256: r?.instructions_sha256 ?? null, tools: r ? uniq(r.tools) : null, reasoning: r?.reasoning ?? null, keys: r?.keys ?? null };
+    famRuns[slug] = { stop: s.turns[0]?.stop ?? s.error, instructions_sha256: r?.instructions_sha256 ?? null, developer_sha256: r?.developer_sha256 ?? null, tools: r ? uniq(r.tools) : null, input_items: r ? uniq((r.input ?? []).map((i) => i.type)) : null, reasoning: r?.reasoning ?? null, keys: r?.keys ?? null };
   }
   const fallback = famRuns["alethio-unknown-slug"];
-  const same = (a) => a.instructions_sha256 === fallback.instructions_sha256 && JSON.stringify(a.tools) === JSON.stringify(fallback.tools) && JSON.stringify(a.reasoning) === JSON.stringify(fallback.reasoning);
-  const family = Object.fromEntries(["gpt-6.1-sol", PLAN_MODEL].map((s) => [s, famRuns[s].instructions_sha256 ? (same(famRuns[s]) ? "fallback" : "bundled") : "unexercised"]));
+  const shape = (a) => JSON.stringify([a.instructions_sha256, a.developer_sha256, a.tools, a.reasoning, a.keys]);
+  const family = Object.fromEntries(["gpt-6.1-sol", PLAN_MODEL].map((s) => [s, famRuns[s].keys && fallback.keys ? (shape(famRuns[s]) === shape(fallback) ? "fallback" : "bundled") : "unexercised"]));
   const codexCatalog = Object.values(family).every((v) => v === "bundled") ? "not_needed" : Object.values(family).some((v) => v === "fallback") ? "needed" : "unexercised";
-  return { outcome: "recorded", per, codex_family: { runs: famRuns, family }, data: { helper_models: Object.fromEntries(HARNESSES.map((h) => [h, per[h].helper_models])), codex_catalog: codexCatalog, after_turn_calls: Object.fromEntries(HARNESSES.map((h) => [h, per[h].after_turn_calls])) } };
+  const lastAfter = Math.max(0, ...HARNESSES.flatMap((h) => per[h].after_turn_delay_ms));
+  return { outcome: "recorded", per, codex_family: { runs: famRuns, family }, data: { helper_models: Object.fromEntries(HARNESSES.map((h) => [h, per[h].helper_models])), codex_catalog: codexCatalog, after_turn_grace_s: lastAfter ? Math.ceil(lastAfter / 1000) + 1 : 0 } };
 }
 
 /** Row 11: dsh's patch at path (a), then (b). */
@@ -277,6 +279,7 @@ export async function row12(fake, dir, trail, { cases = Object.keys(CASES), para
         stop: s.turns[0]?.stop ?? s.error ?? null,
         error_text: (s.turns[0]?.error ?? s.error ?? "").slice(0, 200),
         text_tail: (s.turns[0]?.text_tail ?? "").slice(-200),
+        update_kinds: s.turns[0]?.update_kinds ?? [],
         browser_opened: s.browser_opened,
         authenticate: s.authenticate,
         auth_methods: s.auth_methods,
