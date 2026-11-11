@@ -5,7 +5,7 @@
 import { join } from "node:path";
 import { DOCUMENTED_DROP_TOOL_TYPES, DOCUMENTED_STRIP, FAKE_MODELS, TRANSPORT_HEADERS } from "./fake-openai.mjs";
 import { searchTrees } from "./canaries.mjs";
-import { freshSignIn, harnessSnapshot, planData } from "./m52-broker.mjs";
+import { freshSignIn, harnessSnapshot, planData, resetLoginStore } from "./m52-broker.mjs";
 import { PLAN_RUN, descendants, envSources, eventsOf, foundIn, homeHashes, loginFailures, loginRow, modelCalls, planRequests, sendTurn, tokenRecords, ulidOf } from "./m52-observe.mjs";
 import { PLAN_DATA, Q_CAPS, restartNode } from "./m52-stack.mjs";
 import { asSession, cliAsync, eventsText, offers, openaiHarnesses, planBody, scriptedSession, shellPrompt, sleep, step, until, untilOffers, untilSessionEnds } from "./m52-steps.mjs";
@@ -155,8 +155,11 @@ export const Q = {
 
       const quoted = TOKEN_SHAPED();
       const persistent = { kind: "status", status: 401, code: null, json: { error: { message: `bad ${quoted}` } } };
-      const b = await caseTurn(ctx, s, [persistent, persistent, persistent]);
-      ex("a 401 that persists after the refresh: one refresh, one retry, then unavailable, the grant and signed_in kept", b.refreshes === 1 && b.failure?.kind === "unavailable" && !!loginRow(ctx)?.has_refresh && loginRow(ctx)?.status === "ok", `${b.refreshes} ${JSON.stringify(b.failure)}`);
+      // Two 401s are one plan call's whole budget: the first, its one refresh, and the retry. Pi then retries the
+      // 503 it got as a call of its own, which the fake answers, so the turn may complete.
+      const b = await caseTurn(ctx, s, [persistent, persistent]);
+      const answered503 = modelCalls(b.events).some((c) => c.status === 503 || /chatgpt_unavailable/.test(String(c.error)));
+      ex("a 401 that persists after the refresh: one refresh, one retry, then 503 chatgpt_unavailable, the grant and signed_in kept", b.refreshes === 1 && b.requests.slice(0, 2).every((q) => q.status === 401) && answered503 && !!loginRow(ctx)?.has_refresh && loginRow(ctx)?.status === "ok", `${b.refreshes} refreshes, statuses ${b.requests.map((q) => q.status).join()}, 503=${answered503}`);
       ex("no byte of the 401 body is in any log or event", !anywhere(quoted));
       report.observe("q.persistent_401", "unavailable_grant_kept");
 
@@ -257,20 +260,28 @@ export const Q = {
       let combos = 0;
       let ok = 0;
       const expectKind = { signed_out: "signed_out", expired: "expired", not_eligible: "not_eligible", unavailable: "unavailable" };
+      await resetLoginStore(ctx);
       for (const harness of k) {
         for (const state of Object.keys(expectKind)) {
-          await freshSignIn(ctx);
+          // expired needs a refresh to fail, so its grant's access token is close to its threshold.
+          await freshSignIn(ctx, state === "expired" ? { expiresIn: PLAN_DATA.refresh_when_left_s + 5 } : {});
+          const signedAt = Date.now();
           const x = await scriptedSession(ctx, { harness, plan: true, conversation: true, prompt: "Say hello." });
           await until(`${harness} turn 1`, 120_000, async () => (await eventsOf(ctx, x.session)).some((e) => JSON.stringify(e).includes('"type":"result"')));
           const authorizesBefore = stack.oauth.records.filter((r) => r.endpoint === "authorize").length;
           let reply = [];
           if (state === "signed_out") await cliAsync(ctx, ["logins", "chatgpt", "sign-out"]);
-          else if (state === "expired") stack.oauth.once({ token_error: "refresh_token_reused" });
+          else if (state === "expired") {
+            await sleep(Math.max(0, signedAt + 7000 - Date.now()));
+            stack.oauth.once({ token_error: "refresh_token_reused" });
+            await cliAsync(ctx, ["logins", "check"]);
+          }
           else if (state === "not_eligible") reply = [{ kind: "status", status: 403, code: "subscription_sharing_user_not_eligible" }];
           else reply = Array.from({ length: 12 }, () => ({ kind: "status", status: 503, code: "subscription_sharing_usage_unavailable" }));
           const r = await caseTurn(ctx, x, reply, "go");
           combos++;
-          const kind = r.failure?.kind ?? null;
+          // signed_out and expired stop the live plan session, so its last login failure is on its stop.
+          const kind = r.failure?.kind ?? loginFailures(await eventsOf(ctx, x.session)).at(-1)?.kind ?? null;
           const listening = (await import("node:child_process")).spawnSync("lsof", ["-nP", "-iTCP:1455", "-sTCP:LISTEN"], { encoding: "utf8" }).stdout.trim();
           const opened = descendants(ctx).some((p) => /\b(open|xdg-open)\b.*https?:/.test(p.command));
           const quiet = stack.oauth.records.filter((q) => q.endpoint === "authorize").length === authorizesBefore && !listening && !opened;

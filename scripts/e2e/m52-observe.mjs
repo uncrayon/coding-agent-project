@@ -55,7 +55,8 @@ export async function sendTurn(ctx, session, text, { ms = 120_000 } = {}) {
     const s = await summaryOf(ctx, session);
     if (!s || !ENDED.includes(s.state)) return null;
     const events = (await eventsOf(ctx, session)).filter((e) => e.seq > before);
-    return s.state === "idle" && !events.length ? null : { summary: s, events };
+    const turnEnded = events.some((e) => e.type === "status" && ENDED.includes(e.payload?.state));
+    return turnEnded ? { summary: s, events } : null;
   }, 1000);
   return { accepted, ...ended };
 }
