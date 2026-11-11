@@ -161,7 +161,9 @@ export const Q = {
       const quoted = TOKEN_SHAPED();
       const persistent = { kind: "status", status: 401, code: null, json: { error: { message: `bad ${quoted}` } } };
       // Two 401s are one plan call's whole budget: the first, its one refresh, and the retry. Pi then retries the
-      // 503 it got as a call of its own, which the fake answers, so the turn may complete.
+      // 503 it got as a call of its own, which the fake answers, so the turn may complete. The wait clears the
+      // refresh backoff that case a's refresh started; inside it the first 401 could not refresh at all.
+      await sleep((planData(root).refresh_backoff.first_s + 1) * 1000);
       const b = await caseTurn(ctx, s, [persistent, persistent]);
       const answered503 = modelCalls(b.events).some((c) => c.status === 503 || /chatgpt_unavailable/.test(String(c.error)));
       ex("a 401 that persists after the refresh: one refresh, one retry, then 503 chatgpt_unavailable, the grant and signed_in kept", b.refreshes === 1 && b.requests.slice(0, 2).every((q) => q.status === 401) && answered503 && !!loginRow(ctx)?.has_refresh && loginRow(ctx)?.status === "ok", `${b.refreshes} refreshes, statuses ${b.requests.map((q) => q.status).join()}, 503=${answered503}`);
