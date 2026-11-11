@@ -68,7 +68,7 @@ pub async fn self_test(sb: &Sandbox, edit: impl FnOnce(String) -> String) -> Res
     let home = work_root.join("homes").join(&id);
     let worktree = work_root.join("worktrees").join(&id);
     let data_dir = real_path(&sb.node.data_dir);
-    let canary = data_dir.join("sandbox-canary");
+    let canary = data_dir.join(format!("sandbox-canary-{id}"));
     let outside = real_path(&sb.node.user_temp).join(format!("alethio-canary-{id}"));
     let socket = real_path(&sb.node.user_temp).join(format!("alethio-{}.sock", &id[id.len() - 8..]));
     let value = format!("canary-{}", ulid::Ulid::generate());
@@ -188,7 +188,7 @@ pub fn run(a: &SelfTestArgs) -> u8 {
         }
         out
     };
-    let beside = a.canary.with_file_name("sandbox-canary-new");
+    let beside = a.canary.with_extension("new");
     let outside_write = PathBuf::from(format!("/private/var/tmp/alethio-selftest-{}", std::process::id()));
     let (link, clone) = (a.session_home.join("canary-link"), a.session_home.join("canary-clone"));
     let guard = nix::unistd::getppid().as_raw();

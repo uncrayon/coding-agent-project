@@ -1054,7 +1054,8 @@ mod selftest {
         assert_eq!(sb.health(), SandboxHealth::Ok);
         let leftovers: Vec<String> = std::fs::read_dir(t.node.work_root.join("homes")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("selftest-")).collect();
         assert_eq!(leftovers, Vec::<String>::new(), "each run removes its scratch session");
-        assert!(!t.node.data_dir.join("sandbox-canary").exists());
+        let canaries: Vec<String> = std::fs::read_dir(&t.node.data_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("sandbox-canary")).collect();
+        assert_eq!(canaries, Vec::<String>::new(), "each run removes its canary");
     }
 
     #[tokio::test]
