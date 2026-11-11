@@ -202,6 +202,8 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let store = Arc::new(Store::open(&data.join("node.sqlite"), id.node.clone())?);
     let work_root = PathBuf::from(&id.work_root);
     supervisor::recover(&store, &work_root)?;
+    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain::default()), plan, store.redactor.clone(), hooks.openai()));
+    broker.start().await;
     let current_cp: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(id.cp_url.clone()));
     let upstream = alethio_node::gitproxy::GitUpstream { current: current_cp.clone(), node_token: id.token.clone() };
     if args.flag("--status-lines") {
@@ -287,7 +289,6 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let plan_gateway = local.gateway.clone();
     let sup = Supervisor::new(store.clone(), Config { data_dir: data.clone(), work_root, paths, policy: Policy::AskUser, local });
     sup.set_max_live(max_live);
-    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain::default()), plan, store.redactor.clone(), hooks.openai()));
     plan_gateway.set_plan(PlanDeps { broker: broker.clone(), plan, turns: sup.clone() });
     let sandbox = node_sandbox(&data, &work_root_for_providers, &harness_dir_for_providers);
     match &sandbox {
