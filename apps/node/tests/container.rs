@@ -122,8 +122,8 @@ async fn gateway_connections_are_bound_by_pid_namespace_and_a_setsid_child_stays
     let url = format!("http://{}", server.addr);
     let (a, a_ulid) = session();
     let (b, b_ulid) = session();
-    let tok_a = tokens.mint(Grant { session: a.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into() });
-    tokens.mint(Grant { session: b.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into() });
+    let tok_a = tokens.mint(Grant::gateway(a.clone(), HarnessId::parse("codex").unwrap(), "deepseek-flash".into()));
+    tokens.mint(Grant::gateway(b.clone(), HarnessId::parse("codex").unwrap(), "deepseek-flash".into()));
 
     let pa = r.prepare(&a_ulid);
     let (cmd_a, group_a) = r.launch(&pa, GATED_FETCH, &[("URL", &url), ("TOK", tok_a.expose())]);
@@ -193,7 +193,7 @@ async fn a_file_written_in_the_container_is_in_the_host_worktree_and_the_checkpo
     sup.add_providers(vec![r.provider.clone()]);
     let (s, ulid) = session();
     let repo = RepoRef::Container { node: r.node.clone(), name: "scratch".into() };
-    let start = Start { prompt: "create hello.txt containing hi".into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None };
+    let start = Start { prompt: "create hello.txt containing hi".into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None, source: ModelSource::Gateway };
     let h = sup.start(s.clone(), start).unwrap().unwrap();
     let t = Instant::now();
     let req = loop {

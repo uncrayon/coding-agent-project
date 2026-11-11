@@ -49,7 +49,7 @@ async fn rig() -> Rig {
     hub.connect(coord.clone(), secrets::A2aSecrets::new(&db));
     let server = local_http::bind(0, tokens.clone(), gateway, hub.clone(), None).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
-    let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "m".into() }).expose().to_string();
+    let token = tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("codex").unwrap(), "m".into())).expose().to_string();
     let deny = serde_json::from_value::<ToolRule>(json!({"id": "no-topic", "server": "topic", "tool": "*", "harnesses": null, "verdict": "deny"})).unwrap();
     let setup = AgentSetup {
         root: session.clone(),

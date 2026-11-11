@@ -51,7 +51,7 @@ impl Rig {
     fn start(&self, prompt: &str) -> SessionId {
         let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
         let repo = RepoRef::NodeLocal { node: self.node.clone(), name: "scratch".into() };
-        let start = Start { prompt: prompt.into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: Some(setup(&session)) };
+        let start = Start { prompt: prompt.into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: Some(setup(&session)), source: ModelSource::Gateway };
         self.sup.start(session.clone(), start).unwrap().unwrap();
         session
     }
@@ -133,7 +133,7 @@ async fn a_start_over_the_live_cap_fails_node_busy() {
     let a = r.start("noperm a");
     let b = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
     let repo = RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() };
-    let start = Start { prompt: "noperm b".into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: Some(setup(&b)) };
+    let start = Start { prompt: "noperm b".into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: Some(setup(&b)), source: ModelSource::Gateway };
     assert!(r.sup.start(b.clone(), start).unwrap().is_none());
     let last = r.store.events(&b).unwrap().into_iter().filter_map(|e| if let EventBody::Status(st) = e.body { Some(st) } else { None }).last().unwrap();
     assert_eq!((last.state, last.detail.as_deref()), (StatusState::Failed, Some("node_busy")));

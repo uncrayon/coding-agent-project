@@ -72,6 +72,8 @@ pub struct Start {
     pub registry: RegistrySnapshot,
     /// Present for a session in a tree (M3): it runs turn after turn until a `close` job.
     pub agent: Option<AgentSetup>,
+    /// Where the session's model calls go, for its life (M5.2 §1.4). Never persisted.
+    pub source: ModelSource,
 }
 
 /// The default of `--max-live-sessions` (M3 §1.2).
@@ -177,6 +179,24 @@ impl Supervisor {
         &self.store
     }
 
+    /// A U0-S stub. No session launches on a login before S2b, so none stops.
+    pub async fn stop_login_sessions(&self, p: LoginProvider, why: LoginFailure) -> u32 {
+        let _ = (p, why);
+        0
+    }
+
+    /// Ends the session's running turn with `why`, once per turn; the session stays open
+    /// (M5.2 §1.5). U0-S stub, which S2b builds.
+    pub async fn fail_turn(&self, session: &SessionId, why: LoginFailure) {
+        let _ = (session, why);
+    }
+
+    /// Live sessions launched without the profile (M5.2 §1.9). Before S1b no launch takes the
+    /// profile, so that is every live session.
+    pub fn unsandboxed_live(&self) -> u32 {
+        self.live().len() as u32
+    }
+
     fn live(&self) -> MutexGuard<'_, HashMap<SessionId, mpsc::UnboundedSender<Command>>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -189,7 +209,7 @@ impl Supervisor {
     /// background; a decision or cancel is answered by the running session.
     pub async fn handle_job(self: &Arc<Self>, session: SessionId, job: Job) -> JobResult {
         match job {
-            Job::StartSession { prompt, harness, model, effort, repo, registry, agent, source: _ } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent }) {
+            Job::StartSession { prompt, harness, model, effort, repo, registry, agent, source: _ } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent, source: ModelSource::Gateway }) {
                 Ok(_) => JobResult::Ok,
                 Err(reason) => JobResult::Failed { reason },
             },
@@ -349,7 +369,7 @@ impl Supervisor {
             return self.finish_failed(&session, report, &format!("launch: {e}"));
         }
         let local = self.cfg.local.clone();
-        let token = local.tokens.mint(Grant { session: session.clone(), harness: start.harness.clone(), model: start.model.clone() });
+        let token = local.tokens.mint(Grant::gateway(session.clone(), start.harness.clone(), start.model.clone()));
         let node_env = |k: &str| std::env::var(k).ok();
         let input = LaunchInput {
             harness: &start.harness,
@@ -650,6 +670,13 @@ impl Supervisor {
         process::kill_group(pgid);
         let _ = spawned.child.wait().await;
         result
+    }
+}
+
+impl crate::gateway::TurnSink for Supervisor {
+    fn fail_turn(&self, session: &SessionId, why: LoginFailure) -> futures::future::BoxFuture<'_, ()> {
+        let session = session.clone();
+        Box::pin(async move { Supervisor::fail_turn(self, &session, why).await })
     }
 }
 

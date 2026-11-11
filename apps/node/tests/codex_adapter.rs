@@ -115,7 +115,7 @@ async fn a_codex_session_asks_the_gateway_for_the_session_model_only() {
 
     let s = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
     let repo = RepoRef::NodeLocal { node, name: "scratch".into() };
-    let start = Start { prompt: "Reply with the word ok.".into(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: Some(setup(&s)) };
+    let start = Start { prompt: "Reply with the word ok.".into(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: Some(setup(&s)), source: ModelSource::Gateway };
     sup.start(s.clone(), start).unwrap().unwrap();
     until(&store, &s, "idle after turn 1", |st| st.contains(&(StatusState::Idle, Some(1)))).await;
     tokio::time::sleep(Duration::from_secs(5)).await;

@@ -118,7 +118,7 @@ async fn rig(c: Canned, limits: Option<TestLimits>) -> Rig {
     let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
     let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub, None).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
-    let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into() }).expose().to_string();
+    let token = tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("claude-code").unwrap(), "deepseek-flash".into())).expose().to_string();
     Rig { url: format!("http://{}", server.addr), store, tokens, gateway, session, token, seen, _dir: dir }
 }
 
@@ -265,7 +265,7 @@ fn bundled_profile_carries_model_metadata_for_deepseek_flash() {
 async fn wire_model_mapping_rewrites_only_the_model_and_helpers_map_to_the_session_model() {
     let mut r = rig(canned("anthropic_messages-json.json"), None).await;
     let session_model = r.token.clone();
-    r.token = r.tokens.mint(Grant { session: r.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "alias".into() }).expose().to_string();
+    r.token = r.tokens.mint(Grant::gateway(r.session.clone(), HarnessId::parse("claude-code").unwrap(), "alias".into())).expose().to_string();
     r.post("/anthropic/v1/messages", &json!({"model": "alias", "max_tokens": 8})).await;
     r.token = session_model;
     r.post("/anthropic/v1/messages", &json!({"model": "claude-3-5-haiku-latest", "max_tokens": 8})).await;

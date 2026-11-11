@@ -125,7 +125,7 @@ impl Node {
     fn session(&self) -> Session {
         let ulid = ulid::Ulid::generate().to_string();
         let id = SessionId::parse(format!("session:{ulid}")).unwrap();
-        let token = self.tokens.mint(Grant { session: id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into() });
+        let token = self.tokens.mint(Grant::gateway(id.clone(), HarnessId::parse("codex").unwrap(), "deepseek-flash".into()));
         let prepared = self.provider.prepare(&PrepareReq { repo: main_ref(), ulid: ulid.clone(), spawner: None }).unwrap();
         self.store.put_session(&SessionRow { session: id.to_string(), state: "running".into(), ..Default::default() }).unwrap();
         self.store.set_last_checkpoint(&id, &prepared.base).unwrap();

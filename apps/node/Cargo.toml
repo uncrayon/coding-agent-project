@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 test-auto-allow = []
+test-fake-upstream = []
 docker = []
 
 [dependencies]

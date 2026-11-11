@@ -31,7 +31,7 @@ async fn rig(name: &str) -> Rig {
 }
 
 fn start(prompt: &str, harness: &str, repo: RepoRef) -> Start {
-    Start { prompt: prompt.into(), harness: HarnessId::parse(harness).unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None }
+    Start { prompt: prompt.into(), harness: HarnessId::parse(harness).unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None, source: ModelSource::Gateway }
 }
 
 impl Rig {

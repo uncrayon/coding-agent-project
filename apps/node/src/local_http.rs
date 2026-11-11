@@ -166,7 +166,7 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
             Err(r) => r,
         },
         Route::Models { .. } if revoked => full(StatusCode::UNAUTHORIZED, "unauthorized"),
-        Route::Models { anthropic } => ctx.gateway.models_response(anthropic),
+        Route::Models { anthropic } => ctx.gateway.models_response(state.grant(), anthropic),
         Route::Mcp => match read(body, MAX_HUB_BODY).await {
             Ok(bytes) => ctx.hub.handle(&state, bearer(&parts.headers).unwrap_or(""), &parts.method, &parts.headers, bytes).await,
             Err(r) => r,

@@ -4,6 +4,7 @@
 
 pub mod leases;
 pub mod limits;
+pub mod plan;
 pub mod pricing;
 pub mod wire;
 
@@ -82,7 +83,7 @@ impl GatewayProfile {
     /// A gateway model by id, or a helper name of this harness mapped to the session's model.
     fn resolve(&self, requested: &str, grant: &Grant) -> Option<&ModelRoute> {
         let by_id = |id: &str| self.models.iter().find(|m| m.id == id);
-        by_id(requested).or_else(|| self.helper_models.iter().any(|h| h.harness == grant.harness && glob(&h.pattern, requested)).then(|| by_id(&grant.model)).flatten())
+        by_id(requested).or_else(|| self.helper_models.iter().any(|h| h.harness == grant.harness && glob(&h.pattern, requested)).then(|| grant.models.first().and_then(|m| by_id(m))).flatten())
     }
 }
 
@@ -125,6 +126,20 @@ struct Calls {
     count: AtomicU32,
     idle: Notify,
     cut: watch::Sender<bool>,
+}
+
+/// What the plan route needs. `Gateway::new` is unchanged; main.rs calls `set_plan` once, after
+/// the supervisor exists. Until then, and in every test that does not call it, the gateway has
+/// no plan route.
+pub struct PlanDeps {
+    pub broker: Arc<crate::logins::chatgpt::ChatgptBroker>,
+    pub plan: &'static plan::PlanConfig,
+    pub turns: Arc<dyn TurnSink>,
+}
+
+/// The supervisor, as the plan route sees it.
+pub trait TurnSink: Send + Sync {
+    fn fail_turn(&self, session: &SessionId, why: LoginFailure) -> futures::future::BoxFuture<'_, ()>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -188,6 +203,11 @@ fn reqwest_client() -> reqwest::Client {
 impl Gateway {
     pub fn new(store: Arc<Store>, profile: GatewayProfile, prices: PriceTable, secrets: ProviderSecrets, limits: Option<TestLimits>, tokens: Arc<Tokens>) -> Arc<Self> {
         Arc::new(Self { store, profile, prices, secrets, limits, tokens, client: reqwest_client(), calls: Mutex::new(HashMap::new()), fences: Mutex::default(), leases: Arc::default(), roots: Mutex::default() })
+    }
+
+    /// A U0-S stub. The plan route arrives with B2a.
+    pub fn set_plan(&self, deps: PlanDeps) {
+        let _ = deps;
     }
 
     /// The session's own caps from its job (M3 §1.2); its ok calls count against them.
@@ -271,7 +291,8 @@ impl Gateway {
             .collect()
     }
 
-    pub fn models_response(&self, anthropic: bool) -> Response<Body> {
+    pub fn models_response(&self, grant: &Grant, anthropic: bool) -> Response<Body> {
+        let _ = grant;
         let ids: Vec<&ModelRoute> = self.profile.models.iter().collect();
         let body = if anthropic {
             json!({
@@ -398,7 +419,7 @@ impl Gateway {
         let Some(route) = route else {
             return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "model_not_found");
         };
-        if route.id != grant.model {
+        if grant.models.first() != Some(&route.id) {
             return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedScope, "model_out_of_scope");
         }
         let mut r = r;

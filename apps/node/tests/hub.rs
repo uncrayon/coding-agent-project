@@ -57,7 +57,7 @@ async fn rig() -> Rig {
     let hub = Hub::new(store.clone(), mcp, trust.clone());
     let server = local_http::bind(0, tokens.clone(), gateway, hub.clone(), None).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
-    let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "m".into() }).expose().to_string();
+    let token = tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("codex").unwrap(), "m".into())).expose().to_string();
     Rig { dir, url: format!("http://{}/mcp", server.addr), store, hub, trust, tokens, session, token }
 }
 
@@ -129,7 +129,7 @@ async fn protocol_version_session_ids_get_and_batch() {
     assert_eq!(v["result"]["protocolVersion"], "2025-11-25", "unknown version gets the latest");
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     assert_eq!(r.rpc(&r.token, None, list.clone()).await.0, 400, "missing Mcp-Session-Id 400");
-    let other = r.tokens.mint(Grant { session: r.session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "m".into() });
+    let other = r.tokens.mint(Grant::gateway(r.session.clone(), HarnessId::parse("codex").unwrap(), "m".into()));
     assert_eq!(r.rpc(other.expose(), Some(&sid), list.clone()).await.0, 404, "session id from another token 404");
     let get = reqwest::Client::builder().no_proxy().build().unwrap().get(&r.url).bearer_auth(&r.token).send().await.unwrap();
     assert_eq!(get.status(), 405);

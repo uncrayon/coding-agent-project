@@ -34,11 +34,30 @@ impl std::fmt::Debug for SessionToken {
     }
 }
 
+/// Phase 2 adds `HubOnly` (a Claude-login session's token, which buys no model call).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenRoute {
+    /// The grant's model is a keyed gateway route.
+    Gateway,
+    /// A ChatGPT-plan session: the grant names the session's plan model and the harness's
+    /// helper models. It buys calls only while the session has a turn running (M5.2 §1.8).
+    Plan,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Grant {
     pub session: SessionId,
     pub harness: HarnessId,
-    pub model: String,
+    pub route: TokenRoute,
+    /// Gateway: the one keyed model. Plan: the session's plan model, then its helper models.
+    pub models: Vec<String>,
+}
+
+impl Grant {
+    /// M5.1's grant.
+    pub fn gateway(session: SessionId, harness: HarnessId, model: String) -> Self {
+        Self { session, harness, route: TokenRoute::Gateway, models: vec![model] }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +99,12 @@ impl Tokens {
         lock_recover(&self.map).get(token).cloned()
     }
 
+    /// A `Plan` token buys calls only while a turn is active (M5.2 §1.8). A clear whose `turn`
+    /// is not the session's current turn is ignored. U0-S stub, which B0 builds.
+    pub fn set_turn_active(&self, session: &SessionId, turn: u64, active: bool) {
+        let _ = (session, turn, active);
+    }
+
     /// Marks every token of `session` revoked. Idempotent.
     pub fn revoke(&self, session: &SessionId) {
         let mut map = lock_recover(&self.map);
@@ -98,7 +123,7 @@ mod tests {
     use super::*;
 
     fn grant() -> Grant {
-        Grant { session: SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap(), harness: HarnessId::parse("codex").unwrap(), model: "m".into() }
+        Grant::gateway(SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap(), HarnessId::parse("codex").unwrap(), "m".into())
     }
 
     #[test]

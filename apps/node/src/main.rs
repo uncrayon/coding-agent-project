@@ -11,14 +11,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alethio_node::connector::{self, JobHandler, Link};
-use alethio_node::gateway::{Gateway, GatewayProfile, TestLimits, pricing::PriceTable};
+use alethio_node::gateway::plan::PlanConfig;
+use alethio_node::gateway::{Gateway, GatewayProfile, PlanDeps, TestLimits, pricing::PriceTable};
 use alethio_node::hub::Hub;
 use alethio_node::hub::trust::{TrustTable, launch_sha256};
 use alethio_node::launch::probe::{ProbeSchedule, Prober};
 use alethio_node::launch::{HarnessPaths, ProxyEnv};
+use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
 use alethio_node::peer::PeerSupport;
 use alethio_node::outbox::{Identity, Result, Store, open_db, read_identity, write_identity};
 use alethio_node::supervisor::{self, Config, Local, Policy, Supervisor};
+use alethio_node::test_hooks::{TestHooks, plan_config, refuse_to_start};
 use alethio_node::tokens::Tokens;
 use alethio_node::{local_http, secrets};
 use alethio_protocol::*;
@@ -171,6 +174,11 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, git: Optio
 }
 
 async fn serve(args: Args) -> Result<ExitCode> {
+    let hooks = TestHooks::parse(&args.0, |k| std::env::var(k).ok())?;
+    if refuse_to_start(&hooks) {
+        return Err("a test-only switch is set without the fake OpenAI issuer; refusing to start".into());
+    }
+    let plan: &'static PlanConfig = Box::leak(Box::new(plan_config(&hooks)?));
     let data = private_dir(Path::new(&args.need("--data")?))?;
     let id = read_identity(&open_db(&data.join("node.sqlite"))?)?.ok_or("not enrolled; run alethio-node enroll first")?;
     let store = Arc::new(Store::open(&data.join("node.sqlite"), id.node.clone())?);
@@ -258,8 +266,11 @@ async fn serve(args: Args) -> Result<ExitCode> {
     coord.set_leases(local.gateway.leases());
     store.redactor.add(&id.token);
     let local_url = local.url.clone();
+    let plan_gateway = local.gateway.clone();
     let sup = Supervisor::new(store.clone(), Config { data_dir: data.clone(), work_root, paths, policy: Policy::AskUser, local });
     sup.set_max_live(max_live);
+    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain), plan, store.redactor.clone(), hooks.openai()));
+    plan_gateway.set_plan(PlanDeps { broker, plan, turns: sup.clone() });
     let dolt = alethio_node::workspace::dolt::DoltProvider::new(&work_root_for_providers, store.node().clone(), &data.join("bin/dolt"));
     let repo = Arc::new(alethio_node::workspace::repo::RepoProvider::new(&work_root_for_providers, store.node().clone(), upstream, &local_url, store.redactor.clone()));
     sup.add_providers(vec![Arc::new(dolt), repo.clone()]);
@@ -485,7 +496,7 @@ async fn run_once(args: Args) -> Result<()> {
     let harness = HarnessId::parse(args.opt("--harness").unwrap_or_else(|| "claude-code".into()))?;
     let sup = Supervisor::new(store, Config { data_dir: data.clone(), work_root, paths, policy: Policy::AutoAllow, local });
     let repo = RepoRef::NodeLocal { node, name: args.opt("--repo").unwrap_or_else(|| "scratch".into()) };
-    let start = supervisor::Start { prompt: args.need("--prompt")?, harness, model, effort, repo, registry, agent: None };
+    let start = supervisor::Start { prompt: args.need("--prompt")?, harness, model, effort, repo, registry, agent: None, source: ModelSource::Gateway };
     let handle = sup.start(session.clone(), start)?.ok_or("session existed")?;
     let report = handle.await?;
     println!("RUN session={session}");

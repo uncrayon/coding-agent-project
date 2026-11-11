@@ -5,6 +5,7 @@
 //! Process facts come from the OS module (`linux.rs` or `macos.rs`).
 
 pub mod guard;
+pub mod sandbox;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 mod sys;
