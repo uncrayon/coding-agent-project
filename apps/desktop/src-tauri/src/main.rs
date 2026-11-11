@@ -207,7 +207,24 @@ fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let setup = MenuItem::with_id(app, "setup", "Setup and pairing", true, None::<&str>)?;
     let folder = MenuItem::with_id(app, "data-folder", "Open data folder", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
-    Menu::with_items(app, &[&Submenu::with_items(app, name, true, &[&setup, &folder, &quit])?])
+    let main = Submenu::with_items(app, name, true, &[&setup, &folder, &quit])?;
+    // On macOS, Cmd+C/V/X/A/Z reach a web view only through an Edit menu holding those items:
+    // without one, pasting a key into the setup window does nothing.
+    #[cfg(target_os = "macos")]
+    let edit = {
+        use tauri::menu::PredefinedMenuItem as P;
+        Submenu::with_items(
+            app,
+            "Edit",
+            true,
+            &[&P::undo(app, None)?, &P::redo(app, None)?, &P::separator(app)?, &P::cut(app, None)?, &P::copy(app, None)?, &P::paste(app, None)?, &P::select_all(app, None)?],
+        )?
+    };
+    #[cfg(target_os = "macos")]
+    let items: &[&dyn tauri::menu::IsMenuItem<tauri::Wry>] = &[&main, &edit];
+    #[cfg(not(target_os = "macos"))]
+    let items: &[&dyn tauri::menu::IsMenuItem<tauri::Wry>] = &[&main];
+    Menu::with_items(app, items)
 }
 
 fn main() {
