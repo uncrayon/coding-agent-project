@@ -316,6 +316,17 @@ impl Supervisor {
         self.live().keys().filter(|s| !sandboxed.contains(*s)).count() as u32
     }
 
+    /// Closes every live session launched without the profile, `cancelled` (§4 "Stop them"), and
+    /// answers how many took it. Sandboxed sessions run on.
+    pub async fn stop_unsandboxed(&self) -> u32 {
+        let unsandboxed: Vec<SessionId> = {
+            let sandboxed = self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner);
+            self.live().keys().filter(|s| !sandboxed.contains(*s)).cloned().collect()
+        };
+        let stops = unsandboxed.iter().map(|s| self.command(s, |tx| Command::Close(CloseReason::Cancelled, tx)));
+        futures::future::join_all(stops).await.into_iter().filter(|r| *r == JobResult::Ok).count() as u32
+    }
+
     /// Under `launch_gate`: reads `any_on`, runs the spawn-time check, and registers the session
     /// as live on its login and as sandboxed. With the gate released, refuses what the profile
     /// cannot hold and runs the self-test; a refusal unregisters the session.

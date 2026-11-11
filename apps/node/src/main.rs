@@ -246,7 +246,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
         Sandboxing::Present(Err(why)) => eprintln!("serve: no sandbox: {why}"),
         Sandboxing::Absent => eprintln!("serve: no sandbox on this OS"),
     }
-    let logins = Logins::new(broker.clone(), sandbox.clone(), &data.join("node.sqlite"));
+    let logins = Logins::new(broker.clone(), sandbox.clone(), &data.join("node.sqlite"), plan);
     let current_cp: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(id.cp_url.clone()));
     let upstream = alethio_node::gitproxy::GitUpstream { current: current_cp.clone(), node_token: id.token.clone() };
     if args.flag("--status-lines") {
@@ -602,7 +602,7 @@ async fn offline_sign_out(args: &Args, data: &Path, o: SignOutOpts) -> Result<Ex
     let plan: &'static PlanConfig = Box::leak(Box::new(plan_config(&hooks)?));
     let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.to_path_buf() }, Box::new(Keychain::default()), plan, Arc::default(), hooks.openai()));
     broker.start().await;
-    let logins = Logins::new(broker, Sandboxing::Absent, &data.join("node.sqlite"));
+    let logins = Logins::new(broker, Sandboxing::Absent, &data.join("node.sqlite"), plan);
     let mut outcome = alethio_node::logins::sign_out_outcome(logins.chatgpt_sign_out(o).await);
     if let SetLoginOutcome::Ok { revoke_failed } = &mut outcome {
         *revoke_failed |= logins.status().logins.iter().any(|l| l.detail == Some(LoginDetail::RevokeFailed));

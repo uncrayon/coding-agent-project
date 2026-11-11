@@ -21,6 +21,8 @@ pub struct PlanConfig {
     pub refresh_wait_s: u64,
     pub refresh_when_left_s: u64,
     pub unavailable_recheck_s: u64,
+    /// The recheck timer's interval doubles from `unavailable_recheck_s` up to this (§1.3).
+    pub unavailable_recheck_max_s: u64,
     pub unknown_retry_after_s: u64,
     pub pause_after_usage_limit_s: u64,
     /// The OpenAI issuer whose OpenID configuration names the sign-in endpoints (B1a).

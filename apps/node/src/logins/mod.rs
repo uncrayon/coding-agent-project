@@ -8,12 +8,14 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use alethio_protocol::login_policy::login_policy;
-use alethio_protocol::{LoginAction, LoginDetail, LoginFailure, LoginProvider, LoginRefusal, LoginState, SetLoginOutcome};
+use alethio_protocol::{HarnessInfo, HarnessState, LoginAction, LoginDetail, LoginFailure, LoginOffer, LoginProvider, LoginRefusal, LoginState, SetLoginOutcome};
 use futures::Stream;
 use futures::future::BoxFuture;
 use serde::Serialize;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, watch};
 
+use crate::auth::EffectivePairs;
+use crate::gateway::plan::PlanConfig;
 use crate::process::sandbox::{Sandbox, SandboxHealth};
 use chatgpt::{ChatgptBroker, GrantPresence, PlanModel, StorageKind};
 
@@ -30,6 +32,8 @@ pub struct Logins {
     db: PathBuf,
     off: watch::Sender<OffList>,
     sessions: OnceLock<Weak<dyn LoginSessions>>,
+    plan: &'static PlanConfig,
+    offers: watch::Sender<Vec<LoginOffer>>,
 }
 
 /// What the node has for a sandbox (§1.9).
@@ -63,6 +67,8 @@ enum OffList {
 pub trait LoginSessions: Send + Sync {
     fn unsandboxed_live(&self) -> u32;
     fn stop_login_sessions(&self, p: LoginProvider, why: LoginFailure) -> BoxFuture<'_, u32>;
+    /// Closes the live sessions launched without the profile, and answers how many.
+    fn stop_unsandboxed(&self) -> BoxFuture<'_, u32>;
 }
 
 impl LoginSessions for crate::supervisor::Supervisor {
@@ -72,6 +78,49 @@ impl LoginSessions for crate::supervisor::Supervisor {
 
     fn stop_login_sessions(&self, p: LoginProvider, why: LoginFailure) -> BoxFuture<'_, u32> {
         Box::pin(crate::supervisor::Supervisor::stop_login_sessions(self, p, why))
+    }
+
+    fn stop_unsandboxed(&self) -> BoxFuture<'_, u32> {
+        Box::pin(crate::supervisor::Supervisor::stop_unsandboxed(self))
+    }
+}
+
+/// What the recheck timer does for an `unavailable` offer (§1.3). A `Locked` key or a stopped
+/// refresh waits for a person's Check instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recheck {
+    /// The last models fetch failed or listed nothing: fetch again.
+    Models,
+    /// A Check the broker's backoff held back: run it again.
+    Check,
+}
+
+fn recheck_for(state: LoginState, detail: Option<LoginDetail>) -> Option<Recheck> {
+    match (state, detail) {
+        (LoginState::Unavailable, None) => Some(Recheck::Models),
+        (LoginState::Unavailable, Some(LoginDetail::Backoff)) => Some(Recheck::Check),
+        _ => None,
+    }
+}
+
+/// The plan-session stop that an edge into this broker state makes (§1.6).
+fn stop_for(state: LoginState) -> Option<LoginFailure> {
+    match state {
+        LoginState::Expired => Some(LoginFailure::Expired),
+        LoginState::NotEligible => Some(LoginFailure::NotEligible),
+        _ => None,
+    }
+}
+
+/// Puts each offer on every installed harness that `LOGIN_PAIRS ∩ policy` pairs with its
+/// provider. A provider in the off list has no offer to put.
+pub fn put_offers(offers: &[LoginOffer], harnesses: &mut [HarnessInfo]) {
+    let pairs = EffectivePairs::new(&[]);
+    for h in harnesses {
+        h.logins = match h.state {
+            HarnessState::NotInstalled => vec![],
+            _ => offers.iter().filter(|o| pairs.allows(o.provider, &h.id)).cloned().collect(),
+        };
     }
 }
 
@@ -198,22 +247,32 @@ fn standing(sandbox: &Sandboxing, off: &OffList) -> Result<(), LoginRefusal> {
 }
 
 pub fn refusal_name(why: LoginRefusal) -> String {
-    serde_json::to_value(why).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    name(why)
+}
+
+/// The wire name of a unit enum value: `signed_out`, `openai`.
+fn name(v: impl Serialize) -> String {
+    serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 impl Logins {
     /// Reads the off list from `node.sqlite` at `db`; an unreadable one fails closed.
-    pub fn new(chatgpt: Arc<ChatgptBroker>, sandbox: Sandboxing, db: &Path) -> Arc<Self> {
+    pub fn new(chatgpt: Arc<ChatgptBroker>, sandbox: Sandboxing, db: &Path, plan: &'static PlanConfig) -> Arc<Self> {
         let off = read_off(db);
         if off == OffList::Unreadable {
             eprintln!("logins: the off list cannot be read; every launch takes the profile until the control plane sends one");
         }
-        Arc::new(Self { chatgpt, gate: Arc::default(), sandbox, db: db.to_path_buf(), off: watch::channel(off).0, sessions: OnceLock::new() })
+        let logins = Self { chatgpt, gate: Arc::default(), sandbox, db: db.to_path_buf(), off: watch::channel(off).0, sessions: OnceLock::new(), plan, offers: watch::channel(vec![]).0 };
+        logins.publish();
+        Arc::new(logins)
     }
 
-    /// The supervisor, once it exists. Until then a sign-in is refused `unavailable`.
-    pub fn attach(&self, sessions: Weak<dyn LoginSessions>) {
-        let _ = self.sessions.set(sessions);
+    /// The supervisor, once it exists. Until then a sign-in is refused `unavailable`. Starts the
+    /// task that follows the broker: the offers, the stops on an expiry and the recheck timer.
+    pub fn attach(self: &Arc<Self>, sessions: Weak<dyn LoginSessions>) {
+        if self.sessions.set(sessions).is_ok() {
+            tokio::spawn(follow(Arc::downgrade(self), self.chatgpt.changes(), self.off.subscribe()));
+        }
     }
 
     fn sessions(&self) -> Option<Arc<dyn LoginSessions>> {
@@ -240,6 +299,57 @@ impl Logins {
     /// The offer's state, or none while the provider is in the off list.
     pub fn offer(&self, p: LoginProvider) -> Option<LoginState> {
         (matches!(self.sandbox, Sandboxing::Absent) || !self.is_off(p)).then(|| self.state(p))
+    }
+
+    /// Each provider's offer (§1.3), none for one in the off list. A login signed in with no model
+    /// is offered `unavailable`, so `models` is non-empty exactly when the state is `signed_in`.
+    pub fn offers(&self) -> Vec<LoginOffer> {
+        login_policy()
+            .providers
+            .keys()
+            .filter_map(|&p| {
+                let state = self.offer(p)?;
+                let models: Vec<String> = match state {
+                    LoginState::SignedIn => self.models(p).into_iter().map(|m| m.slug).collect(),
+                    _ => vec![],
+                };
+                let state = if models.is_empty() && state == LoginState::SignedIn { LoginState::Unavailable } else { state };
+                Some(LoginOffer { provider: p, state, models })
+            })
+            .collect()
+    }
+
+    /// The offers, current now and again on every change, for `hello` and `capabilities`.
+    pub fn offer_changes(&self) -> watch::Receiver<Vec<LoginOffer>> {
+        self.publish();
+        self.offers.subscribe()
+    }
+
+    fn publish(&self) {
+        let now = self.offers();
+        self.offers.send_if_modified(|o| {
+            let changed = *o != now;
+            if changed {
+                *o = now;
+            }
+            changed
+        });
+    }
+
+    /// The models fetch a `hello` makes once it is sent from the state already held (§1.3).
+    pub async fn fetch_models(&self, p: LoginProvider) {
+        match p {
+            LoginProvider::Openai => {
+                let _ = self.chatgpt.refresh_models().await;
+            }
+        }
+    }
+
+    fn recheck(&self) -> Option<Recheck> {
+        if *self.off.borrow() == OffList::Unreadable || self.is_off(LoginProvider::Openai) {
+            return None;
+        }
+        recheck_for(self.state(LoginProvider::Openai), self.chatgpt.detail())
     }
 
     /// The broker's cached models for `p`; empty until its models fetch lands.
@@ -322,7 +432,18 @@ impl Logins {
         match p {
             LoginProvider::Openai => self.chatgpt.check().await,
         };
+        self.publish();
         self.state(p)
+    }
+
+    /// Stops the sessions that block a sign-in (§4 "Stop them"), and answers how many.
+    pub async fn stop_unsandboxed(&self) -> u32 {
+        let n = match self.sessions() {
+            Some(s) => s.stop_unsandboxed().await,
+            None => 0,
+        };
+        eprintln!("logins: stopped {n} unsandboxed session(s)");
+        n
     }
 
     /// `CpToNode::SetLogin`: the same functions the CLI calls. The phone never signs out anyway.
@@ -337,13 +458,26 @@ impl Logins {
     }
 
     /// `CpToNode::LoginsOff`: replaces the list, kept in `settings` across restarts. A list that
-    /// cannot be stored still applies until the node stops.
+    /// cannot be stored still applies until the node stops. Each provider it names loses its
+    /// offers and its live sessions (`login: off`). The stops take `launch_gate` once first, so
+    /// a launch that passed its check before the flip is registered by then and stopped too.
     pub fn set_off(&self, providers: Vec<LoginProvider>) {
         let text = serde_json::to_string(&providers).expect("providers serialize");
         if crate::outbox::open_db(&self.db).and_then(|c| crate::outbox::write_setting(&c, LOGINS_OFF, &text)).is_err() {
             eprintln!("logins: the off list could not be stored");
         }
-        self.off.send_replace(OffList::Read(providers));
+        self.off.send_replace(OffList::Read(providers.clone()));
+        self.publish();
+        if let (Some(s), false) = (self.sessions(), providers.is_empty()) {
+            let gate = self.gate.clone();
+            tokio::spawn(async move {
+                drop(gate.lock().await);
+                for p in providers {
+                    let n = s.stop_login_sessions(p, LoginFailure::Off).await;
+                    eprintln!("logins: {} is off; stopped {n} session(s)", name(p));
+                }
+            });
+        }
     }
 
     pub fn status(&self) -> LoginsStatus {
@@ -363,6 +497,67 @@ impl Logins {
             unsandboxed_live: self.sessions().map_or(0, |s| s.unsandboxed_live()),
         };
         LoginsStatus { storage, any_on: self.any_on(), logins: vec![login] }
+    }
+}
+
+/// Follows the broker and the off list for one `Logins`. It republishes the offers, stops every
+/// plan session on an edge into `expired` or `not_eligible`, and runs the recheck timer while
+/// the offer reads `unavailable` for a reason a recheck can cure, doubling the interval each
+/// time up to `unavailable_recheck_max_s`. It ends with its `Logins`.
+async fn follow(me: Weak<Logins>, mut broker: watch::Receiver<LoginState>, mut off: watch::Receiver<OffList>) {
+    let Some(plan) = me.upgrade().map(|l| l.plan) else { return };
+    let (first, max) = (Duration::from_secs(plan.unavailable_recheck_s), Duration::from_secs(plan.unavailable_recheck_max_s));
+    let mut last = *broker.borrow_and_update();
+    let (mut every, mut due) = (first, None);
+    loop {
+        {
+            let Some(l) = me.upgrade() else { return };
+            l.publish();
+            match l.recheck() {
+                Some(_) => {
+                    due.get_or_insert_with(|| tokio::time::Instant::now() + every);
+                }
+                None => (every, due) = (first, None),
+            }
+        }
+        let wake = async {
+            match due {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            r = broker.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                let now = *broker.borrow_and_update();
+                if let (true, Some(why), Some(l)) = (now != last, stop_for(now), me.upgrade())
+                    && let Some(s) = l.sessions()
+                {
+                    let n = s.stop_login_sessions(LoginProvider::Openai, why).await;
+                    eprintln!("logins: chatgpt became {}; stopped {n} plan session(s)", name(now));
+                }
+                last = now;
+            }
+            r = off.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                off.borrow_and_update();
+            }
+            () = wake => {
+                due = None;
+                let Some(l) = me.upgrade() else { return };
+                match l.recheck() {
+                    Some(Recheck::Models) => drop(l.chatgpt.refresh_models().await),
+                    Some(Recheck::Check) => drop(l.chatgpt.check().await),
+                    None => {}
+                }
+                every = (every * 2).min(max);
+                eprintln!("logins: rechecked the chatgpt offer; the next recheck waits {} s", every.as_secs());
+            }
+        }
     }
 }
 

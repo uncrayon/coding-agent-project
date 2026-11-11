@@ -49,7 +49,7 @@ fn claude(hello: &Value) -> &Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_peer_self_test_fails_advertises_neither_agents_nor_leases_and_its_harnesses_are_broken() {
     let hello = hello_of(Some("fail")).await;
-    assert_eq!(features(&hello), ["capabilities", "endpoints"]);
+    assert_eq!(features(&hello), ["capabilities", "endpoints", "logins"]);
     let h = claude(&hello);
     assert_eq!(h["state"], "broken");
     assert_eq!(h["detail"], "peer binding unavailable: forced by ALETHIO_TEST_PEER_SELF_TEST");
@@ -73,6 +73,6 @@ fn a_build_without_test_fake_upstream_carries_no_test_only_switch_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_peer_self_test_passes_advertises_agents_and_leases() {
     let hello = hello_of(None).await;
-    assert_eq!(features(&hello), ["agents", "capabilities", "endpoints", "leases"]);
+    assert_eq!(features(&hello), ["agents", "capabilities", "endpoints", "leases", "logins"]);
     assert_eq!(claude(&hello)["state"], "ready");
 }

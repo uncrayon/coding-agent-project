@@ -700,3 +700,212 @@ mod gate {
         assert_eq!(sup.turn_grace(), Duration::from_secs(bundled + 7));
     }
 }
+
+/// Offers into `hello` and `capabilities` (§1.3, unit L1b) through the real connector, on a
+/// fake control plane that takes `capabilities` frames.
+mod offers {
+    use super::*;
+    use alethio_node::connector::{self, Link};
+    use alethio_protocol::{GatewayInfo, HarnessInfo, JobResult, LoginDetail, NodeCapabilities};
+    use common::fake_oauth::{ApiAnswer, RefreshAnswer};
+    use futures::FutureExt as _;
+    use serde_json::{Value, json};
+
+    pub(super) fn harness(id: &str, state: &str) -> HarnessInfo {
+        serde_json::from_value(json!({
+            "id": id, "version": "1", "adapter_version": "1", "models": [], "efforts": [], "state": state, "detail": null,
+            "approval_model": "per_tool", "auth": "gateway_api_key"
+        }))
+        .unwrap()
+    }
+
+    pub(super) fn every_harness() -> Vec<HarnessInfo> {
+        ["claude-code", "codex", "dsh", "pi"].map(|h| harness(h, "ready")).to_vec()
+    }
+
+    fn listed(slugs: &[&str]) -> Value {
+        let mut models: Vec<Value> = slugs.iter().map(|s| json!({"slug": s, "display_name": s, "visibility": "list", "context_window": 272000, "max_output_tokens": 128000})).collect();
+        models.push(json!({"slug": "gpt-hidden-internal", "display_name": "Hidden", "visibility": "hide", "context_window": 8000, "max_output_tokens": 1000}));
+        Value::Array(models)
+    }
+
+    /// The rig's `Logins` on a node link that names `logins` with `capabilities`, as `serve` does.
+    pub(super) async fn link(r: &LoginsRig, harnesses: Vec<HarnessInfo>) -> (FakeCp, tokio::task::JoinHandle<connector::Stop>) {
+        let cp = FakeCp::start(TOKEN).await;
+        cp.set_script(common::Script { capability_updates: true, ..common::Script::default() });
+        let store = std::sync::Arc::new(alethio_node::outbox::Store::open(&r.node_db(), alethio_protocol::NodeId::parse(cp.node.clone()).unwrap()).unwrap());
+        let features = Some(["capabilities", "logins"].map(String::from).to_vec());
+        let capabilities = NodeCapabilities { os: "test".into(), harnesses, gateway: GatewayInfo { models: vec![] }, workspaces: None, features, max_live_sessions: None };
+        let link = Link { coord: None, cp_url: cp.url(), token: TOKEN.into(), name: "t".into(), version: "0".into(), capabilities, ping_every: Duration::from_millis(100) };
+        let mut opts = connector::Opts::new(None);
+        opts.logins = Some(r.logins.clone());
+        let jobs: connector::JobHandler = std::sync::Arc::new(|_, _, _| async { JobResult::Ok }.boxed());
+        let h = tokio::spawn(connector::run_with(store, link, jobs, opts));
+        until("hello", Duration::from_secs(10), || cp.log.lock().unwrap().hellos > 0).await;
+        (cp, h)
+    }
+
+    /// Each harness's `logins` in a `hello` or `capabilities` frame; a harness with none has no key.
+    pub(super) fn offered(frame: &Value) -> Vec<(String, Value)> {
+        frame["capabilities"]["harnesses"].as_array().unwrap().iter().map(|h| (h["id"].as_str().unwrap().to_string(), h["logins"].clone())).collect()
+    }
+
+    pub(super) fn hello(cp: &FakeCp) -> Value {
+        cp.log.lock().unwrap().last_hello.clone().unwrap()
+    }
+
+    pub(super) fn last_capabilities(cp: &FakeCp) -> Option<Value> {
+        cp.log.lock().unwrap().capabilities.last().cloned()
+    }
+
+    pub(super) fn on_openai(state: &str, models: &[&str]) -> Value {
+        json!([{"provider": "openai", "state": state, "models": models}])
+    }
+
+    pub(super) fn each_openai_harness(offer: Value) -> Vec<(String, Value)> {
+        vec![("claude-code".into(), Value::Null), ("codex".into(), offer.clone()), ("dsh".into(), offer.clone()), ("pi".into(), offer)]
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_chatgpt_offer_appears_on_codex_pi_and_dsh_with_the_same_models() {
+        let r = LoginsRig::new("l-offers-same", Host::Sandboxed).await;
+        r.fake.script(|s| s.models = listed(&["gpt-5.5", "gpt-5.6-luna"]));
+        assert_eq!(r.sign_in().await, Ok(()));
+        let (cp, _link) = link(&r, every_harness()).await;
+        assert_eq!(hello(&cp)["capabilities"]["features"], json!(["capabilities", "logins"]));
+        assert_eq!(offered(&hello(&cp)), each_openai_harness(on_openai("signed_in", &["gpt-5.5", "gpt-5.6-luna"])), "the hidden model is not offered");
+
+        let installed = vec![harness("claude-code", "ready"), harness("codex", "broken"), harness("dsh", "ready"), harness("pi", "not_installed")];
+        let (cp, _link) = link(&r, installed).await;
+        let offer = on_openai("signed_in", &["gpt-5.5", "gpt-5.6-luna"]);
+        assert_eq!(offered(&hello(&cp)), [("claude-code".into(), Value::Null), ("codex".into(), offer.clone()), ("dsh".into(), offer), ("pi".into(), Value::Null)], "only an installed harness carries it");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zero_models_offers_unavailable() {
+        let r = LoginsRig::new("l-offers-zero", Host::Sandboxed).await;
+        r.fake.script(|s| s.models = listed(&[]));
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.logins.state(Openai), LoginState::Unavailable);
+        let (cp, _link) = link(&r, every_harness()).await;
+        assert_eq!(offered(&hello(&cp)), each_openai_harness(on_openai("unavailable", &[])));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_reaches_a_capabilities_frame() {
+        let r = LoginsRig::new("l-offers-change", Host::Sandboxed).await;
+        let (cp, _link) = link(&r, every_harness()).await;
+        assert_eq!(offered(&hello(&cp)), each_openai_harness(on_openai("signed_out", &[])));
+        assert_eq!(r.sign_in().await, Ok(()));
+        until("a capabilities frame", Duration::from_secs(10), || last_capabilities(&cp).is_some()).await;
+        assert_eq!(offered(&last_capabilities(&cp).unwrap()), each_openai_harness(on_openai("signed_in", &["gpt-5.5"])));
+
+        r.logins.set_off(vec![Openai]);
+        until("the offers dropped", Duration::from_secs(10), || cp.log.lock().unwrap().capabilities.len() == 2).await;
+        assert_eq!(offered(&last_capabilities(&cp).unwrap()), each_openai_harness(Value::Null), "LoginsOff drops the offers");
+        assert_eq!(cp.log.lock().unwrap().hellos, 1, "every change went out on the same link");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hello_is_sent_before_the_first_models_fetch_and_a_capabilities_frame_follows_it() {
+        let mut r = LoginsRig::new("l-offers-hello", Host::Sandboxed).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.restart().await;
+        let fetched = r.fake.seen("/v1/models").len();
+        let refreshed = r.fake.refreshes().len();
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Hold(gate.clone())));
+        let (cp, _link) = link(&r, every_harness()).await;
+        assert_eq!(offered(&hello(&cp)), each_openai_harness(on_openai("unavailable", &[])), "from the state held at start");
+        until("the hello's fetch reaches the token endpoint", Duration::from_secs(10), || r.fake.refreshes().len() == refreshed + 1).await;
+        assert_eq!(r.fake.seen("/v1/models").len(), fetched, "no models fetch had answered when hello went out");
+        gate.add_permits(1);
+        until("a capabilities frame", Duration::from_secs(10), || last_capabilities(&cp).is_some()).await;
+        assert_eq!(offered(&last_capabilities(&cp).unwrap()), each_openai_harness(on_openai("signed_in", &["gpt-5.5"])));
+        assert_eq!(r.fake.seen("/v1/models").len(), fetched + 1);
+    }
+
+    /// When each `/v1/models` request reached the fake after `t0`, polled every 20 ms.
+    async fn models_times(r: &LoginsRig, t0: Instant, n: usize, limit: Duration) -> Vec<Duration> {
+        let mut times = vec![];
+        let mut seen = r.fake.seen("/v1/models").len();
+        while times.len() < n {
+            assert!(t0.elapsed() < limit, "only {} rechecks by {limit:?}", times.len());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = r.fake.seen("/v1/models").len();
+            times.extend(std::iter::repeat_n(t0.elapsed(), now - seen));
+            seen = now;
+        }
+        times
+    }
+
+    fn quick(c: &mut alethio_node::gateway::plan::PlanConfig) {
+        (c.unavailable_recheck_s, c.unavailable_recheck_max_s) = (1, 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unavailable_chatgpt_offer_is_rechecked_on_the_timer_with_backoff_and_a_locked_or_stopped_one_is_not() {
+        let r = LoginsRig::with("l-offers-recheck", Host::Sandboxed, config(quick)).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.fake.script(|s| s.api.extend(std::iter::repeat_n(ApiAnswer::Status(503, json!({})), 4)));
+        assert!(r.broker.refresh_models().await.is_err());
+        let t0 = Instant::now();
+        assert_eq!((r.logins.state(Openai), r.broker.detail()), (LoginState::Unavailable, None), "the models fetch failed");
+        let times = models_times(&r, t0, 4, Duration::from_secs(15)).await;
+        let gaps: Vec<u64> = [times[0], times[1] - times[0], times[2] - times[1], times[3] - times[2]].iter().map(|d| (d.as_millis() as u64 + 500) / 1000).collect();
+        assert_eq!(gaps, [1, 2, 2, 2], "every 1 s, doubling to the 2 s cap: {times:?}");
+        until("signed in again", Duration::from_secs(5), || r.logins.state(Openai) == LoginState::SignedIn).await;
+        let after = r.fake.all_seen().len();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(r.fake.all_seen().len(), after, "a signed-in offer is not rechecked");
+
+        let mut r = LoginsRig::with(
+            "l-offers-locked",
+            Host::Sandboxed,
+            config(|c| {
+                quick(c);
+                c.refresh_token_storage = alethio_node::logins::chatgpt::StorageKind::Wrapped;
+            }),
+        )
+        .await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        *r.keys.answer.lock().unwrap() = Some(alethio_node::logins::chatgpt::KeyError::Locked);
+        r.restart().await;
+        assert_eq!((r.logins.state(Openai), r.broker.detail()), (LoginState::Unavailable, Some(LoginDetail::Locked)));
+        let before = r.fake.all_seen().len();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!((r.fake.all_seen().len(), r.broker.detail()), (before, Some(LoginDetail::Locked)), "a locked key waits for a Check");
+
+        let mut r = LoginsRig::with("l-offers-stopped", Host::Sandboxed, config(quick)).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        login_exec(&r.data, "UPDATE chatgpt_login SET status = 'refresh_stopped'");
+        r.restart().await;
+        assert_eq!((r.logins.state(Openai), r.broker.detail()), (LoginState::Unavailable, Some(LoginDetail::RefreshStopped)));
+        let before = r.fake.all_seen().len();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!((r.fake.all_seen().len(), r.broker.detail()), (before, Some(LoginDetail::RefreshStopped)), "a stopped refresh waits for a Check");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logins_off_keeps_a_stored_grant_and_sign_out_stays_offered() {
+        let mut r = LoginsRig::new("l-offers-off-grant", Host::Sandboxed).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.logins.set_off(vec![Openai]);
+        let status = |r: &LoginsRig| serde_json::to_value(r.logins.status()).unwrap();
+        let s = status(&r);
+        assert_eq!((&s["storage"], &s["logins"][0]["off"], &s["logins"][0]["sign_out_offered"], &s["any_on"]), (&json!("plain"), &json!(true), &json!(true), &json!(true)));
+        assert_eq!(r.logins.offers(), vec![], "no offer while off");
+        assert!(r.fake.seen("/oauth/revoke").is_empty(), "nothing was signed out");
+        r.restart().await;
+        let s = status(&r);
+        assert_eq!((&s["storage"], &s["logins"][0]["off"], &s["logins"][0]["sign_out_offered"]), (&json!("plain"), &json!(true), &json!(true)), "after a restart too");
+        assert_eq!(r.logins.chatgpt_sign_out(SignOutOpts::default()).await, Ok(()), "Sign out still works while off");
+        assert_eq!(r.broker.grant(), GrantPresence::None);
+    }
+}

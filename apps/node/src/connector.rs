@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    CpId, CpToNode, EventId, GatewayModel, HarnessInfo, Job, JobResult, LoginRefusal, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities,
+    CpId, CpToNode, EventId, GatewayModel, HarnessInfo, Job, JobResult, LoginOffer, LoginProvider, LoginRefusal, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, MovedReason, NodeCapabilities,
     NodeToCp, PROTOCOL_VERSION, RejectReason, Seq, SessionId, SetLoginOutcome, parse_cp_to_node,
 };
 use futures::future::BoxFuture;
@@ -79,8 +79,9 @@ pub struct Opts {
     /// `Link::capabilities.gateway.models` the same way: a key set while the node runs makes
     /// its models available on every client.
     pub models: Option<tokio::sync::watch::Receiver<Vec<GatewayModel>>>,
-    /// Answers `SetLogin` and takes `LoginsOff` (M5.2 §1.6). Without it a `SetLogin` is refused
-    /// `unavailable`.
+    /// Answers `SetLogin` and takes `LoginsOff` (M5.2 §1.6), and puts its offers on the
+    /// harnesses in `hello` and `capabilities` (§1.3). Without it a `SetLogin` is refused
+    /// `unavailable` and no harness carries an offer.
     pub logins: Option<Arc<crate::logins::Logins>>,
 }
 
@@ -230,6 +231,7 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
 
     let mut harnesses = opts.harnesses.clone();
     let mut models = opts.models.clone();
+    let mut offers = opts.logins.as_ref().map(|l| l.offer_changes());
     let mut capabilities = link.capabilities.clone();
     if let Some(rx) = harnesses.as_mut() {
         capabilities.harnesses = rx.borrow_and_update().clone();
@@ -237,6 +239,16 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
     if let Some(rx) = models.as_mut() {
         capabilities.gateway.models = rx.borrow_and_update().clone();
     }
+    let mut held: Vec<LoginOffer> = offers.as_mut().map(|rx| rx.borrow_and_update().clone()).unwrap_or_default();
+    let mut raw = capabilities.harnesses.clone();
+    let offered = |raw: &[HarnessInfo], held: &[LoginOffer]| {
+        let mut hs = raw.to_vec();
+        if opts.logins.is_some() {
+            crate::logins::put_offers(held, &mut hs);
+        }
+        hs
+    };
+    capabilities.harnesses = offered(&raw, &held);
     let hello = json!({
         "t": "hello",
         "protocol": PROTOCOL_VERSION,
@@ -247,6 +259,10 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
         "pending_events": store.pending_count()?,
     });
     ws.send(Message::text(hello.to_string())).await?;
+    if let Some(l) = &opts.logins {
+        let l = l.clone();
+        tokio::spawn(async move { l.fetch_models(LoginProvider::Openai).await });
+    }
 
     let mut welcomed = false;
     let (coord_tx, mut coord_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -373,7 +389,16 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
             }
             now = changed(&mut harnesses) => {
                 if let Some(now) = now {
-                    latest.0 = now;
+                    raw = now;
+                    latest.0 = offered(&raw, &held);
+                    report_at = due(&latest, &sent, report_at);
+                }
+                continue;
+            }
+            now = changed(&mut offers) => {
+                if let Some(now) = now {
+                    held = now;
+                    latest.0 = offered(&raw, &held);
                     report_at = due(&latest, &sent, report_at);
                 }
                 continue;

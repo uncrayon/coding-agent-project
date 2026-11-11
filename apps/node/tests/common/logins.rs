@@ -77,6 +77,10 @@ impl LoginSessions for Sessions {
         self.unsandboxed.load(Ordering::SeqCst)
     }
 
+    fn stop_unsandboxed(&self) -> BoxFuture<'_, u32> {
+        Box::pin(async { 0 })
+    }
+
     fn stop_login_sessions(&self, _p: LoginProvider, why: LoginFailure) -> BoxFuture<'_, u32> {
         Box::pin(async move {
             let logins = self.logins.get().and_then(Weak::upgrade).expect("the rig's logins");
@@ -160,7 +164,7 @@ impl LoginsRig {
         let keys = Arc::<Keys>::default();
         let sessions = Arc::<Sessions>::default();
         let broker = broker(&data, &fake.url, cfg, &keys).await;
-        let logins = logins(&broker, host, &sandbox, &data, attach.then_some(&sessions));
+        let logins = logins(&broker, host, &sandbox, &data, cfg, attach.then_some(&sessions));
         LoginsRig { fake, data, cfg, keys, broker, logins, sessions, sandbox, host }
     }
 
@@ -168,7 +172,7 @@ impl LoginsRig {
     pub async fn restart(&mut self) {
         self.sessions = Arc::default();
         self.broker = broker(&self.data, &self.fake.url, self.cfg, &self.keys).await;
-        self.logins = logins(&self.broker, self.host, &self.sandbox, &self.data, Some(&self.sessions));
+        self.logins = logins(&self.broker, self.host, &self.sandbox, &self.data, self.cfg, Some(&self.sessions));
     }
 
     /// The next self-test fails (`sandbox-exec` exits 1) or passes again.
@@ -219,12 +223,12 @@ async fn broker(data: &Path, openai: &str, cfg: &'static PlanConfig, keys: &Arc<
     b
 }
 
-fn logins(broker: &Arc<ChatgptBroker>, host: Host, sandbox: &Option<Arc<Sandbox>>, data: &Path, sessions: Option<&Arc<Sessions>>) -> Arc<Logins> {
+fn logins(broker: &Arc<ChatgptBroker>, host: Host, sandbox: &Option<Arc<Sandbox>>, data: &Path, cfg: &'static PlanConfig, sessions: Option<&Arc<Sessions>>) -> Arc<Logins> {
     let sandboxing = match host {
         Host::NoSandbox => Sandboxing::Absent,
         Host::Sandboxed => Sandboxing::Present(Ok(sandbox.clone().unwrap())),
     };
-    let logins = Logins::new(broker.clone(), sandboxing, &data.join("node.sqlite"));
+    let logins = Logins::new(broker.clone(), sandboxing, &data.join("node.sqlite"), cfg);
     if let Some(sessions) = sessions {
         let _ = sessions.logins.set(Arc::downgrade(&logins));
         let _ = sessions.broker.set(Arc::downgrade(broker));
