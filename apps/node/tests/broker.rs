@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alethio_node::gateway::plan::PlanConfig;
+use alethio_node::gateway::plan::{AccountBinding, PlanConfig, Reregistration};
 use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, Keychain};
 use alethio_node::logins::{Consent, LaunchGuard, SignInError, SignInStep, SignOutError, SignOutOpts};
 use alethio_node::redact::Redactor;
@@ -183,7 +183,12 @@ mod signin {
             let control = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
             let _ = control.get(format!("{}/jwks", r.fake.url)).send().await;
 
-            let dir = std::path::PathBuf::from(std::env::var("BROKER_TLS_DIR").unwrap());
+            // On Linux the system roots are themselves found through SSL_CERT_FILE, and sign-in
+            // is refused there (no sandbox), so the root half is macOS's.
+            if !cfg!(target_os = "macos") {
+                return;
+            }
+            let dir =std::path::PathBuf::from(std::env::var("BROKER_TLS_DIR").unwrap());
             let www = dir.join("www/.well-known");
             std::fs::create_dir_all(&www).unwrap();
             let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -567,6 +572,269 @@ mod signin {
             assert!(r.fake.seen("/oauth/revoke").is_empty(), "kept to revoke at sign-out");
             assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
             r.assert_revoked_last("oaiapp_fake1");
+        }
+
+        #[tokio::test]
+        async fn a_registration_file_seeds_the_issued_id_and_the_host_id() {
+            let fake = FakeOauth::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("registration.json");
+            let host = "urn:uuid:0d6f3a52-1c2b-4e7f-9a10-5b2c8d9e0f11";
+            std::fs::write(&file, json!({"client_id": "oaiapp_dev", "host_id": host}).to_string()).unwrap();
+            let test = TestOpenai { openai: Some(fake.url.clone()), registration: Some(file) };
+            let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain), config(|_| {}), Arc::new(Redactor::default()), Some(test));
+            let r = Rig { fake, broker, adm: RecordingAdmission::new(), _dir: dir };
+            assert_eq!(r.sign_in().await, Ok(()));
+            let a = &r.authorizes()[0].params;
+            assert_eq!((a["client_id"].as_str(), a["ext_agent_host_id"].as_str(), a.get("agent_name_hint")), ("oaiapp_dev", host, None));
+            assert_eq!(r.fake.seen("/oauth/token")[0].params["client_id"], "oaiapp_dev");
+        }
+    }
+
+    mod states {
+        use super::*;
+
+        /// Signed in once, then `invalid_client` on the saved id: `Expired { reregister: true }`.
+        async fn reregister(r: &Rig) {
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.token_error = Some("invalid_client".into()));
+            assert_eq!(r.sign_in().await, Err((exchange("invalid_client"), false)));
+            r.fake.script(|s| s.token_error = None);
+            assert_eq!(r.broker.login_state(), LoginState::Expired);
+        }
+
+        fn last_asked(r: &Rig) -> String {
+            r.authorizes().last().unwrap().params["client_id"].clone()
+        }
+
+        async fn within<F: Future>(what: &str, f: F) -> F::Output {
+            tokio::time::timeout(Duration::from_secs(2), f).await.unwrap_or_else(|_| panic!("{what} did not finish"))
+        }
+
+        fn param(url: &str, key: &str) -> String {
+            url::Url::parse(url).unwrap().query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned()
+        }
+
+        fn port_closed(url: &str) -> bool {
+            let port = url::Url::parse(&param(url, "redirect_uri")).unwrap().port().unwrap();
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+        }
+
+        async fn until(what: &str, mut f: impl FnMut() -> bool) {
+            for _ in 0..200 {
+                if f() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{what}");
+        }
+
+        #[tokio::test]
+        async fn a_later_sign_in_as_another_account_is_other_account_and_replaces_nothing() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.sub = "user-b".into());
+            assert_eq!(r.sign_in().await, Err((SignInError::OtherAccount, false)));
+            r.assert_revoked_last("oaiapp_fake1");
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            assert!(!r.broker.on());
+            r.fake.script(|s| s.sub = "user-a".into());
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(last_asked(&r), "oaiapp_fake1", "the registration was kept");
+        }
+
+        #[tokio::test]
+        async fn sign_in_from_signed_in_not_eligible_or_locked_is_already_signed_in() {
+            let r = rig().await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.refused().await, LoginRefusal::AlreadySignedIn);
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.scope = "openid offline_access".into());
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.broker.login_state(), LoginState::NotEligible);
+            let fetched = r.fake.seen("/.well-known/openid-configuration").len();
+            assert_eq!(r.refused().await, LoginRefusal::AlreadySignedIn);
+            assert_eq!(r.fake.seen("/.well-known/openid-configuration").len(), fetched, "refused before any request");
+            assert_eq!(r.adm.admits(), 4, "refused before admission");
+        }
+
+        #[tokio::test]
+        async fn a_cancel_or_timeout_restores_the_prior_state_with_its_reregister_flag() {
+            let r = rig_with(config(|c| c.sign_in_timeout_s = 2)).await;
+            reregister(&r).await;
+            let (mut steps, url) = r.begin().await;
+            assert_eq!(param(&url, "client_id"), PLACEHOLDER);
+            r.broker.cancel().await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+            assert_eq!(r.broker.login_state(), LoginState::Expired);
+            let (mut steps, _) = r.begin().await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Timeout, false)));
+            assert_eq!(r.broker.login_state(), LoginState::Expired);
+            assert!(r.broker.on());
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(last_asked(&r), PLACEHOLDER, "the reregister flag survived both");
+            assert_eq!(r.fake.seen("/oauth/token").last().unwrap().params["client_id"], "oaiapp_fake2");
+
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            let (mut steps, _) = r.begin().await;
+            r.broker.cancel().await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(last_asked(&r), "oaiapp_fake2", "the saved registration survived the cancel");
+        }
+
+        #[tokio::test]
+        async fn admit_is_called_before_the_url_and_again_at_the_commit_and_the_broker_takes_its_mutex_only_after_it() {
+            let r = rig().await;
+            let held = r.adm.gate.clone().lock_owned().await;
+            let mut start = Box::pin(r.steps());
+            assert!(tokio::time::timeout(Duration::from_millis(300), &mut start).await.is_err(), "waits on admit");
+            assert_eq!(r.adm.admits(), 0);
+            within("cancel while admit waits", r.broker.cancel()).await;
+            assert!(r.authorizes().is_empty() && !r.broker.on(), "no URL before admit");
+            drop(held);
+            let mut steps = within("admitted", start).await.unwrap();
+            let SignInStep::OpenBrowser { url } = next(&mut steps).await else { panic!("OpenBrowser") };
+            assert_eq!(r.adm.admits(), 1);
+
+            let held = r.adm.gate.clone().lock_owned().await;
+            assert_eq!(r.fake.approve(&url).await, 200);
+            until("the exchange and the JWKS fetch ran", || r.fake.seen("/jwks").len() == 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(r.adm.admits(), 1, "the commit waits on admit");
+            assert_eq!(within("a second sign-in", r.refused()).await, LoginRefusal::Busy, "the state mutex is free while admit waits");
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            drop(held);
+            assert_eq!(outcome(next(&mut steps).await), Ok(()));
+            assert_eq!(r.adm.admits(), 2);
+            assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+        }
+
+        #[tokio::test]
+        async fn a_refusal_from_admit_at_the_commit_revokes_and_stores_nothing() {
+            let r = rig().await;
+            let (mut steps, url) = r.begin().await;
+            *r.adm.refuse.lock().unwrap() = Some(LoginRefusal::UnsandboxedSessionsLive);
+            r.fake.approve(&url).await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Refused(LoginRefusal::UnsandboxedSessionsLive), false)));
+            r.assert_revoked_last("oaiapp_fake1");
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            assert!(!r.broker.on());
+            *r.adm.refuse.lock().unwrap() = None;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(last_asked(&r), PLACEHOLDER, "no registration was stored");
+        }
+
+        #[tokio::test]
+        async fn admission_cancelled_ends_a_waiting_attempt_with_its_refusal() {
+            let r = rig().await;
+            let (mut steps, url) = r.begin().await;
+            r.adm.cancel(LoginRefusal::ForbiddenByPolicy);
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Refused(LoginRefusal::ForbiddenByPolicy), false)));
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            assert!(!r.broker.on());
+            assert!(port_closed(&url));
+            assert!(r.fake.seen("/oauth/token").is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_sign_in_during_an_attempt_or_a_sign_out_is_busy() {
+            let r = rig().await;
+            let (mut steps, _) = r.begin().await;
+            assert_eq!(r.refused().await, LoginRefusal::Busy);
+            r.broker.cancel().await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+            assert_eq!(r.sign_in().await, Ok(()));
+            let gate = tokio::sync::Mutex::new(());
+            let ticket = r.broker.begin_sign_out(SignOutOpts::default(), &LaunchGuard(gate.lock().await)).await.ok().unwrap();
+            assert_eq!(r.refused().await, LoginRefusal::Busy);
+            assert_eq!(r.broker.finish_sign_out(ticket).await, Ok(()));
+            assert_eq!(r.sign_in().await, Ok(()));
+        }
+
+        #[tokio::test]
+        async fn after_reregister_a_sign_in_as_another_account_is_other_account_and_with_account_binding_per_client_it_is_accepted() {
+            let r = rig().await;
+            reregister(&r).await;
+            r.fake.script(|s| s.sub = "user-b".into());
+            assert_eq!(r.sign_in().await, Err((SignInError::OtherAccount, false)));
+            r.assert_revoked_last("oaiapp_fake2");
+            assert_eq!(r.broker.login_state(), LoginState::Expired);
+            r.fake.script(|s| s.sub = "user-a".into());
+            assert_eq!(r.sign_in().await, Ok(()));
+
+            let r = rig_with(config(|c| c.account_binding = AccountBinding::PerClient)).await;
+            reregister(&r).await;
+            r.fake.script(|s| s.sub = "user-b".into());
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(r.broker.login_state(), LoginState::SignedIn);
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+            r.fake.script(|s| s.sub = "user-a".into());
+            assert_eq!(r.sign_in().await, Err((SignInError::OtherAccount, false)), "the re-registration bound user-b");
+        }
+
+        #[tokio::test]
+        async fn the_attempt_closes_at_the_deadline_and_on_cancel() {
+            let r = rig_with(config(|c| c.sign_in_timeout_s = 1)).await;
+            let (mut steps, url) = r.begin().await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Timeout, false)));
+            assert!(port_closed(&url), "closed at the deadline");
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            let (mut steps, url) = r.begin().await;
+            r.broker.cancel().await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+            assert!(port_closed(&url), "closed on cancel");
+            assert_eq!(r.fake.approve(&url).await, 0, "a late callback finds no listener");
+            assert!(r.fake.seen("/oauth/token").is_empty());
+            assert!(!r.broker.on());
+        }
+
+        #[tokio::test]
+        async fn with_same_host_reregistration_refused_reregister_makes_a_new_host_id() {
+            let host = |r: &Rig, i: usize| r.authorizes()[i].params["ext_agent_host_id"].clone();
+            let r = rig_with(config(|c| c.same_host_reregistration = Reregistration::Refused)).await;
+            reregister(&r).await;
+            assert_eq!(host(&r, 0), host(&r, 1));
+            let (mut steps, url) = r.begin().await;
+            let first_try = param(&url, "ext_agent_host_id");
+            r.broker.cancel().await;
+            let _ = next(&mut steps).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_ne!(first_try, host(&r, 0), "the re-registration's host id is new");
+            assert_eq!(host(&r, 2), first_try, "and its retry keeps it");
+
+            let r = rig().await;
+            reregister(&r).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(host(&r, 2), host(&r, 0), "accepted keeps the host id");
+        }
+
+        #[tokio::test]
+        async fn a_grant_refused_after_the_exchange_whose_revocation_fails_stores_nothing_and_fails_with_revoke_failed() {
+            let r = rig().await;
+            r.fake.script(|s| {
+                s.revoke_status = 503;
+                s.fault = Fault::BadSignature;
+            });
+            assert_eq!(r.sign_in().await, Err((SignInError::IdTokenInvalid, true)));
+            r.fake.script(|s| s.fault = Fault::None);
+            let (mut steps, url) = r.begin().await;
+            *r.adm.refuse.lock().unwrap() = Some(LoginRefusal::SandboxFailed);
+            r.fake.approve(&url).await;
+            assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Refused(LoginRefusal::SandboxFailed), true)));
+            *r.adm.refuse.lock().unwrap() = None;
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            assert_eq!(r.sign_in().await, Ok(()));
+            assert_eq!(last_asked(&r), PLACEHOLDER, "nothing was stored");
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Err(SignOutError::RevokeFailed));
+            r.fake.script(|s| s.sub = "user-b".into());
+            assert_eq!(r.sign_in().await, Err((SignInError::OtherAccount, true)));
+            assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+            assert_eq!(r.fake.seen("/oauth/revoke").len(), 4);
         }
     }
 }

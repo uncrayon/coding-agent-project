@@ -189,10 +189,6 @@ struct Access {
 /// which ends its wait when this is dropped.
 struct Attempt {
     id: u64,
-    #[allow(dead_code, reason = "B1b's status reads it")]
-    port: u16,
-    #[allow(dead_code, reason = "B1b's status reads it")]
-    deadline: Instant,
     _stop: oneshot::Sender<()>,
 }
 
@@ -425,7 +421,7 @@ impl ChatgptBroker {
         let deadline = Instant::now() + Duration::from_secs(cfg.sign_in_timeout_s);
         let (stop, stopped) = oneshot::channel();
         let prior = std::mem::replace(&mut core.state, BrokerState::SignedOut { registration: None });
-        core.state = BrokerState::SigningIn { prior: Box::new(prior), attempt: Attempt { id, port, deadline, _stop: stop } };
+        core.state = BrokerState::SigningIn { prior: Box::new(prior), attempt: Attempt { id, _stop: stop } };
         inner.publish(&core);
         drop(core);
         drop(gate);
@@ -695,6 +691,38 @@ impl Inner {
             identity.host_id = HostId(attempt::host_id());
         }
         self.publish(&core);
+    }
+}
+
+/// `Locked` needs B1b's stored row to reach from outside, so its part of this item is here.
+#[cfg(test)]
+mod signin {
+    use super::*;
+    use crate::logins::AdmitGuard;
+    use futures::future::BoxFuture;
+
+    struct NeverAdmits;
+
+    impl SignInAdmission for NeverAdmits {
+        fn admit(&self) -> BoxFuture<'_, Result<AdmitGuard, LoginRefusal>> {
+            Box::pin(async { Err(LoginRefusal::Unavailable) })
+        }
+
+        fn cancelled(&self) -> BoxFuture<'static, LoginRefusal> {
+            Box::pin(futures::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_from_signed_in_not_eligible_or_locked_is_already_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = ChatgptBroker::new(BrokerStore { dir: dir.path().into() }, Box::new(Keychain), Box::leak(Box::new(PlanConfig::bundled())), Arc::default(), None);
+        for gone in [false, true] {
+            let registration = Registration { client_id: IssuedClientId("oaiapp_x".into()), issuer: Issuer(broker.inner.pinned.issuer().into()) };
+            broker.inner.core.lock().await.state = BrokerState::Locked { registration, gone };
+            let refused = broker.sign_in(Consent { background_use: true }, Arc::new(NeverAdmits)).await.err();
+            assert_eq!(refused, Some(LoginRefusal::AlreadySignedIn), "locked, gone {gone}");
+        }
     }
 }
 
