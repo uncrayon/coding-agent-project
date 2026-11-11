@@ -57,7 +57,7 @@ const USAGE: &str = "usage:
   alethio-node logins chatgpt cancel --data <dir>
   alethio-node logins chatgpt sign-out [--forget-registration] [--without-revoking] [--offline] --data <dir>
   alethio-node logins stop-unsandboxed --data <dir>
-  alethio-node guard --parent <pid> --grace-ms <n> -- <program> <args…>
+  alethio-node guard --parent <pid> --grace-ms <n> [--keep-fd <n>] -- <program> <args…>
   alethio-node guard --self-test --node-pid <pid> --user-home <dir> --canary <file> --outside <file> --socket <path> --session-home <dir>";
 
 struct Args(Vec<String>);

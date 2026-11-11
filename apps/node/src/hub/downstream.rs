@@ -44,7 +44,7 @@ impl Downstream {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        crate::process::sandbox::close_fds_above_2(&mut cmd);
+        crate::process::sandbox::close_fds_above_2(&mut cmd, None);
         let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().map_err(|e| format!("spawn {}: {e}", launch.program.display()))?;
         crate::process::copy_stderr(&mut child, stderr);
         let pid = child.id().ok_or("child exited at once")?;

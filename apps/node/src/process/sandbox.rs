@@ -191,7 +191,7 @@ fn argv(spec: &SandboxSpec) -> Vec<OsString> {
 pub fn command(spec: &SandboxSpec, program: &Path, args: &[String]) -> std::process::Command {
     let mut cmd = std::process::Command::new(SANDBOX_EXEC);
     cmd.args(argv(spec)).arg("--").arg(program).args(args);
-    close_fds_above_2(&mut cmd);
+    close_fds_above_2(&mut cmd, None);
     cmd
 }
 
@@ -199,18 +199,19 @@ pub fn command(spec: &SandboxSpec, program: &Path, args: &[String]) -> std::proc
 /// descriptor the process already holds (P0-A row 22), so none of the node's open files may
 /// reach a tree, whatever opened it and with or without close-on-exec. The child marks each one
 /// close-on-exec rather than closing it, so std's own exec-error pipe works until the exec.
+/// `keep` is the one descriptor a caller hands on on purpose: the desktop's listener for workerd.
 #[cfg(target_os = "macos")]
-pub fn close_fds_above_2(cmd: &mut std::process::Command) {
+pub fn close_fds_above_2(cmd: &mut std::process::Command, keep: Option<i32>) {
     use std::os::unix::process::CommandExt as _;
     let mut fds = FdList::new();
     // SAFETY: the closure only makes the proc_pidinfo and fcntl syscalls, into a buffer
     // allocated before fork.
-    unsafe { cmd.pre_exec(move || fds.close_above_2()) };
+    unsafe { cmd.pre_exec(move || fds.close_above_2(keep)) };
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn close_fds_above_2(cmd: &mut std::process::Command) {
-    let _ = cmd;
+pub fn close_fds_above_2(cmd: &mut std::process::Command, keep: Option<i32>) {
+    let _ = (cmd, keep);
 }
 
 /// A buffer for `PROC_PIDLISTFDS`, sized in the parent so the child allocates nothing.
@@ -224,7 +225,7 @@ impl FdList {
         FdList(Vec::with_capacity(open * 2 + 256))
     }
 
-    fn close_above_2(&mut self) -> std::io::Result<()> {
+    fn close_above_2(&mut self, keep: Option<i32>) -> std::io::Result<()> {
         let size = std::mem::size_of::<libc::proc_fdinfo>();
         let bytes = (self.0.capacity() * size) as i32;
         // SAFETY: the buffer holds `bytes` bytes of proc_fdinfo.
@@ -234,7 +235,7 @@ impl FdList {
         }
         // SAFETY: the kernel filled `n` bytes, a whole number of entries.
         unsafe { self.0.set_len(n as usize / size) };
-        for fd in self.0.iter().map(|f| f.proc_fd).filter(|fd| *fd > 2) {
+        for fd in self.0.iter().map(|f| f.proc_fd).filter(|fd| *fd > 2 && Some(*fd) != keep) {
             // SAFETY: flags on a descriptor this child holds.
             if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
                 return Err(std::io::Error::last_os_error());
