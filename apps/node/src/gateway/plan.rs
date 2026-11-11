@@ -56,8 +56,31 @@ pub struct PlanConfig {
     pub model_defaults: std::collections::BTreeMap<String, ModelDefaults>,
     /// Per harness, the plan slugs its helper calls name (P0-A row 19).
     pub helper_models: std::collections::BTreeMap<String, Vec<String>>,
+    pub request_headers: RequestHeaders,
+    /// The upstream response headers the harness gets; every other is dropped.
+    pub response_headers: Vec<String>,
+    /// P0-A row L4.
+    pub body_rule: BodyRule,
     #[serde(flatten)]
     pub rules: PlanRules,
+}
+
+/// The application headers of a plan request (§1.8): `pass` copies these from the harness's
+/// request, `set` adds these, `{version}` being the node's version. No other goes upstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestHeaders {
+    pub pass: Vec<String>,
+    pub set: std::collections::BTreeMap<String, String>,
+}
+
+/// P0-A row L4. Under both, a body goes upstream as the harness sent it, and an upstream 413 is
+/// `body_too_large`. `zstd` would need the `zstd` crate, which U0-A adds only on L4's `zstd_ok`,
+/// so a data file naming it fails to load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyRule {
+    Plain,
+    Refuse,
 }
 
 /// The pause between refresh attempts: `first_s`, doubling to `max_s`.
@@ -369,6 +392,9 @@ mod tests {
         assert_eq!((p.max_refresh_per_hour, p.refresh_backoff), (6, RefreshBackoff { first_s: 5, max_s: 300 }));
         assert_eq!((p.after_second_unknown, p.store_access_token, p.refresh_on_401.len()), (AfterSecondUnknown::Stop, false, 2));
         assert_eq!(p.model_defaults["*"], ModelDefaults { context_window: 272000, max_output: 128000 });
+        assert_eq!((p.request_headers.pass, p.request_headers.set["user-agent"].as_str()), (vec!["content-type".to_string(), "accept".into()], "Alethio/{version}"));
+        assert_eq!((p.response_headers, p.body_rule), (vec!["content-type".to_string(), "cache-control".into()], BodyRule::Plain));
+        assert_eq!((p.rules.unlisted_fields, p.rules.web_search, p.rules.tool_shape), (UnlistedFields::Allow, WebSearch::Keep, ToolShape::AsSent));
     }
 
     #[test]

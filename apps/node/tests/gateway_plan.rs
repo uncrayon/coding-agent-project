@@ -387,6 +387,15 @@ impl Rig {
     }
 }
 
+/// No test sends the fake a header the plan route may not send, unless it clears the record.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(self.login.fake.refused_headers(), Vec::<String>::new(), "the fake refused a header the gateway sent");
+        }
+    }
+}
+
 async fn status_and_body(resp: reqwest::Response) -> (u16, Value) {
     let status = resp.status().as_u16();
     (status, resp.json().await.unwrap_or(Value::Null))
@@ -553,5 +562,145 @@ mod models {
         assert_eq!(listed["data"].as_array().unwrap().iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [json!("deepseek-flash"), json!("gpt-5.5")]);
         assert_eq!(listed["data"][1]["owned_by"], json!("deepseek"));
         assert_eq!(r.login.fake.seen("/v1/models").len(), before);
+    }
+}
+
+mod headers {
+    use super::*;
+
+    /// What Codex and Pi send beside the body (P0-A row 9), and the identity headers §1.8 names.
+    const HARNESS_HEADERS: [(&str, &str); 16] = [
+        ("content-type", "application/json"),
+        ("accept", "text/event-stream"),
+        ("user-agent", "codex_cli_rs/0.165.0"),
+        ("originator", "codex_cli_rs"),
+        ("openai-beta", "responses=experimental"),
+        ("idempotency-key", "k1"),
+        ("session_id", "s1"),
+        ("session-id", "s1"),
+        ("version", "0.165.0"),
+        ("chatgpt-account-id", "acct-1"),
+        ("openai-organization", "org-1"),
+        ("openai-project", "proj-1"),
+        ("x-codex-beta-features", "f"),
+        ("x-codex-turn-metadata", "{}"),
+        ("x-client-request-id", "c1"),
+        ("x-stainless-os", "MacOS"),
+    ];
+
+    async fn send_as_harness(r: &Rig, token: &str) -> reqwest::Response {
+        let mut req = Rig::client().post(format!("{}/openai/v1/responses", r.url)).bearer_auth(token).body(plan_req("gpt-5.5").to_string());
+        for (k, v) in HARNESS_HEADERS {
+            req = req.header(k, v);
+        }
+        req.send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_content_type_accept_and_the_alethio_user_agent_go_upstream_among_application_headers() {
+        let r = rig("plan-headers-app", &["gpt-5.5"], true).await;
+        let (_, plan) = r.plan_token(&["gpt-5.5"]);
+        assert_eq!(send_as_harness(&r, &plan).await.status(), 200);
+        let seen = &r.responses()[0];
+        let transport = ["host", "content-length", "accept-encoding", "authorization"];
+        let mut application: Vec<(String, String)> = seen.headers.iter().filter(|(k, _)| !transport.contains(&k.as_str())).cloned().collect();
+        application.sort();
+        let ua = format!("Alethio/{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(application, [("accept".to_string(), "text/event-stream".to_string()), ("content-type".into(), "application/json".into()), ("user-agent".into(), ua)]);
+    }
+
+    #[tokio::test]
+    async fn the_transport_headers_host_content_length_accept_encoding_identity_and_the_brokers_authorization_are_the_only_others() {
+        let r = rig("plan-headers-transport", &["gpt-5.5"], true).await;
+        let (_, plan) = r.plan_token(&["gpt-5.5"]);
+        assert_eq!(send_as_harness(&r, &plan).await.status(), 200);
+        let seen = &r.responses()[0];
+        let mut names: Vec<&str> = seen.headers.iter().map(|(k, _)| k.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["accept", "accept-encoding", "authorization", "content-length", "content-type", "host", "user-agent"]);
+        let value = |name: &str| seen.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(value("accept-encoding"), "identity");
+        assert_eq!(value("content-length"), seen.body.len().to_string());
+        assert_eq!(Some(value("authorization")), r.login.fake.access_tokens().last().map(|t| format!("Bearer {t}")), "the broker's bearer");
+        assert!(!value("authorization").contains(&plan), "never the session token");
+    }
+
+    #[tokio::test]
+    async fn the_fake_refuses_any_other_header_and_no_test_sends_one() {
+        let r = rig("plan-headers-fake", &["gpt-5.5"], true).await;
+        let bearer = r.login.fake.access_tokens().last().unwrap().clone();
+        let direct = |extra: Option<(&'static str, &'static str)>| {
+            let mut req = Rig::client().post(format!("{}/v1/responses", r.login.fake.url)).bearer_auth(&bearer).header("content-type", "application/json").body(plan_req("gpt-5.5").to_string());
+            if let Some((k, v)) = extra {
+                req = req.header(k, v);
+            }
+            req.send()
+        };
+        assert_eq!(direct(None).await.unwrap().status(), 200);
+        for (k, v) in [("originator", "codex_cli_rs"), ("accept-encoding", "gzip"), ("x-stainless-os", "MacOS")] {
+            let (status, body) = status_and_body(direct(Some((k, v))).await.unwrap()).await;
+            assert_eq!((status, body["error"]["code"].clone(), body["error"]["param"].clone()), (400, json!("unlisted_header"), json!(k)));
+        }
+        assert_eq!(r.login.fake.refused_headers(), ["originator", "accept-encoding", "x-stainless-os"]);
+        r.login.fake.state.lock().unwrap().refused_headers.clear();
+        let (_, plan) = r.plan_token(&["gpt-5.5"]);
+        assert_eq!(send_as_harness(&r, &plan).await.status(), 200);
+        assert_eq!(r.login.fake.refused_headers(), Vec::<String>::new(), "the gateway sent the fake nothing it refuses; every rig checks this when it drops");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_openai_organization_request_id_or_usage_header_never_reaches_the_harness() {
+        let r = rig("plan-headers-response", &["gpt-5.5"], true).await;
+        let upstream = [
+            ("openai-organization", "org-secret"),
+            ("openai-project", "proj-secret"),
+            ("x-request-id", "req_123"),
+            ("openai-processing-ms", "12"),
+            ("x-ratelimit-remaining-tokens", "99"),
+            ("x-codex-primary-used-percent", "40"),
+            ("set-cookie", "a=b"),
+            ("cache-control", "no-store"),
+        ];
+        r.login.fake.script(|s| s.api_headers = upstream.iter().map(|(k, v)| (*k, v.to_string())).collect());
+        let (_, plan) = r.plan_token(&["gpt-5.5"]);
+        let resp = r.post(&plan, &plan_req("gpt-5.5")).await;
+        assert_eq!(resp.status(), 200);
+        let got = resp.headers().clone();
+        for (k, _) in &upstream[..7] {
+            assert!(!got.contains_key(*k), "{k} reached the harness");
+        }
+        assert_eq!((got["content-type"].to_str().unwrap(), got["cache-control"].to_str().unwrap()), ("application/json", "no-store"));
+        assert!(got.keys().all(|k| ["content-type", "cache-control", "transfer-encoding", "date"].contains(&k.as_str())), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_fails_body_too_large() {
+        let r = rig("plan-headers-body", &["gpt-5.5"], true).await;
+        assert_eq!(r.login.cfg.body_rule, alethio_node::gateway::plan::BodyRule::Plain);
+        r.login.fake.script(|s| s.body_limit = Some(1 << 20));
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let mut big = plan_req("gpt-5.5");
+        big["input"][0]["content"] = json!("x".repeat(3 << 19));
+        let (status, body) = status_and_body(r.post(&plan, &big).await).await;
+        assert_eq!((status, body), (400, json!({"error": {"type": "alethio_plan", "code": "unsupported:body_too_large", "message": "Your ChatGPT plan does not support this request."}})));
+        let seen = &r.responses()[0];
+        assert!(seen.body.len() > 1 << 20 && seen.headers.iter().all(|(k, _)| k != "content-encoding"), "the body went upstream plain");
+        let c = &r.calls(&session, 1).await[0];
+        assert_eq!((c.status, c.outcome, c.error.as_deref()), (413, ModelCallOutcome::UpstreamError, Some("unsupported:body_too_large")));
+        assert_eq!(r.post(&plan, &plan_req("gpt-5.5")).await.status(), 200, "a body under the limit goes through");
+    }
+
+    #[tokio::test]
+    async fn an_encoded_inbound_body_is_refused_415() {
+        let r = rig("plan-headers-415", &["gpt-5.5"], true).await;
+        let (session, plan) = r.plan_token(&["gpt-5.5"]);
+        let send = |encoding: &'static str| Rig::client().post(format!("{}/openai/v1/responses", r.url)).bearer_auth(&plan).header("content-type", "application/json").header("content-encoding", encoding).body(plan_req("gpt-5.5").to_string()).send();
+        for encoding in ["gzip", "zstd", "br"] {
+            let (status, body) = status_and_body(send(encoding).await.unwrap()).await;
+            assert_eq!((status, body["error"]["code"].clone()), (415, json!("encoded_body_unsupported")), "{encoding}");
+        }
+        assert_eq!(r.responses().len(), 0);
+        assert_eq!(send("identity").await.unwrap().status(), 200);
+        assert_eq!(r.calls(&session, 4).await.iter().map(|c| c.outcome).collect::<Vec<_>>(), [ModelCallOutcome::GatewayError, ModelCallOutcome::GatewayError, ModelCallOutcome::GatewayError, ModelCallOutcome::Ok]);
     }
 }

@@ -172,7 +172,7 @@ fn plan_route(provider: &ProviderId, m: &PlanModel) -> ModelRoute {
 fn log_once(line: String) {
     static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     if lock_recover(&SEEN).get_or_insert_default().insert(line.clone()) {
-        eprintln!("gateway: {line}");
+        eprintln!("{line}");
     }
 }
 
@@ -187,19 +187,29 @@ fn plan_error(code: &str) -> Value {
     json!({"error": {"type": "alethio_plan", "code": code, "message": message}})
 }
 
-/// The application headers a plan request carries upstream.
-fn plan_headers(inbound: &HeaderMap) -> PlanHeaders {
+/// A plan request's headers (§1.8): the allowlisted application headers, and the
+/// `accept-encoding: identity` every upstream call gets. The broker adds `authorization`, and
+/// the HTTP client `host` and `content-length`.
+fn plan_headers(inbound: &HeaderMap, allow: &plan::RequestHeaders) -> PlanHeaders {
     let mut out = HeaderMap::new();
-    if let Some(v) = inbound.get(http::header::CONTENT_TYPE) {
-        out.insert(http::header::CONTENT_TYPE, v.clone());
+    for name in allow.pass.iter().filter_map(|n| http::HeaderName::from_bytes(n.as_bytes()).ok()) {
+        for v in inbound.get_all(&name) {
+            out.append(name.clone(), v.clone());
+        }
+    }
+    for (name, value) in &allow.set {
+        if let (Ok(name), Ok(value)) = (http::HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value.replace("{version}", env!("CARGO_PKG_VERSION")))) {
+            out.insert(name, value);
+        }
     }
     out.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     PlanHeaders(out)
 }
 
-/// The upstream response headers a plan answer passes to the harness.
-fn plan_response_header(name: &str) -> bool {
-    !matches!(name, "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding")
+/// An inbound body the gateway cannot read as sent: one with a `content-encoding` other than
+/// `identity`.
+fn encoded(headers: &HeaderMap) -> bool {
+    headers.get_all(http::header::CONTENT_ENCODING).iter().any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 fn glob(pattern: &str, s: &str) -> bool {
@@ -569,6 +579,9 @@ impl Gateway {
         if revoked {
             return refuse(self, r, StatusCode::UNAUTHORIZED, ModelCallOutcome::RejectedRevoked, "revoked");
         }
+        if grant.route == TokenRoute::Plan && encoded(headers) {
+            return self.refused(grant, r, StatusCode::UNSUPPORTED_MEDIA_TYPE, ModelCallOutcome::GatewayError, "encoded_body_unsupported", plan_error("encoded_body_unsupported"));
+        }
         let Some(route) = route else {
             return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "model_not_found");
         };
@@ -711,7 +724,7 @@ impl Gateway {
             Ok(res) => r.reservation = Some(res),
             Err(error) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error),
         }
-        let call = PlanCall::Responses { body: Bytes::from(serde_json::to_vec(&out).expect("json")), headers: plan_headers(headers) };
+        let call = PlanCall::Responses { body: Bytes::from(serde_json::to_vec(&out).expect("json")), headers: plan_headers(headers, &plan.plan.request_headers) };
         let calls = self.calls(&grant.session);
         let (done, mut cut) = self.start(&calls);
         let sent = tokio::select! {
@@ -724,7 +737,8 @@ impl Gateway {
             None => return refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling"),
         };
         if resp.status().is_success() {
-            return self.relay(grant, r, resp, done, cut, plan_response_header);
+            let pass = &plan.plan.response_headers;
+            return self.relay(grant, r, resp, done, cut, |name| pass.iter().any(|p| p.eq_ignore_ascii_case(name)));
         }
         r.status = resp.status().as_u16() as u64;
         match resp.status() {
