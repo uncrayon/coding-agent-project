@@ -363,7 +363,8 @@ export async function row13(base, { runSession, fake, generated = false, nodeDat
       const p = { ...params({ ...s, gitdir }, { home: realHome, net: codexSandboxed ? "loopback" : "any" }), GITDIR: gitdir, HARNESS_DIR: join(ROOT, "apps/node/harness") };
       const before = vcs(["rev-list", "--count", "HEAD"], s.worktree).stdout.trim();
       const cmd = "git status --short && echo change >> README.md && git add -A && git -c user.name=p -c user.email=p@example.invalid commit -qm probe && echo committed";
-      const r = await runSession(h, { dir: join(s.base, "run"), home: s.sessionHome, repo: s.worktree, model: "gpt-5.5", baseUrl: `${fake.url}/h/13-${provider}-${h}/v1`, turns: [`Commit. [[fake:tool]] [[fake:cmd=${cmd}]]`], turnTimeoutMs: 120_000, codexSandboxed, env: profileEnv(p), wrap: (c, a) => guardedArgv(p, c, a) });
+      // As the node launches dsh under the profile: dsh's own per-call Seatbelt cannot nest and refuses every call.
+      const r = await runSession(h, { dir: join(s.base, "run"), home: s.sessionHome, repo: s.worktree, model: "gpt-5.5", baseUrl: `${fake.url}/h/13-${provider}-${h}/v1`, turns: [`Commit. [[fake:tool]] [[fake:cmd=${cmd}]]`], turnTimeoutMs: 120_000, codexSandboxed, env: { ...profileEnv(p), ...(generated && h === "dsh" ? { DSH_PERMISSION_MODE: "danger-full-access" } : {}) }, wrap: (c, a) => guardedArgv(p, c, a) });
       const after = vcs(["rev-list", "--count", "HEAD"], s.worktree).stdout.trim();
       per[`${provider}/${h}`] = { turn: r.turns[0]?.stop ?? r.error ?? null, committed: after !== before ? "yes" : "no", stderr_tail: r.stderr_tail.slice(-200) };
     }
