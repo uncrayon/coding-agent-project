@@ -1173,16 +1173,17 @@ mod plan {
     #[test]
     fn each_sources_env_is_the_allowlist_plus_its_profile_only() {
         let base = ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "TMPDIR", "https_proxy", "no_proxy"];
-        let expected: [(&str, Resolved, &[&str]); 6] = [
-            ("codex", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
-            ("codex", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
-            ("pi", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
-            ("pi", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
-            ("dsh", Resolved::Gateway, &["DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
-            ("dsh", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
+        let expected: [(&str, &str, Resolved, &[&str]); 7] = [
+            ("codex", "gpt-5.5", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
+            ("codex", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
+            ("pi", "gpt-5.5", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
+            ("pi", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "PI_ACP_PI_COMMAND"]),
+            ("dsh", "deepseek-flash", Resolved::Gateway, &["DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
+            ("dsh", "openrouter/deepseek-v4.1-flash", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
+            ("dsh", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "DSH_AGENTS_HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED"]),
         ];
-        for (h, source, profile) in expected {
-            let l = plan_launch(h, "gpt-5.5", None, &ACCOUNT, source, &here()).launch.unwrap();
+        for (h, model, source, profile) in expected {
+            let l = plan_launch(h, model, None, &ACCOUNT, source, &here()).launch.unwrap();
             let mut want: Vec<&str> = base.iter().chain(profile).copied().collect();
             want.sort();
             assert_eq!(env_keys(&l), want, "{h} {source:?}");
@@ -1315,6 +1316,30 @@ mod plan {
         slugs.sort();
         slugs.dedup();
         assert_eq!(slugs, alethio_node::launch::CODEX_BUNDLED);
+    }
+
+    #[test]
+    fn the_dsh_deepseek_list_is_the_catalog_dsh_ships() {
+        let pnpm = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../node_modules/.pnpm"));
+        let dir = std::fs::read_dir(pnpm).unwrap().filter_map(Result::ok).find(|e| e.file_name().to_string_lossy().starts_with("@deepseek-ai+dsh-llm-deepseek@0.2.1-rc.5_")).expect("dsh-llm-deepseek installed");
+        let js = std::fs::read_to_string(dir.path().join("node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js")).unwrap();
+        let catalog = &js[js.find("const DEFAULT_MODELS = [").unwrap()..];
+        let catalog = &catalog[..catalog.find("];").unwrap()];
+        let ids: Vec<&str> = catalog.split("\tid: \"").skip(1).map(|r| &r[..r.find('"').unwrap()]).collect();
+        assert_eq!(ids, alethio_node::launch::DSH_DEEPSEEK_MODELS);
+    }
+
+    #[test]
+    fn a_gateway_dsh_launch_on_a_model_outside_dshs_deepseek_route_declares_the_alethio_route() {
+        let l = plan_launch("dsh", "openrouter/deepseek-v4.1-flash", Some(Effort::Max), &ACCOUNT, Resolved::Gateway, &here()).launch.unwrap();
+        assert_eq!(
+            json_file(&l, ".dsh/cordis.patch.yml"),
+            json!([{ "id": "llm-pi-ai", "config": { "providers": { "alethio": {
+                "apiKeyEnv": "ALETHIO_GATEWAY_TOKEN", "api": "openai-responses", "baseURL": "http://127.0.0.1:4321/openai/v1",
+                "models": [{ "id": "openrouter/deepseek-v4.1-flash", "name": "openrouter/deepseek-v4.1-flash", "reasoningEfforts": { "low": "low", "high": "high", "max": "xhigh" } }],
+            } } } }])
+        );
+        assert_eq!(l.acp.config, vec![("model".to_string(), json!("[\"alethio\",\"openrouter/deepseek-v4.1-flash\"]")), ("reasoning_effort".to_string(), json!("max"))]);
     }
 
     #[test]

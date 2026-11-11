@@ -172,6 +172,16 @@ const CODEX_LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "m
 /// The route name dsh's patch declares for the plan.
 const DSH_PLAN_ROUTE: &str = "alethio-chatgpt";
 
+/// The route name dsh's patch declares for a gateway model dsh's own DeepSeek route lacks.
+const DSH_GATEWAY_ROUTE: &str = "alethio";
+
+/// The models dsh 0.2.1-rc.5's `deepseek-official` route offers on an endpoint other than
+/// DeepSeek's own; it refuses any other model option.
+pub const DSH_DEEPSEEK_MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-pro"];
+
+/// What dsh's gateway efforts send on the Responses wire; `max` is `xhigh`, as Codex sends it.
+const DSH_GATEWAY_EFFORTS: [(&str, &str); 3] = [("low", "low"), ("high", "high"), ("max", "xhigh")];
+
 /// One granted plan model as a plan profile writes it.
 struct PlanSlug<'a> {
     slug: &'a str,
@@ -437,14 +447,24 @@ fn codex_plan(i: &LaunchInput, slugs: &[PlanSlug], effort: Option<&str>) -> Buil
     codex_with(i, effort, (!entries.is_empty()).then(|| codex_catalog(&entries)), true)
 }
 
+/// A DeepSeek model goes over dsh's own route to the gateway's Messages wire, any other gateway
+/// model over a patched route to its Responses wire.
 fn dsh(i: &LaunchInput, effort: Option<&str>) -> Built {
+    if !DSH_DEEPSEEK_MODELS.contains(&i.model) {
+        let efforts: serde_json::Map<String, Value> = DSH_GATEWAY_EFFORTS.iter().map(|(l, w)| (l.to_string(), json!(w))).collect();
+        let mut model = json!({ "id": i.model, "name": i.model, "reasoningEfforts": efforts });
+        if let Some(w) = i.context_window {
+            model["contextWindow"] = json!(w);
+        }
+        return dsh_routed(i, DSH_GATEWAY_ROUTE, vec![model], effort);
+    }
     let mut config = vec![("model".to_string(), json!(serde_json::to_string(&["deepseek-official", i.model]).expect("json")))];
     if let Some(e) = effort {
         config.push(("reasoning_effort".into(), json!(e)));
     }
     Built {
         program: i.paths.node_bin.clone(),
-        args: vec![s(&nm(i.paths, "dsh", "@deepseek-ai/dsh").join("lib/bin.js")), "--profile".into(), "acp".into()],
+        args: dsh_args(i),
         env: vec![
             ("DSH_HOME", s(&i.home.join(".dsh"))),
             ("DSH_AGENTS_HOME", s(&i.home.join(".agents"))),
@@ -455,6 +475,10 @@ fn dsh(i: &LaunchInput, effort: Option<&str>) -> Built {
         home_files: vec![],
         acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config, rename: false },
     }
+}
+
+fn dsh_args(i: &LaunchInput) -> Vec<String> {
+    vec![s(&nm(i.paths, "dsh", "@deepseek-ai/dsh").join("lib/bin.js")), "--profile".into(), "acp".into()]
 }
 
 /// dsh's `alethio-chatgpt` route to the gateway's plan route (§1.5). Each slug's efforts come
@@ -471,16 +495,22 @@ fn dsh_plan(i: &LaunchInput, slugs: &[PlanSlug], effort: Option<&str>) -> Built 
             json!({ "id": m.slug, "name": m.name, "contextWindow": m.context_window, "reasoningEfforts": reasoning })
         })
         .collect();
-    let route = json!({ "apiKeyEnv": "ALETHIO_GATEWAY_TOKEN", "api": "openai-responses", "baseURL": format!("{}/openai/v1", i.local), "models": models });
-    let patch = json!([{ "id": "llm-pi-ai", "config": { "providers": { DSH_PLAN_ROUTE: route } } }]);
-    let mut config = vec![("model".to_string(), json!(serde_json::to_string(&[DSH_PLAN_ROUTE, i.model]).expect("json")))];
+    dsh_routed(i, DSH_PLAN_ROUTE, models, effort)
+}
+
+/// dsh on `route`, a pi-ai route its patch declares to the gateway's Responses wire under the
+/// session token, with `models` (the session's first).
+fn dsh_routed(i: &LaunchInput, route: &str, models: Vec<Value>, effort: Option<&str>) -> Built {
+    let providers = json!({ route: { "apiKeyEnv": "ALETHIO_GATEWAY_TOKEN", "api": "openai-responses", "baseURL": format!("{}/openai/v1", i.local), "models": models } });
+    let patch = json!([{ "id": "llm-pi-ai", "config": { "providers": providers } }]);
+    let mut config = vec![("model".to_string(), json!(serde_json::to_string(&[route, i.model]).expect("json")))];
     if let Some(e) = effort {
         config.push(("reasoning_effort".into(), json!(e)));
     }
     let patch_path = PLAN_DATA.dsh_patch_path.strip_prefix("<home>/").expect("dsh_patch_path is under <home>");
     Built {
         program: i.paths.node_bin.clone(),
-        args: vec![s(&nm(i.paths, "dsh", "@deepseek-ai/dsh").join("lib/bin.js")), "--profile".into(), "acp".into()],
+        args: dsh_args(i),
         env: vec![
             ("DSH_HOME", s(&i.home.join(".dsh"))),
             ("DSH_AGENTS_HOME", s(&i.home.join(".agents"))),
