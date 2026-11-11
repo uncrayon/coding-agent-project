@@ -63,12 +63,10 @@ fn allowed(key: &str) -> bool {
 
 /// `section.subsection.variable` with the section and variable lowercased, as git prints it.
 fn normal_key(key: &str) -> String {
-    match (key.split_once('.'), key.rsplit_once('.')) {
-        (Some((section, _)), Some((_, var))) if key.matches('.').count() > 1 => {
-            let mid = &key[section.len() + 1..key.len() - var.len() - 1];
-            format!("{}.{mid}.{}", section.to_ascii_lowercase(), var.to_ascii_lowercase())
-        }
-        _ => key.to_ascii_lowercase(),
+    let sub_and_var = key.split_once('.').and_then(|(section, rest)| Some((section, rest.rsplit_once('.')?)));
+    match sub_and_var {
+        Some((section, (sub, var))) => format!("{}.{sub}.{}", section.to_ascii_lowercase(), var.to_ascii_lowercase()),
+        None => key.to_ascii_lowercase(),
     }
 }
 
