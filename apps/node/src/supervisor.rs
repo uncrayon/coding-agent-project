@@ -1047,7 +1047,13 @@ impl Turn {
             drafts.push(Draft { eid, actor: self.agent(), causation_id: None, body: fit(m.body) });
         }
         self.sup.log(&self.session, drafts);
-        let _ = self.wire.write_all(lines.as_bytes());
+        self.wire_log(&lines);
+    }
+
+    /// Appends to the wire log with every secret the redactor knows masked, as in the events.
+    fn wire_log(&mut self, lines: &str) {
+        let (masked, _) = self.sup.store.redactor.text(lines);
+        let _ = self.wire.write_all(masked.as_bytes());
     }
 
     fn on_agent(&mut self, msg: FromAgent) {
@@ -1081,7 +1087,7 @@ impl Turn {
                 let line = json!({"ts": crate::outbox::now_rfc3339(), "method": "session/request_permission", "eid": eid, "update": raw});
                 let body = EventBody::ApprovalRequest(ApprovalRequest { request_id: request_id.clone(), tool_call_id, options: options.clone(), raw: truncate(raw) });
                 self.sup.log(&self.session, vec![Draft { eid, actor: self.agent(), causation_id: None, body: fit(body) }]);
-                let _ = writeln!(self.wire, "{line}");
+                self.wire_log(&format!("{line}\n"));
                 self.pending.insert(request_id.clone(), (reply, options));
                 if self.sup.cfg.policy != Policy::AskUser {
                     self.auto_allow(&request_id);
@@ -1139,7 +1145,7 @@ impl Turn {
     ) -> Result<Ended, agent_client_protocol::Error> {
         cx.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
         let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/new", "params": redacted(&new_session)});
-        let _ = writeln!(self.wire, "{line}");
+        self.wire_log(&format!("{line}\n"));
         let ns_v = cx.send_request(UntypedMessage::new("session/new", new_session)?).block_task().await?;
         let sid = AcpSessionId::new(ns_v["sessionId"].as_str().unwrap_or_default().to_string());
         let _ = self.sup.store.set_acp_session(&self.session, &sid.0);
@@ -1152,7 +1158,7 @@ impl Turn {
             let req = UntypedMessage::new("session/set_config_option", json!({"sessionId": sid.0, "configId": id, "value": value}))?;
             let r = cx.send_request(req).block_task().await?;
             let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/set_config_option", "params": {"configId": id, "value": value}});
-            let _ = writeln!(self.wire, "{line}");
+            self.wire_log(&format!("{line}\n"));
             if id == "mode" {
                 mode = r["configOptions"].as_array().into_iter().flatten().find(|o| o["id"] == "mode").and_then(|o| o["currentValue"].as_str().map(str::to_string));
             }
@@ -1175,7 +1181,7 @@ impl Turn {
             self.cancelled = false;
             tokens.set_turn_active(&self.session, turn, true);
             let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/prompt", "params": {"turn": turn, "text": text}});
-            let _ = writeln!(self.wire, "{line}");
+            self.wire_log(&format!("{line}\n"));
             let blocks = vec![ContentBlock::Text(TextContent::new(text.clone()))];
             let mut prompt_turn = cx.send_request(PromptRequest::new(sid.clone(), blocks)).block_task().boxed();
             let mut close_after: Option<CloseReason> = None;
@@ -1274,7 +1280,7 @@ impl Turn {
             self.cancelled = true;
             cx.send_notification(CancelNotification::new(sid.clone()))?;
             let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/cancel", "params": {}});
-            let _ = writeln!(self.wire, "{line}");
+            self.wire_log(&format!("{line}\n"));
         }
         self.cancel_pending();
         Ok(())
