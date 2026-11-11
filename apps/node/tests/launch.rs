@@ -1363,11 +1363,12 @@ mod plan {
         use super::*;
 
         const SSE: &str = include_str!("fixtures/gateway/openai_responses-sse.txt");
+        const MESSAGES_SSE: &str = include_str!("fixtures/gateway/anthropic_messages-sse.txt");
 
         type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
         /// Stands in for the gateway at the local URL: records each request's path and body and
-        /// answers the recorded Responses stream.
+        /// answers the recorded Messages stream under `/anthropic`, the Responses stream elsewhere.
         async fn gateway() -> (String, Seen) {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", l.local_addr().unwrap());
@@ -1396,8 +1397,9 @@ mod plan {
                             buf.extend_from_slice(&chunk[..n]);
                         }
                         let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        let sse = if path.starts_with("/anthropic/") { MESSAGES_SSE } else { SSE };
                         s.lock().unwrap().push((path, serde_json::from_slice(&buf[start..start + len]).unwrap_or(Value::Null)));
-                        let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{SSE}", SSE.len());
+                        let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}", sse.len());
                         let _ = sock.write_all(resp.as_bytes()).await;
                     });
                 }
@@ -1431,16 +1433,20 @@ mod plan {
             }
         }
 
-        /// One `Say hi.` turn of the real dsh under its plan launch, driven over ACP as the
-        /// supervisor drives it; every request the gateway got.
         async fn one_turn(model: &str, effort: Option<Effort>) -> Vec<(String, Value)> {
+            one_turn_from(model, effort, OPENAI).await
+        }
+
+        /// One `Say hi.` turn of the real dsh under its launch for `source`, driven over ACP as
+        /// the supervisor drives it; every request the gateway got.
+        async fn one_turn_from(model: &str, effort: Option<Effort>, source: Resolved) -> Vec<(String, Value)> {
             let dir = tempfile::tempdir().unwrap();
             let (home, repo) = (dir.path().join("home"), dir.path().join("repo"));
             std::fs::create_dir_all(home.join("tmp")).unwrap();
             std::fs::create_dir_all(&repo).unwrap();
             let (url, seen) = gateway().await;
             let at = At { paths: HarnessPaths { node_bin: common::node_bin(), harness_dir: HARNESS_DIR.into(), claude_bin: "/bin/false".into() }, home: &home, local: &url };
-            let l = plan_launch("dsh", model, effort, &ACCOUNT, OPENAI, &at).launch.unwrap();
+            let l = plan_launch("dsh", model, effort, &ACCOUNT, source, &at).launch.unwrap();
             for f in &l.home_files {
                 let p = home.join(&f.path);
                 std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1477,9 +1483,30 @@ mod plan {
         }
 
         fn responses(seen: &[(String, Value)]) -> Vec<&Value> {
-            let bodies: Vec<&Value> = seen.iter().filter(|(p, _)| p == "/openai/v1/responses").map(|(_, b)| b).collect();
-            assert!(!bodies.is_empty(), "no model call reached the gateway: {seen:?}");
+            calls(seen, "/openai/v1/responses")
+        }
+
+        fn calls<'a>(seen: &'a [(String, Value)], path: &str) -> Vec<&'a Value> {
+            let bodies: Vec<&Value> = seen.iter().filter(|(p, _)| p == path).map(|(_, b)| b).collect();
+            assert!(!bodies.is_empty(), "no model call reached the gateway at {path}: {seen:?}");
             bodies
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_gateway_dsh_session_on_an_openrouter_slug_reaches_the_gateway_with_that_slug() {
+            let seen = one_turn_from("openrouter/deepseek-v4.1-flash", Some(Effort::High), Resolved::Gateway).await;
+            for b in responses(&seen) {
+                assert_eq!((b["model"].as_str(), b["reasoning"]["effort"].as_str()), (Some("openrouter/deepseek-v4.1-flash"), Some("high")), "{b}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_gateway_dsh_session_on_deepseek_flash_keeps_the_messages_route() {
+            let seen = one_turn_from("deepseek-flash", Some(Effort::High), Resolved::Gateway).await;
+            for b in calls(&seen, "/anthropic/v1/messages") {
+                assert_eq!((b["model"].as_str(), b["output_config"]["effort"].as_str()), (Some("deepseek-flash"), Some("high")), "{b}");
+            }
+            assert!(seen.iter().all(|(p, _)| p.starts_with("/anthropic/")), "{seen:?}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
