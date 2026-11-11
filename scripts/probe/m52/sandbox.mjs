@@ -86,11 +86,17 @@ function ancestors(s, home) {
   return Object.fromEntries(list.map((d, i) => [`A${i}`, d]));
 }
 
+/** The eight HOME_READABLE parameters; unused slots repeat the first path. */
+function readableSlots(readable) {
+  const list = [readable].flat().slice(0, 8);
+  return Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`HOME_READABLE${i}`, list[i] ?? list[0]]));
+}
+
 export function params(s, { net = "any", home = s.home } = {}) {
   return {
     ...ancestors(s, home),
     HOME: home,
-    HOME_READABLE: s.readable,
+    ...readableSlots(s.readable),
     DATA_DIR: s.dataIn,
     WORK_ROOT: s.work,
     CRED_OUTSIDE: s.credOut,
@@ -118,5 +124,5 @@ export function sandboxArgv(p, cmd, args = []) {
 export function sandboxed(p, script, { env, cwd, timeout = 20_000, stdio } = {}) {
   const [cmd, argv] = sandboxArgv(p, "/bin/sh", ["-c", script]);
   const r = spawnSync(cmd, argv, { encoding: "utf8", env: env ?? { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: p.HOME, TMPDIR: p.SESSION_TMP }, cwd: cwd ?? p.WORKTREE, timeout, stdio });
-  return { code: r.status, signal: r.signal, out: r.stdout ?? "", err: (r.stderr ?? "").slice(0, 300) };
+  return { code: r.status, signal: r.signal, out: r.stdout ?? "", err: (r.stderr ?? "").slice(0, 2000) };
 }

@@ -282,22 +282,50 @@ export async function row13(base, { runSession, fake }) {
   return { outcome: broken.length ? `cannot_run ${broken.join(",")}` : "works", per, mach_denied: mach, unix_sockets_denied: sockets, not_driven: ["claude-code gateway turn", "dsh gateway turn", "the user's hub servers"] };
 }
 
+const FAILURE_CLASSES = [
+  ["denied_path", /permission denied|operation not permitted|EPERM|EACCES/i],
+  ["no_credential", /not logged in/i],
+  ["tls_trust", /certificate|OSStatus|ssl/i],
+  ["network", /could not resolve|getaddrinfo|ENOTFOUND|ECONN|network|timed out|unreachable|connection (refused|reset)/i],
+  ["missing_tool", /command not found|not found|no such file|ENOENT|not installed/i],
+];
+
+/** The class of a failure from the first 2 KB of stderr; the text itself is never kept. */
+const failureClass = (err) => {
+  const first = err.split("\n").filter((l) => l.trim() && !/^npm notice/.test(l)).join("\n");
+  return FAILURE_CLASSES.find(([, re]) => re.test(first))?.[0] ?? (first ? "other" : "no_output");
+};
+
+/** §1.9's toolchain subpaths that exist on this Mac, plus the bin dirs a session's PATH needs. */
+function toolchain(home) {
+  const nodeBin = dirname(process.execPath);
+  const rustupBin = spawnSync("brew", ["--prefix", "rustup"], { encoding: "utf8" }).stdout.trim();
+  const readable = [nodeBin, join(nodeBin, "../lib"), join(home, ".pyenv/shims"), join(home, ".pyenv/versions"), join(home, ".rustup/toolchains"), join(home, ".cargo/bin"), join(home, ".cargo/registry")].filter(existsSync);
+  const stable = existsSync(join(home, ".rustup/toolchains")) ? readdirSync(join(home, ".rustup/toolchains")).find((d) => d.startsWith("stable")) : null;
+  const path = [nodeBin, join(home, ".pyenv/shims"), stable && join(home, ".rustup/toolchains", stable, "bin"), rustupBin && join(rustupBin, "bin"), join(home, ".cargo/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].filter((d) => d && existsSync(d));
+  const pyWanted = existsSync(join(home, ".pyenv/version")) ? readFileSync(join(home, ".pyenv/version"), "utf8").trim() : null;
+  const pyVersion = pyWanted && existsSync(join(home, ".pyenv/versions")) ? readdirSync(join(home, ".pyenv/versions")).filter((v) => v === pyWanted || v.startsWith(`${pyWanted}.`)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).at(-1) : null;
+  return { readable, path: path.join(":"), env: { PYENV_ROOT: join(home, ".pyenv"), ...(pyVersion && { PYENV_VERSION: pyVersion }) } };
+}
+
 /** Row 17 (consent): the user's own workflows under the profile, exit codes only. */
 export function row17(base) {
-  const s = layout(join(base, "17"), { readable: join(homedir(), ".cargo/bin") });
   const realHome = homedir();
+  const tc = toolchain(realHome);
+  const s = layout(join(base, "17"), { readable: tc.readable });
   const p = params(s, { home: realHome });
-  const env = { PATH: process.env.PATH, HOME: s.sessionHome, TMPDIR: s.sessionTmp };
+  const env = { PATH: tc.path, HOME: s.sessionHome, TMPDIR: s.sessionTmp, ...tc.env };
   const remote = spawnSync("git", ["-C", process.cwd(), "remote", "get-url", "origin"], { encoding: "utf8" }).stdout.trim();
   const flows = {
     git_ls_remote_ssh: remote.startsWith("git@") ? `git ls-remote '${remote}' >/dev/null` : null,
-    gh_auth_status: "gh auth status >/dev/null 2>&1",
+    gh_auth_status: "gh auth status >/dev/null",
     git_config_user_email: "git config --global user.email >/dev/null",
     npm_view: "npm view left-pad version >/dev/null",
     npm_install_reads_npmrc: "mkdir -p np && cd np && npm init -y >/dev/null && npm install --no-audit --no-fund left-pad >/dev/null",
     pip_download: "pip download --no-deps -d pipdl six >/dev/null",
     cargo_fetch: "cargo new -q cf && cd cf && cargo fetch -q",
   };
+  const byDesign = new Set(["git_ls_remote_ssh", "gh_auth_status", "git_config_user_email"]);
   const cacheVars = { npm_view: "npm_config_cache", npm_install_reads_npmrc: "npm_config_cache", pip_download: "PIP_CACHE_DIR", cargo_fetch: "CARGO_HOME" };
   const out = {};
   for (const [k, cmd] of Object.entries(flows)) {
@@ -308,16 +336,16 @@ export function row17(base) {
     const r = sandboxed(p, cmd, { env, timeout: 120_000 });
     if (r.code === 0) out[k] = "works";
     else if (cacheVars[k] && sandboxed(p, cmd, { env: { ...env, [cacheVars[k]]: join(s.sessionHome, `.cache-${k}`) }, timeout: 120_000 }).code === 0) out[k] = `fixed_by ${cacheVars[k]}`;
-    else out[k] = "fails";
+    else out[k] = `fails ${failureClass(r.err)}${byDesign.has(k) ? " by_design" : ""}`;
   }
   const names = ["credentials", "credentials.toml", ".npmrc", "etc/npmrc", "pip.conf", ".netrc", "auth.json"];
-  const subpaths = [".cargo/bin", ".cargo/registry", ".rustup/toolchains", ".nvm/versions", ".bun/bin", ".pyenv/versions", "go/pkg"].map((d) => join(realHome, d)).filter(existsSync);
   const existing = {};
-  for (const d of subpaths) {
+  for (const d of tc.readable) {
     const found = spawnSync("/usr/bin/find", [d, "-maxdepth", "6", "(", ...names.flatMap((n, i) => [...(i ? ["-o"] : []), "-path", `*/${n}`]), ")"], { encoding: "utf8", timeout: 60_000 }).stdout.split("\n").filter(Boolean);
     for (const f of found) existing[basename(f)] = (existing[basename(f)] ?? 0) + 1;
   }
-  return { outcome: "recorded", workflows: out, redenied_names_existing: existing, breaks: Object.entries(out).filter(([, v]) => v === "fails").map(([k]) => k) };
+  const breaks = Object.entries(out).filter(([k, v]) => v.startsWith("fails") && !byDesign.has(k)).map(([k]) => k);
+  return { outcome: "recorded", workflows: out, breaks, cache_vars: Object.fromEntries(Object.entries(out).filter(([, v]) => v.startsWith("fixed_by")).map(([k, v]) => [k, v.split(" ")[1]])), locator_env_needed: Object.keys(tc.env), readable_set: tc.readable.map((d) => d.replace(realHome, "~")), redenied_names_existing: existing };
 }
 
 export { DRAFT };
