@@ -9,7 +9,7 @@ use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, Prov
 use alethio_node::hub::Hub;
 use alethio_node::hub::trust::TrustTable;
 use alethio_node::outbox::Store;
-use alethio_node::tokens::{Grant, Tokens};
+use alethio_node::tokens::{Grant, TokenRoute, Tokens};
 use alethio_node::{local_http, secrets};
 use alethio_protocol::*;
 use serde_json::{Value, json};
@@ -468,4 +468,36 @@ async fn a_call_after_the_session_fence_is_rejected_budget_and_not_sent() {
     let calls = r.calls(2).await;
     assert_eq!(calls[1].outcome, ModelCallOutcome::RejectedBudget);
     assert_eq!(r.seen.lock().unwrap().len(), 1, "the second call never went upstream");
+}
+
+#[tokio::test]
+async fn a_gateway_token_resolves_its_one_model_and_its_harness_s_helper_names_as_in_m5_1() {
+    let r = rig(canned("anthropic_messages-json.json"), None).await;
+    let mut own = anthropic_req(false);
+    own["model"] = json!("deepseek-flash");
+    assert_eq!(r.post("/anthropic/v1/messages", &own).await.status(), 200);
+    let mut helper = anthropic_req(false);
+    helper["model"] = json!("claude-3-5-haiku-latest");
+    assert_eq!(r.post("/anthropic/v1/messages", &helper).await.status(), 200);
+    let mut other = anthropic_req(false);
+    other["model"] = json!("alias");
+    assert_eq!(r.post("/anthropic/v1/messages", &other).await.status(), 403);
+    let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for s in &seen {
+        assert_eq!(serde_json::from_slice::<Value>(&s.body).unwrap()["model"], "deepseek-flash");
+    }
+}
+
+#[tokio::test]
+async fn a_plan_token_with_no_plan_route_resolves_nothing() {
+    let mut r = rig(canned("anthropic_messages-json.json"), None).await;
+    let grant = Grant { session: r.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), route: TokenRoute::Plan, models: vec!["deepseek-flash".into(), "alias".into()] };
+    r.token = r.tokens.mint(grant).expose().to_string();
+    for model in ["deepseek-flash", "alias", "claude-3-5-haiku-latest"] {
+        let mut req = anthropic_req(false);
+        req["model"] = json!(model);
+        assert_eq!(r.post("/anthropic/v1/messages", &req).await.status(), 404, "{model}");
+    }
+    assert!(r.seen.lock().unwrap().is_empty(), "nothing went upstream");
 }

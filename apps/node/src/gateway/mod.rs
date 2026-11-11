@@ -25,7 +25,7 @@ use crate::local_http::{Body, full, json_response, streaming};
 use crate::mapping::fit;
 use crate::outbox::{Draft, Store, now_rfc3339};
 use crate::secrets::ProviderSecrets;
-use crate::tokens::{Grant, Tokens, lock_recover};
+use crate::tokens::{Grant, TokenRoute, Tokens, lock_recover};
 use pricing::PriceTable;
 use wire::{SseReader, invariant, request_tools, spec};
 
@@ -80,10 +80,16 @@ impl GatewayProfile {
         self.providers.iter().find(|p| &p.id == id)
     }
 
-    /// A gateway model by id, or a helper name of this harness mapped to the session's model.
+    /// A keyed gateway model by id, or a helper name of this harness mapped to the session's
+    /// model. A `Plan` token resolves against plan routes only, and none exist until B2a.
     fn resolve(&self, requested: &str, grant: &Grant) -> Option<&ModelRoute> {
-        let by_id = |id: &str| self.models.iter().find(|m| m.id == id);
-        by_id(requested).or_else(|| self.helper_models.iter().any(|h| h.harness == grant.harness && glob(&h.pattern, requested)).then(|| grant.models.first().and_then(|m| by_id(m))).flatten())
+        match grant.route {
+            TokenRoute::Gateway => {
+                let by_id = |id: &str| self.models.iter().find(|m| m.id == id);
+                by_id(requested).or_else(|| self.helper_models.iter().any(|h| h.harness == grant.harness && glob(&h.pattern, requested)).then(|| grant.models.first().and_then(|m| by_id(m))).flatten())
+            }
+            TokenRoute::Plan => None,
+        }
     }
 }
 
@@ -419,7 +425,7 @@ impl Gateway {
         let Some(route) = route else {
             return refuse(self, r, StatusCode::NOT_FOUND, ModelCallOutcome::GatewayError, "model_not_found");
         };
-        if grant.models.first() != Some(&route.id) {
+        if !grant.models.contains(&route.id) {
             return refuse(self, r, StatusCode::FORBIDDEN, ModelCallOutcome::RejectedScope, "model_out_of_scope");
         }
         let mut r = r;
