@@ -27,6 +27,7 @@ export const PLAN_DATA = Object.freeze({
   refresh_wait_s: 10,
   refresh_when_left_s: 120,
   unavailable_recheck_s: 2,
+  unavailable_recheck_max_s: 4,
   unknown_retry_after_s: 3,
   pause_after_usage_limit_s: 4,
 });
