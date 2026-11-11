@@ -1056,4 +1056,13 @@ mod selftest {
         assert_eq!(leftovers, Vec::<String>::new(), "each run removes its scratch session");
         assert!(!t.node.data_dir.join("sandbox-canary").exists());
     }
+
+    #[tokio::test]
+    async fn self_tests_of_launches_started_together_all_pass() {
+        let t = Tree::new(DataDir::InHome);
+        let sb = sandbox(&t);
+        let runs = futures::future::join_all((0..6).map(|_| sb.self_test())).await;
+        assert_eq!(runs, vec![SandboxHealth::Ok; 6]);
+        assert_eq!(sb.health(), SandboxHealth::Ok);
+    }
 }
