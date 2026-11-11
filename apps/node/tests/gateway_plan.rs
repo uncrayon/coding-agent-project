@@ -511,9 +511,11 @@ mod routes {
         let r = rig("plan-gw-cannot", &["gpt-5.5", "gpt-6-sol"], true).await;
         let (session, keyed) = r.gateway_token("deepseek-flash");
         let (status, body) = status_and_body(r.post(&keyed, &plan_req("gpt-6-sol")).await).await;
-        assert_eq!((status, body["error"]["type"].clone()), (404, json!("model_not_found")), "a Gateway token resolves against keyed routes only");
+        assert_eq!((status, body["error"]["type"].clone()), (403, json!("model_out_of_scope")), "a Gateway token resolves against keyed routes only, and a plan slug is out of its scope (§1.5)");
+        let (status, body) = status_and_body(r.post(&keyed, &plan_req("no-such-model")).await).await;
+        assert_eq!((status, body["error"]["type"].clone()), (404, json!("model_not_found")), "an id on neither route");
         assert_eq!((r.responses().len(), r.keyed_hits.load(Ordering::SeqCst)), (0, 0));
-        assert_eq!(r.calls(&session, 1).await[0].outcome, ModelCallOutcome::GatewayError);
+        assert_eq!(r.calls(&session, 2).await.iter().map(|c| c.outcome).collect::<Vec<_>>(), [ModelCallOutcome::RejectedScope, ModelCallOutcome::GatewayError]);
     }
 
     #[tokio::test]
@@ -521,11 +523,11 @@ mod routes {
         let r = rig("plan-cannot-keyed", &["gpt-5.5", "gpt-6-sol"], true).await;
         let (session, plan) = r.plan_token(&["gpt-5.5", "deepseek-flash"]);
         let (status, body) = status_and_body(r.post(&plan, &plan_req("deepseek-flash")).await).await;
-        assert_eq!((status, body["error"]["type"].clone()), (404, json!("model_not_found")), "a Plan token resolves against plan routes only, even for a keyed id its grant names");
+        assert_eq!((status, body["error"]["type"].clone()), (403, json!("model_out_of_scope")), "a Plan token resolves against plan routes only, even for a keyed id its grant names (§1.5)");
         let (status, body) = status_and_body(r.post(&plan, &plan_req("gpt-6-sol")).await).await;
         assert_eq!((status, body["error"]["type"].clone()), (403, json!("model_out_of_scope")), "a listed slug the grant does not name");
         assert_eq!((r.responses().len(), r.keyed_hits.load(Ordering::SeqCst)), (0, 0));
-        assert_eq!(r.calls(&session, 2).await.iter().map(|c| c.outcome).collect::<Vec<_>>(), [ModelCallOutcome::GatewayError, ModelCallOutcome::RejectedScope]);
+        assert_eq!(r.calls(&session, 2).await.iter().map(|c| c.outcome).collect::<Vec<_>>(), [ModelCallOutcome::RejectedScope, ModelCallOutcome::RejectedScope]);
     }
 
     #[tokio::test]
