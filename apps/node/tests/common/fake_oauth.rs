@@ -56,6 +56,8 @@ pub struct OauthScript {
     /// The token endpoint answers 400 with this `error`.
     pub token_error: Option<String>,
     pub revoke_status: u16,
+    /// How long the revocation endpoint holds its answer after it recorded the request.
+    pub revoke_hold_ms: u64,
     /// Replaces the OpenID configuration document.
     pub discovery: Option<Value>,
     /// Paths answered with a 302 to the location.
@@ -71,6 +73,7 @@ impl Default for OauthScript {
             scope: format!("openid profile email offline_access resource.invoke {PLAN_SCOPE}"),
             token_error: None,
             revoke_status: 200,
+            revoke_hold_ms: 0,
             discovery: None,
             redirects: HashMap::new(),
         }
@@ -171,6 +174,8 @@ impl FakeOauth {
                 tokio::spawn(async move {
                     let Some((method, target, body)) = read_request(&mut sock).await else { return };
                     let (status, headers, body) = answer(&u, &s, &method, &target, &body);
+                    let hold = if target.starts_with("/oauth/revoke") { s.lock().unwrap().script.revoke_hold_ms } else { 0 };
+                    tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
                     let mut head = format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n", body.len());
                     for (k, v) in headers {
                         head.push_str(&format!("{k}: {v}\r\n"));

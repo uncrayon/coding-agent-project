@@ -34,17 +34,22 @@ fn wrapped() -> &'static PlanConfig {
 type Steps<'a> = Pin<Box<dyn Stream<Item = SignInStep> + 'a>>;
 
 /// Every test's `KeyStore`: the key it makes on the first `create`, an answer the test forces,
-/// and a switch that holds every read until cleared.
+/// and a switch that holds every read until cleared. It counts its calls.
 #[derive(Default)]
 struct FakeKeys {
     key: std::sync::Mutex<Option<[u8; 32]>>,
     answer: std::sync::Mutex<Option<KeyError>>,
     blocked: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicU32,
 }
 
 impl FakeKeys {
     fn answer(&self, a: Option<KeyError>) {
         *self.answer.lock().unwrap() = a;
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -53,6 +58,7 @@ struct Keys(Arc<FakeKeys>);
 impl KeyStore for Keys {
     fn key(&self, create: bool) -> Result<zeroize::Zeroizing<[u8; 32]>, KeyError> {
         use std::sync::atomic::Ordering::SeqCst;
+        self.0.calls.fetch_add(1, SeqCst);
         while self.0.blocked.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -369,7 +375,7 @@ mod signin {
         }
 
         #[tokio::test]
-        async fn an_endpoint_on_another_host_fails_closed() {
+        async fn an_endpoint_off_the_two_pinned_hosts_or_a_token_or_revocation_endpoint_off_the_issuers_host_fails_closed() {
             let r = rig().await;
             let decoy = FakeOauth::start().await;
             for key in ["authorization_endpoint", "token_endpoint", "revocation_endpoint", "jwks_uri"] {
@@ -1408,5 +1414,296 @@ mod storage").unwrap();
                 assert!(!calls.is_empty() && calls.iter().all(|l| !l.contains("Keychain")), "{f} builds every broker on a fake: {calls:?}");
             }
         }
+    }
+}
+
+mod signout {
+    use super::*;
+    use rusqlite::types::Value::{Blob, Integer, Null};
+    use storage::{column, newest, set_column, text};
+
+    async fn begin(broker: &ChatgptBroker, o: SignOutOpts) -> Result<alethio_node::logins::chatgpt::SignOutTicket, SignOutError> {
+        let gate = tokio::sync::Mutex::new(());
+        let guard = LaunchGuard(gate.lock().await);
+        broker.begin_sign_out(o, &guard).await
+    }
+
+    const ANYWAY: SignOutOpts = SignOutOpts { forget_registration: false, without_revoking: true };
+    const FORGET: SignOutOpts = SignOutOpts { forget_registration: true, without_revoking: false };
+
+    /// Signed in once, then `invalid_client` on the saved id: `Expired { reregister: true }`.
+    async fn reregister(r: &Rig) {
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        r.fake.script(|s| s.token_error = Some("invalid_client".into()));
+        assert_eq!(r.sign_in().await, Err((exchange("invalid_client"), false)));
+        r.fake.script(|s| s.token_error = None);
+        assert_eq!(r.broker.login_state(), LoginState::Expired);
+    }
+
+    fn revokes(r: &Rig) -> usize {
+        r.fake.seen("/oauth/revoke").len()
+    }
+
+    #[tokio::test]
+    async fn on_login_state_grant_and_sign_out_offered_follow_the_state_table_in_every_state() {
+        use GrantPresence::{Stored, Unreadable};
+        use LoginState::{Expired, NotEligible, SignedIn, SignedOut, Unavailable};
+        let read = |b: &ChatgptBroker| (b.login_state(), b.on(), b.grant(), b.sign_out_offered(), b.detail());
+        let none = GrantPresence::None;
+        let mut r = rig().await;
+        let loading = new_broker(r.dir.path(), &r.fake.url, r.cfg, Arc::default(), &r.keys);
+        assert_eq!(read(&loading), (Unavailable, true, Unreadable, true, None), "not yet loaded at boot");
+        assert_eq!(read(&r.broker), (SignedOut, false, none, false, None), "signed_out");
+        let (mut steps, _) = r.begin().await;
+        assert_eq!(read(&r.broker), (SignedOut, true, none, false, None), "signing_in from signed_out");
+        r.broker.cancel().await;
+        next(&mut steps).await;
+        drop(steps);
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(read(&r.broker), (SignedIn, true, Stored(StorageKind::Plain), true, None), "signed_in");
+        let ticket = begin(&r.broker, SignOutOpts::default()).await.ok().unwrap();
+        assert_eq!(read(&r.broker), (SignedOut, true, Stored(StorageKind::Plain), false, None), "signing_out");
+        assert_eq!(r.broker.finish_sign_out(ticket).await, Ok(()));
+        r.fake.script(|s| s.token_error = Some("invalid_client".into()));
+        assert_eq!(r.sign_in().await, Err((exchange("invalid_client"), false)));
+        r.fake.script(|s| s.token_error = None);
+        assert_eq!(read(&r.broker), (Expired, true, none, true, None), "expired");
+        let (mut steps, _) = r.begin().await;
+        assert_eq!(read(&r.broker), (Expired, true, none, false, None), "signing_in from expired");
+        r.broker.cancel().await;
+        next(&mut steps).await;
+        drop(steps);
+        r.fake.script(|s| s.scope = "openid offline_access".into());
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(read(&r.broker), (NotEligible, true, Stored(StorageKind::Plain), true, None), "not_eligible");
+        set_column(&r.login_db(), "storage", "rot13");
+        r.restart().await;
+        assert_eq!(read(&r.broker), (Unavailable, true, Unreadable, true, None), "row unreadable");
+
+        let mut r = rig_with(wrapped()).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(read(&r.broker), (SignedIn, true, Stored(StorageKind::Wrapped), true, None), "signed_in, wrapped");
+        r.keys.answer(Some(KeyError::Locked));
+        r.restart().await;
+        assert_eq!(read(&r.broker), (Unavailable, true, Stored(StorageKind::Wrapped), true, Some(LoginDetail::Locked)), "locked");
+        r.keys.answer(Some(KeyError::Gone));
+        r.restart().await;
+        assert_eq!(read(&r.broker), (Unavailable, true, Stored(StorageKind::Wrapped), true, Some(LoginDetail::KeyGone)), "locked, gone");
+    }
+
+    #[tokio::test]
+    async fn sign_out_from_signed_out_or_expired_revokes_nothing_and_with_forget_registration_forgets_the_registration_and_the_account() {
+        let r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(revokes(&r), 1);
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!((revokes(&r), column(&r.login_db(), "client_id")), (1, text("oaiapp_fake1")), "signed_out changes nothing");
+        assert_eq!(sign_out(&r.broker, FORGET).await, Ok(()));
+        assert_eq!((revokes(&r), column(&r.login_db(), "client_id"), column(&r.login_db(), "account")), (1, Null, Null));
+        r.fake.script(|s| s.sub = "user-b".into());
+        assert_eq!(r.sign_in().await, Ok(()), "another account, once the binding is forgotten");
+        assert_eq!(r.authorizes().last().unwrap().params["client_id"], PLACEHOLDER);
+
+        let r = rig().await;
+        reregister(&r).await;
+        let revoked = revokes(&r);
+        assert_eq!(sign_out(&r.broker, FORGET).await, Ok(()));
+        assert_eq!(revokes(&r), revoked, "expired holds no token");
+        assert_eq!((column(&r.login_db(), "client_id"), column(&r.login_db(), "account")), (Null, Null));
+        r.fake.script(|s| s.sub = "user-b".into());
+        assert_eq!(r.sign_in().await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn sign_out_from_expired_moves_to_signed_out_and_on_turns_false() {
+        let mut r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        set_column(&r.login_db(), "status", "expired");
+        r.restart().await;
+        assert_eq!((r.broker.login_state(), r.broker.on()), (LoginState::Expired, true));
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!((r.broker.login_state(), r.broker.on()), (LoginState::SignedOut, false));
+        assert_eq!((revokes(&r), column(&r.login_db(), "status"), column(&r.login_db(), "client_id")), (1, text("ok"), text("oaiapp_fake1")));
+        r.restart().await;
+        assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn while_the_key_is_only_locked_sign_out_answers_locked_and_deletes_nothing_until_without_revoking_which_is_ignored_in_every_other_state() {
+        let mut r = rig_with(wrapped()).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let sealed = column(&r.login_db(), "refresh");
+        r.keys.answer(Some(KeyError::Locked));
+        r.restart().await;
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Err(SignOutError::Locked));
+        assert_eq!(sign_out(&r.broker, FORGET).await, Err(SignOutError::Locked));
+        assert_eq!((r.broker.detail(), column(&r.login_db(), "refresh")), (Some(LoginDetail::Locked), sealed), "nothing deleted");
+        assert_eq!(sign_out(&r.broker, ANYWAY).await, Err(SignOutError::RevokeFailed));
+        assert_eq!((r.broker.login_state(), r.broker.on(), column(&r.login_db(), "refresh")), (LoginState::SignedOut, false, Null));
+        assert_eq!((revokes(&r), column(&r.login_db(), "client_id")), (0, text("oaiapp_fake1")), "deleted unrevoked, registration kept");
+
+        let r = rig().await;
+        assert_eq!(sign_out(&r.broker, ANYWAY).await, Ok(()), "signed_out");
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(sign_out(&r.broker, ANYWAY).await, Ok(()), "signed_in revokes as usual");
+        r.assert_revoked_last("oaiapp_fake1");
+        reregister(&r).await;
+        assert_eq!(sign_out(&r.broker, ANYWAY).await, Ok(()), "expired");
+        r.fake.script(|s| s.scope = "openid offline_access".into());
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(sign_out(&r.broker, ANYWAY).await, Ok(()), "not_eligible revokes as usual");
+        r.assert_revoked_last("oaiapp_fake2");
+    }
+
+    #[tokio::test]
+    async fn a_build_that_cannot_read_a_wrapped_row_is_locked_gone_and_its_sign_out_reports_revoke_failed() {
+        for (why, missing, build) in [("plain build", None, config(|_| {})), ("key item gone", Some(KeyError::Gone), wrapped())] {
+            let mut r = rig_with(wrapped()).await;
+            assert_eq!(r.sign_in().await, Ok(()));
+            r.keys.answer(missing);
+            r.restart_as(build).await;
+            assert_eq!(r.broker.detail(), Some(LoginDetail::KeyGone), "{why}");
+            assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Err(SignOutError::RevokeFailed), "{why}");
+            assert_eq!((r.broker.login_state(), r.broker.on(), r.broker.detail()), (LoginState::SignedOut, false, None), "{why}");
+            assert_eq!((revokes(&r), column(&r.login_db(), "refresh"), column(&r.login_db(), "storage")), (0, Null, Null), "{why}");
+            r.keys.answer(None);
+            assert_eq!(r.sign_in().await, Ok(()), "{why}: a new sign-in");
+            assert_eq!(r.authorizes().last().unwrap().params["client_id"], "oaiapp_fake1", "{why}: the registration was kept");
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_during_an_attempt_cancels_it_first() {
+        let r = rig().await;
+        let (mut steps, _) = r.begin().await;
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+        assert_eq!((r.broker.login_state(), r.broker.on()), (LoginState::SignedOut, false));
+
+        reregister(&r).await;
+        let (mut steps, url) = r.begin().await;
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
+        assert_eq!(outcome(next(&mut steps).await), Err((SignInError::Cancelled, false)));
+        assert_eq!((r.broker.login_state(), r.broker.on()), (LoginState::SignedOut, false), "then acted on the prior expired state");
+        assert_eq!(r.fake.approve(&url).await, 0, "the attempt's listener is closed");
+        assert_eq!(column(&r.login_db(), "client_id"), Null, "the refused client id went with it");
+    }
+
+    #[tokio::test]
+    async fn sign_out_during_a_sign_out_is_busy() {
+        let r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let ticket = begin(&r.broker, SignOutOpts::default()).await.ok().unwrap();
+        assert_eq!(begin(&r.broker, SignOutOpts::default()).await.err(), Some(SignOutError::Busy));
+        assert_eq!(begin(&r.broker, ANYWAY).await.err(), Some(SignOutError::Busy));
+        assert_eq!(r.broker.finish_sign_out(ticket).await, Ok(()));
+        assert_eq!(revokes(&r), 1);
+    }
+
+    #[tokio::test]
+    async fn begin_sign_out_makes_no_network_or_keychain_call() {
+        let mut r = rig_with(wrapped()).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let (requests, reads) = (r.fake.all_seen().len(), r.keys.calls());
+        let ticket = begin(&r.broker, SignOutOpts::default()).await.ok().unwrap();
+        assert_eq!((r.fake.all_seen().len(), r.keys.calls()), (requests, reads));
+        assert_eq!(r.broker.finish_sign_out(ticket).await, Ok(()));
+        assert_eq!((r.fake.all_seen().len(), r.keys.calls()), (requests + 2, reads), "finish fetched the configuration and revoked");
+
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.keys.answer(Some(KeyError::Locked));
+        r.restart().await;
+        let (requests, reads) = (r.fake.all_seen().len(), r.keys.calls());
+        assert_eq!(begin(&r.broker, SignOutOpts::default()).await.err(), Some(SignOutError::Locked));
+        assert!(begin(&r.broker, ANYWAY).await.is_ok());
+        assert_eq!((r.fake.all_seen().len(), r.keys.calls()), (requests, reads), "nor from locked");
+    }
+
+    #[tokio::test]
+    async fn sign_out_revokes_only_the_refresh_token_with_token_type_hint_then_deletes_and_keeps_the_registration() {
+        let r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [access, refresh, id_token] = newest(&r);
+        r.fake.script(|s| s.revoke_hold_ms = 600);
+        let ticket = begin(&r.broker, SignOutOpts::default()).await.ok().unwrap();
+        assert_eq!(column(&r.login_db(), "pending_sign_out"), Integer(1), "step 1 marks the row");
+        let (finished, ()) = tokio::join!(r.broker.finish_sign_out(ticket), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(revokes(&r), 1, "the revocation is out");
+            assert_eq!(column(&r.login_db(), "refresh"), Blob(refresh.clone().into_bytes()), "and the grant is not deleted yet");
+        });
+        assert_eq!(finished, Ok(()));
+        let seen = r.fake.seen("/oauth/revoke");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("client_id", "oaiapp_fake1"), ("token", refresh.as_str()), ("token_type_hint", "refresh_token")]);
+        let sent: Vec<String> = r.fake.all_seen().iter().flat_map(|s| s.params.values().cloned()).collect();
+        assert!(!sent.contains(&access) && !sent.contains(&id_token), "no other token is sent anywhere");
+        assert_eq!((column(&r.login_db(), "refresh"), column(&r.login_db(), "pending_sign_out"), column(&r.login_db(), "client_id")), (Null, Integer(0), text("oaiapp_fake1")));
+        r.fake.script(|s| s.revoke_hold_ms = 0);
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.authorizes().last().unwrap().params["client_id"], "oaiapp_fake1");
+    }
+
+    #[tokio::test]
+    async fn forget_registration_forgets_the_client_id_and_account() {
+        let r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert!(matches!(column(&r.login_db(), "account"), Blob(a) if a.len() == 32));
+        assert_eq!(sign_out(&r.broker, FORGET).await, Ok(()));
+        r.assert_revoked_last("oaiapp_fake1");
+        assert_eq!((column(&r.login_db(), "client_id"), column(&r.login_db(), "issuer"), column(&r.login_db(), "account")), (Null, Null, Null));
+        assert!(matches!(column(&r.login_db(), "host_id"), rusqlite::types::Value::Text(h) if h.starts_with("urn:uuid:")), "the host identity stays");
+        r.fake.script(|s| s.sub = "user-b".into());
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.authorizes().last().unwrap().params["client_id"], PLACEHOLDER);
+        assert_eq!(r.fake.seen("/oauth/token").last().unwrap().params["client_id"], "oaiapp_fake2");
+    }
+
+    #[tokio::test]
+    async fn a_failed_revocation_still_deletes_and_reports_revoke_failed() {
+        let mut r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [_, refresh, _] = newest(&r);
+        r.fake.script(|s| s.revoke_status = 503);
+        assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Err(SignOutError::RevokeFailed));
+        assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh);
+        assert_eq!((r.broker.login_state(), r.broker.on(), column(&r.login_db(), "refresh")), (LoginState::SignedOut, false, Null));
+        r.restart().await;
+        assert_eq!(r.broker.login_state(), LoginState::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_marked_before_a_crash_finishes_at_start() {
+        let mut r = rig().await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        let [_, refresh, _] = newest(&r);
+        assert!(begin(&r.broker, SignOutOpts::default()).await.is_ok(), "marked, then the node stops");
+        r.restart().await;
+        assert_eq!((r.broker.login_state(), r.broker.on(), r.broker.detail()), (LoginState::SignedOut, false, None));
+        assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh);
+        assert_eq!((column(&r.login_db(), "refresh"), column(&r.login_db(), "pending_sign_out")), (Null, Integer(0)));
+
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert!(begin(&r.broker, SignOutOpts::default()).await.is_ok(), "marked, then the node stops");
+        set_column(&r.login_db(), "status", "refresh_stopped");
+        r.restart().await;
+        assert_eq!((r.broker.login_state(), r.broker.detail()), (LoginState::SignedOut, Some(LoginDetail::RevokeFailed)), "unproven");
+        assert_eq!(revokes(&r), 2, "still revoked once");
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.broker.detail(), None, "until the next sign-in");
+
+        let mut r = rig_with(wrapped()).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert!(begin(&r.broker, SignOutOpts::default()).await.is_ok(), "marked, then the node stops");
+        r.keys.answer(Some(KeyError::Locked));
+        r.restart().await;
+        assert_eq!((r.broker.detail(), r.broker.on(), column(&r.login_db(), "pending_sign_out")), (Some(LoginDetail::Locked), true, Integer(1)), "a locked key keeps the marker");
+        assert_eq!(revokes(&r), 0);
+        r.keys.answer(None);
+        assert_eq!(r.broker.check().await, LoginState::SignedOut, "a check that reads the key finishes it");
+        assert_eq!((revokes(&r), column(&r.login_db(), "refresh"), column(&r.login_db(), "pending_sign_out")), (1, Null, Integer(0)));
     }
 }
