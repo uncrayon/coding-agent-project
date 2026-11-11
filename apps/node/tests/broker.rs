@@ -1,5 +1,5 @@
-//! The ChatGPT broker (M5.2 §1.7): sign-in (unit B1a), storage and sign-out (B1b) against the
-//! in-process fake OAuth server.
+//! The ChatGPT broker (M5.2 §1.7): sign-in (unit B1a), storage and sign-out (B1b), the refresh
+//! and the models cache (B1c) against the in-process fake OpenAI.
 #![cfg(feature = "test-fake-upstream")]
 
 mod common;
@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alethio_node::gateway::plan::{AccountBinding, PlanConfig, Reregistration};
+use alethio_node::gateway::plan::{AccountBinding, AfterSecondUnknown, PlanConfig, RefreshBackoff, Reregistration};
 use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, GrantPresence, KeyError, KeyStore, StorageKind};
 use alethio_node::logins::{Consent, LaunchGuard, SignInError, SignInStep, SignOutError, SignOutOpts};
 use alethio_node::redact::Redactor;
@@ -1133,6 +1133,14 @@ mod storage {
         r.restart().await;
         assert!(scrubbed(&r.redactor, &refresh), "boot gave the new redactor the stored refresh token");
         assert!(!scrubbed(&r.redactor, &access), "and nothing it does not hold");
+        r.broker.check().await;
+        assert_eq!(r.fake.refreshes().len(), 1);
+        let tokens = r.fake.tokens();
+        let [access, refresh] = [&tokens[tokens.len() - 2], &tokens[tokens.len() - 1]];
+        assert_eq!(column(&r.login_db(), "refresh"), rusqlite::types::Value::Blob(refresh.clone().into_bytes()), "the refresh committed");
+        for t in [access, refresh] {
+            assert!(scrubbed(&r.redactor, t), "the refresh gave the redactor {t}");
+        }
     }
 
     #[test]
@@ -1306,8 +1314,11 @@ mod storage {
             assert_eq!(r.broker.check().await, LoginState::SignedIn);
             assert_eq!((r.broker.detail(), r.broker.grant()), (None, GrantPresence::Stored(StorageKind::Wrapped)));
             assert_eq!(r.redactor.text(&refresh).0, alethio_node::redact::SECRET, "the opened token went to the redactor");
+            let refreshes = r.fake.refreshes();
+            assert_eq!((refreshes.len(), refreshes[0].params["refresh_token"].as_str()), (1, refresh.as_str()), "one refresh, with the opened token");
+            assert_eq!((column(&r.login_db(), "storage"), column(&r.login_db(), "generation")), (text("wrapped"), rusqlite::types::Value::Integer(2)));
             assert_eq!(sign_out(&r.broker, SignOutOpts::default()).await, Ok(()));
-            assert_eq!(r.fake.seen("/oauth/revoke")[0].params["token"], refresh);
+            assert_eq!(&r.fake.seen("/oauth/revoke")[0].params["token"], r.fake.refresh_tokens().last().unwrap(), "the refreshed token, unwrapped");
 
             assert_eq!(r.sign_in().await, Ok(()));
             r.keys.answer(Some(KeyError::Locked));
@@ -1705,5 +1716,264 @@ mod signout {
         r.keys.answer(None);
         assert_eq!(r.broker.check().await, LoginState::SignedOut, "a check that reads the key finishes it");
         assert_eq!((revokes(&r), column(&r.login_db(), "refresh"), column(&r.login_db(), "pending_sign_out")), (1, Null, Integer(0)));
+    }
+}
+
+mod refresh {
+    use super::*;
+    use rusqlite::types::Value::{Blob, Integer, Null};
+    use storage::{column, text};
+
+    /// No backoff unless a test sets one, and the one retry a second after an unknown outcome.
+    pub(super) fn quick(f: impl FnOnce(&mut PlanConfig)) -> &'static PlanConfig {
+        config(|c| {
+            c.refresh_backoff = RefreshBackoff { first_s: 0, max_s: 0 };
+            c.unknown_retry_after_s = 1;
+            f(c);
+        })
+    }
+
+    /// Signed in, then restarted: the grant is stored and no access token is held, so the next
+    /// check refreshes.
+    pub(super) async fn without_access(cfg: &'static PlanConfig) -> Rig {
+        let mut r = rig_with(cfg).await;
+        assert_eq!(r.sign_in().await, Ok(()));
+        r.restart().await;
+        r
+    }
+
+    pub(super) fn in_flight(r: &Rig) -> rusqlite::types::Value {
+        column(&r.login_db(), "refresh_in_flight")
+    }
+
+    pub(super) fn stored(r: &Rig) -> rusqlite::types::Value {
+        column(&r.login_db(), "refresh")
+    }
+
+    pub(super) fn blob(token: &str) -> rusqlite::types::Value {
+        Blob(token.as_bytes().to_vec())
+    }
+
+    pub(super) fn sent_tokens(r: &Rig) -> Vec<String> {
+        r.fake.refreshes().iter().map(|s| s.params["refresh_token"].clone()).collect()
+    }
+
+    pub(super) async fn pause(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    #[tokio::test]
+    async fn a_connect_or_tls_failure_is_retried_under_the_backoff() {
+        let r = without_access(quick(|c| c.refresh_backoff = RefreshBackoff { first_s: 1, max_s: 4 })).await;
+        let first = r.fake.refresh_tokens()[0].clone();
+        r.fake.pause();
+        r.broker.check().await;
+        r.fake.resume().await;
+        assert_eq!((r.fake.refreshes().len(), stored(&r), in_flight(&r)), (0, blob(&first), Null), "not sent, and the attempt is cleared");
+        r.broker.check().await;
+        assert_eq!((r.fake.refreshes().len(), r.broker.detail()), (0, Some(LoginDetail::Backoff)), "the backoff holds the next attempt");
+        pause(1100).await;
+        r.broker.check().await;
+        assert_eq!(sent_tokens(&r), [first], "retried with the same token once the backoff allows");
+        assert_eq!((stored(&r), column(&r.login_db(), "generation"), r.broker.detail()), (blob(&r.fake.refresh_tokens()[1]), Integer(2), None));
+    }
+
+    #[tokio::test]
+    async fn a_connection_dropped_mid_request_is_an_unknown_outcome_and_is_retried_exactly_once() {
+        let r = without_access(quick(|_| {})).await;
+        r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Drop { rotated: false }));
+        r.broker.check().await;
+        assert_eq!(r.fake.refreshes().len(), 1);
+        assert!(matches!(in_flight(&r), rusqlite::types::Value::Text(t) if t.starts_with("1 ")), "pending keeps refresh_in_flight: {:?}", in_flight(&r));
+        pause(1500).await;
+        let first = r.fake.refresh_tokens()[0].clone();
+        assert_eq!(sent_tokens(&r), [first.clone(), first], "one retry, with the same token");
+        assert_eq!((stored(&r), in_flight(&r)), (blob(&r.fake.refresh_tokens()[1]), Null));
+        pause(1500).await;
+        assert_eq!(r.fake.refreshes().len(), 2, "exactly once");
+    }
+
+    #[tokio::test]
+    async fn a_second_unknown_outcome_keeps_the_token_and_backs_off_and_refresh_token_reused_then_expires() {
+        let r = without_access(quick(|c| {
+            c.after_second_unknown = AfterSecondUnknown::Retry;
+            c.refresh_backoff = RefreshBackoff { first_s: 1, max_s: 2 };
+        }))
+        .await;
+        let first = r.fake.refresh_tokens()[0].clone();
+        r.fake.script(|s| s.refresh.extend([RefreshAnswer::Drop { rotated: true }, RefreshAnswer::Drop { rotated: false }]));
+        r.broker.check().await;
+        pause(1500).await;
+        assert_eq!(sent_tokens(&r), [first.clone(), first.clone()]);
+        assert_eq!((stored(&r), in_flight(&r), column(&r.login_db(), "status")), (blob(&first), Null, text("ok")), "the token is kept");
+        r.broker.check().await;
+        assert_eq!((r.fake.refreshes().len(), r.broker.detail()), (2, Some(LoginDetail::Backoff)), "and backs off");
+        pause(2100).await;
+        assert_eq!(r.broker.check().await, LoginState::Expired);
+        assert_eq!(sent_tokens(&r), [first.clone(), first.clone(), first], "the fake had rotated it at the first attempt");
+        assert_eq!((stored(&r), in_flight(&r), column(&r.login_db(), "status")), (Null, Null, text("expired")));
+    }
+
+    #[tokio::test]
+    async fn invalid_refresh_token_and_refresh_token_expired_are_terminal() {
+        for code in ["invalid_refresh_token", "refresh_token_expired"] {
+            let mut r = without_access(quick(|_| {})).await;
+            r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Status(400, json!({"error": code}))));
+            assert_eq!(r.broker.check().await, LoginState::Expired, "{code}");
+            assert_eq!((stored(&r), in_flight(&r), column(&r.login_db(), "status")), (Null, Null, text("expired")), "{code}");
+            assert_eq!((r.broker.on(), r.broker.grant()), (true, GrantPresence::None), "{code}");
+            r.restart().await;
+            assert_eq!(r.broker.login_state(), LoginState::Expired, "{code} survives a restart");
+            assert_eq!(r.fake.refreshes().len(), 1, "{code}: no retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_client_sets_expired_with_reregister() {
+        let r = without_access(quick(|_| {})).await;
+        r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Status(401, json!({"error": "invalid_client"}))));
+        assert_eq!(r.broker.check().await, LoginState::Expired);
+        assert_eq!((stored(&r), in_flight(&r), column(&r.login_db(), "status")), (Null, Null, text("reregister")));
+        assert_eq!(r.sign_in().await, Ok(()));
+        assert_eq!(r.authorizes().last().unwrap().params["client_id"], PLACEHOLDER, "the next sign-in registers again");
+    }
+
+    #[tokio::test]
+    async fn refresh_token_reused_sets_expired_without_a_retry_loop_and_changes_reports_it() {
+        let r = without_access(quick(|_| {})).await;
+        let mut changes = r.broker.changes();
+        changes.mark_unchanged();
+        r.fake.script(|s| s.refresh.push_back(RefreshAnswer::Status(400, json!({"error": "refresh_token_reused"}))));
+        r.broker.check().await;
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow_and_update(), LoginState::Expired);
+        pause(1500).await;
+        assert_eq!((r.fake.refreshes().len(), r.broker.check().await), (1, LoginState::Expired), "no retry loop");
+    }
+
+    #[tokio::test]
+    async fn refresh_attempts_stay_within_the_hourly_cap() {
+        let r = rig_with(quick(|c| c.max_refresh_per_hour = 2)).await;
+        r.fake.script(|s| s.expires_in = 0);
+        assert_eq!(r.sign_in().await, Ok(()));
+        for _ in 0..3 {
+            r.broker.check().await;
+        }
+        assert_eq!((r.fake.refreshes().len(), r.broker.detail()), (2, Some(LoginDetail::Backoff)));
+        let rusqlite::types::Value::Text(times) = column(&r.login_db(), "refresh_attempts") else { panic!("the attempt times are stored") };
+        assert_eq!(times.split(' ').count(), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_attempts_stay_within_the_hourly_cap_across_restarts() {
+        let mut r = rig_with(quick(|c| c.max_refresh_per_hour = 2)).await;
+        r.fake.script(|s| s.expires_in = 0);
+        assert_eq!(r.sign_in().await, Ok(()));
+        for _ in 0..3 {
+            r.restart().await;
+            r.broker.check().await;
+        }
+        assert_eq!((r.fake.refreshes().len(), r.broker.detail()), (2, Some(LoginDetail::Backoff)));
+    }
+
+    #[tokio::test]
+    async fn another_token_endpoint_4xx_or_an_unparsable_body_is_unavailable_keeps_the_grant_and_logs_only_the_status_and_a_closed_set_code() {
+        let test = "refresh::another_token_endpoint_4xx_or_an_unparsable_body_is_unavailable_keeps_the_grant_and_logs_only_the_status_and_a_closed_set_code";
+        let Some(log) = storage::node_log_in_child(test) else { return };
+        let r = without_access(quick(|_| {})).await;
+        let first = r.fake.refresh_tokens()[0].clone();
+        let answers = [
+            RefreshAnswer::Status(400, json!({"error": "weird_thing", "error_description": "upstream words"})),
+            RefreshAnswer::Raw(200, "upstream words, not json".into()),
+            RefreshAnswer::Raw(400, "upstream words, not json".into()),
+            RefreshAnswer::Status(403, json!({"error": "invalid_request"})),
+        ];
+        for answer in answers {
+            r.fake.script(|s| s.refresh.push_back(answer));
+            r.broker.check().await;
+            assert_eq!((stored(&r), in_flight(&r), column(&r.login_db(), "status")), (blob(&first), Null, text("ok")), "the grant is kept");
+            assert_eq!((r.broker.on(), r.broker.grant()), (true, GrantPresence::Stored(StorageKind::Plain)));
+        }
+        assert_eq!(r.fake.refreshes().len(), 4);
+        let printed = std::fs::read_to_string(log).unwrap();
+        let refused: Vec<&str> = printed.lines().filter(|l| l.starts_with("chatgpt: refresh")).collect();
+        assert_eq!(refused, ["chatgpt: refresh refused 400 other", "chatgpt: refresh refused 200 other", "chatgpt: refresh refused 400 other", "chatgpt: refresh refused 403 invalid_request"]);
+        assert!(!printed.contains("weird_thing") && !printed.contains("upstream words"), "no upstream text reaches the log");
+    }
+
+    #[tokio::test]
+    async fn with_after_second_unknown_stop_a_second_unknown_outcome_makes_no_further_automatic_refresh_until_check_and_the_offer_reads_unavailable_with_detail_refresh_stopped_once_the_access_token_expires() {
+        let r = without_access(quick(|_| {})).await;
+        r.fake.script(|s| s.refresh.extend([RefreshAnswer::Status(503, json!({})), RefreshAnswer::Drop { rotated: false }]));
+        r.broker.check().await;
+        pause(1500).await;
+        assert_eq!(r.fake.refreshes().len(), 2);
+        assert_eq!((r.broker.login_state(), r.broker.detail()), (LoginState::Unavailable, Some(LoginDetail::RefreshStopped)), "no access token is held");
+        assert_eq!((column(&r.login_db(), "status"), in_flight(&r)), (text("refresh_stopped"), Null));
+        pause(2000).await;
+        assert_eq!(r.fake.refreshes().len(), 2, "no automatic refresh");
+        r.broker.check().await;
+        assert_eq!(r.fake.refreshes().len(), 3, "until Check");
+        assert_eq!((r.broker.detail(), column(&r.login_db(), "status")), (None, text("ok")));
+    }
+
+    #[tokio::test]
+    async fn a_check_the_backoff_or_the_hourly_cap_holds_back_makes_no_attempt_keeps_stopped_and_reads_detail_backoff() {
+        for (why, cfg) in [
+            ("the hourly cap", quick(|c| c.max_refresh_per_hour = 2)),
+            ("the backoff", quick(|c| c.refresh_backoff = RefreshBackoff { first_s: 2, max_s: 60 })),
+        ] {
+            let r = without_access(cfg).await;
+            r.fake.script(|s| s.refresh.extend([RefreshAnswer::Drop { rotated: false }, RefreshAnswer::Drop { rotated: false }]));
+            r.broker.check().await;
+            pause(2500).await;
+            assert_eq!((r.fake.refreshes().len(), r.broker.detail()), (2, Some(LoginDetail::RefreshStopped)), "{why}");
+            assert_eq!(r.broker.check().await, LoginState::Unavailable, "{why}");
+            assert_eq!((r.fake.refreshes().len(), r.broker.detail()), (2, Some(LoginDetail::Backoff)), "{why}: no attempt");
+            assert_eq!(column(&r.login_db(), "status"), text("refresh_stopped"), "{why}: still stopped");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_refresh_survives_a_restart_and_sends_nothing_until_check() {
+        let mut r = without_access(quick(|_| {})).await;
+        r.fake.script(|s| s.refresh.extend([RefreshAnswer::Drop { rotated: false }, RefreshAnswer::Drop { rotated: false }]));
+        r.broker.check().await;
+        pause(1500).await;
+        assert_eq!(r.broker.detail(), Some(LoginDetail::RefreshStopped));
+        r.restart().await;
+        assert_eq!((r.broker.login_state(), r.broker.detail()), (LoginState::Unavailable, Some(LoginDetail::RefreshStopped)));
+        pause(1500).await;
+        assert_eq!(r.fake.refreshes().len(), 2, "nothing is sent after the restart");
+        r.broker.check().await;
+        assert_eq!((r.fake.refreshes().len(), r.broker.detail(), column(&r.login_db(), "status")), (3, None, text("ok")));
+    }
+
+    #[tokio::test]
+    async fn every_refresh_outcome_clears_refresh_in_flight_in_its_own_transaction() {
+        let pending = |r: &Rig| matches!(in_flight(r), rusqlite::types::Value::Text(_));
+        let outcomes: [(&str, Option<RefreshAnswer>, &str); 5] = [
+            ("answered", None, "ok"),
+            ("refused", Some(RefreshAnswer::Status(400, json!({"error": "invalid_request"}))), "ok"),
+            ("unparsable", Some(RefreshAnswer::Raw(200, "x".into())), "ok"),
+            ("terminal", Some(RefreshAnswer::Status(400, json!({"error": "invalid_grant"}))), "expired"),
+            ("invalid_client", Some(RefreshAnswer::Status(401, json!({"error": "invalid_client"}))), "reregister"),
+        ];
+        for (why, answer, status) in outcomes {
+            let r = without_access(quick(|_| {})).await;
+            r.fake.script(|s| s.refresh.extend(answer));
+            r.broker.check().await;
+            assert_eq!((in_flight(&r), column(&r.login_db(), "status")), (Null, text(status)), "{why}");
+        }
+        let r = without_access(quick(|_| {})).await;
+        r.fake.pause();
+        r.broker.check().await;
+        r.fake.resume().await;
+        assert_eq!(in_flight(&r), Null, "not sent");
+        r.fake.script(|s| s.refresh.extend([RefreshAnswer::Drop { rotated: false }, RefreshAnswer::Drop { rotated: false }]));
+        r.broker.check().await;
+        assert!(pending(&r), "an unknown outcome is not an end: Pending keeps it for the retry");
+        pause(1500).await;
+        assert_eq!((in_flight(&r), column(&r.login_db(), "status")), (Null, text("refresh_stopped")), "stopped");
     }
 }

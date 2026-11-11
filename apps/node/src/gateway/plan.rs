@@ -42,6 +42,40 @@ pub struct PlanConfig {
     pub account_binding: AccountBinding,
     /// P0-A row 20: how a new grant's refresh token rests (B1b).
     pub refresh_token_storage: StorageKind,
+    /// Token-endpoint codes that end a grant: the tokens are dead and the state is `expired`.
+    pub terminal_token_codes: Vec<String>,
+    /// The 401 `error.code`s a refresh may cure; an absent code counts as one of them.
+    pub refresh_on_401: Vec<String>,
+    pub max_refresh_per_hour: u32,
+    pub refresh_backoff: RefreshBackoff,
+    /// P0-A row L5.
+    pub after_second_unknown: AfterSecondUnknown,
+    /// P0-A row L5: whether the access token and its times are stored beside the refresh token.
+    pub store_access_token: bool,
+    /// Per slug, and `*` for any other, the limits a models entry that lacks them takes.
+    pub model_defaults: std::collections::BTreeMap<String, ModelDefaults>,
+}
+
+/// The pause between refresh attempts: `first_s`, doubling to `max_s`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshBackoff {
+    pub first_s: u64,
+    pub max_s: u64,
+}
+
+/// P0-A row L5: after a second unknown refresh outcome, `stop` until a Check, or `retry` under
+/// the backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterSecondUnknown {
+    Stop,
+    Retry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDefaults {
+    pub context_window: u64,
+    pub max_output: u64,
 }
 
 /// P0-A row L6: whether a second registration from one host id is accepted.
@@ -155,6 +189,9 @@ mod tests {
         assert_eq!((p.after_turn_grace_s, p.first_callback_port, p.id_token_azp), (2, 0, false));
         assert_eq!((p.same_host_reregistration, p.account_binding), (Reregistration::Accepted, AccountBinding::Account));
         assert!(p.scopes.contains(&p.plan_scope));
+        assert_eq!((p.max_refresh_per_hour, p.refresh_backoff), (6, RefreshBackoff { first_s: 5, max_s: 300 }));
+        assert_eq!((p.after_second_unknown, p.store_access_token, p.refresh_on_401.len()), (AfterSecondUnknown::Stop, false, 2));
+        assert_eq!(p.model_defaults["*"], ModelDefaults { context_window: 272000, max_output: 128000 });
     }
 
     #[test]
