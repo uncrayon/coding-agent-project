@@ -135,7 +135,7 @@ async fn enroll(args: Args) -> Result<()> {
 /// The gateway, the hub and the loopback server they share.
 /// `peer_ok` false (the peer self-test failed) makes every session token's peer `Unknown`, so the
 /// loopback server refuses them all, as it must when it cannot tell who connected.
-async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: GatewayProfile, git: Option<alethio_node::gitproxy::GitUpstream>, peer_ok: bool) -> Result<Local> {
+async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: GatewayProfile, git: Option<alethio_node::gitproxy::GitUpstream>, peer_ok: bool, admin: Option<local_http::Admin>) -> Result<Local> {
     let db = data.join("node.sqlite");
     let (providers, mcp) = secrets::open(&db)?;
     let limits = args.opt("--gateway-test-limits").map(|s| s.parse::<TestLimits>()).transpose()?;
@@ -171,7 +171,7 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: G
         }),
         trusted_pid,
     };
-    let server = local_http::bind_with_git(port, tokens.clone(), gateway.clone(), hub.clone(), Some(peers), git).await?;
+    let server = local_http::bind_node(port, tokens.clone(), gateway.clone(), hub.clone(), Some(peers), git, admin).await?;
     eprintln!("serve: loopback gateway and hub on {}", server.addr);
     Ok(Local { tokens, gateway, hub, url: format!("http://{}", server.addr), proxy_env })
 }
@@ -258,7 +258,8 @@ async fn serve(args: Args) -> Result<ExitCode> {
         PeerSupport::Verified => eprintln!("serve: peer binding verified"),
         PeerSupport::Unavailable(reason) => eprintln!("serve: peer binding unavailable: {reason}; every session token is refused, agents and leases are off"),
     }
-    let local = local_services(&args, &data, &store, gateway_profile(&hooks)?, Some(upstream.clone()), peer == PeerSupport::Verified).await?;
+    let admin = local_http::Admin { node_token: id.token.clone(), logins: logins.clone() };
+    let local = local_services(&args, &data, &store, gateway_profile(&hooks)?, Some(upstream.clone()), peer == PeerSupport::Verified, Some(admin)).await?;
     std::io::Write::write_all(&mut lock, local.url.rsplit(':').next().unwrap_or_default().as_bytes())?;
     let tmp = private_dir(&data.join("tmp"))?;
     let sched = match args.opt("--probe-timeouts") {
@@ -545,7 +546,7 @@ async fn run_once(args: Args) -> Result<()> {
     let paths = paths_from(&args)?;
     let model = args.opt("--model").unwrap_or_else(|| "deepseek-flash".into());
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate()))?;
-    let local = local_services(&args, &data, &store, GatewayProfile::bundled(), None, true).await?;
+    let local = local_services(&args, &data, &store, GatewayProfile::bundled(), None, true, None).await?;
     let registry = match args.opt("--registry") {
         Some(f) => parse_json::<RegistrySnapshot>(&std::fs::read_to_string(f)?)?,
         None => RegistrySnapshot::empty(),
