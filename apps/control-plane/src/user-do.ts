@@ -26,6 +26,8 @@ import type {
   SourceName,
   GithubEvent,
   ReplClass,
+  SetLoginOutcome,
+  SetLoginRequest,
 } from "@alethio/protocol";
 import { PROVIDER_OF } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
@@ -639,6 +641,15 @@ export class UserDO extends DurableObject<Env> {
 
   private lastSeen(n: NodeId): string | null {
     return (this.one("SELECT coalesce(n.last_seen, d.last_seen) AS t FROM devices d LEFT JOIN nodes n ON n.node = d.device_id WHERE d.device_id = ?", n)?.t as string | null) ?? null;
+  }
+
+  /**
+   * The phone's `SetLogin` (docs/M5.2-PLAN.md §1.4): the node's own answer, or why it did not come.
+   * Not a replicated write: it changes nothing here, and the node's socket is on this deployment or not.
+   */
+  async setLogin(target: NodeId, req: SetLoginRequest): Promise<SetLoginOutcome | Failure> {
+    if (!this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", target)) return fail(404, { error: "not_found" });
+    return node(this.env, target).setLogin(req);
   }
 
   /** `GET /api/nodes`: each node with its capabilities, deployment and live agents. */
