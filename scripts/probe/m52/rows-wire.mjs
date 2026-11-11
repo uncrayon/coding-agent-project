@@ -22,7 +22,7 @@ export function byTurn(requests, turns) {
   const after = [];
   for (const r of requests) {
     const t = ts(r);
-    const i = turns.findIndex((x) => t >= x.started && t <= x.ended + 50);
+    const i = turns.findIndex((x) => t >= x.started && t <= x.ended);
     if (i >= 0) inTurn[i].push(r);
     else after.push(r);
   }
@@ -102,7 +102,8 @@ export function row9(trail) {
   for (const h of HARNESSES) {
     const t = trail[h];
     const u = unionShape(t.inTurn.slice(0, 3).flat());
-    per[h] = { turns: t.session.turns.slice(0, 3).map((x) => x.stop), union: u, ...row9Lists(u) };
+    const main = (i) => (t.inTurn[i] ?? []).filter((r) => r.method === "POST" && r.model === PLAN_MODEL).length;
+    per[h] = { turns: t.session.turns.slice(0, 3).map((x) => x.stop), tool_and_second_turn_calls: main(1) + main(2), union: u, ...row9Lists(u) };
   }
   const stops = HARNESSES.flatMap((h) => per[h].stop.map((s) => `${h}:${s}`));
   const ran = HARNESSES.every((h) => per[h].union.requests >= 3 && per[h].turns.every((s) => s === "end_turn"));
