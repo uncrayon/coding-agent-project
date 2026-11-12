@@ -83,6 +83,44 @@ fn last_status(store: &Store, s: &SessionId) -> StatusChange {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn selected_project_instructions_distinguish_original_branch_from_working_copy() {
+    let r = rig("sup-project-branches").await;
+    let selected = r.dir.join("work/selected-projects");
+    std::fs::create_dir_all(&selected).unwrap();
+    std::fs::write(selected.join("scratch.json"), serde_json::to_vec(&serde_json::json!({
+        "source": "/projects/name-that-llm",
+        "status": "## main...origin/main\n M README.md\n?? notes.txt",
+        "source_head": "original-source-commit",
+        "source_branch": "main",
+        "source_root": "/projects"
+    })).unwrap()).unwrap();
+    let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+    let repo = RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() };
+    let mut input = start("noperm check project status", "claude-code", repo);
+    input.agent = Some(AgentSetup {
+        root: session.clone(), parent: None, name: AgentName::parse("root").unwrap(), depth: 0,
+        profile: None, role: None, skills: None, brief_md: None, checks: vec![],
+        limits: SessionLimits::default(), floor: ApprovalFloor::Escalation, deny: vec![], tools: vec![],
+    });
+    let task = r.sup.start(session.clone(), input).unwrap().unwrap();
+    r.wait_for(&session, "result").await;
+    assert_eq!(r.sup.handle_job(session.clone(), Job::Close { reason: CloseReason::Done }).await, JobResult::Ok);
+    task.await.unwrap();
+    assert_eq!(last_status(&r.store, &session).state, StatusState::Done);
+    let instructions = std::fs::read_to_string(r.worktree(&session).join("CLAUDE.md")).unwrap();
+    for expected in [
+        "\"source_branch\": \"main\"",
+        " M README.md",
+        "Project branch",
+        "Alethio working copy branch",
+        "did not move, switch, commit or push",
+        "I made no additional commits",
+    ] {
+        assert!(instructions.contains(expected), "missing {expected:?} in compiled instructions: {instructions}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn approval_gates_the_write_and_checkpoint_follows() {
     let r = rig("sup-allow").await;
     let (s, h) = r.start();

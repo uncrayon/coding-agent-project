@@ -79,6 +79,44 @@ fn selected_project_snapshot_preserves_dirty_files_without_touching_the_source()
 }
 
 #[test]
+fn context_separates_the_recorded_project_branch_from_the_actual_working_copy_branch() {
+    let f = Fixture::new();
+    fs::write(f.source.join("code.txt"), "existing user edits\n").unwrap();
+    let source_head = git(&f.source, &["rev-parse", "HEAD"]);
+    let source_index = fs::read(f.source.join(".git/index")).unwrap();
+    let source_status = git(&f.source, &["status", "--porcelain=v1"]);
+    let item = register(&f.work, &f.source).unwrap();
+    let path = f.start(&item);
+    let expected_branch = format!("alethio/{SESSION}");
+    let value = context(&f.work, SESSION).unwrap();
+    assert_eq!(value.project.source_branch.as_deref(), Some("main"));
+    assert_eq!(value.working_branch.as_deref(), Some(expected_branch.as_str()));
+    assert_eq!(git(&f.source, &["branch", "--show-current"]), "main");
+    assert_eq!(git(&f.source, &["rev-parse", "HEAD"]), source_head);
+    assert!(git(&f.source, &["branch", "--list", "alethio/*"]).is_empty());
+    assert_eq!(fs::read(f.source.join(".git/index")).unwrap(), source_index);
+    assert_eq!(git(&f.source, &["status", "--porcelain=v1"]), source_status);
+
+    git(&f.source, &["switch", "-q", "-c", "later-project-work"]);
+    git(&path, &["branch", "-m", "separate-copy"]);
+    let later = context(&f.work, SESSION).unwrap();
+    assert_eq!(later.project.source_branch.as_deref(), Some("main"));
+    assert_eq!(later.working_branch.as_deref(), Some("separate-copy"));
+}
+
+#[test]
+fn detached_context_does_not_invent_a_project_or_working_copy_branch() {
+    let f = Fixture::new();
+    git(&f.source, &["checkout", "-q", "--detach"]);
+    let item = register(&f.work, &f.source).unwrap();
+    let path = f.start(&item);
+    git(&path, &["checkout", "-q", "--detach"]);
+    let value = context(&f.work, SESSION).unwrap();
+    assert_eq!(value.project.source_branch, None);
+    assert_eq!(value.working_branch, None);
+}
+
+#[test]
 fn a_review_includes_real_uncommitted_and_untracked_changes_and_accepts_once() {
     let f = Fixture::new();
     fs::write(f.source.join("code.txt"), "user edits\n").unwrap();

@@ -516,8 +516,8 @@ export function SessionDetails({ ulid, view, summary, sessions, names, nav, proj
       <section class="inspector-card" data-testid="session-workspace">
         <h2>WORKSPACE</h2>
         <span class="mono">{project.kind === "available" ? project.context.project.label : repoName ?? "Session working copy"}</span>
-        {project.kind === "available" && <><span class="session-project-path">{project.context.project.source}</span><span class="muted small">This task works on a copy of that folder. Your original changes only after Accept.</span></>}
-        {branch ? <><span class="muted small">branch <span class="mono">{branch}</span></span><span class="mono muted">{checkpoint.files_changed} {checkpoint.files_changed === 1 ? "file" : "files"} changed · {checkpoint.commit.slice(0, 8)}</span></> : <span class="muted small">Changes appear when the agent saves a checkpoint.</span>}
+        {project.kind === "available" && <><span class="session-project-path">{project.context.project.source}</span><span class="small" data-testid="project-branch">Project branch <strong class="mono">{project.context.project.source_branch ?? "Not recorded"}</strong><span class="muted"> · at task start</span></span><span class="muted small">Alethio uses a separate working copy. Creating it did not move or commit your original work. Your original files change only after Accept.</span><span class="muted small" data-testid="working-copy-branch">Alethio working copy branch <span class="mono">{project.context.working_branch ?? "Unavailable"}</span></span></>}
+        {branch ? <>{project.kind !== "available" && <span class="muted small">Working copy branch <span class="mono">{branch}</span></span>}<span class="mono muted">{checkpoint.files_changed} {checkpoint.files_changed === 1 ? "file" : "files"} changed in this copy · {checkpoint.commit.slice(0, 8)}</span></> : <span class="muted small">Changes to this copy appear when the agent saves a checkpoint.</span>}
         <a class="depth-link" href={`/s/${ulid}/events`} onClick={(e) => { e.preventDefault(); nav(`/s/${ulid}/events`); }}>Workspace events ›</a>
       </section>
     </aside>
@@ -580,7 +580,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           {summary && <span class="mono muted run-spec" data-testid="run-spec">{summary.harness} · {v.usage?.served_model ?? summary.model} · {summary.effort ?? "default"}</span>}
           {summary && <Source source={source} />}
         </div>
-        {project.kind === "available" && <p class="session-project-context" data-testid="session-project"><strong>{project.context.project.label}</strong><span>{project.context.project.source}</span></p>}
+        {project.kind === "available" && <p class="session-project-context" data-testid="session-project"><strong>{project.context.project.label}</strong><span>{project.context.project.source}</span><span>Project branch <strong class="mono">{project.context.project.source_branch ?? "Not recorded"}</strong> · at task start</span></p>}
         {plan && <p class="plan-line muted small" data-testid="plan-line">{label(plan, "spend")} <span data-testid="session-plan-calls" data-calls={v.spend.calls}>{v.spend.calls} plan {v.spend.calls === 1 ? "call" : "calls"}</span></p>}
       </header>
       {ended && ended !== "unauthorized" && <div class="stream-ended" data-testid="stream-ended" data-reason={ended} role="alert"><span>{ENDED[ended]}</span>{ended === "unreachable" && <button class="btn secondary" data-testid="stream-retry" onClick={retry}>Retry</button>}</div>}

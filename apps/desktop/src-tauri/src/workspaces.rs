@@ -31,6 +31,7 @@ pub struct RegisteredWorkspace {
 pub struct WorkspaceContext {
     pub project: RegisteredWorkspace,
     pub working_copy: String,
+    pub working_branch: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -386,7 +387,8 @@ fn registered_session(work_root: &Path, session: &str) -> Result<(PathBuf, Regis
 
 pub fn context(work_root: &Path, session: &str) -> Result<WorkspaceContext, String> {
     let (path, project) = registered_session(work_root, session)?;
-    Ok(WorkspaceContext { project, working_copy: path.display().to_string() })
+    let working_branch = git(&path, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
+    Ok(WorkspaceContext { project, working_copy: path.display().to_string(), working_branch })
 }
 
 struct IndexFile(PathBuf);

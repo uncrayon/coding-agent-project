@@ -9,10 +9,11 @@ export interface Project {
   source: string;
   base: string;
   status: string;
+  source_branch?: string | null;
 }
 export interface Projects { workspaces: Project[]; node: string | null }
 export type ProjectChoice = { kind: "unselected" } | { kind: "practice" } | { kind: "project"; project: Project };
-export interface ProjectContext { project: Project; working_copy: string }
+export interface ProjectContext { project: Project; working_copy: string; working_branch: string | null }
 export type ProjectContextState = { kind: "loading" } | { kind: "available"; context: ProjectContext } | { kind: "unavailable" };
 
 export function useSessionProjectContext(session: string, state: SessionView["state"]): ProjectContextState {
@@ -35,7 +36,7 @@ export function savedProjectChoice(workspaces: Project[], id: string | null): Pr
 }
 
 function project(value: unknown): value is Project {
-  return typeof value === "object" && value !== null && "id" in value && typeof value.id === "string" && "name" in value && typeof value.name === "string" && /^[a-z0-9-]{1,64}$/.test(value.name) && "label" in value && typeof value.label === "string" && "source" in value && typeof value.source === "string" && "base" in value && typeof value.base === "string" && "status" in value && typeof value.status === "string";
+  return typeof value === "object" && value !== null && "id" in value && typeof value.id === "string" && "name" in value && typeof value.name === "string" && /^[a-z0-9-]{1,64}$/.test(value.name) && "label" in value && typeof value.label === "string" && "source" in value && typeof value.source === "string" && "base" in value && typeof value.base === "string" && "status" in value && typeof value.status === "string" && (!("source_branch" in value) || value.source_branch === null || typeof value.source_branch === "string");
 }
 
 async function request(path: string, method = "GET", body?: object): Promise<unknown> {
@@ -54,7 +55,9 @@ export async function refreshProject(id: string): Promise<Project> {
 export async function projectContext(session: string): Promise<ProjectContext> {
   const value = await request(`/desktop/workspaces/context?session=${encodeURIComponent(session)}`);
   if (typeof value !== "object" || value === null || !("project" in value) || !project(value.project) || !("working_copy" in value) || typeof value.working_copy !== "string") throw new Error("The task's project could not be read.");
-  return { project: value.project, working_copy: value.working_copy };
+  const workingBranch = "working_branch" in value ? value.working_branch : null;
+  if (!(workingBranch === null || typeof workingBranch === "string")) throw new Error("The task's working copy branch could not be read.");
+  return { project: value.project, working_copy: value.working_copy, working_branch: workingBranch };
 }
 
 export async function projects(): Promise<Projects> {
