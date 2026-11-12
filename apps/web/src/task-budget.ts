@@ -5,7 +5,8 @@ export const DEFAULT_TASK_CAP = 100_000_000;
 export const MIN_TASK_CAP = 50_000_000;
 export const MAX_TASK_CAP = 2_000_000_000;
 
-export type ParsedCap = { kind: "valid"; nanousd: number } | { kind: "invalid"; message: string };
+export type SpendChoice = { kind: "limited" | "unlimited"; draft: string | null };
+export type ParsedCap = { kind: "valid"; nanousd: TreeLimits["budget"]["nanousd"] } | { kind: "invalid"; message: string };
 
 export function parseTaskCap(value: string): ParsedCap {
   const text = value.trim();
@@ -19,7 +20,7 @@ export function parseTaskCap(value: string): ParsedCap {
 
 export const capDollars = (nanousd: number) => `${Math.floor(nanousd / 1_000_000_000)}.${String(nanousd % 1_000_000_000).padStart(9, "0").replace(/0+$/, "").padEnd(2, "0")}`;
 
-export function taskLimits(nanousd: number, followUps: boolean, recipe?: Recipe): TreeLimits {
+export function taskLimits(nanousd: TreeLimits["budget"]["nanousd"], followUps: boolean, recipe?: Recipe): TreeLimits {
   return {
     budget: { tokens: recipe ? 2_000_000 : 4_000_000, nanousd, wall_ms: recipe ? 1_800_000 : 3_600_000 },
     max_depth: 3,

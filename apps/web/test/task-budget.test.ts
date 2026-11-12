@@ -54,6 +54,44 @@ test("a user can change the API cap before running in either experience", async 
   }
 });
 
+test("unlimited spend is explicit, preserves the prior cap, and submits null in either experience", async () => {
+  for (const path of ["/new", "/high"]) {
+    const screen = await open(browser, built, { me: me("desktop"), nodes: [node()], reply: CREATED }, path);
+    try {
+      await screen.page.getByTestId("prompt").fill("Read the project status.");
+      const unlimited = screen.page.getByRole("checkbox", { name: "Unlimited spend", exact: true });
+      const cap = screen.page.getByRole("spinbutton", { name: "API spend limit in USD" });
+      assert.equal(await unlimited.isChecked(), false);
+      await cap.fill("0.01");
+      assert.equal(await screen.page.getByTestId("start").isDisabled(), true);
+      await unlimited.check();
+      assert.equal(await cap.isDisabled(), true);
+      assert.equal(await screen.page.getByTestId("start").isEnabled(), true);
+      await screen.page.getByText("No API spending cap. You pay for all API usage. Token and time limits still apply.", { exact: true }).waitFor();
+      assert.equal(await screen.page.getByRole("alert").count(), 0);
+      await unlimited.uncheck();
+      assert.equal(await cap.inputValue(), "0.01");
+      assert.equal(await screen.page.getByTestId("start").isDisabled(), true);
+      await cap.fill("0.75");
+      await unlimited.check();
+      await unlimited.uncheck();
+      assert.equal(await cap.inputValue(), "0.75");
+      await unlimited.check();
+      await screen.page.getByTestId("start").click();
+      await screen.page.waitForURL(`**/s/${SESSION_ULID}`);
+      const sent = screen.seen.find((request) => request.path === "/api/sessions" && request.method === "POST");
+      assert.ok(sent);
+      const parsed = parseApi("create_session_request", JSON.stringify(sent.body));
+      assert.ok(parsed.ok, parsed.ok ? "" : parsed.message);
+      assert.ok(parsed.value.limits);
+      assert.equal(parsed.value.limits.budget.nanousd, null);
+      assert.equal(parsed.value.limits.budget.tokens, path === "/high" ? 2_000_000 : 4_000_000);
+      assert.equal(parsed.value.limits.budget.wall_ms, path === "/high" ? 1_800_000 : 3_600_000);
+      assert.deepEqual(screen.errors, []);
+    } finally { await screen.close(); }
+  }
+});
+
 test("invalid caps cannot create a session", async () => {
   const screen = await open(browser, built, { me: me("desktop"), nodes: [node()], reply: CREATED }, "/new");
   try {
@@ -107,4 +145,26 @@ test("a refused API request explains the dollar cap even with no recorded spend"
     await screen.page.getByText("API spending cap stopped this task. $0.0000 spent of $0.01. The remaining budget could not cover another request.", { exact: true }).waitFor();
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
+});
+
+test("the session inspector distinguishes an unlimited dollar cap from limits still loading", async () => {
+  const screen = await open(browser, built, { me: me("desktop"), sessions: [summary({ state: "running", pending_approvals: 0, tree: { root: SESSION, parent: null, name: "main", depth: 0, origin: "human" } })], events: wireOf(opening()), reply: {
+    [`GET /api/trees/${SESSION_ULID}`]: { status: 200, body: { root: SESSION, floor: "escalation", limits: taskLimits(null, true), spent: { tokens: 12000, nanousd: 250_000_000, wall_ms: 60_000 }, agents: [], waits: [] } },
+  } }, `/s/${SESSION_ULID}`, { width: 1440, height: 900 });
+  try {
+    const budget = screen.page.getByTestId("session-budget");
+    await budget.getByText("Unlimited API spend", { exact: true }).waitFor();
+    assert.match((await budget.textContent()) ?? "", /\$0\.2500\s+spent/);
+    assert.match((await budget.textContent()) ?? "", /Token and time limits still apply/);
+    assert.equal(await budget.getByRole("progressbar").count(), 0);
+    assert.equal(await budget.getByText("Task limits are loading…", { exact: true }).count(), 0);
+    assert.deepEqual(screen.errors, []);
+  } finally { await screen.close(); }
+
+  const loading = await open(browser, built, { me: me("desktop"), sessions: [summary({ state: "running", pending_approvals: 0 })], events: wireOf(opening()) }, `/s/${SESSION_ULID}`, { width: 1440, height: 900 });
+  try {
+    const budget = loading.page.getByTestId("session-budget");
+    await budget.getByText("Task limits are loading…", { exact: true }).waitFor();
+    assert.equal(await budget.getByText("Unlimited API spend", { exact: true }).count(), 0);
+  } finally { await loading.close(); }
 });

@@ -4,6 +4,7 @@ import type { Browser } from "playwright";
 import { parseApi } from "@alethio/protocol";
 import { checkpoint, chunk, ev, modelCall, opening, status } from "../../../packages/protocol/ts/test/events.ts";
 import { RECIPES } from "../src/recipes.ts";
+import { taskLimits } from "../src/task-budget.ts";
 import { me, SESSION_ULID, summary } from "./fixtures.ts";
 import { CREATED, node } from "./login-fixtures.ts";
 import { bundle, launch, open, wireOf, type Api, type Bundle } from "./pwa.ts";
@@ -12,6 +13,26 @@ let browser: Browser;
 let built: Bundle;
 before(async () => { [browser, built] = await Promise.all([launch(), bundle()]); });
 after(() => browser?.close());
+
+test("high-level tasks distinguish unlimited API spend from limits still loading", async () => {
+  const root = `session:${SESSION_ULID}`;
+  for (const usesPlan of [false, true]) {
+    const screen = await open(browser, built, { me: me("desktop"), sessions: [summary({ state: "running", pending_approvals: 0, source: usesPlan ? { kind: "login", provider: "openai" } : { kind: "gateway" } })], events: wireOf(opening()), reply: {
+      [`GET /api/trees/${SESSION_ULID}`]: { status: 200, body: { root, floor: "escalation", limits: taskLimits(null, true), spent: { tokens: 12000, nanousd: 250_000_000, wall_ms: 60_000 }, agents: [], waits: [] } },
+    } }, `/high/s/${SESSION_ULID}`);
+    try {
+      await screen.page.getByText("Unlimited API spend", { exact: true }).waitFor();
+      assert.equal(await screen.page.getByRole("progressbar", { name: "Task budget used" }).count(), 0);
+      assert.equal(await screen.page.locator(".high-cost strong").textContent(), usesPlan ? "Plan usage" : "$0.2500");
+      assert.deepEqual(screen.errors, []);
+    } finally { await screen.close(); }
+  }
+  const loading = await open(browser, built, { me: me("desktop"), sessions: [summary({ state: "running", pending_approvals: 0 })], events: wireOf(opening()) }, `/high/s/${SESSION_ULID}`);
+  try {
+    await loading.page.getByText("Task limits are loading…", { exact: true }).waitFor();
+    assert.equal(await loading.page.getByText("Unlimited API spend", { exact: true }).count(), 0);
+  } finally { await loading.close(); }
+});
 
 test("starting another attempt leaves its Stop control enabled", async () => {
   const next = "01JC0000000000000000000099";

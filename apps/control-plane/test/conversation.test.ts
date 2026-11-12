@@ -248,8 +248,8 @@ describe("conversation", () => {
     assert.ok(await noJob(session, 800), "the tree sends no second close");
   });
 
-  test("an idle conversation ends at its tree's wall time", async () => {
-    const session = await idle({ limits: { ...LIMITS, max_turns: 32, budget: { ...LIMITS.budget, wall_ms: 10_000 } } });
+  test("an idle unlimited-spend conversation still ends at its tree's wall time", async () => {
+    const session = await idle({ limits: { ...LIMITS, max_turns: 32, budget: { ...LIMITS.budget, nanousd: null, wall_ms: 10_000 } } });
     const row = (await summary(session)) as { created_at: string; conversation: { ends_at: string } };
     assert.equal(row.conversation.ends_at, new Date(Date.parse(row.created_at) + 10_000).toISOString());
     const close = await fake.job(session, 30_000);

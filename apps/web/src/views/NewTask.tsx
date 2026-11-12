@@ -10,7 +10,7 @@ import { RECIPES, type Recipe } from "../recipes.ts";
 import { transport } from "../transport.ts";
 import { pickProject, projects, refreshProject, savedProjectChoice, type Project, type ProjectChoice } from "../projects.ts";
 import { TaskBudget } from "../TaskBudget.tsx";
-import { capDollars, DEFAULT_TASK_CAP, parseTaskCap, taskLimits } from "../task-budget.ts";
+import { capDollars, DEFAULT_TASK_CAP, parseTaskCap, taskLimits, type ParsedCap, type SpendChoice } from "../task-budget.ts";
 
 interface Picks {
   harness: HarnessId | null;
@@ -198,10 +198,10 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const [localNode, setLocalNode] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
   const [picking, setPicking] = useState(false);
-  const [budgetInput, setBudgetInput] = useState<string | null>(null);
+  const [spendChoice, setSpendChoice] = useState<SpendChoice>({ kind: "limited", draft: null });
   const defaultCap = high && recipe ? recipe.budgetNanousd : DEFAULT_TASK_CAP;
-  const budgetValue = budgetInput ?? capDollars(defaultCap);
-  const parsedCap = parseTaskCap(budgetValue);
+  const budgetValue = spendChoice.draft ?? capDollars(defaultCap);
+  const parsedCap: ParsedCap = spendChoice.kind === "unlimited" ? { kind: "valid", nanousd: null } : parseTaskCap(budgetValue);
   const native = transport() === "desktop";
   const rememberProject = (choice: ProjectChoice) => {
     setProjectChoice(choice);
@@ -226,6 +226,16 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const projectReady = !native || pick?.workspace !== "git-worktree" || project !== null || projectChoice.kind === "practice";
   const knownProjects = new Map(projectList.map((item) => [item.source, item]));
   if (selectedProject) knownProjects.set(selectedProject.source, selectedProject);
+  const recentProjects = [...knownProjects.values()];
+  const selectProject = (id: string) => {
+    if (id === "choose-folder") return void chooseFolder();
+    const choice = savedProjectChoice(recentProjects, id);
+    rememberProject(choice);
+    if (choice.kind === "project" && localNode) {
+      const local = nodes?.find((node) => node.node === localNode);
+      if (local) setWant((old) => ({ ...old, machine: local.node, workspace: "git-worktree" }));
+    }
+  };
   const ready = pick?.node && pick.harness && pick.model && pick.workspace ? { node: pick.node, harness: pick.harness, model: pick.model, workspace: pick.workspace } : null;
   const notReady = pick?.node?.capabilities.harnesses.filter((h) => h.state !== "ready") ?? [];
   const sandboxed = pick?.model?.source !== undefined && pick.model.source !== "gateway";
@@ -240,13 +250,13 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
 
   const start = async (e: Event) => {
     e.preventDefault();
-    if (busy || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim()) return;
+    if (busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim()) return;
     if (ready.model.source !== "gateway" && !firstUseSeen(ready.model.source)) return setConfirming(true);
     await submit();
   };
 
   const submit = async () => {
-    if (busy || !ready || !projectReady || parsedCap.kind !== "valid") return;
+    if (busy || picking || !ready || !projectReady || parsedCap.kind !== "valid") return;
     setConfirming(false);
     setBusy(true);
     setError(null);
@@ -296,12 +306,15 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
       <h1>{high ? "What do you want done?" : "New task"}</h1>
       <p class="new-task-description">{high ? "Say the outcome in your own words. A recipe picks how the helpers work. You hear from them when a decision is yours or the result is ready." : "Describe the outcome. It runs with the harness, model and machine below, and every prompt, tool call and approval is recorded in the session."}</p>
       {native && <section class="project-selection" aria-label="Project for this task">
-        <div class="project-selection-heading"><strong>Project for this task</strong><button class="btn secondary" type="button" data-testid="choose-project" disabled={picking} onClick={() => void chooseFolder()}>{picking ? "Preparing project…" : project ? "Change project…" : "Choose a project…"}</button></div>
-        <select aria-label="Project" value={projectChoice.kind === "project" ? projectChoice.project.id : projectChoice.kind === "practice" ? "practice" : ""} onChange={(e) => rememberProject(savedProjectChoice(projectList, e.currentTarget.value))}>
-          <option value="">Choose a project</option><option value="practice">Practice workspace · no project files</option>
-          {[...knownProjects.values()].map((item) => <option key={item.id} value={item.id}>{item.label} · {item.source}</option>)}
+        <label class="project-selection-heading" for="task-project">Project for this task</label>
+        <select id="task-project" aria-label="Project" data-testid="choose-project" disabled={picking} aria-busy={picking} value={projectChoice.kind === "project" ? projectChoice.project.id : projectChoice.kind === "practice" ? "practice" : ""} onChange={(event) => selectProject(event.currentTarget.value)}>
+          <option value="" disabled>{picking ? "Preparing project…" : "Choose a project"}</option>
+          {recentProjects.length > 0 && <optgroup label="Recent projects">{recentProjects.map((item) => <option key={item.id} value={item.id}>{item.label}{recentProjects.some((other) => other.source !== item.source && other.label === item.label) ? ` · ${item.source}` : ""}</option>)}</optgroup>}
+          <option value="practice">Practice workspace · no project files</option>
+          <option value="choose-folder">Choose another folder…</option>
         </select>
-        {project ? <p class="project-source"><strong>{project.label}</strong><span class="mono">{project.source}</span><span>Work runs on a copy. Your project changes only when you accept its files.</span></p> : projectChoice.kind === "practice" ? <p class="muted small">Practice workspace only. The agent cannot inspect your project files.</p> : <p class="muted small">Choose the folder you want the agent to inspect. A task will not start in a different project automatically.</p>}
+        {picking && <p class="muted small" role="status">Preparing project…</p>}
+        {project ? <p class="project-source"><span class="mono">{project.source}</span><span>Work runs on a copy. Your project changes only when you accept its files.</span></p> : projectChoice.kind === "practice" ? <p class="muted small">Practice workspace only. The agent cannot inspect your project files.</p> : <p class="muted small">Choose the folder you want the agent to inspect. A task will not start in a different project automatically.</p>}
       </section>}
       <form class={`task-composer ${high && !showDetails ? "simple-composer" : ""}`} data-testid="new-task-sheet" onSubmit={start} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void start(e); }}>
 
@@ -314,7 +327,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           value={prompt}
           onInput={(e) => setPrompt(e.currentTarget.value)}
         />
-        <TaskBudget value={budgetValue} onInput={setBudgetInput} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} changed={budgetInput !== null} usesPlan={pick?.model?.source !== undefined && pick.model.source !== "gateway"} error={budgetInput !== null && parsedCap.kind === "invalid" ? parsedCap.message : null} />
+        <TaskBudget choice={spendChoice} value={budgetValue} onChange={setSpendChoice} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} usesPlan={pick?.model?.source !== undefined && pick.model.source !== "gateway"} error={spendChoice.draft !== null && parsedCap.kind === "invalid" ? parsedCap.message : null} />
         <div class="composer-bar">{high && <span class="recipe-selection-label">Recipe · {recipe?.title ?? "Complete a task"}</span>}<div class="composer-pickers">
         <div class="chips current-machine" aria-label="Where it runs">
           <span class="chip" data-testid="chip-node">
@@ -385,7 +398,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           />
         )}
         </div>
-        <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim() || confirming}>{busy ? "Starting…" : project ? `${high ? "Start" : "Run"} in ${project.label}` : native && projectChoice.kind === "practice" ? `${high ? "Start" : "Run"} in practice` : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
+        <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim() || confirming}>{busy ? "Starting…" : project ? `${high ? "Start" : "Run"} in ${project.label}` : native && projectChoice.kind === "practice" ? `${high ? "Start" : "Run"} in practice` : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
         </div>
         <details class="task-advanced" open><summary>Task options</summary>
         {pick?.harness && (<Picker

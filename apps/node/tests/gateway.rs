@@ -475,6 +475,26 @@ async fn a_budget_refusal_records_the_dimension_that_could_not_fit_the_request()
 }
 
 #[tokio::test]
+async fn an_unlimited_dollar_fence_admits_a_request_above_the_default_cap_and_still_records_usage() {
+    let mut request = anthropic_req(true);
+    request["system"] = json!("x".repeat(2_400_000));
+    for (cap, status) in [(Some(100_000_000), 429), (None, 200)] {
+        let r = rig(canned("anthropic_messages-sse.txt"), None).await;
+        r.gateway.set_limits(&r.session, SessionLimits { tokens: Some(4_000_000), nanousd: cap });
+        assert_eq!(r.post("/anthropic/v1/messages", &request).await.status(), status);
+        let calls = r.calls(1).await;
+        if cap.is_none() {
+            assert_eq!(calls[0].outcome, ModelCallOutcome::Ok);
+            assert!(calls[0].cost.as_ref().unwrap().nanousd > 0);
+            assert_eq!(r.seen.lock().unwrap().len(), 1);
+        } else {
+            assert_eq!(calls[0].outcome, ModelCallOutcome::RejectedBudget);
+            assert!(r.seen.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_call_after_the_session_fence_is_rejected_budget_and_not_sent() {
     let r = rig(canned("anthropic_messages-sse.txt"), None).await;
     let one_call = alethio_node::gateway::limits::reserved_tokens(serde_json::to_vec(&anthropic_req(true)).unwrap().len(), 64);
