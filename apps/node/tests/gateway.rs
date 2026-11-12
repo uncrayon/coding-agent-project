@@ -457,6 +457,24 @@ async fn another_gateway_model_with_this_token_is_403_rejected_scope_and_never_s
 }
 
 #[tokio::test]
+async fn a_budget_refusal_records_the_dimension_that_could_not_fit_the_request() {
+    for (limits, padding, expected) in [
+        (SessionLimits { tokens: Some(1), nanousd: Some(10_000_000) }, 0, "session_budget_reached_tokens"),
+        (SessionLimits { tokens: Some(4_000_000), nanousd: Some(10_000_000) }, 240_000, "session_budget_reached_nanousd"),
+    ] {
+        let r = rig(canned("anthropic_messages-sse.txt"), None).await;
+        r.gateway.set_limits(&r.session, limits);
+        let mut req = anthropic_req(true);
+        req["system"] = json!("x".repeat(padding));
+        assert_eq!(r.post("/anthropic/v1/messages", &req).await.status(), 429);
+        let calls = r.calls(1).await;
+        assert_eq!(calls[0].error.as_deref(), Some(expected));
+        assert_eq!(calls[0].outcome, ModelCallOutcome::RejectedBudget);
+        assert!(r.seen.lock().unwrap().is_empty(), "a refused request must never go upstream");
+    }
+}
+
+#[tokio::test]
 async fn a_call_after_the_session_fence_is_rejected_budget_and_not_sent() {
     let r = rig(canned("anthropic_messages-sse.txt"), None).await;
     let one_call = alethio_node::gateway::limits::reserved_tokens(serde_json::to_vec(&anthropic_req(true)).unwrap().len(), 64);

@@ -20,7 +20,17 @@ pub struct RegisteredWorkspace {
     pub base: String,
     pub status: String,
     pub source_head: String,
+    #[serde(default)]
+    pub source_branch: Option<String>,
+    #[serde(default)]
+    pub source_root: Option<String>,
     source_fingerprint: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceContext {
+    pub project: RegisteredWorkspace,
+    pub working_copy: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -193,9 +203,9 @@ fn fingerprint(source: &Path) -> Result<String, String> {
     let mut hash = Sha256::new();
     hash.update(git(source, &["rev-parse", "HEAD"])?);
     hash.update(git(source, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default());
-    hash.update(output(git_command(source, &["ls-files", "--stage", "-z"]))?);
-    hash.update(output(git_command(source, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]))?);
-    for path in paths(source, &["ls-files", "--cached", "--others", "--exclude-standard", "-z"])? {
+    hash.update(output(git_command(source, &["ls-files", "--stage", "-z", "--", "."]))?);
+    hash.update(output(git_command(source, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."]))?);
+    for path in paths(source, &["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])? {
         no_symlink(source, &path)?;
         hash.update(path.as_bytes());
         hash.update([0]);
@@ -246,8 +256,8 @@ pub fn register(work_root: &Path, selected: &Path) -> Result<RegisteredWorkspace
         return Err("Choose a project outside the application's data".into());
     }
     let top = PathBuf::from(git(&source, &["rev-parse", "--show-toplevel"])?).canonicalize().map_err(err)?;
-    if top != source {
-        return Err("Choose the repository's root folder".into());
+    if !source.starts_with(&top) {
+        return Err("The selected project is outside its Git repository".into());
     }
     let source_head = git(&source, &["rev-parse", "HEAD"])?;
     let source_fingerprint = fingerprint(&source)?;
@@ -267,22 +277,28 @@ pub fn register(work_root: &Path, selected: &Path) -> Result<RegisteredWorkspace
     }
     let temp = repos.join(format!("import-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
     let result = (|| {
-        git(
-            &root,
-            &[
-                "clone",
-                "--no-local",
-                "--no-hardlinks",
-                "--no-checkout",
-                "--",
-                source.to_str().ok_or("The selected path is not UTF-8")?,
-                temp.to_str().ok_or("The managed path is not UTF-8")?,
-            ],
-        )?;
-        git(&temp, &["remote", "remove", "origin"])?;
-        git(&temp, &["read-tree", "HEAD"])?;
-        let tracked = paths(&source, &["ls-files", "--cached", "-z"])?;
-        let files = paths(&source, &["ls-files", "--cached", "--others", "--exclude-standard", "-z"])?;
+        if top == source {
+            git(
+                &root,
+                &[
+                    "clone",
+                    "--no-local",
+                    "--no-hardlinks",
+                    "--no-checkout",
+                    "--",
+                    source.to_str().ok_or("The selected path is not UTF-8")?,
+                    temp.to_str().ok_or("The managed path is not UTF-8")?,
+                ],
+            )?;
+            git(&temp, &["remote", "remove", "origin"])?;
+            git(&temp, &["read-tree", "HEAD"])?;
+        } else {
+            // A parent clone would expose sibling files through its Git objects and history.
+            private_dir(&temp)?;
+            git(&temp, &["init", "-q", "-b", "main"])?;
+        }
+        let tracked = paths(&source, &["ls-files", "--cached", "-z", "--", "."])?;
+        let files = paths(&source, &["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])?;
         for path in &files {
             no_symlink(&source, path)?;
             no_symlink(&temp, path)?;
@@ -324,8 +340,10 @@ pub fn register(work_root: &Path, selected: &Path) -> Result<RegisteredWorkspace
             label,
             source: source.display().to_string(),
             base,
-            status: git(&source, &["status", "--short", "--branch", "--untracked-files=all"])?,
+            status: git(&source, &["status", "--short", "--branch", "--untracked-files=all", "--", "."])?,
             source_head,
+            source_branch: git(&source, &["symbolic-ref", "--short", "-q", "HEAD"]).ok(),
+            source_root: Some(top.display().to_string()),
             source_fingerprint,
         };
         fs::rename(&temp, &managed).map_err(err)?;
@@ -364,6 +382,11 @@ fn registered_session(work_root: &Path, session: &str) -> Result<(PathBuf, Regis
         }
     }
     Err("This session has no selected source project. Start a task after choosing a project folder.".into())
+}
+
+pub fn context(work_root: &Path, session: &str) -> Result<WorkspaceContext, String> {
+    let (path, project) = registered_session(work_root, session)?;
+    Ok(WorkspaceContext { project, working_copy: path.display().to_string() })
 }
 
 struct IndexFile(PathBuf);
@@ -464,12 +487,18 @@ pub fn review(work_root: &Path, session: &str) -> Result<WorkspaceReview, String
 }
 
 fn apply_patch(source: &Path, patch: &[u8], check: bool) -> Result<(), String> {
+    let top = PathBuf::from(git(source, &["rev-parse", "--show-toplevel"])?).canonicalize().map_err(err)?;
+    let prefix = source.strip_prefix(&top).map_err(err)?;
+    let directory = if prefix.as_os_str().is_empty() { None } else { Some(format!("--directory={}", prefix.to_str().ok_or("The project path is not UTF-8")?)) };
     let mut args = vec!["apply", "--binary", "--whitespace=nowarn"];
+    if let Some(directory) = &directory {
+        args.push(directory);
+    }
     if check {
         args.push("--check");
     }
     args.push("-");
-    let mut cmd = git_command(source, &args);
+    let mut cmd = git_command(&top, &args);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(err)?;
     child.stdin.take().ok_or("Git did not open its input")?.write_all(patch).map_err(err)?;

@@ -223,7 +223,7 @@ function Screen({ route, nav, onUnauthorized }: { route: Route; nav: Navigate; o
     case "events": return <EventsScreen ulid={route.ulid} nav={nav} onUnauthorized={onUnauthorized} />;
     case "approval": return <ApprovalScreen ulid={route.ulid} requestId={route.requestId} nav={nav} onUnauthorized={onUnauthorized} />;
     case "session":
-      return <SessionScreen ulid={route.ulid} nav={nav} onUnauthorized={onUnauthorized} />;
+      return <SessionScreen key={route.ulid} ulid={route.ulid} nav={nav} onUnauthorized={onUnauthorized} />;
     case "settings":
       return <Settings nav={nav} />;
     case "tree":

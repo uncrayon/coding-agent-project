@@ -10,6 +10,8 @@ import { useSessionStream } from "../session-stream.ts";
 import { useCan } from "../scope.ts";
 import { usd } from "../spend.ts";
 import { transport } from "../transport.ts";
+import { useSessionProjectContext } from "../projects.ts";
+import { toolPresentation } from "../tool-presentation.ts";
 import { Markdown } from "./Markdown.tsx";
 import { NewTask } from "./NewTask.tsx";
 
@@ -100,6 +102,7 @@ async function workspaceReview(ulid: string, action?: "accept" | "drop", base?: 
 
 function Decision({ ulid, approval, tool, nav }: { ulid: string; approval: ApprovalState; tool: ToolCallState | undefined; nav: Navigate }) {
   const [action, setAction] = useState<ActionState>({ kind: "idle" });
+  const presentation = toolPresentation(tool);
   const can = useCan();
   const { readOnly } = useReplication();
   const answer = async (option: string) => {
@@ -110,10 +113,10 @@ function Decision({ ulid, approval, tool, nav }: { ulid: string; approval: Appro
   };
   return <section class="high-decision" data-testid="high-decision" aria-labelledby={`high-ask-${approval.request.request_id}`}>
     <span class="high-eyebrow">◆ Waiting for you</span>
-    <h2 id={`high-ask-${approval.request.request_id}`}>{tool?.title ?? "A helper needs your permission"}</h2>
-    <p>Review this action before the task continues.</p>
-    <details><summary>Show the command and details</summary><pre>{JSON.stringify(tool?.raw_input ?? approval.request.raw, null, 2)}</pre></details>
-    <div class="high-decision-actions"><span class="high-decision-question">{tool?.title ?? "Allow this action?"}</span>{can("approve") ? approval.request.options.map((option) => <button key={option.option_id} class={`btn ${option.kind.startsWith("allow") ? "primary" : "secondary"}`} data-testid="high-approval-option" data-option-kind={option.kind} disabled={readOnly || action.kind === "sending"} onClick={() => void answer(option.option_id)}>{action.kind === "sending" && action.action === option.option_id ? "Sending…" : option.name}</button>) : <p class="muted">Approvals are available on your paired phone. Open Setup and pairing on the task's computer if you need to recover access.</p>}
+    <h2 id={`high-ask-${approval.request.request_id}`}>{presentation.title}</h2>
+    <p>{presentation.purpose ?? "Review this action before the task continues."}</p>
+    {presentation.inputDescription ? <p class="muted small">{presentation.inputDescription}</p> : <details><summary>Show the command and details</summary><pre>{JSON.stringify(tool?.raw_input ?? approval.request.raw, null, 2)}</pre></details>}
+    <div class="high-decision-actions"><span class="high-decision-question">{presentation.title}</span>{can("approve") ? approval.request.options.map((option) => <button key={option.option_id} class={`btn ${option.kind.startsWith("allow") ? "primary" : "secondary"}`} data-testid="high-approval-option" data-option-kind={option.kind} disabled={readOnly || action.kind === "sending"} onClick={() => void answer(option.option_id)}>{action.kind === "sending" && action.action === option.option_id ? "Sending…" : option.name}</button>) : <p class="muted">Approvals are available on your paired phone. Open Setup and pairing on the task's computer if you need to recover access.</p>}
       <button class="depth-link" onClick={() => nav(`/s/${ulid}/approval/${approval.request.request_id}`)}>Full approval details ›</button>
     </div>
     {action.kind === "error" && <p class="form-error" role="alert">{action.text}</p>}
@@ -133,6 +136,7 @@ function Versions({ view }: { view: SessionView }) {
 export function HighSession({ ulid, nav, onUnauthorized }: { ulid: string; nav: Navigate; onUnauthorized: () => void }) {
   const { state, session, ended, retry } = useSessionStream(ulid, onUnauthorized);
   const { view } = state;
+  const project = useSessionProjectContext(ulid, view.state);
   const { sessions, nodes } = useDirectory();
   const summary = sessions?.find((s) => s.session === session);
   const { value: tree } = usePoll<TreeView>(() => api.tree(ulid), [ulid]);
@@ -228,6 +232,7 @@ export function HighSession({ ulid, nav, onUnauthorized }: { ulid: string; nav: 
       <button class="depth-link high-events" onClick={() => nav(`/s/${ulid}/events`)}>Raw events ›</button>
       {can("act") && !TERMINAL.has(view.state) && <button class="btn secondary" data-testid="high-stop" disabled={readOnly || action.kind === "sending"} onClick={() => void stop()}>Stop</button>}
       {complete && permitsMessage && <button class="btn secondary high-ask-changes" onClick={() => { input.current?.focus(); input.current?.scrollIntoView({ block: "center", behavior: "smooth" }); }}>Ask for changes</button>}
+      {project.kind === "available" && <p class="session-project-context" data-testid="session-project"><strong>{project.context.project.label}</strong><span>{project.context.project.source}</span></p>}
     </header>
     <div class="high-task-layout"><section class="high-task-main"><div class="high-task-scroll">
       <div class="high-mobile-heading"><h1>{title}</h1><span>{statusLabel}</span><span class="mono">{cost}{budget !== null && !usesPlan ? ` of ${usd(budget)}` : ""}</span></div>
@@ -252,7 +257,7 @@ export function HighSession({ ulid, nav, onUnauthorized }: { ulid: string; nav: 
       {complete && <section class="high-side-card"><h2 class="high-eyebrow">Checks</h2>{checks.length || validations.length ? <ul class="high-checks">{checks.map((check, index) => <li key={`${check.criterion}-${index}`} data-testid="high-check" data-ok={String(check.ok)}><span class={check.ok ? "diff-added" : "diff-removed"}>{check.ok ? "✓" : "×"}</span><div><strong>{check.criterion}</strong>{check.detail && <p>{check.detail}</p>}</div></li>)}{validations.map((block) => <li key={block.seq}><span>{block.validation.verdict === "accept" ? "✓" : "◇"}</span><div><strong>{block.validation.validator}</strong><p>{block.validation.verdict.replaceAll("_", " ")}</p>{block.validation.checks.map((check) => <p key={check.name}>{check.ok ? "✓" : "×"} {check.name}{check.detail ? ` · ${check.detail}` : ""}</p>)}</div></li>)}</ul> : <p class="muted small">No structured check results were recorded. Read the final answer for the helper's verification report.</p>}</section>}
       <Versions view={view} />
       <section class="high-side-card"><h2 class="high-eyebrow">Another approach</h2><p class="muted small">Start a separate attempt with the same task and settings. Its work stays in a new workspace.</p>{can("act") && <button class="btn secondary" data-testid="high-another-attempt" disabled={readOnly || action.kind === "sending" || !summary || prompt?.kind !== "prompt" || !view.checkpoints.length} onClick={() => void another()}>{action.kind === "sending" && action.action === "attempt" ? "Starting…" : "Try another way"}</button>}</section>
-      <p class="high-workspace-note">{works?.source ? `Works on a copy of ${works.source}.` : "Work stays in this task's workspace."} Review changes before accepting them into your project.</p>
+      <p class="high-workspace-note">{project.kind === "available" ? `Works on a copy of ${project.context.project.source}.` : works?.source ? `Works on a copy of ${works.source}.` : "Work stays in this task's workspace."} Review changes before accepting them into your project.</p>
     </aside></div>
     <footer class="high-footer"><span><span class="dot on" />{nodes?.find((n) => n.node === summary?.node)?.name ?? "Task machine"}</span><span>{cost}{complete ? " total" : " so far"}</span><span>{state.conn === "live" ? "Connected" : typeof state.conn === "string" ? state.conn : "Disconnected"}</span><span>#{view.last_seq}</span></footer>
   </main>;

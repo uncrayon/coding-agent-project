@@ -1,14 +1,14 @@
 // SwarmDO end to end on real workerd with a scripted node (M3 §1.9): spawn, the response
 // validator's send-back then accept, results reaching the parent's wait, the board's
 // compare-and-set, messages with validation, a deadlock, a budget kill, caps and the root's close.
-import type { NodeId, SessionId } from "@alethio/protocol";
+import type { NodeId, SessionId, TreeLimits } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
 import { ulid } from "../src/util.ts";
 import { events, paired, stack, until, type Paired, type Stack } from "./lib.ts";
 
-const LIMITS = {
+const LIMITS: TreeLimits = {
   budget: { tokens: null, nanousd: 50_000_000, wall_ms: 3_600_000 },
   max_depth: 2,
   max_fanout: 4,
@@ -27,7 +27,7 @@ let fake: FakeNode;
 const ulidOf = (x: string) => x.slice(x.indexOf(":") + 1);
 const status = (state: string, extra: object = {}): Draft => ({ type: "status", payload: { state, ...extra } });
 const result = (turn: number, text: string, checks: unknown[] = []): Draft => ({ type: "result", payload: { turn, text, stop_reason: "end_turn", checks } });
-const modelCall = (nanousd: number): Draft => ({
+const modelCall = (nanousd: number) => ({
   type: "model_call",
   payload: {
     call_id: `mc_${ulid()}`,
@@ -52,12 +52,12 @@ const modelCall = (nanousd: number): Draft => ({
     response_bytes: 1,
     error: null,
   },
-});
+}) satisfies Draft;
 
-async function root(prompt = "lead the tree"): Promise<SessionId> {
+async function root(prompt = "lead the tree", limits = LIMITS): Promise<SessionId> {
   const r = await s.api("/api/sessions", {
     cookie: p.cookie,
-    body: { client_request_id: `crq-${Math.random()}`, prompt, node: p.node, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: p.node, name: "scratch" }, limits: LIMITS, approval_floor: "none" },
+    body: { client_request_id: `crq-${Math.random()}`, prompt, node: p.node, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: p.node, name: "scratch" }, limits, approval_floor: "none" },
   });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const session = r.body.session as SessionId;
@@ -217,4 +217,19 @@ describe("swarm", () => {
     const pi = await fake.coord(r, "agents__spawn", { name: "pi1", harness: "pi", model: "deepseek-flash", workspace: "share", brief: brief([{ id: "c", text: "x", check: { kind: "file_exists", path: "x" } }]) });
     assert.equal(pi.code, "invalid", "file criteria need fork");
   });
+
+  for (const dimension of ["tokens", "nanousd"] as const) {
+    test(`a refused first request reports its ${dimension} cap even before any spend`, async () => {
+      const r = await root("one small request", { ...LIMITS, budget: { tokens: 4_000_000, nanousd: 10_000_000, wall_ms: 3_600_000 } });
+      const call = modelCall(0);
+      await fake.emit(r, [{ ...call, payload: { ...call.payload, outcome: "rejected_budget", cost: null, tokens: null, error: `session_budget_reached_${dimension}` } }]);
+      const notice = await until("the refused request's budget notice", async () => (await events(s, p, r)).find((e) => e.type === "swarm" && e.payload.kind === "limit"));
+      assert.equal(notice.payload.limit, dimension);
+      assert.equal(notice.payload.spent, 0);
+      assert.equal(notice.payload.cap, dimension === "tokens" ? 4_000_000 : 10_000_000);
+      const close = await fake.job(r);
+      fake.ack(close);
+      assert.equal(close.body.kind === "close" && close.body.reason, "limit");
+    });
+  }
 });

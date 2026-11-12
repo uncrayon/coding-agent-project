@@ -855,7 +855,10 @@ impl Gateway {
 
     /// Books the call's reservation in its session and, for a tree, in the root's lease.
     async fn reserve_call(&self, session: &SessionId, root: Option<SessionId>, body_bytes: usize, max_tokens: u64, nanousd: u64) -> Result<limits::Reservation, &'static str> {
-        let mut reservation = self.reserve(session, body_bytes, max_tokens, nanousd).map_err(|limits::Rejected::Budget| "session_budget_reached")?;
+        let mut reservation = self.reserve(session, body_bytes, max_tokens, nanousd).map_err(|reason| match reason {
+            limits::Rejected::Tokens => "session_budget_reached_tokens",
+            limits::Rejected::Nanousd => "session_budget_reached_nanousd",
+        })?;
         if let Some(root) = root {
             match self.leases.reserve(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await {
                 leases::LeaseCheck::Fits => reservation.root = Some(root),

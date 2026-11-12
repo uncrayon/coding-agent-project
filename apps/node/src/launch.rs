@@ -708,6 +708,7 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     env.push(("HOME".into(), s(i.home)));
     // Harness temp files stay in the session's own home, never the system temp dir (M5 e2e Q).
     env.push(("TMPDIR".into(), s(&i.home.join(SESSION_TMP))));
+    env.push(("TMPPREFIX".into(), s(&i.home.join(SESSION_TMP).join("zsh"))));
     env.extend(b.env.into_iter().map(|(k, v)| (k.to_string(), v)));
     Ok(Launch { spec: LaunchSpec { program: b.program, args: b.args, env, cwd: i.cwd.to_path_buf() }, home_files: b.home_files, acp: b.acp })
 }

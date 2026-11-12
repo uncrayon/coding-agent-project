@@ -10,6 +10,8 @@
 .approval-count { border: 1px solid var(--status-waiting); background: var(--accent-wash, var(--raised)); color: var(--status-waiting); border-radius: 5px; padding: 1px 6px; font-size: 12px; }
 .session-layout { display: flex; flex: 1; min-height: 0; overflow: hidden; }
 .conversation-column { flex: 1 1 520px; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.session-scroll[data-following="true"] { overflow-anchor: none; }
+.jump-latest { display: block; margin: 0 auto 8px; min-height: 30px; font-size: 12px; }
 .session-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .designed-session .timeline { width: 100%; max-width: 808px; margin: 0 auto; padding: 24px 24px 16px; display: flex; flex-direction: column; gap: 20px; }
 .timeline-block { min-width: 0; }
@@ -191,3 +193,6 @@ a.inspector-agent:hover { background: var(--surface-hover, var(--raised)); }
   .approval-screen .approval-actions .btn:first-child { grid-column: 1 / -1; }
   .approval-screen .approval-actions .btn[data-option-kind^="reject"] { color: var(--status-failed); }
 }
+.session-project-context { width: 100%; display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0; color: var(--ink-muted); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.session-project-context strong { color: var(--ink); font-weight: 500; }
+.session-project-path { font: 400 11px/17px var(--font-mono); overflow-wrap: anywhere; color: var(--ink-muted); }

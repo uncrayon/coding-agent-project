@@ -121,7 +121,7 @@ fn plan(harness: &HarnessId, snapshot: &RegistrySnapshot, l: &Layout, agent: Opt
     }
     if let Some(a) = agent {
         let body = primer(harness);
-        let description = "How to coordinate with the other agents in this tree: spawn and wait for children, messages, the task board, topics and pings.";
+        let description = "Use when a task requires coordination with other agents: spawning helpers, messages, the task board, topics and pings. Not needed for ordinary single-agent file or repository tasks.";
         let sha = sha256_hex(body.as_bytes());
         let name = SkillName::parse(PRIMER).expect("valid");
         out.push(Planned { path: format!("{}/{PRIMER}/SKILL.md", l.skills_dir), content: skill_md(snapshot.version, &sha, &name, description, &body), item: format!("skill:{PRIMER}"), marked: true });

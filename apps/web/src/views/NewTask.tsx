@@ -8,7 +8,9 @@ import type { Navigate } from "../main.tsx";
 import { HARNESS_NAMES } from "../Shell.tsx";
 import { RECIPES, type Recipe } from "../recipes.ts";
 import { transport } from "../transport.ts";
-import { pickProject, projects, refreshProject, type Project } from "../projects.ts";
+import { pickProject, projects, refreshProject, savedProjectChoice, type Project, type ProjectChoice } from "../projects.ts";
+import { TaskBudget } from "../TaskBudget.tsx";
+import { capDollars, DEFAULT_TASK_CAP, parseTaskCap, taskLimits } from "../task-budget.ts";
 
 interface Picks {
   harness: HarnessId | null;
@@ -190,24 +192,40 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const [want, setWant] = useState<Picks>({ harness: null, model: null, effort: null, machine: null, workspace: null });
   const [allowOthers, setAllowOthers] = useState(false);
   const [followUps, setFollowUps] = useState(true);
-  const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [projectChoice, setProjectChoice] = useState<ProjectChoice>({ kind: "unselected" });
+  const selectedProject = projectChoice.kind === "project" ? projectChoice.project : null;
   const [projectList, setProjectList] = useState<Project[]>([]);
   const [localNode, setLocalNode] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [budgetInput, setBudgetInput] = useState<string | null>(null);
+  const defaultCap = high && recipe ? recipe.budgetNanousd : DEFAULT_TASK_CAP;
+  const budgetValue = budgetInput ?? capDollars(defaultCap);
+  const parsedCap = parseTaskCap(budgetValue);
+  const native = transport() === "desktop";
+  const rememberProject = (choice: ProjectChoice) => {
+    setProjectChoice(choice);
+    try {
+      if (choice.kind === "unselected") localStorage.removeItem("alethio.project");
+      else localStorage.setItem("alethio.project", choice.kind === "practice" ? "practice" : choice.project.id);
+    } catch {}
+  };
   useEffect(() => {
-    if (transport() !== "desktop") return;
-    void projects().then((r) => { setProjectList(r.workspaces); setLocalNode(r.node); try { const saved = localStorage.getItem("alethio.project"); setSelectedProject(r.workspaces.find((p) => p.id === saved) ?? null); } catch {} }).catch(() => {});
+    if (!native) return;
+    void projects().then((r) => { setProjectList(r.workspaces); setLocalNode(r.node); try { setProjectChoice(savedProjectChoice(r.workspaces, localStorage.getItem("alethio.project"))); } catch {} }).catch(() => {});
   }, []);
   const chooseFolder = async () => {
     setPicking(true); setError(null);
-    try { const result = await pickProject(); if (result) { setSelectedProject(result.workspace); try { localStorage.setItem("alethio.project", result.workspace.id); } catch {} setLocalNode(result.node); setProjectList((old) => [...old.filter((p) => p.id !== result.workspace.id), result.workspace]); const local = nodes?.find((n) => n.node === result.node); if (local) setWant((old) => ({ ...old, machine: local.node, workspace: "git-worktree" })); } } catch (e) { setError(e instanceof Error ? e.message : "Could not select the project."); }
+    try { const result = await pickProject(); if (result) { rememberProject({ kind: "project", project: result.workspace }); setLocalNode(result.node); setProjectList((old) => [...old.filter((p) => p.source !== result.workspace.source), result.workspace]); const local = nodes?.find((n) => n.node === result.node); if (local) setWant((old) => ({ ...old, machine: local.node, workspace: "git-worktree" })); } } catch (e) { setError(e instanceof Error ? e.message : "Could not select the project."); }
     finally { setPicking(false); }
   };
   const [floor, setFloor] = useState<ApprovalFloor>("escalation");
   const { value: repos } = usePoll<RepoSummary[]>(() => api.repos(), []);
   const pick = nodes ? choose(nodes, want) : null;
   const project = pick?.node?.node === localNode && pick.workspace === "git-worktree" ? selectedProject : null;
+  const projectReady = !native || pick?.workspace !== "git-worktree" || project !== null || projectChoice.kind === "practice";
+  const knownProjects = new Map(projectList.map((item) => [item.source, item]));
+  if (selectedProject) knownProjects.set(selectedProject.source, selectedProject);
   const ready = pick?.node && pick.harness && pick.model && pick.workspace ? { node: pick.node, harness: pick.harness, model: pick.model, workspace: pick.workspace } : null;
   const notReady = pick?.node?.capabilities.harnesses.filter((h) => h.state !== "ready") ?? [];
   const sandboxed = pick?.model?.source !== undefined && pick.model.source !== "gateway";
@@ -222,19 +240,19 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
 
   const start = async (e: Event) => {
     e.preventDefault();
-    if (busy || !ready || !prompt.trim()) return;
+    if (busy || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim()) return;
     if (ready.model.source !== "gateway" && !firstUseSeen(ready.model.source)) return setConfirming(true);
     await submit();
   };
 
   const submit = async () => {
-    if (busy || !ready) return;
+    if (busy || !ready || !projectReady || parsedCap.kind !== "valid") return;
     setConfirming(false);
     setBusy(true);
     setError(null);
     let currentProject = project;
     if (project) {
-      try { currentProject = await refreshProject(project.id); setSelectedProject(currentProject); try { localStorage.setItem("alethio.project", currentProject.id); } catch {} }
+      try { currentProject = await refreshProject(project.id); rememberProject({ kind: "project", project: currentProject }); }
       catch (e) { setBusy(false); setError(e instanceof Error ? e.message : "The project could not be prepared."); return; }
     }
     const r = await api.create({
@@ -248,7 +266,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
       repo: repoOf(ready.workspace, ready.node.node, repos ?? [], currentProject?.name),
       approval_floor: effectiveFloor,
       conversation: followUps,
-      ...(high && recipe ? { limits: { budget: { tokens: 2_000_000, nanousd: recipe.budgetNanousd, wall_ms: 1_800_000 }, max_depth: 3, max_fanout: 8, max_agents: 16, max_pair_rounds: 3, max_turns: 32, send_back_rounds: 2, stuck_after_ms: 300_000, coordination_budget_pct: 10 } } : {}),
+      limits: taskLimits(parsedCap.nanousd, followUps, high ? recipe : undefined),
       ...(allowOthers ? { nodes: "any" } : {}),
     });
     if (r.ok) {
@@ -277,7 +295,14 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
       <section class="new-task-column">
       <h1>{high ? "What do you want done?" : "New task"}</h1>
       <p class="new-task-description">{high ? "Say the outcome in your own words. A recipe picks how the helpers work. You hear from them when a decision is yours or the result is ready." : "Describe the outcome. It runs with the harness, model and machine below, and every prompt, tool call and approval is recorded in the session."}</p>
-      {transport() === "desktop" && <div class="project-selection"><button class="btn secondary" type="button" data-testid="choose-project" disabled={picking} onClick={() => void chooseFolder()}>{picking ? "Preparing project…" : project ? "Change project…" : "Choose a project…"}</button>{projectList.length > 0 && <select aria-label="Project" value={selectedProject?.id ?? ""} onChange={(e) => { const id = e.currentTarget.value; setSelectedProject(projectList.find((p) => p.id === id) ?? null); try { localStorage.setItem("alethio.project", id); } catch {} }}><option value="">Practice workspace</option>{projectList.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select>}<span class="muted small">{project ? `${project.source} · editable copy` : "Choose a folder on this Mac, or use the practice workspace."}</span></div>}
+      {native && <section class="project-selection" aria-label="Project for this task">
+        <div class="project-selection-heading"><strong>Project for this task</strong><button class="btn secondary" type="button" data-testid="choose-project" disabled={picking} onClick={() => void chooseFolder()}>{picking ? "Preparing project…" : project ? "Change project…" : "Choose a project…"}</button></div>
+        <select aria-label="Project" value={projectChoice.kind === "project" ? projectChoice.project.id : projectChoice.kind === "practice" ? "practice" : ""} onChange={(e) => rememberProject(savedProjectChoice(projectList, e.currentTarget.value))}>
+          <option value="">Choose a project</option><option value="practice">Practice workspace · no project files</option>
+          {[...knownProjects.values()].map((item) => <option key={item.id} value={item.id}>{item.label} · {item.source}</option>)}
+        </select>
+        {project ? <p class="project-source"><strong>{project.label}</strong><span class="mono">{project.source}</span><span>Work runs on a copy. Your project changes only when you accept its files.</span></p> : projectChoice.kind === "practice" ? <p class="muted small">Practice workspace only. The agent cannot inspect your project files.</p> : <p class="muted small">Choose the folder you want the agent to inspect. A task will not start in a different project automatically.</p>}
+      </section>}
       <form class={`task-composer ${high && !showDetails ? "simple-composer" : ""}`} data-testid="new-task-sheet" onSubmit={start} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void start(e); }}>
 
         <textarea
@@ -289,6 +314,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           value={prompt}
           onInput={(e) => setPrompt(e.currentTarget.value)}
         />
+        <TaskBudget value={budgetValue} onInput={setBudgetInput} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} changed={budgetInput !== null} usesPlan={pick?.model?.source !== undefined && pick.model.source !== "gateway"} error={budgetInput !== null && parsedCap.kind === "invalid" ? parsedCap.message : null} />
         <div class="composer-bar">{high && <span class="recipe-selection-label">Recipe · {recipe?.title ?? "Complete a task"}</span>}<div class="composer-pickers">
         <div class="chips current-machine" aria-label="Where it runs">
           <span class="chip" data-testid="chip-node">
@@ -359,7 +385,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           />
         )}
         </div>
-        <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || !ready || !prompt.trim() || confirming}>{busy ? "Starting…" : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
+        <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim() || confirming}>{busy ? "Starting…" : project ? `${high ? "Start" : "Run"} in ${project.label}` : native && projectChoice.kind === "practice" ? `${high ? "Start" : "Run"} in practice` : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
         </div>
         <details class="task-advanced" open><summary>Task options</summary>
         {pick?.harness && (<Picker

@@ -76,6 +76,15 @@ pub async fn handle(handle: &AppHandle, label: &str, req: Request<Vec<u8>>) -> R
     if path == "/desktop/workspaces" && method == "GET" {
         return match workspaces::list(&root) { Ok(items) => json(200, serde_json::json!({"workspaces":items,"node":node})), Err(e) => failure(500, e) };
     }
+    if path == "/desktop/workspaces/context" && method == "GET" {
+        let session = url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).find(|(key, _)| key == "session").map(|(_, value)| value.into_owned()).unwrap_or_default();
+        if !valid_session(&session) { return failure(400, "Choose a recorded task."); }
+        return match tauri::async_runtime::spawn_blocking(move || workspaces::context(&root, &session)).await {
+            Ok(Ok(context)) => match serde_json::to_value(context) { Ok(value) => json(200, value), Err(error) => failure(500, error) },
+            Ok(Err(reason)) => failure(404, reason),
+            Err(error) => failure(500, error),
+        };
+    }
     if path == "/desktop/workspaces/refresh" && method == "POST" && req.body().len() <= 1024 {
         let action: RefreshProject = match serde_json::from_slice(req.body()) { Ok(action) => action, Err(_) => return failure(400, "Choose a registered project.") };
         return match tauri::async_runtime::spawn_blocking(move || {

@@ -1140,7 +1140,7 @@ export class SwarmDO extends DurableObject<Env> {
       const me = this.bySession(sessionId);
       if (!me) return;
       let turnEnded = false;
-      let refused = false;
+      const refused: Dim[] = [];
       let ended = false;
       let limit: { at: Row; dim: Dim; spent: number; cap: number } | null = null;
       this.ctx.storage.transactionSync(() => {
@@ -1155,7 +1155,11 @@ export class SwarmDO extends DurableObject<Env> {
           switch (it.type) {
             case "model_call": {
               // The session's own fence refused it; a tree-lease refusal can be a grant still on its way.
-              if (p.outcome === "rejected_budget" && p.error === "session_budget_reached") refused = true;
+              if (p.outcome === "rejected_budget") {
+                if (p.error === "session_budget_reached_tokens") refused.push("tokens");
+                else if (p.error === "session_budget_reached_nanousd") refused.push("nanousd");
+                else if (p.error === "session_budget_reached") refused.push("tokens", "nanousd");
+              }
               if (p.outcome !== "ok") break;
               const tk = p.tokens as { input_total: number; output: number } | null;
               const tokens = tk ? tk.input_total + tk.output : 0;
@@ -1192,7 +1196,7 @@ export class SwarmDO extends DurableObject<Env> {
         const fresh = this.bySession(sessionId)!;
         const chain = this.chain(fresh);
         // The node refused a call for budget: whatever room is left does not fit a call, so the agent is stopped as at its cap.
-        const hit = capReached(chain.map((x) => this.capped(x))) ?? (refused ? tightestCap(chain.map((x) => this.capped(x))) : null);
+        const hit = capReached(chain.map((x) => this.capped(x))) ?? (refused.length ? tightestCap(chain.map((x) => this.capped(x)), refused) : null);
         if (hit && !chain[hit.at]!.killing) limit = { at: chain[hit.at]!, dim: hit.dim, spent: hit.spent, cap: hit.cap };
       });
       if (limit) await this.limitKill(limit);

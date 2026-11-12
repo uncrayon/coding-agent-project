@@ -2,6 +2,8 @@
 
 The implementation adds all ten reference screen states and the native project workflow on top of `feat/m5-2-phase1` at `faeaf80`.
 
+The subsequent user-feedback fixes and real-project validation are recorded in [feedback-plan.md](feedback-plan.md).
+
 ## Automated checks
 
 | Check | Recorded result |

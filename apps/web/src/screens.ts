@@ -118,6 +118,7 @@ export const DESKTOP_ONLY: Record<string, string> = {
 
 /** Buttons and links in views/ that are no action: navigation, a disclosure, or the confirming tap of a listed action. `*` matches a template part. */
 export const IGNORED_TESTIDS: Record<string, string> = {
+  "session-jump-latest": "return to the latest conversation messages",
   "approval-retry": "retry a disconnected session",
   "approval-events": "open the recorded session events",
   "events-type": "filter the visible event types",

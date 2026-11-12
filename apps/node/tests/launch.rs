@@ -62,6 +62,7 @@ fn claude_shell_scratch_uses_the_session_temp_directory() {
     let l = run("claude-code", None, wt.path(), ProxyEnv::Keep).0.unwrap();
     assert_eq!(env(&l, "CLAUDE_CODE_TMPDIR").as_deref(), Some("/home/s/tmp"));
     assert_eq!(env(&l, "CLAUDE_CODE_TMPDIR"), env(&l, "TMPDIR"));
+    assert_eq!(env(&l, "TMPPREFIX").as_deref(), Some("/home/s/tmp/zsh"));
 }
 
 #[test]
@@ -1200,7 +1201,7 @@ mod plan {
 
     #[test]
     fn each_sources_env_is_the_allowlist_plus_its_profile_only() {
-        let base = ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "TMPDIR", "https_proxy", "no_proxy"];
+        let base = ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "TMPDIR", "TMPPREFIX", "https_proxy", "no_proxy"];
         let expected: [(&str, &str, Resolved, &[&str]); 7] = [
             ("codex", "gpt-5.5", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
             ("codex", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),

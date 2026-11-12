@@ -4,6 +4,7 @@ import type { Navigate } from "../main.tsx";
 import { usePoll } from "../poll.ts";
 import { useSessionStream } from "../session-stream.ts";
 import { ApprovalCard } from "./Session.tsx";
+import { toolPresentation } from "../tool-presentation.ts";
 
 export function ApprovalScreen({ ulid, requestId, nav, onUnauthorized }: { ulid: string; requestId?: string; nav: Navigate; onUnauthorized: () => void }) {
   const { state, session, ended, retry } = useSessionStream(ulid, onUnauthorized);
@@ -16,7 +17,7 @@ export function ApprovalScreen({ ulid, requestId, nav, onUnauthorized }: { ulid:
   const machine = nodes?.find((n) => n.node === (state.view.node ?? summary?.node))?.name ?? "machine";
   const harness = summary?.harness === "codex" ? "Codex" : summary?.harness === "claude-code" ? "Claude Code" : summary?.harness === "pi" ? "Pi" : summary?.harness === "dsh" ? "DeepSeek Harness" : "The agent";
   const awaiting = approval?.decision === null && approval.closed === null;
-  const title = tool?.kind === "execute" ? `${harness} wants to run a command` : tool?.title ?? `${harness} requests permission`;
+  const title = tool?.kind === "execute" ? `${harness} wants to run a command` : tool ? toolPresentation(tool).title : `${harness} requests permission`;
   const row = state.raw.find((r) => r.seq === approval?.seq);
   const trail = approval ? state.raw.filter((r) => r.seq < approval.seq && ["spawn", "prompt", "tool_call", "workspace"].includes(r.type)).slice(-3) : [];
   return (

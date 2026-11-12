@@ -253,3 +253,80 @@ fn staged_additions_stay_tracked_even_when_they_match_gitignore() {
     assert_eq!(fs::read_to_string(path.join("kept.log")).unwrap(), "intentionally staged\n");
     assert!(git(&path, &["ls-files"]).lines().any(|name| name == "kept.log"));
 }
+
+#[test]
+fn a_selected_subdirectory_imports_only_its_files_and_history_and_accepts_inside_it() {
+    let f = Fixture::new();
+    let selected = f.source.join("nested project");
+    fs::create_dir(&selected).unwrap();
+    fs::write(selected.join("code.txt"), "selected original\n").unwrap();
+    fs::write(selected.join("removed.txt"), "delete this\n").unwrap();
+    fs::write(f.source.join("sibling-sentinel.txt"), "sibling content must stay private\n").unwrap();
+    git(&f.source, &["add", "."]);
+    git(&f.source, &["commit", "-q", "-m", "Selected project and sibling"]);
+    let source_head = git(&f.source, &["rev-parse", "HEAD"]);
+    fs::write(selected.join("code.txt"), "selected staged\n").unwrap();
+    git(&selected, &["add", "code.txt"]);
+    fs::write(selected.join("code.txt"), "selected user edits\n").unwrap();
+    git(&selected, &["rm", "removed.txt"]);
+    fs::write(selected.join("notes.txt"), "selected untracked notes\n").unwrap();
+    fs::write(selected.join(".env.local"), "SECRET=not-for-agent\n").unwrap();
+    fs::write(f.source.join("sibling-sentinel.txt"), "sibling independent edits\n").unwrap();
+    let index_before = fs::read(f.source.join(".git/index")).unwrap();
+    let status_before = git(&f.source, &["status", "--porcelain=v1"]);
+    let item = register(&f.work, &selected).unwrap();
+    assert_eq!(item.source, selected.canonicalize().unwrap().display().to_string());
+    assert_eq!(item.source_head, source_head);
+    assert!(item.status.contains("MM code.txt"));
+    assert!(item.status.contains("D  removed.txt"));
+    assert!(item.status.contains("?? notes.txt"));
+    assert!(!item.status.contains("sibling-sentinel"));
+    assert_eq!(fs::read(f.source.join(".git/index")).unwrap(), index_before);
+    assert_eq!(git(&f.source, &["status", "--porcelain=v1"]), status_before);
+    let path = f.start(&item);
+    assert_eq!(fs::read_to_string(path.join("code.txt")).unwrap(), "selected user edits\n");
+    assert_eq!(fs::read_to_string(path.join("notes.txt")).unwrap(), "selected untracked notes\n");
+    assert!(!path.join("removed.txt").exists());
+    assert!(!path.join(".env.local").exists());
+    assert!(!path.join("sibling-sentinel.txt").exists());
+    assert!(!path.join("nested project").exists());
+    assert!(git(&path, &["remote"]).is_empty());
+    assert_eq!(git(&path, &["rev-list", "--count", "HEAD"]), "1");
+    assert!(!git(&path, &["rev-list", "--objects", "--all"]).contains("sibling-sentinel"));
+    let live = context(&f.work, SESSION).unwrap();
+    assert_eq!(live.project.source, item.source);
+    assert_eq!(live.working_copy, path.canonicalize().unwrap().display().to_string());
+    assert_eq!(live.project.source_branch.as_deref(), Some("main"));
+    assert_eq!(live.project.source_root.as_deref(), Some(f.source.canonicalize().unwrap().to_str().unwrap()));
+    fs::write(path.join("code.txt"), "selected user edits\nagent change\n").unwrap();
+    fs::write(path.join("added.txt"), "new selected file\n").unwrap();
+    fs::write(f.source.join("sibling-sentinel.txt"), "newer sibling independent edits\n").unwrap();
+    let token = review(&f.work, SESSION).unwrap().base.unwrap();
+    assert_eq!(accept(&f.work, SESSION, &token).unwrap().state, "accepted");
+    assert_eq!(fs::read_to_string(selected.join("code.txt")).unwrap(), "selected user edits\nagent change\n");
+    assert_eq!(fs::read_to_string(selected.join("added.txt")).unwrap(), "new selected file\n");
+    assert_eq!(fs::read_to_string(selected.join("notes.txt")).unwrap(), "selected untracked notes\n");
+    assert_eq!(fs::read_to_string(f.source.join("sibling-sentinel.txt")).unwrap(), "newer sibling independent edits\n");
+    assert!(!f.source.join("added.txt").exists());
+    assert_eq!(fs::read(f.source.join(".git/index")).unwrap(), index_before);
+}
+
+#[test]
+fn a_subdirectory_source_change_or_parent_commit_refuses_a_stale_accept() {
+    let f = Fixture::new();
+    let selected = f.source.join("project");
+    fs::create_dir(&selected).unwrap();
+    fs::write(selected.join("code.txt"), "selected original\n").unwrap();
+    git(&f.source, &["add", "."]);
+    git(&f.source, &["commit", "-q", "-m", "Selected project"]);
+    let item = register(&f.work, &selected).unwrap();
+    let path = f.start(&item);
+    fs::write(path.join("code.txt"), "agent change\n").unwrap();
+    let token = review(&f.work, SESSION).unwrap().base.unwrap();
+    fs::write(selected.join("code.txt"), "independent selected edits\n").unwrap();
+    assert!(accept(&f.work, SESSION, &token).unwrap_err().contains("project changed"));
+    fs::write(selected.join("code.txt"), "selected original\n").unwrap();
+    git(&f.source, &["commit", "--allow-empty", "-q", "-m", "Parent repository changed"]);
+    assert!(accept(&f.work, SESSION, &token).unwrap_err().contains("project changed"));
+    assert_eq!(fs::read_to_string(selected.join("code.txt")).unwrap(), "selected original\n");
+}

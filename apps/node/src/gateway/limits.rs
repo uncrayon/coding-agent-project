@@ -24,8 +24,14 @@ impl Fence {
         self.limits.tokens.is_some_and(|c| self.tokens >= c) || self.limits.nanousd.is_some_and(|c| self.nanousd >= c)
     }
 
-    fn fits(&self, tokens: u64, nanousd: u64) -> bool {
-        self.limits.tokens.is_none_or(|c| self.tokens + self.reserved_tokens + tokens <= c) && self.limits.nanousd.is_none_or(|c| self.nanousd + self.reserved_nanousd + nanousd <= c)
+    fn refusal(&self, tokens: u64, nanousd: u64) -> Option<Rejected> {
+        if self.limits.tokens.is_some_and(|c| self.tokens + self.reserved_tokens + tokens > c) {
+            Some(Rejected::Tokens)
+        } else if self.limits.nanousd.is_some_and(|c| self.nanousd + self.reserved_nanousd + nanousd > c) {
+            Some(Rejected::Nanousd)
+        } else {
+            None
+        }
     }
 }
 
@@ -70,7 +76,8 @@ pub struct Reservation {
 
 #[derive(Debug, PartialEq)]
 pub enum Rejected {
-    Budget,
+    Tokens,
+    Nanousd,
 }
 
 /// Output tokens reserved, and set as the request's limit, for a capped call that names none.
@@ -109,8 +116,8 @@ impl Gateway {
         let tokens = reserved_tokens(body_bytes, max_tokens);
         let mut fences = lock_recover(&self.fences);
         if let Some(f) = fences.get_mut(session) {
-            if !f.fits(tokens, nanousd) {
-                return Err(Rejected::Budget);
+            if let Some(reason) = f.refusal(tokens, nanousd) {
+                return Err(reason);
             }
             f.reserved_tokens += tokens;
             f.reserved_nanousd += nanousd;

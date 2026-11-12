@@ -14,6 +14,11 @@ import { Clip } from "./Clip.tsx";
 import { allows, approveElsewhere, useAccess, useCan } from "../scope.ts";
 import { hasStreamedAnswer, useSessionStream } from "../session-stream.ts";
 import { Markdown } from "./Markdown.tsx";
+import { useConversationFollow, usePresentedAnswer } from "../conversation-motion.ts";
+import { SessionBudget } from "../TaskBudget.tsx";
+import { useSessionProjectContext, type ProjectContextState } from "../projects.ts";
+import { toolPresentation } from "../tool-presentation.ts";
+import { capDollars } from "../task-budget.ts";
 
 type Obj = { [k: string]: JsonValue };
 const isObj = (v: JsonValue | undefined): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -30,17 +35,21 @@ export function inputSummary(input: JsonValue | undefined): { path?: string; bod
 
 function ToolCard({ tool }: { tool: ToolCallState }) {
   const { path, body } = inputSummary(tool.raw_input);
+  const presentation = toolPresentation(tool);
   return (
     <details class="card tool-card" data-testid="tool-card" data-tool-call-id={tool.tool_call_id}>
       <summary class="card-head">
-        <span class="card-title">{tool.title ?? tool.tool_call_id}</span>
+        <span class="card-title">{presentation.title}</span>
         {tool.kind && <span class="tag">{tool.kind}</span>}
         <span class="tag" data-status={tool.status ?? "pending"}>
           {(tool.status ?? "pending").replace("_", " ")}
         </span>
       </summary>
+      {presentation.purpose && <p class="tool-purpose">{presentation.purpose}</p>}
+      {presentation.inputDescription && <p class="muted small">{presentation.inputDescription}</p>}
       {path && <span class="mono muted">{path}</span>}
-      {body && <Clip text={body} />}
+      {body && !presentation.inputDescription && <Clip text={body} />}
+      {presentation.purpose && <span class="mono muted">{tool.title}</span>}
       {tool.content !== undefined && <Clip text={typeof tool.content === "string" ? tool.content : JSON.stringify(tool.content, null, 2)} />}
     </details>
   );
@@ -56,6 +65,7 @@ export function ApprovalCard({ ulid, a, tool, machine }: { ulid: string; a: Appr
   const [sending, setSending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { path, body } = inputSummary(tool?.raw_input);
+  const presentation = toolPresentation(tool);
   const pending = a.decision === null && a.closed === null;
   const raw = isObj(a.request.raw) ? a.request.raw : {};
   const toolInput = tool?.raw_input;
@@ -80,13 +90,15 @@ export function ApprovalCard({ ulid, a, tool, machine }: { ulid: string; a: Appr
   return (
     <div class="card approval" data-testid="approval-card" data-request-id={a.request.request_id} data-pending={String(pending)}>
       <div class="card-head">
-        <span class="card-title">{tool?.kind === "execute" ? "Run a shell command?" : tool?.title ?? "Permission requested"}</span>
+        <span class="card-title">{tool?.kind === "execute" ? "Run a shell command?" : presentation.title}</span>
         {tool?.kind && <span class="tag">{tool.kind}</span>}
         <span class="approval-seq mono">#{a.seq}</span>
       </div>
+      {presentation.purpose && <p class="tool-purpose">{presentation.purpose}</p>}
+      {presentation.inputDescription && <p class="muted small">{presentation.inputDescription}</p>}
       {reason && <p class="approval-reason">{reason}</p>}
       {path && <span class="mono muted">{path}</span>}
-      {body && <div class="approval-command"><pre><code>{body}</code></pre></div>}
+      {body && !presentation.inputDescription && <div class="approval-command"><pre><code>{body}</code></pre></div>}
       {(cwd || machine) && <dl class="approval-context">{cwd && <><dt>Directory</dt><dd>{cwd}</dd></>}{machine && <><dt>Machine</dt><dd>{machine}</dd></>}</dl>}
       {pending && !allows(access, "approve") ? (
         <p class="muted small" data-testid="approve-on-phone" data-reason={approveElsewhere(access)}>
@@ -147,6 +159,7 @@ function messageText(m: unknown): string {
 function swarmText(n: SwarmNotice): string {
   switch (n.kind) {
     case "limit":
+      if (n.limit === "nanousd" && n.action === "killed") return `API spending cap stopped this task. ${usd(n.spent)} spent of $${capDollars(n.cap)}. The remaining budget could not cover another request.`;
       return `${n.limit} limit ${n.action}: ${n.spent} of ${n.cap}`;
     case "deadlock":
       return `deadlock: ${n.cycle.join(" → ")} were waiting on each other`;
@@ -157,7 +170,12 @@ function swarmText(n: SwarmNotice): string {
   }
 }
 
-function BlockView({ b, v, ulid, warnings, nav, names, streamed = false }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string>; nav: Navigate; names: Map<string, string>; streamed?: boolean }) {
+function Answer({ text, revealOnMount }: { text: string; revealOnMount: boolean }) {
+  const shown = usePresentedAnswer(text, revealOnMount);
+  return <div class="answer"><Markdown text={shown} /></div>;
+}
+
+function BlockView({ b, v, ulid, warnings, nav, names, historyEnd, streamed = false }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string>; nav: Navigate; names: Map<string, string>; historyEnd: number; streamed?: boolean }) {
   switch (b.kind) {
     case "prompt":
       return b.origin.kind === "human" ? (
@@ -279,7 +297,7 @@ function BlockView({ b, v, ulid, warnings, nav, names, streamed = false }: { b: 
       );
     case "message":
       return b.channel === "answer" ? (
-        <div class="answer"><Markdown text={b.text} /></div>
+        <Answer text={b.text} revealOnMount={b.seqs[0] > historyEnd} />
       ) : (
         <details class="thought">
           <summary>Thought</summary>
@@ -473,14 +491,10 @@ const ENDED: Record<Exclude<Ended, "unauthorized">, string> = {
   unreachable: "Can't reach the control plane",
 };
 
-export function SessionDetails({ ulid, view, summary, sessions, names, nav }: { ulid: string; view: SessionView; summary: SessionSummary | null; sessions: SessionSummary[] | null; names: Map<string, string>; nav: Navigate }) {
+export function SessionDetails({ ulid, view, summary, sessions, names, nav, project }: { ulid: string; view: SessionView; summary: SessionSummary | null; sessions: SessionSummary[] | null; names: Map<string, string>; nav: Navigate; project: ProjectContextState }) {
   const root = ulidOf(summary?.tree?.root ?? view.session);
   const { value: tree } = usePoll<TreeView>(() => api.tree(root), [root]);
   const checkpoint = view.checkpoints.at(-1);
-  const cap = tree?.limits?.budget?.nanousd ?? null;
-  const spent = tree?.spent?.nanousd ?? view.spend.nanousd;
-  const tokensSpent = tree?.spent?.tokens ?? view.spend.input_tokens + view.spend.output_tokens;
-  const minutes = Math.floor((tree?.spent?.wall_ms ?? 0) / 60_000);
   const branch = checkpoint?.branch;
   const repo = checkpoint?.repo;
   const repoName = !repo ? null : repo.provider === "remote" ? repo.repo : repo.provider === "dolt" ? repo.db : "name" in repo ? repo.name : "Session workspace";
@@ -498,15 +512,11 @@ export function SessionDetails({ ulid, view, summary, sessions, names, nav }: { 
         )) : <div class="inspector-agent"><strong>{summary?.tree?.name ?? "main"}</strong><span class="agent-harness mono">{summary?.harness ?? "Agent"} · {summary?.model ?? ""}</span></div>}
         {tree && <a class="depth-link" href={`/trees/${root}`} onClick={(e) => { e.preventDefault(); nav(`/trees/${root}`); }}>Open task tree ›</a>}
       </section>
-      <section class="inspector-card" data-testid="session-budget">
-        <div class="inspector-label"><h2>BUDGET</h2><span class="mono">{usd(spent)}{cap !== null && <span class="muted"> of {usd(cap)}</span>}</span></div>
-        {cap !== null && <progress class="session-budget-track" aria-label="Budget used" value={spent} max={Math.max(1, cap)} />}
-        <div class="inspector-stats mono muted"><span>{tokens(tokensSpent)} tok</span><span>{minutes} min</span>{tree?.limits?.budget?.wall_ms != null && <span>cap {Math.round(tree.limits.budget.wall_ms / 60_000)}m</span>}</div>
-        {cap === null && <span class="muted small">No dollar cap set.</span>}
-      </section>
+      <SessionBudget view={view} tree={tree} source={sourceKey(summary?.source)} />
       <section class="inspector-card" data-testid="session-workspace">
         <h2>WORKSPACE</h2>
-        <span class="mono">{repoName ?? "Session working copy"}</span>
+        <span class="mono">{project.kind === "available" ? project.context.project.label : repoName ?? "Session working copy"}</span>
+        {project.kind === "available" && <><span class="session-project-path">{project.context.project.source}</span><span class="muted small">This task works on a copy of that folder. Your original changes only after Accept.</span></>}
         {branch ? <><span class="muted small">branch <span class="mono">{branch}</span></span><span class="mono muted">{checkpoint.files_changed} {checkpoint.files_changed === 1 ? "file" : "files"} changed · {checkpoint.commit.slice(0, 8)}</span></> : <span class="muted small">Changes appear when the agent saves a checkpoint.</span>}
         <a class="depth-link" href={`/s/${ulid}/events`} onClick={(e) => { e.preventDefault(); nav(`/s/${ulid}/events`); }}>Workspace events ›</a>
       </section>
@@ -516,6 +526,7 @@ export function SessionDetails({ ulid, view, summary, sessions, names, nav }: { 
 
 export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav: Navigate; onUnauthorized: () => void }) {
   const { state: s, session, ended, retry } = useSessionStream(ulid, onUnauthorized);
+  const project = useSessionProjectContext(ulid, s.view.state);
   const { value: sessions } = usePoll<SessionSummary[]>(() => api.sessions(), [ulid]);
   const summary = sessions?.find((x) => x.session === session) ?? null;
   const descendants = sessions?.filter((x) => x.tree?.root === session && x.session !== session && !TERMINAL.has(x.state)).length ?? 0;
@@ -525,17 +536,15 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
   const [rawOpen, setRawOpen] = useState(false);
   const [stopId, setStopId] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
-  const scroll = useRef<HTMLDivElement>(null);
-  const nearBottom = useRef(true);
+  const { scroll, timeline, following, jump } = useConversationFollow(ulid, s.view.last_seq);
+  const history = useRef<{ ulid: string; end: number | null }>({ ulid, end: null });
+  if (history.current.ulid !== ulid) history.current = { ulid, end: null };
+  if (history.current.end === null && s.view.last_seq > 0) history.current.end = s.view.last_seq;
   useEffect(() => {
     let live = true;
     void api.nodes().then((r) => live && r.ok && setNames(new Map(r.value.map((n) => [n.node, n.name]))));
     return () => { live = false; };
   }, [ulid]);
-  useEffect(() => {
-    const el = scroll.current;
-    if (el && nearBottom.current) el.scrollTop = el.scrollHeight;
-  }, [s.view.last_seq]);
 
   const v = s.view;
   const pending = pendingApprovals(v);
@@ -571,6 +580,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
           {summary && <span class="mono muted run-spec" data-testid="run-spec">{summary.harness} · {v.usage?.served_model ?? summary.model} · {summary.effort ?? "default"}</span>}
           {summary && <Source source={source} />}
         </div>
+        {project.kind === "available" && <p class="session-project-context" data-testid="session-project"><strong>{project.context.project.label}</strong><span>{project.context.project.source}</span></p>}
         {plan && <p class="plan-line muted small" data-testid="plan-line">{label(plan, "spend")} <span data-testid="session-plan-calls" data-calls={v.spend.calls}>{v.spend.calls} plan {v.spend.calls === 1 ? "call" : "calls"}</span></p>}
       </header>
       {ended && ended !== "unauthorized" && <div class="stream-ended" data-testid="stream-ended" data-reason={ended} role="alert"><span>{ENDED[ended]}</span>{ended === "unreachable" && <button class="btn secondary" data-testid="stream-retry" onClick={retry}>Retry</button>}</div>}
@@ -579,12 +589,12 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
       {stopError && <p class="stream-error" role="alert">{stopError}</p>}
       <div class="session-layout">
         <section class="conversation-column" aria-label="Conversation">
-          <div class="session-scroll" ref={scroll} onScroll={() => { const el = scroll.current; if (el) nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160; }}>
-            <section class="timeline" aria-live="polite">
+          <div class="session-scroll" ref={scroll} data-following={String(following)}>
+            <section class="timeline" ref={timeline} aria-live="polite">
               {v.last_seq === 0 && <p class="muted">Connecting to this session…</p>}
               {v.blocks.map((b, i) => <div class={`timeline-block timeline-${b.kind}`} key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`}>
                 {b.kind === "message" && b.channel === "answer" && <div class="message-heading"><strong>{summary?.tree?.name ?? "main"}</strong><span class="harness-plate">{summary?.harness === "claude-code" ? "CC" : summary?.harness === "codex" ? "CX" : summary?.harness === "pi" ? "PI" : "DS"}</span><span>{summary?.harness ?? "Agent"}</span><span class="mono muted">{v.usage?.served_model ?? summary?.model}</span></div>}
-                <BlockView b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} streamed={b.kind === "result" && hasStreamedAnswer(v.blocks, i)} />
+                <BlockView b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} historyEnd={history.current.end ?? 0} streamed={b.kind === "result" && hasStreamedAnswer(v.blocks, i)} />
                 {b.kind === "prompt" && b.origin.kind === "human" && <div class="prompt-caption mono">you · #{b.seq}</div>}
               </div>)}
             </section>
@@ -595,11 +605,12 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
             </section>
           </div>
           <div class="conversation-bottom">
+            {!following && v.last_seq > 0 && <button class="btn secondary jump-latest" data-testid="session-jump-latest" onClick={jump}>Jump to latest ↓</button>}
             {summary?.conversation && <Limits c={summary.conversation} ended={!live} />}
             {summary?.conversation && live && can("act") && <Composer ulid={ulid} c={summary.conversation} idle={v.state === "idle"} descendants={descendants} readOnly={readOnly} />}
           </div>
         </section>
-        <SessionDetails ulid={ulid} view={v} summary={summary} sessions={sessions} names={names} nav={nav} />
+        <SessionDetails ulid={ulid} view={v} summary={summary} sessions={sessions} names={names} nav={nav} project={project} />
       </div>
       <footer class="session-statusbar">
         <span><span class="online-dot" />{summary?.tree?.name ?? "main"} on {machine}</span>
