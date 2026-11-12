@@ -1,6 +1,6 @@
 // M5.2 W1a (docs/M5.2-PLAN.md §1.4, §1.10): a session created on a plan login. The pure placement and
 // refusal rules, then the same rules end to end on real workerd with scripted nodes that offer logins.
-import { emptyView, reduceSession, type Event, type HarnessId, type LoginOffer, type NodeCapabilities, type NodeId, type SessionId } from "@alethio/protocol";
+import { emptyView, parseApi, reduceSession, type Event, type HarnessId, type LoginOffer, type NodeCapabilities, type NodeId, type SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, loginOffer, withLogins, type Draft } from "../dev/fake-node.ts";
@@ -195,6 +195,46 @@ describe("login create on workerd", () => {
     assert.equal(fake("n1").frames.some((f) => f.t === "job"), false, "the node without the feature got no job");
   });
 
+  test("a subscription tree has no dollar fence and its helpers cannot fall back to API keys", async () => {
+    await offers("n1", caps(signedIn));
+    const r = await login({ node: nodes.n1, conversation: true });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const created = parseApi("create_session_response", JSON.stringify(r.body));
+    assert.ok(created.ok, created.ok ? "" : created.message);
+    const root = created.value.session;
+    const job = await fake("n1").job(root);
+    assert.ok(job.body.kind === "start_session");
+    assert.deepEqual(job.body.source, LOGIN);
+    assert.deepEqual(job.body.agent?.limits, { tokens: null, nanousd: null });
+    fake("n1").ack(job);
+    await fake("n1").emit(root, [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running", turn: 1 } }]);
+    const tree = await s.api(`/api/trees/${root.slice("session:".length)}`, { cookie: p.cookie });
+    assert.deepEqual(tree.body.limits.budget, { ...LIMITS.budget, nanousd: null });
+    const brief = { goal: "read the project", acceptance: [{ id: "c", text: "report the result" }], report: "one line" };
+    const supported = await fake("n1").coord(root, "agents__spawn", { name: "plan-helper", harness: "dsh", model: MODEL, workspace: "share", brief });
+    assert.ok(supported.ok, supported.text);
+    assert.ok(supported.data && typeof supported.data === "object" && !Array.isArray(supported.data));
+    const parsed = parseApi("create_session_response", JSON.stringify({ session: supported.data.session }));
+    assert.ok(parsed.ok, parsed.ok ? "" : parsed.message);
+    const child = parsed.value.session;
+    const childJob = await fake("n1").job(child);
+    assert.ok(childJob.body.kind === "start_session");
+    assert.deepEqual(childJob.body.source, LOGIN);
+    assert.deepEqual(childJob.body.agent?.limits, { tokens: null, nanousd: null });
+    fake("n1").ack(childJob);
+    await fake("n1").emit(child, [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running", turn: 1 } }]);
+    const placement = (await events(s, p, child)).find((event) => event.type === "placement");
+    assert.deepEqual(placement.payload.need.source, LOGIN);
+    for (const [name, harness] of [["keyed-harness", "claude-code"], ["keyed-model", "codex"]]) {
+      const refused = await fake("n1").coord(child, "agents__spawn", { name, harness, model: "deepseek-flash", workspace: "share", brief });
+      assert.equal(refused.ok, false);
+      assert.match(refused.text, /subscription/);
+      assert.match(refused.text, /API-key fallback is disabled/);
+    }
+    const childFrames = fake("n1").frames.filter((frame) => frame.t === "job" && frame.body.kind === "start_session" && frame.body.agent?.root === root);
+    assert.equal(childFrames.length, 2, "refused API helpers must not receive start jobs");
+  });
+
   test("a login create whose model no eligible offer lists is login_unavailable unavailable", async () => {
     await offers("n1", caps([loginOffer("signed_in", ["gpt-5"])]));
     await offers("n2", caps([loginOffer("signed_in", ["gpt-5", "gpt-5-mini"])]));
@@ -226,6 +266,7 @@ describe("login create on workerd", () => {
     assert.equal(absent.status, 200, JSON.stringify(absent.body));
     const job = await fake("n1").job(absent.body.session);
     assert.equal(job.body.kind === "start_session" && "source" in job.body, false, "no source key on a gateway job");
+    assert.deepEqual(job.body.kind === "start_session" && job.body.agent?.limits, { tokens: null, nanousd: 50_000_000 });
     fake("n1").ack(job);
     const placed = await create({ harness: "claude-code", model: "deepseek-flash", source: null });
     const placement = (await events(s, p, placed.body.session)).find((e) => e.type === "placement");

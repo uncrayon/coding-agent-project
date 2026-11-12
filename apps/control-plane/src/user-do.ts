@@ -705,12 +705,13 @@ export class UserDO extends DurableObject<Env> {
     if (pinned !== null && !this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", pinned)) return fail(400, { error: "bad_request" });
     const conversation = req.conversation === true;
     // A person paces a conversation's turns, so it may take the ceiling; its wall time still bounds a forgotten one.
-    const limits = req.limits ?? (conversation ? { ...DEFAULT_LIMITS, max_turns: LIMITS_MAX.max_turns } : DEFAULT_LIMITS);
-    const problem = limitsProblem(limits);
+    const requestedLimits = req.limits ?? (conversation ? { ...DEFAULT_LIMITS, max_turns: LIMITS_MAX.max_turns } : DEFAULT_LIMITS);
+    const problem = limitsProblem(requestedLimits);
     if (problem) return fail(400, { error: "bad_limits", message: problem });
     const floor = req.approval_floor ?? "escalation";
     if (!enforces(req.harness, floor)) return fail(409, { error: "floor_unenforceable" });
     const login = loginOf(req.source);
+    const limits = login ? { ...requestedLimits, budget: { ...requestedLimits.budget, nanousd: null } } : requestedLimits;
     if (login && forbiddenByPolicy(login, req.harness, config(this.env).loginsOff)) return fail(409, { error: "login_unavailable", provider: login.provider, why: "forbidden_by_policy" });
     const need: Need = { harness: req.harness, model: req.model, provider: PROVIDER_OF[req.repo.provider], pinned, spawner: null, allowed: req.nodes ?? "any", exclude: [], agents: conversation, ...(req.source ? { source: req.source } : {}) };
     const nodes = await this.placementNodes();
@@ -741,6 +742,7 @@ export class UserDO extends DurableObject<Env> {
       on_offline: req.on_offline ?? "wait",
       move_after_ms: req.move_after_ms ?? DEFAULT_MOVE_AFTER_MS,
       conversation,
+      ...(req.source ? { source: req.source } : {}),
     };
     const args: InitArgs = {
       session: id,

@@ -10,6 +10,7 @@ import { RECIPES, type Recipe } from "../recipes.ts";
 import { transport } from "../transport.ts";
 import { pickProject, projects, refreshProject, savedProjectChoice, type Project, type ProjectChoice } from "../projects.ts";
 import { TaskBudget } from "../TaskBudget.tsx";
+import { ManageLink } from "./ManageLink.tsx";
 import { capDollars, DEFAULT_TASK_CAP, parseTaskCap, taskLimits, type ParsedCap, type SpendChoice } from "../task-budget.ts";
 
 interface Picks {
@@ -201,7 +202,6 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const [spendChoice, setSpendChoice] = useState<SpendChoice>({ kind: "limited", draft: null });
   const defaultCap = high && recipe ? recipe.budgetNanousd : DEFAULT_TASK_CAP;
   const budgetValue = spendChoice.draft ?? capDollars(defaultCap);
-  const parsedCap: ParsedCap = spendChoice.kind === "unlimited" ? { kind: "valid", nanousd: null } : parseTaskCap(budgetValue);
   const native = transport() === "desktop";
   const rememberProject = (choice: ProjectChoice) => {
     setProjectChoice(choice);
@@ -222,6 +222,8 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const [floor, setFloor] = useState<ApprovalFloor>("escalation");
   const { value: repos } = usePoll<RepoSummary[]>(() => api.repos(), []);
   const pick = nodes ? choose(nodes, want) : null;
+  const funding = pick?.model?.source;
+  const parsedCap: ParsedCap = funding !== "gateway" || spendChoice.kind === "unlimited" ? { kind: "valid", nanousd: null } : parseTaskCap(budgetValue);
   const project = pick?.node?.node === localNode && pick.workspace === "git-worktree" ? selectedProject : null;
   const projectReady = !native || pick?.workspace !== "git-worktree" || project !== null || projectChoice.kind === "practice";
   const knownProjects = new Map(projectList.map((item) => [item.source, item]));
@@ -327,7 +329,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           value={prompt}
           onInput={(e) => setPrompt(e.currentTarget.value)}
         />
-        <TaskBudget choice={spendChoice} value={budgetValue} onChange={setSpendChoice} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} usesPlan={pick?.model?.source !== undefined && pick.model.source !== "gateway"} error={spendChoice.draft !== null && parsedCap.kind === "invalid" ? parsedCap.message : null} />
+        {funding === "gateway" ? <TaskBudget choice={spendChoice} value={budgetValue} onChange={setSpendChoice} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} error={spendChoice.draft !== null && parsedCap.kind === "invalid" ? parsedCap.message : null} /> : funding !== undefined && <section class="task-budget" aria-label="Plan usage"><div class="task-budget-explanation"><strong>{label(funding, "picker_note")}</strong><p>Your provider manages its usage limits. Token and time limits still apply.</p></div><ManageLink provider={funding} /></section>}
         <div class="composer-bar">{high && <span class="recipe-selection-label">Recipe · {recipe?.title ?? "Complete a task"}</span>}<div class="composer-pickers">
         <div class="chips current-machine" aria-label="Where it runs">
           <span class="chip" data-testid="chip-node">

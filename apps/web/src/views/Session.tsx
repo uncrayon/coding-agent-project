@@ -505,14 +505,14 @@ export function SessionDetails({ ulid, view, summary, sessions, names, nav, proj
         <div class="inspector-label"><h2>AGENTS</h2><span class="mono muted">{tree?.agents.length ?? 1}{tree ? ` · depth ${Math.max(0, ...tree.agents.map((a) => a.depth))}` : ""}</span></div>
         {tree?.agents.length ? tree.agents.map((agent) => (
           <a key={agent.session} class={`inspector-agent ${agent.session === view.session ? "selected" : ""}`} style={{ paddingLeft: `${10 + agent.depth * 14}px` }} href={`/s/${ulidOf(agent.session)}`} data-testid="inspector-agent" onClick={(e) => { e.preventDefault(); nav(`/s/${ulidOf(agent.session)}`); }}>
-            <div><span class={`agent-status state-${agent.state}`} aria-label={agent.state}>●</span><strong>{agent.name}</strong><span class="mono muted">{usd(agent.spent.nanousd)}</span></div>
+            <div><span class={`agent-status state-${agent.state}`} aria-label={agent.state}>●</span><strong>{agent.name}</strong><span class="mono muted">{sessions?.find((item) => item.session === agent.session)?.source?.kind === "login" ? "Plan" : usd(agent.spent.nanousd)}</span></div>
             <span class="agent-harness mono">{agent.harness} · {agent.model}</span>
             <span class="muted small">{agentNode(agent.session)}{agent.pending_approvals ? ` · ${agent.pending_approvals} approval${agent.pending_approvals === 1 ? "" : "s"}` : ""}</span>
           </a>
         )) : <div class="inspector-agent"><strong>{summary?.tree?.name ?? "main"}</strong><span class="agent-harness mono">{summary?.harness ?? "Agent"} · {summary?.model ?? ""}</span></div>}
         {tree && <a class="depth-link" href={`/trees/${root}`} onClick={(e) => { e.preventDefault(); nav(`/trees/${root}`); }}>Open task tree ›</a>}
       </section>
-      <SessionBudget view={view} tree={tree} source={sourceKey(summary?.source)} />
+      <SessionBudget view={view} tree={tree} source={summary === null ? null : sourceKey(summary.source)} />
       <section class="inspector-card" data-testid="session-workspace">
         <h2>WORKSPACE</h2>
         <span class="mono">{project.kind === "available" ? project.context.project.label : repoName ?? "Session working copy"}</span>

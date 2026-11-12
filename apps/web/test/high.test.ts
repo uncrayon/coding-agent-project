@@ -21,7 +21,10 @@ test("high-level tasks distinguish unlimited API spend from limits still loading
       [`GET /api/trees/${SESSION_ULID}`]: { status: 200, body: { root, floor: "escalation", limits: taskLimits(null, true), spent: { tokens: 12000, nanousd: 250_000_000, wall_ms: 60_000 }, agents: [], waits: [] } },
     } }, `/high/s/${SESSION_ULID}`);
     try {
-      await screen.page.getByText("Unlimited API spend", { exact: true }).waitFor();
+      if (usesPlan) {
+        await screen.page.getByText("API helper spend: $0.2500", { exact: true }).waitFor();
+        assert.equal(await screen.page.getByText("Unlimited API spend", { exact: true }).count(), 0);
+      } else await screen.page.getByText("Unlimited API spend", { exact: true }).waitFor();
       assert.equal(await screen.page.getByRole("progressbar", { name: "Task budget used" }).count(), 0);
       assert.equal(await screen.page.locator(".high-cost strong").textContent(), usesPlan ? "Plan usage" : "$0.2500");
       assert.deepEqual(screen.errors, []);
@@ -102,7 +105,7 @@ test("a connected-plan result does not present provider dollar spending as plan 
   const screen = await open(browser, built, { me: me("device"), sessions: [summary({ state: "idle", pending_approvals: 0, source: { kind: "login", provider: "openai" } })], events }, `/high/s/${SESSION_ULID}`);
   try {
     await screen.page.getByTestId("high-outcome").waitFor();
-    await screen.page.getByText("This task uses your connected plan. Provider dollar estimates do not apply.", { exact: true }).waitFor();
+    await screen.page.getByText("Your provider manages your plan’s usage limits. Token and time limits still apply.", { exact: true }).waitFor();
     assert.equal(await screen.page.locator(".high-cost strong").textContent(), "Plan usage");
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }

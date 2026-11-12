@@ -108,12 +108,48 @@ test("invalid caps cannot create a session", async () => {
   } finally { await screen.close(); }
 });
 
-test("connected-plan setup explains the separate API cap", async () => {
-  const screen = await open(browser, built, { me: me("desktop"), nodes: [node({ logins: signedIn() })] }, "/new");
-  try {
-    await screen.page.locator('[data-testid="model-group"][data-source="openai"] [data-value]').first().click();
-    await screen.page.getByText("Your connected plan pays for this agent. This cap covers API-key calls by helpers, not your plan's usage limit.", { exact: true }).waitFor();
-  } finally { await screen.close(); }
+test("spending controls follow the resolved model source for each subscription-capable harness", async () => {
+  for (const path of ["/new", "/high"]) for (const harness of ["codex", "pi", "dsh"]) {
+    const screen = await open(browser, built, { me: me("desktop"), nodes: [node({ harnesses: [harness], logins: signedIn() })], reply: CREATED }, path);
+    try {
+      if (path === "/high") await screen.page.getByRole("button", { name: /Show details/ }).click();
+      await screen.page.getByTestId("prompt").fill("Read the project status.");
+      const cap = screen.page.getByRole("spinbutton", { name: "API spend limit in USD" });
+      const unlimited = screen.page.getByRole("checkbox", { name: "Unlimited spend", exact: true });
+      const planModel = screen.page.locator('[data-testid="model-group"][data-source="openai"] [data-value]').first();
+      const apiModel = screen.page.locator('[data-testid="model-group"][data-source="gateway"] [data-value]').first();
+      await cap.fill("0.75");
+      await unlimited.check();
+      await planModel.click();
+      await screen.page.getByRole("region", { name: "Plan usage", exact: true }).waitFor();
+      assert.equal(await cap.count(), 0);
+      assert.equal(await unlimited.count(), 0);
+      await apiModel.click();
+      assert.equal(await unlimited.isChecked(), true);
+      assert.equal(await cap.inputValue(), "0.75");
+      await unlimited.uncheck();
+      await cap.fill("0.01");
+      assert.equal(await screen.page.getByTestId("start").isDisabled(), true);
+      await planModel.click();
+      assert.equal(await screen.page.getByRole("alert").count(), 0);
+      assert.equal(await screen.page.getByTestId("start").isEnabled(), true);
+      await apiModel.click();
+      assert.equal(await cap.inputValue(), "0.01");
+      assert.equal(await screen.page.getByTestId("start").isDisabled(), true);
+      await planModel.click();
+      await screen.page.getByTestId("start").click();
+      await screen.page.getByRole("button", { name: "Got it", exact: true }).click();
+      await screen.page.waitForURL(`**/s/${SESSION_ULID}`);
+      const sent = screen.seen.find((request) => request.path === "/api/sessions" && request.method === "POST");
+      assert.ok(sent);
+      const parsed = parseApi("create_session_request", JSON.stringify(sent.body));
+      assert.ok(parsed.ok, parsed.ok ? "" : parsed.message);
+      assert.deepEqual(parsed.value.source, { kind: "login", provider: "openai" });
+      assert.equal(parsed.value.harness, harness);
+      assert.equal(parsed.value.limits?.budget.nanousd, null);
+      assert.deepEqual(screen.errors, []);
+    } finally { await screen.close(); }
+  }
 });
 
 test("budget parsing and complete limits stay within the control-plane policy", () => {
@@ -167,4 +203,22 @@ test("the session inspector distinguishes an unlimited dollar cap from limits st
     await budget.getByText("Task limits are loading…", { exact: true }).waitFor();
     assert.equal(await budget.getByText("Unlimited API spend", { exact: true }).count(), 0);
   } finally { await loading.close(); }
+});
+
+test("subscription session usage hides API caps and separately identifies legacy helper charges", async () => {
+  for (const spent of [0, 250_000_000]) {
+    const screen = await open(browser, built, { me: me("desktop"), sessions: [summary({ state: "running", pending_approvals: 0, source: { kind: "login", provider: "openai" } })], events: wireOf(opening()), reply: {
+      [`GET /api/trees/${SESSION_ULID}`]: { status: 200, body: { root: SESSION, floor: "escalation", limits: taskLimits(DEFAULT_TASK_CAP, true), spent: { tokens: 12000, nanousd: spent, wall_ms: 60_000 }, agents: [], waits: [] } },
+    } }, `/s/${SESSION_ULID}`, { width: 1440, height: 900 });
+    try {
+      const budget = screen.page.getByTestId("session-budget");
+      await budget.getByRole("heading", { name: "PLAN USAGE" }).waitFor();
+      assert.equal(await budget.getByRole("progressbar").count(), 0);
+      assert.equal(await budget.getByText("Unlimited API spend", { exact: true }).count(), 0);
+      assert.match((await budget.textContent()) ?? "", /12\.0k\s+tokens processed/);
+      assert.equal(await budget.getByText("API helper spend: $0.2500", { exact: true }).count(), spent ? 1 : 0);
+      if (!spent) assert.equal(((await budget.textContent()) ?? "").includes("$"), false);
+      assert.deepEqual(screen.errors, []);
+    } finally { await screen.close(); }
+  }
 });

@@ -14,6 +14,7 @@ import type {
   Budget,
   BudgetLease,
   LeaseAmount,
+  ModelSource,
   CloseReason,
   CoordReply,
   DeviceId,
@@ -40,7 +41,8 @@ import type {
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import type { BoardWrite } from "./board-do.ts";
-import { board, node, session, topic, user, type Env } from "./env.ts";
+import { board, config, node, session, topic, user, type Env } from "./env.ts";
+import { forbiddenByPolicy, loginOf } from "./logins.ts";
 import { needOf, place, refusal, type Need } from "./placement.ts";
 import { capReached, enforces, exceeds, room, tightestCap, type Capped, type Dim, type Spent } from "./limits.ts";
 import { briefMd, briefBody, digest, firstPrompt, notices, partyName, sendBackPrompt, wakePrompt, BYTES_PER_TOKEN, type DigestMessage, type DigestPing } from "./render.ts";
@@ -120,6 +122,7 @@ export interface TreeInit {
   move_after_ms?: number;
   /** M5.1: the root is a conversation; absent before M5.1 (one turn). */
   conversation?: boolean;
+  source?: ModelSource;
 }
 
 type Row = {
@@ -421,6 +424,8 @@ export class SwarmDO extends DurableObject<Env> {
     const harness = (a.harness ?? profile?.harness ?? null) as HarnessId | null;
     const model = a.model ?? profile?.model ?? null;
     if (!harness || !model) return err("invalid", "give harness and model, or a profile that names them");
+    const login = loginOf(t.source);
+    if (login && forbiddenByPolicy(login, harness, config(this.env).loginsOff)) return err("not_allowed", `This task's subscription is not enabled for ${harness}. API-key fallback is disabled; choose a supported helper or start a separate API-key task.`);
     if (this.agent(a.name)) return err("invalid", `an agent named ${a.name} already exists in this tree`);
     if (a.workspace === "share" && a.brief.acceptance.some((c) => c.check?.kind === "file_exists" || c.check?.kind === "file_contains")) {
       return err("invalid", "file_* criteria need workspace fork: a share child has no worktree of its own");
@@ -501,6 +506,7 @@ export class SwarmDO extends DurableObject<Env> {
       prompt_origin: { kind: "brief", parent: me.session },
       placement: where.placement,
       allowed: t.nodes ?? [t.node],
+      ...(t.source ? { source: t.source } : {}),
       ...(t.on_offline ? { on_offline: t.on_offline } : {}),
       ...(t.move_after_ms ? { move_after_ms: t.move_after_ms } : {}),
     };
@@ -562,12 +568,12 @@ export class SwarmDO extends DurableObject<Env> {
     if (a.workspace === "share" && pinned !== mine && target !== "any") return err("invalid", "workspace share runs on your own machine; use fork to run elsewhere");
     if (!remote && pinned !== mine && target !== "any") return err("not_allowed", "this workspace is not on a shared remote, so its children run on your machine");
     if (!remote || a.workspace === "share") pinned = mine;
-    const need: Need = { harness, model, provider: remote && a.workspace === "fork" ? "repo" : "git-worktree", pinned, spawner: mine, allowed: t.nodes ?? [t.node], exclude: [] };
+    const need: Need = { harness, model, provider: remote && a.workspace === "fork" ? "repo" : "git-worktree", pinned, spawner: mine, allowed: t.nodes ?? [t.node], exclude: [], ...(t.source ? { source: t.source } : {}) };
     const placed = place(need, rows);
     if (!placed.ok) {
       return placed.error === "not_allowed"
         ? err("not_allowed", `that machine is outside this tree's machine allow-list (${refusal(placed)})`)
-        : err("unavailable", `no machine can run ${harness} here: ${refusal(placed)}`);
+        : loginOf(t.source) ? err("unavailable", `No allowed machine can run ${harness} with ${model} through this task's subscription. API-key fallback is disabled.`) : err("unavailable", `no machine can run ${harness} here: ${refusal(placed)}`);
     }
     let repo: RepoRef | null = null;
     if (remote && a.workspace === "fork") {
