@@ -308,8 +308,8 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
       {native && <section class="project-selection" aria-label="Project for this task">
         <label class="project-selection-heading" for="task-project">Project for this task</label>
         <select id="task-project" aria-label="Project" data-testid="choose-project" disabled={picking} aria-busy={picking} value={projectChoice.kind === "project" ? projectChoice.project.id : projectChoice.kind === "practice" ? "practice" : ""} onChange={(event) => selectProject(event.currentTarget.value)}>
-          <option value="" disabled>{picking ? "Preparing project…" : "Choose a project"}</option>
-          {recentProjects.length > 0 && <optgroup label="Recent projects">{recentProjects.map((item) => <option key={item.id} value={item.id}>{item.label}{recentProjects.some((other) => other.source !== item.source && other.label === item.label) ? ` · ${item.source}` : ""}</option>)}</optgroup>}
+          {projectChoice.kind === "unselected" && <option value="" disabled hidden>{picking ? "Preparing project…" : "Choose a project"}</option>}
+          {recentProjects.map((item) => <option key={item.id} value={item.id}>{item.label}{recentProjects.some((other) => other.source !== item.source && other.label === item.label) ? ` · ${item.source}` : ""}</option>)}
           <option value="practice">Practice workspace · no project files</option>
           <option value="choose-folder">Choose another folder…</option>
         </select>
