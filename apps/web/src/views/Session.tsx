@@ -1,5 +1,5 @@
 import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonValue, type Party, type SessionId, type SessionView, type SwarmNotice, type ToolCallState } from "@alethio/protocol";
-import type { ConversationInfo, SessionSummary } from "@alethio/protocol";
+import type { ConversationInfo, SessionSummary, TreeView } from "@alethio/protocol";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, requestId, ulidOf, type Failure } from "../api.ts";
 import { tokens } from "../format.ts";
@@ -7,22 +7,23 @@ import { failureWords, label, sourceKey, type SourceKey } from "../logins.ts";
 import { ManageLink } from "./ManageLink.tsx";
 import type { Navigate } from "../main.tsx";
 import { usd } from "../spend.ts";
-import { endedReason, initialStream, openStream, streamUrl, type Ended, type RawRow, type Stream, type StreamState } from "../store.ts";
+import { type Ended, type RawRow } from "../store.ts";
 import { StatePill } from "./SessionList.tsx";
 import { usePoll, useReplication } from "../poll.ts";
 import { Clip } from "./Clip.tsx";
 import { allows, approveElsewhere, useAccess, useCan } from "../scope.ts";
-import { pollSocket, STREAM_POLL_MS, transport } from "../transport.ts";
+import { hasStreamedAnswer, useSessionStream } from "../session-stream.ts";
+import { Markdown } from "./Markdown.tsx";
 
 type Obj = { [k: string]: JsonValue };
 const isObj = (v: JsonValue | undefined): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 /** What a phone needs to judge a tool call: the path and the text for writes, the command for shells. The card cuts it with Show all. */
-function inputSummary(input: JsonValue | undefined): { path?: string; body?: string } {
+export function inputSummary(input: JsonValue | undefined): { path?: string; body?: string } {
   if (input === undefined || input === null) return {};
   if (!isObj(input)) return { body: JSON.stringify(input) };
   if (typeof input.$truncated === "number") return { body: `(${input.$truncated} bytes, truncated)` };
   const path = typeof input.file_path === "string" ? input.file_path : typeof input.path === "string" ? input.path : undefined;
-  const text = [input.content, input.new_string, input.command].find((v) => typeof v === "string") as string | undefined;
+  const text = [input.content, input.new_string, input.command, input.cmd].find((v): v is string => typeof v === "string");
   const body = text ?? (path ? undefined : JSON.stringify(input, null, 1));
   return { ...(path ? { path } : {}), ...(body ? { body } : {}) };
 }
@@ -30,17 +31,18 @@ function inputSummary(input: JsonValue | undefined): { path?: string; body?: str
 function ToolCard({ tool }: { tool: ToolCallState }) {
   const { path, body } = inputSummary(tool.raw_input);
   return (
-    <div class="card" data-testid="tool-card" data-tool-call-id={tool.tool_call_id}>
-      <div class="card-head">
+    <details class="card tool-card" data-testid="tool-card" data-tool-call-id={tool.tool_call_id}>
+      <summary class="card-head">
         <span class="card-title">{tool.title ?? tool.tool_call_id}</span>
         {tool.kind && <span class="tag">{tool.kind}</span>}
         <span class="tag" data-status={tool.status ?? "pending"}>
           {(tool.status ?? "pending").replace("_", " ")}
         </span>
-      </div>
+      </summary>
       {path && <span class="mono muted">{path}</span>}
       {body && <Clip text={body} />}
-    </div>
+      {tool.content !== undefined && <Clip text={typeof tool.content === "string" ? tool.content : JSON.stringify(tool.content, null, 2)} />}
+    </details>
   );
 }
 
@@ -50,11 +52,16 @@ const FAILURE_TEXT: Partial<Record<Failure["error"], string>> = {
   network: "Can't reach the control plane. Try again.",
 };
 
-function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool: ToolCallState | undefined }) {
+export function ApprovalCard({ ulid, a, tool, machine }: { ulid: string; a: ApprovalState; tool: ToolCallState | undefined; machine?: string }) {
   const [sending, setSending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { path, body } = inputSummary(tool?.raw_input);
   const pending = a.decision === null && a.closed === null;
+  const raw = isObj(a.request.raw) ? a.request.raw : {};
+  const toolInput = tool?.raw_input;
+  const input = isObj(toolInput) ? toolInput : {};
+  const cwd = typeof input.cwd === "string" ? input.cwd : typeof raw.cwd === "string" ? raw.cwd : null;
+  const reason = typeof raw.reason === "string" ? raw.reason : typeof raw.description === "string" ? raw.description : null;
 
   const decide = async (optionId: string) => {
     if (sending) return;
@@ -73,11 +80,14 @@ function ApprovalCard({ ulid, a, tool }: { ulid: string; a: ApprovalState; tool:
   return (
     <div class="card approval" data-testid="approval-card" data-request-id={a.request.request_id} data-pending={String(pending)}>
       <div class="card-head">
-        <span class="card-title">{tool?.title ?? "Permission requested"}</span>
+        <span class="card-title">{tool?.kind === "execute" ? "Run a shell command?" : tool?.title ?? "Permission requested"}</span>
         {tool?.kind && <span class="tag">{tool.kind}</span>}
+        <span class="approval-seq mono">#{a.seq}</span>
       </div>
+      {reason && <p class="approval-reason">{reason}</p>}
       {path && <span class="mono muted">{path}</span>}
-      {body && <Clip text={body} />}
+      {body && <div class="approval-command"><pre><code>{body}</code></pre></div>}
+      {(cwd || machine) && <dl class="approval-context">{cwd && <><dt>Directory</dt><dd>{cwd}</dd></>}{machine && <><dt>Machine</dt><dd>{machine}</dd></>}</dl>}
       {pending && !allows(access, "approve") ? (
         <p class="muted small" data-testid="approve-on-phone" data-reason={approveElsewhere(access)}>
           {approveElsewhere(access) === "view" ? "View only: approve on your phone" : "Approve on your phone: approvals are phone-only"}
@@ -147,12 +157,12 @@ function swarmText(n: SwarmNotice): string {
   }
 }
 
-function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string>; nav: Navigate; names: Map<string, string> }) {
+function BlockView({ b, v, ulid, warnings, nav, names, streamed = false }: { b: Block; v: SessionView; ulid: string; warnings: Record<number, string>; nav: Navigate; names: Map<string, string>; streamed?: boolean }) {
   switch (b.kind) {
     case "prompt":
       return b.origin.kind === "human" ? (
         <div class="bubble" data-testid="block-prompt" data-origin="human">
-          {b.text}
+          <Markdown text={b.text} />
         </div>
       ) : (
         <details class="card note" data-testid="block-prompt" data-origin={b.origin.kind}>
@@ -186,13 +196,14 @@ function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionV
         </a>
       );
     case "result":
+      if (streamed && b.result.checks.length === 0) return null;
       return (
-        <div class="card" data-testid="block-result" data-turn={b.result.turn}>
+        <div class="turn-result" data-testid="block-result" data-turn={b.result.turn}>
           <div class="card-head">
-            <span class="card-title">Result, turn {b.result.turn}</span>
+            <span class="card-title">{streamed ? "Checks" : "Answer"}</span>
             <span class="tag">{b.result.stop_reason}</span>
           </div>
-          <Clip text={b.result.text || "(no answer)"} />
+          {!streamed && <Markdown text={b.result.text || "No answer was returned."} />}
           {b.result.checks.map((c) => (
             <span key={c.criterion} class={`check ${c.ok ? "ok" : "bad"}`}>
               {c.ok ? "✓" : "✗"} {c.criterion}
@@ -268,7 +279,7 @@ function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionV
       );
     case "message":
       return b.channel === "answer" ? (
-        <div class="answer">{b.text}</div>
+        <div class="answer"><Markdown text={b.text} /></div>
       ) : (
         <details class="thought">
           <summary>Thought</summary>
@@ -281,7 +292,7 @@ function BlockView({ b, v, ulid, warnings, nav, names }: { b: Block; v: SessionV
     }
     case "approval": {
       const a = v.approvals[b.request_id];
-      return a && !(a.decision === null && a.closed === null) ? <ApprovalCard ulid={ulid} a={a} tool={v.tool_calls[a.request.tool_call_id]} /> : null;
+      return a ? <ApprovalCard ulid={ulid} a={a} tool={v.tool_calls[a.request.tool_call_id]} /> : null;
     }
     case "checkpoint": {
       const c = v.checkpoints.find((x) => x.commit === b.commit);
@@ -462,9 +473,49 @@ const ENDED: Record<Exclude<Ended, "unauthorized">, string> = {
   unreachable: "Can't reach the control plane",
 };
 
+export function SessionDetails({ ulid, view, summary, sessions, names, nav }: { ulid: string; view: SessionView; summary: SessionSummary | null; sessions: SessionSummary[] | null; names: Map<string, string>; nav: Navigate }) {
+  const root = ulidOf(summary?.tree?.root ?? view.session);
+  const { value: tree } = usePoll<TreeView>(() => api.tree(root), [root]);
+  const checkpoint = view.checkpoints.at(-1);
+  const cap = tree?.limits?.budget?.nanousd ?? null;
+  const spent = tree?.spent?.nanousd ?? view.spend.nanousd;
+  const tokensSpent = tree?.spent?.tokens ?? view.spend.input_tokens + view.spend.output_tokens;
+  const minutes = Math.floor((tree?.spent?.wall_ms ?? 0) / 60_000);
+  const branch = checkpoint?.branch;
+  const repo = checkpoint?.repo;
+  const repoName = !repo ? null : repo.provider === "remote" ? repo.repo : repo.provider === "dolt" ? repo.db : "name" in repo ? repo.name : "Session workspace";
+  const agentNode = (id: string) => names.get(sessions?.find((s) => s.session === id)?.node ?? "") ?? "machine";
+  return (
+    <aside class="session-inspector" aria-label="Session details" data-testid="session-inspector">
+      <section class="inspector-agents">
+        <div class="inspector-label"><h2>AGENTS</h2><span class="mono muted">{tree?.agents.length ?? 1}{tree ? ` · depth ${Math.max(0, ...tree.agents.map((a) => a.depth))}` : ""}</span></div>
+        {tree?.agents.length ? tree.agents.map((agent) => (
+          <a key={agent.session} class={`inspector-agent ${agent.session === view.session ? "selected" : ""}`} style={{ paddingLeft: `${10 + agent.depth * 14}px` }} href={`/s/${ulidOf(agent.session)}`} data-testid="inspector-agent" onClick={(e) => { e.preventDefault(); nav(`/s/${ulidOf(agent.session)}`); }}>
+            <div><span class={`agent-status state-${agent.state}`} aria-label={agent.state}>●</span><strong>{agent.name}</strong><span class="mono muted">{usd(agent.spent.nanousd)}</span></div>
+            <span class="agent-harness mono">{agent.harness} · {agent.model}</span>
+            <span class="muted small">{agentNode(agent.session)}{agent.pending_approvals ? ` · ${agent.pending_approvals} approval${agent.pending_approvals === 1 ? "" : "s"}` : ""}</span>
+          </a>
+        )) : <div class="inspector-agent"><strong>{summary?.tree?.name ?? "main"}</strong><span class="agent-harness mono">{summary?.harness ?? "Agent"} · {summary?.model ?? ""}</span></div>}
+        {tree && <a class="depth-link" href={`/trees/${root}`} onClick={(e) => { e.preventDefault(); nav(`/trees/${root}`); }}>Open task tree ›</a>}
+      </section>
+      <section class="inspector-card" data-testid="session-budget">
+        <div class="inspector-label"><h2>BUDGET</h2><span class="mono">{usd(spent)}{cap !== null && <span class="muted"> of {usd(cap)}</span>}</span></div>
+        {cap !== null && <progress class="session-budget-track" aria-label="Budget used" value={spent} max={Math.max(1, cap)} />}
+        <div class="inspector-stats mono muted"><span>{tokens(tokensSpent)} tok</span><span>{minutes} min</span>{tree?.limits?.budget?.wall_ms != null && <span>cap {Math.round(tree.limits.budget.wall_ms / 60_000)}m</span>}</div>
+        {cap === null && <span class="muted small">No dollar cap set.</span>}
+      </section>
+      <section class="inspector-card" data-testid="session-workspace">
+        <h2>WORKSPACE</h2>
+        <span class="mono">{repoName ?? "Session working copy"}</span>
+        {branch ? <><span class="muted small">branch <span class="mono">{branch}</span></span><span class="mono muted">{checkpoint.files_changed} {checkpoint.files_changed === 1 ? "file" : "files"} changed · {checkpoint.commit.slice(0, 8)}</span></> : <span class="muted small">Changes appear when the agent saves a checkpoint.</span>}
+        <a class="depth-link" href={`/s/${ulid}/events`} onClick={(e) => { e.preventDefault(); nav(`/s/${ulid}/events`); }}>Workspace events ›</a>
+      </section>
+    </aside>
+  );
+}
+
 export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav: Navigate; onUnauthorized: () => void }) {
-  const session = `session:${ulid}` as SessionId;
-  const [s, setS] = useState<StreamState>(() => initialStream(session));
+  const { state: s, session, ended, retry } = useSessionStream(ulid, onUnauthorized);
   const { value: sessions } = usePoll<SessionSummary[]>(() => api.sessions(), [ulid]);
   const summary = sessions?.find((x) => x.session === session) ?? null;
   const descendants = sessions?.filter((x) => x.tree?.root === session && x.session !== session && !TERMINAL.has(x.state)).length ?? 0;
@@ -473,28 +524,17 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
   const can = useCan();
   const [rawOpen, setRawOpen] = useState(false);
   const [stopId, setStopId] = useState<string | null>(null);
-  const stream = useRef<Stream | null>(null);
-  const ended = endedReason(s.conn);
-
-  useEffect(() => {
-    const polled = transport() === "desktop" ? { open: (url: string) => pollSocket(url, STREAM_POLL_MS, (after) => api.events(ulid, after)) } : {};
-    stream.current = openStream(session, setS, { url: streamUrl(ulid), ...polled });
-    void api.nodes().then((r) => r.ok && setNames(new Map(r.value.map((n) => [n.node, n.name]))));
-    return () => stream.current?.close();
-  }, [ulid]);
-
-  useEffect(() => {
-    if (ended === "unauthorized") onUnauthorized();
-  }, [ended]);
-
+  const [stopError, setStopError] = useState<string | null>(null);
+  const scroll = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
   useEffect(() => {
-    const onScroll = () => (nearBottom.current = innerHeight + scrollY >= document.documentElement.scrollHeight - 160);
-    addEventListener("scroll", onScroll, { passive: true });
-    return () => removeEventListener("scroll", onScroll);
-  }, []);
+    let live = true;
+    void api.nodes().then((r) => live && r.ok && setNames(new Map(r.value.map((n) => [n.node, n.name]))));
+    return () => { live = false; };
+  }, [ulid]);
   useEffect(() => {
-    if (nearBottom.current) scrollTo(0, document.documentElement.scrollHeight);
+    const el = scroll.current;
+    if (el && nearBottom.current) el.scrollTop = el.scrollHeight;
   }, [s.view.last_seq]);
 
   const v = s.view;
@@ -503,132 +543,69 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
   const source = sourceKey(summary?.source);
   const plan = source === "gateway" ? null : source;
   const machine = names.get((v.node ?? summary?.node) ?? "") ?? "this computer";
-
+  const eventsPath = `/s/${ulid}/events`;
   const stop = async () => {
     const id = stopId ?? requestId();
     setStopId(id);
+    setStopError(null);
     const r = await api.cancel(ulid, id);
-    if (!r.ok && r.failure.error !== "session_ended") setStopId(null);
+    if (!r.ok && r.failure.error !== "session_ended") {
+      setStopId(null);
+      setStopError(r.failure.error === "network" ? "Could not reach the control plane. Try again." : `Could not end the session (${r.failure.error}).`);
+    }
   };
-
   return (
-    <main
-      class={`session ${pending.length ? "has-tray" : ""}`}
-      data-testid="session"
-      data-session-ulid={ulid}
-      data-conn={ended ? "ended" : (s.conn as string)}
-      data-reconnects={s.reconnects}
-      data-last-seq={v.last_seq}
-    >
+    <main class="session designed-session" data-testid="session" data-session-ulid={ulid} data-conn={ended ? "ended" : s.conn} data-reconnects={s.reconnects} data-last-seq={v.last_seq}>
       <header class="topbar session-head" data-testid="session-head">
-        <button class="btn ghost" aria-label="Back to sessions" onClick={() => nav("/")}>
-          ‹
-        </button>
-        <span class="session-title">{v.title || summary?.title || "Session"}</span>
-        {live && v.last_seq > 0 && can("act") ? (
-          <button class="btn danger" data-testid="stop" disabled={stopId !== null || v.cancel_requested || readOnly} onClick={stop}>
-            {summary?.conversation ? (v.cancel_requested || stopId ? "Ending" : "End session") : v.cancel_requested || stopId ? "Stopping" : "Stop"}
-          </button>
-        ) : (
-          <span />
-        )}
+        <button class="btn ghost session-back" aria-label="Back to sessions" onClick={() => nav("/")}>‹</button>
+        <h1 class="session-title">{v.title || summary?.title || "Session"}</h1>
+        <StatePill state={v.killing && live ? "killing" : v.state} />
+        {pending.length > 0 && <a class="approval-count" data-testid="review-approval" href={`/s/${ulid}/approval/${encodeURIComponent(pending[0]?.request.request_id ?? "")}`} onClick={(e) => { e.preventDefault(); nav(`/s/${ulid}/approval/${encodeURIComponent(pending[0]?.request.request_id ?? "")}`); }}>{pending.length} approval{pending.length === 1 ? "" : "s"} waiting</a>}
+        <div class="session-header-actions">
+          <a class="depth-link" data-testid="session-events" href={eventsPath} onClick={(e) => { e.preventDefault(); nav(eventsPath); }}>Events ›</a>
+          {live && v.last_seq > 0 && can("act") && <button class="btn secondary" data-testid="stop" disabled={stopId !== null || v.cancel_requested || readOnly} onClick={stop}>{summary?.conversation ? v.cancel_requested || stopId ? "Ending" : "End session" : v.cancel_requested || stopId ? "Stopping" : "Stop"}</button>}
+        </div>
         <div class="session-sub">
-          <StatePill state={v.killing && live ? "killing" : v.state} />
-          {(v.node ?? summary?.node) && (
-            <span class="tag mono" data-testid="session-node" data-node={v.node ?? summary?.node}>
-              {names.get((v.node ?? summary?.node)!) ?? "machine"}
-            </span>
-          )}
-          {summary?.tree && (
-            <a
-              class="tag"
-              data-testid="open-tree"
-              href={`/trees/${ulidOf(summary.tree.root)}`}
-              onClick={(e) => {
-                e.preventDefault();
-                nav(`/trees/${ulidOf(summary.tree!.root)}`);
-              }}
-            >
-              {summary.tree.name} · tree
-            </a>
-          )}
-          {summary && (
-            <span class="mono muted run-spec" data-testid="run-spec">
-              {summary.harness} · {v.usage?.served_model ?? summary.model} · {summary.effort ?? "default"}
-            </span>
-          )}
+          {(v.node ?? summary?.node) && <span class="tag mono" data-testid="session-node" data-node={v.node ?? summary?.node}>{machine}</span>}
+          {summary?.tree && <a class="tag" data-testid="open-tree" href={`/trees/${ulidOf(summary.tree.root)}`} onClick={(e) => { e.preventDefault(); nav(`/trees/${ulidOf(summary.tree?.root ?? session)}`); }}>{summary.tree.name} · tree</a>}
+          {summary && <span class="mono muted run-spec" data-testid="run-spec">{summary.harness} · {v.usage?.served_model ?? summary.model} · {summary.effort ?? "default"}</span>}
           {summary && <Source source={source} />}
         </div>
-        {plan && (
-          <p class="plan-line muted small" data-testid="plan-line">
-            {label(plan, "spend")}{" "}
-            <span data-testid="session-plan-calls" data-calls={v.spend.calls}>
-              {v.spend.calls} plan {v.spend.calls === 1 ? "call" : "calls"}
-            </span>
-          </p>
-        )}
+        {plan && <p class="plan-line muted small" data-testid="plan-line">{label(plan, "spend")} <span data-testid="session-plan-calls" data-calls={v.spend.calls}>{v.spend.calls} plan {v.spend.calls === 1 ? "call" : "calls"}</span></p>}
       </header>
-      {ended && ended !== "unauthorized" && (
-        <div class="stream-ended" data-testid="stream-ended" data-reason={ended} role="alert">
-          <span>{ENDED[ended]}</span>
-          {ended === "unreachable" && (
-            <button class="btn secondary" data-testid="stream-retry" onClick={() => stream.current?.retry()}>
-              Retry
-            </button>
-          )}
-        </div>
-      )}
-      {s.conn === "reconnecting" && (
-        <div class="reconnecting" data-testid="reconnecting" role="status">
-          Reconnecting
-        </div>
-      )}
-      {s.error && <p class="stream-error">{s.error}</p>}
-      <section class="timeline" aria-live="polite">
-        {v.blocks.map((b) => (
-          <BlockView key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`} b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} />
-        ))}
-      </section>
-      {s.logins.map((n) => {
-        const w = failureWords(plan ?? "openai", n, machine);
-        return (
-          <p key={n.seq} class="login-failure" role="alert" data-testid="login-failure" data-code={w.code} data-seq={n.seq}>
-            {w.manage && <ManageLink provider={plan ?? "openai"} />} {w.text}
-            {w.requestId && (
-              <small class="request-id mono" data-testid="login-request-id">
-                {" "}
-                Request {w.requestId}
-              </small>
-            )}
-          </p>
-        );
-      })}
-      {(v.usage || v.spend.calls > 0) && (
-        <p class="usage" data-testid="usage">
-          {v.usage && `${tokens(v.usage.used)} / ${tokens(v.usage.size)} tokens`}
-          {v.usage && v.spend.calls > 0 && !plan && " · "}
-          {v.spend.calls > 0 && !plan && (
-            <span data-testid="spend" data-nanousd={v.spend.nanousd} title={`${v.spend.priced_calls} of ${v.spend.calls} calls priced`}>
-              {usd(v.spend.nanousd)} gateway
-            </span>
-          )}
-        </p>
-      )}
-      {summary?.conversation && <Limits c={summary.conversation} ended={!live} />}
-      {summary?.conversation && live && can("act") && <Composer ulid={ulid} c={summary.conversation} idle={v.state === "idle"} descendants={descendants} readOnly={readOnly} />}
-      <section class="raw">
-        <button class="btn ghost" data-testid="raw-toggle" aria-expanded={rawOpen} onClick={() => setRawOpen(!rawOpen)}>
-          Raw events ({s.raw.length})
-        </button>
-        <RawEvents rows={s.raw} open={rawOpen} />
-      </section>
-      {pending.length > 0 && (
-        <div class="tray" data-testid="approval-tray">
-          {pending.map((a) => (
-            <ApprovalCard key={a.request.request_id} ulid={ulid} a={a} tool={v.tool_calls[a.request.tool_call_id]} />
-          ))}
-        </div>
-      )}
+      {ended && ended !== "unauthorized" && <div class="stream-ended" data-testid="stream-ended" data-reason={ended} role="alert"><span>{ENDED[ended]}</span>{ended === "unreachable" && <button class="btn secondary" data-testid="stream-retry" onClick={retry}>Retry</button>}</div>}
+      {s.conn === "reconnecting" && <div class="reconnecting" data-testid="reconnecting" role="status">Reconnecting</div>}
+      {s.error && <p class="stream-error" role="alert">{s.error}</p>}
+      {stopError && <p class="stream-error" role="alert">{stopError}</p>}
+      <div class="session-layout">
+        <section class="conversation-column" aria-label="Conversation">
+          <div class="session-scroll" ref={scroll} onScroll={() => { const el = scroll.current; if (el) nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160; }}>
+            <section class="timeline" aria-live="polite">
+              {v.last_seq === 0 && <p class="muted">Connecting to this session…</p>}
+              {v.blocks.map((b, i) => <div class={`timeline-block timeline-${b.kind}`} key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`}>
+                {b.kind === "message" && b.channel === "answer" && <div class="message-heading"><strong>{summary?.tree?.name ?? "main"}</strong><span class="harness-plate">{summary?.harness === "claude-code" ? "CC" : summary?.harness === "codex" ? "CX" : summary?.harness === "pi" ? "PI" : "DS"}</span><span>{summary?.harness ?? "Agent"}</span><span class="mono muted">{v.usage?.served_model ?? summary?.model}</span></div>}
+                <BlockView b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} streamed={b.kind === "result" && hasStreamedAnswer(v.blocks, i)} />
+                {b.kind === "prompt" && b.origin.kind === "human" && <div class="prompt-caption mono">you · #{b.seq}</div>}
+              </div>)}
+            </section>
+            {s.logins.map((n) => { const w = failureWords(plan ?? "openai", n, machine); return <p key={n.seq} class="login-failure" role="alert" data-testid="login-failure" data-code={w.code} data-seq={n.seq}>{w.manage && <ManageLink provider={plan ?? "openai"} />} {w.text}{w.requestId && <small class="request-id mono" data-testid="login-request-id"> Request {w.requestId}</small>}</p>; })}
+            <section class="raw session-raw-compat">
+              <button class="btn ghost" data-testid="raw-toggle" aria-expanded={rawOpen} onClick={() => setRawOpen(!rawOpen)}>Raw events ({s.raw.length})</button>
+              <RawEvents rows={s.raw} open={rawOpen} />
+            </section>
+          </div>
+          <div class="conversation-bottom">
+            {summary?.conversation && <Limits c={summary.conversation} ended={!live} />}
+            {summary?.conversation && live && can("act") && <Composer ulid={ulid} c={summary.conversation} idle={v.state === "idle"} descendants={descendants} readOnly={readOnly} />}
+          </div>
+        </section>
+        <SessionDetails ulid={ulid} view={v} summary={summary} sessions={sessions} names={names} nav={nav} />
+      </div>
+      <footer class="session-statusbar">
+        <span><span class="online-dot" />{summary?.tree?.name ?? "main"} on {machine}</span>
+        {(v.usage || v.spend.calls > 0) && <span class="usage" data-testid="usage">{v.usage && `${tokens(v.usage.used)} / ${tokens(v.usage.size)} tokens`}{v.usage && v.spend.calls > 0 && !plan && " · "}{v.spend.calls > 0 && !plan && <span data-testid="spend" data-nanousd={v.spend.nanousd} title={`${v.spend.priced_calls} of ${v.spend.calls} calls priced`}>{usd(v.spend.nanousd)} gateway</span>}</span>}
+        <span class="session-event-count">#{v.last_seq} · {ended ? "disconnected" : s.conn === "live" ? "live" : "connecting"}</span>
+      </footer>
     </main>
   );
 }

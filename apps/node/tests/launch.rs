@@ -57,6 +57,14 @@ fn env(l: &Launch, k: &str) -> Option<String> {
 }
 
 #[test]
+fn claude_shell_scratch_uses_the_session_temp_directory() {
+    let wt = tempfile::tempdir().unwrap();
+    let l = run("claude-code", None, wt.path(), ProxyEnv::Keep).0.unwrap();
+    assert_eq!(env(&l, "CLAUDE_CODE_TMPDIR").as_deref(), Some("/home/s/tmp"));
+    assert_eq!(env(&l, "CLAUDE_CODE_TMPDIR"), env(&l, "TMPDIR"));
+}
+
+#[test]
 fn each_profile_env_is_allowlist_plus_profile_only_and_token_only_where_allowed() {
     let wt = tempfile::tempdir().unwrap();
     for h in ["claude-code", "codex", "dsh", "pi"] {

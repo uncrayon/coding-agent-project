@@ -321,6 +321,7 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
         args: vec![s(&nm(i.paths, "claude-code", "@agentclientprotocol/claude-agent-acp").join("dist/index.js"))],
         env: vec![
             ("CLAUDE_CONFIG_DIR", h(".claude")),
+            ("CLAUDE_CODE_TMPDIR", h(SESSION_TMP)),
             ("CLAUDE_CODE_EXECUTABLE", s(&i.paths.claude_bin)),
             ("ANTHROPIC_BASE_URL", format!("{}/anthropic", i.local)),
             ("ANTHROPIC_AUTH_TOKEN", i.token.expose().into()),

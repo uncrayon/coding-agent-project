@@ -1,10 +1,14 @@
 import type { ApprovalFloor, HarnessId, NodeId, NodeView, RepoRef, WorkspaceProviderId } from "@alethio/protocol";
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { Effort, HarnessInfo } from "@alethio/protocol";
 import { api, requestId, ulidOf, type Failure, type RepoSummary } from "../api.ts";
 import { firstUseSeen, label, markFirstUse, modelGroups, readLast, refusalWords, selectModel, sourceOf, writeLast, type Group, type Selected } from "../logins.ts";
 import { usePoll } from "../poll.ts";
 import type { Navigate } from "../main.tsx";
+import { HARNESS_NAMES } from "../Shell.tsx";
+import { RECIPES, type Recipe } from "../recipes.ts";
+import { transport } from "../transport.ts";
+import { pickProject, projects, refreshProject, type Project } from "../projects.ts";
 
 interface Picks {
   harness: HarnessId | null;
@@ -50,13 +54,13 @@ function choose(nodes: NodeView[], want: Picks): Choice {
   return { node, any, workspaces, workspace, harness, groups, model, effort };
 }
 
-const WORKSPACE_LABEL: Record<WorkspaceProviderId, string> = { "git-worktree": "local repo", repo: "repo remote", container: "container", dolt: "Dolt database" };
+const WORKSPACE_LABEL: Record<WorkspaceProviderId, string> = { "git-worktree": "Practice workspace", repo: "repo remote", container: "container", dolt: "Dolt database" };
 
 /** The workspace a create names: node-bound ones on the chosen machine, the repo remote at its trunk. */
-function repoOf(w: WorkspaceProviderId, node: NodeId, repos: RepoSummary[]): RepoRef {
+function repoOf(w: WorkspaceProviderId, node: NodeId, repos: RepoSummary[], localName = "scratch"): RepoRef {
   switch (w) {
     case "git-worktree":
-      return { provider: "node_local", node, name: "scratch" };
+      return { provider: "node_local", node, name: localName };
     case "container":
       return { provider: "container", node, name: "scratch" };
     case "dolt":
@@ -80,11 +84,25 @@ interface Option {
   disabled?: boolean;
 }
 
+function usePicker() {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: PointerEvent) => { if (e.target instanceof Node && !root.current?.contains(e.target)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("pointerdown", outside); document.addEventListener("keydown", key);
+    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", key); };
+  }, [open]);
+  return { open, setOpen, root };
+}
+
 function Picker({ testid, label, options, value, onPick }: { testid: string; label: string; options: Option[]; value: string | null; onPick: (v: string) => void }) {
+  const { open, setOpen, root } = usePicker();
   return (
-    <div class="picker">
-      <span class="picker-label">{label}</span>
-      <div class="chips" role="radiogroup" aria-label={label} data-testid={testid}>
+    <div class="picker task-picker" ref={root}>
+      <button type="button" class="picker-trigger" aria-expanded={open} onClick={() => setOpen(!open)}><span>{label}</span><span>{options.find((o) => o.value === value)?.label ?? "Choose"} <small>⌄</small></span></button>
+      <div class={`chips picker-options ${open ? "open" : ""}`} role="radiogroup" aria-label={label} data-testid={testid}>
         {options.map((o) => (
           <button
             key={o.value}
@@ -94,7 +112,7 @@ function Picker({ testid, label, options, value, onPick }: { testid: string; lab
             aria-checked={o.value === value}
             data-value={o.value}
             disabled={o.disabled}
-            onClick={() => onPick(o.value)}
+            onClick={() => { onPick(o.value); setOpen(false); }}
           >
             {o.label}
           </button>
@@ -107,9 +125,11 @@ function Picker({ testid, label, options, value, onPick }: { testid: string; lab
 const DEFAULT_EFFORT = "default";
 
 function ModelGroups({ groups, model, onPick }: { groups: Group[]; model: Selected | null; onPick: (s: Selected) => void }) {
+  const { open, setOpen, root } = usePicker();
   return (
-    <div class="picker" data-testid="pick-model">
-      <span class="picker-label">Model</span>
+    <div class="picker task-picker model-picker" ref={root} data-testid="pick-model">
+      <button type="button" class="picker-trigger" aria-expanded={open} onClick={() => setOpen(!open)}><span>Model</span><span>{model?.model ?? "Choose a model"} <small>⌄</small></span></button>
+      <div class={`picker-options ${open ? "open" : ""}`}>
       {groups.map((g) => (
         <div key={g.source} class="model-group" data-testid="model-group" data-source={g.source} data-enabled={String(g.enabled)}>
           <span class="group-title">{g.title}</span>
@@ -125,7 +145,7 @@ function ModelGroups({ groups, model, onPick }: { groups: Group[]; model: Select
                   data-value={c.slug}
                   data-source={g.source}
                   disabled={!c.enabled}
-                  onClick={() => onPick({ source: g.source, model: c.slug })}
+                  onClick={() => { onPick({ source: g.source, model: c.slug }); setOpen(false); }}
                 >
                   {c.slug}
                 </button>
@@ -144,6 +164,7 @@ function ModelGroups({ groups, model, onPick }: { groups: Group[]; model: Select
           ))}
         </div>
       ))}
+      </div>
     </div>
   );
 }
@@ -156,7 +177,7 @@ function createFailure(f: Failure, where: string): string {
 const FLOORS: Record<string, ApprovalFloor[]> = { "claude-code": ["per_tool", "escalation", "none"], codex: ["escalation", "none"], dsh: ["none"], pi: ["none"] };
 const FLOOR_LABEL: Record<ApprovalFloor, string> = { per_tool: "ask for every tool", escalation: "ask outside the sandbox", none: "never ask" };
 
-export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | null }) {
+export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; nodes: NodeView[] | null; high?: boolean; recipe?: Recipe }) {
   const [prompt, setPrompt] = useState(() => {
     const d = draft;
     draft = "";
@@ -169,13 +190,35 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
   const [want, setWant] = useState<Picks>({ harness: null, model: null, effort: null, machine: null, workspace: null });
   const [allowOthers, setAllowOthers] = useState(false);
   const [followUps, setFollowUps] = useState(true);
+  const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [projectList, setProjectList] = useState<Project[]>([]);
+  const [localNode, setLocalNode] = useState<string | null>(null);
+  const [showDetails, setShowDetails] = useState(false);
+  const [picking, setPicking] = useState(false);
+  useEffect(() => {
+    if (transport() !== "desktop") return;
+    void projects().then((r) => { setProjectList(r.workspaces); setLocalNode(r.node); try { const saved = localStorage.getItem("alethio.project"); setSelectedProject(r.workspaces.find((p) => p.id === saved) ?? null); } catch {} }).catch(() => {});
+  }, []);
+  const chooseFolder = async () => {
+    setPicking(true); setError(null);
+    try { const result = await pickProject(); if (result) { setSelectedProject(result.workspace); try { localStorage.setItem("alethio.project", result.workspace.id); } catch {} setLocalNode(result.node); setProjectList((old) => [...old.filter((p) => p.id !== result.workspace.id), result.workspace]); const local = nodes?.find((n) => n.node === result.node); if (local) setWant((old) => ({ ...old, machine: local.node, workspace: "git-worktree" })); } } catch (e) { setError(e instanceof Error ? e.message : "Could not select the project."); }
+    finally { setPicking(false); }
+  };
   const [floor, setFloor] = useState<ApprovalFloor>("escalation");
   const { value: repos } = usePoll<RepoSummary[]>(() => api.repos(), []);
   const pick = nodes ? choose(nodes, want) : null;
+  const project = pick?.node?.node === localNode && pick.workspace === "git-worktree" ? selectedProject : null;
   const ready = pick?.node && pick.harness && pick.model && pick.workspace ? { node: pick.node, harness: pick.harness, model: pick.model, workspace: pick.workspace } : null;
   const notReady = pick?.node?.capabilities.harnesses.filter((h) => h.state !== "ready") ?? [];
-  const enforceable = pick?.harness ? (FLOORS[pick.harness.id] ?? ["none"]) : [];
+  const sandboxed = pick?.model?.source !== undefined && pick.model.source !== "gateway";
+  const enforceable = sandboxed ? ["none" as const] : pick?.harness ? (FLOORS[pick.harness.id] ?? ["none"]) : [];
   const effectiveFloor: ApprovalFloor = enforceable.includes(floor) ? floor : (enforceable[0] ?? "none");
+
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { if (document.querySelector(".picker-options.open")) return; if (!high) nav("/"); } };
+    addEventListener("keydown", key);
+    return () => removeEventListener("keydown", key);
+  }, [high]);
 
   const start = async (e: Event) => {
     e.preventDefault();
@@ -189,22 +232,28 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
     setConfirming(false);
     setBusy(true);
     setError(null);
+    let currentProject = project;
+    if (project) {
+      try { currentProject = await refreshProject(project.id); setSelectedProject(currentProject); try { localStorage.setItem("alethio.project", currentProject.id); } catch {} }
+      catch (e) { setBusy(false); setError(e instanceof Error ? e.message : "The project could not be prepared."); return; }
+    }
     const r = await api.create({
       client_request_id: clientRequestId,
-      prompt,
+      prompt: `${prompt}${high && recipe ? `\n\nRecipe guidance\n${recipe.instructions}` : ""}`,
       node: pick!.any ? null : ready.node.node,
       harness: ready.harness.id,
       model: ready.model.model,
       source: sourceOf(ready.model.source),
       effort: pick!.effort,
-      repo: repoOf(ready.workspace, ready.node.node, repos ?? []),
+      repo: repoOf(ready.workspace, ready.node.node, repos ?? [], currentProject?.name),
       approval_floor: effectiveFloor,
       conversation: followUps,
+      ...(high && recipe ? { limits: { budget: { tokens: 2_000_000, nanousd: recipe.budgetNanousd, wall_ms: 1_800_000 }, max_depth: 3, max_fanout: 8, max_agents: 16, max_pair_rounds: 3, max_turns: 32, send_back_rounds: 2, stuck_after_ms: 300_000, coordination_budget_pct: 10 } } : {}),
       ...(allowOthers ? { nodes: "any" } : {}),
     });
     if (r.ok) {
       writeLast(ready.harness.id, ready.model);
-      return nav(`/s/${ulidOf(r.value.session)}`);
+      return nav(high ? `/high/s/${ulidOf(r.value.session)}` : `/s/${ulidOf(r.value.session)}`);
     }
     setBusy(false);
     setError(createFailure(r.failure, pick!.any ? "your computers" : ready.node.name));
@@ -221,15 +270,16 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
             ? `${pick.node.name} has no ready harness with a model the gateway can call.`
             : null;
 
+  const Container = high ? "section" : "main";
   return (
-    <div class="scrim" onClick={(e) => e.target === e.currentTarget && nav("/")}>
-      <form class="sheet" data-testid="new-task-sheet" onSubmit={start}>
-        <div class="sheet-head">
-          <h2>New task</h2>
-          <button type="button" class="btn ghost" onClick={() => nav("/")}>
-            Cancel
-          </button>
-        </div>
+    <Container class={`new-task-page ${high ? "high-new-task" : ""}`}>
+      {!high && <header class="page-header"><span>New task</span><span class="mono muted">Choose where your work runs</span></header>}
+      <section class="new-task-column">
+      <h1>{high ? "What do you want done?" : "New task"}</h1>
+      <p class="new-task-description">{high ? "Say the outcome in your own words. A recipe picks how the helpers work. You hear from them when a decision is yours or the result is ready." : "Describe the outcome. It runs with the harness, model and machine below, and every prompt, tool call and approval is recorded in the session."}</p>
+      {transport() === "desktop" && <div class="project-selection"><button class="btn secondary" type="button" data-testid="choose-project" disabled={picking} onClick={() => void chooseFolder()}>{picking ? "Preparing project…" : project ? "Change project…" : "Choose a project…"}</button>{projectList.length > 0 && <select aria-label="Project" value={selectedProject?.id ?? ""} onChange={(e) => { const id = e.currentTarget.value; setSelectedProject(projectList.find((p) => p.id === id) ?? null); try { localStorage.setItem("alethio.project", id); } catch {} }}><option value="">Practice workspace</option>{projectList.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select>}<span class="muted small">{project ? `${project.source} · editable copy` : "Choose a folder on this Mac, or use the practice workspace."}</span></div>}
+      <form class={`task-composer ${high && !showDetails ? "simple-composer" : ""}`} data-testid="new-task-sheet" onSubmit={start} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void start(e); }}>
+
         <textarea
           data-testid="prompt"
           class="prompt-input"
@@ -239,31 +289,14 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
           value={prompt}
           onInput={(e) => setPrompt(e.currentTarget.value)}
         />
-        <div class="chips" aria-label="Where it runs">
+        <div class="composer-bar">{high && <span class="recipe-selection-label">Recipe · {recipe?.title ?? "Complete a task"}</span>}<div class="composer-pickers">
+        <div class="chips current-machine" aria-label="Where it runs">
           <span class="chip" data-testid="chip-node">
             <span class={`dot ${pick?.node?.online ? "on" : ""}`} />
             {pick?.node?.name ?? "no node"}
           </span>
-          <span class="chip mono">scratch</span>
+          <span class="chip mono">{project?.label ?? "Practice workspace"}</span>
         </div>
-        {nodes && nodes.length > 0 && (
-          <Picker
-            testid="new-task-node"
-            label="Machine"
-            value={pick?.any ? "any" : (pick?.node?.node ?? null)}
-            options={[{ value: "any", label: "Any capable machine" }, ...nodes.map((n) => ({ value: n.node, label: n.online ? n.name : `${n.name} (offline)` }))]}
-            onPick={(v) => setWant({ ...want, machine: v as NodeId | "any" })}
-          />
-        )}
-        {pick?.node && (
-          <Picker
-            testid="new-task-workspace"
-            label="Workspace"
-            value={pick.workspace}
-            options={pick.workspaces.map((w) => ({ value: w, label: w === "repo" ? `${WORKSPACE_LABEL[w]} ${repos?.[0]?.repo ?? "app"}@${repos?.[0]?.trunk ?? "main"}` : WORKSPACE_LABEL[w] }))}
-            onPick={(v) => setWant({ ...want, workspace: v as WorkspaceProviderId })}
-          />
-        )}
         {nodes && nodes.length > 1 && (
           <label class="small check">
             <input type="checkbox" data-testid="new-task-allow-machines" checked={allowOthers} onChange={(e) => setAllowOthers(e.currentTarget.checked)} /> Let agents use my other machines
@@ -277,7 +310,7 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
               value={pick.harness?.id ?? null}
               options={(pick.any ? [...new Map(nodes!.flatMap((n) => n.capabilities.harnesses).map((h) => [h.id, h])).values()] : pick.node.capabilities.harnesses).map((h) => ({
                 value: h.id,
-                label: h.id,
+                label: HARNESS_NAMES[h.id] ?? h.id,
                 disabled: pick.any ? !nodes!.some((n) => n.online && n.capabilities.harnesses.some((x) => x.id === h.id && x.state === "ready")) : h.state !== "ready",
               }))}
               onPick={(v) => setWant({ ...want, harness: v as HarnessId })}
@@ -295,13 +328,7 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
             {pick.harness && (
               <>
                 <ModelGroups groups={pick.groups} model={pick.model} onPick={(m) => setWant({ ...want, model: m })} />
-                <Picker
-                  testid="pick-floor"
-                  label="Approvals for the whole agent tree"
-                  value={effectiveFloor}
-                  options={(["per_tool", "escalation", "none"] as const).map((f) => ({ value: f, label: FLOOR_LABEL[f], disabled: !FLOORS[pick.harness!.id]?.includes(f) }))}
-                  onPick={(v) => setFloor(v as ApprovalFloor)}
-                />
+
                 <Picker
                   testid="pick-effort"
                   label="Effort"
@@ -313,10 +340,41 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
             )}
           </>
         )}
+        {pick?.node && (
+          <Picker
+            testid="new-task-workspace"
+            label="Workspace"
+            value={pick.workspace}
+            options={pick.workspaces.map((w) => ({ value: w, label: w === "git-worktree" && project ? `${project.label} · worktree` : w === "repo" ? `${WORKSPACE_LABEL[w]} ${repos?.[0]?.repo ?? "app"}@${repos?.[0]?.trunk ?? "main"}` : WORKSPACE_LABEL[w] }))}
+            onPick={(v) => setWant({ ...want, workspace: v as WorkspaceProviderId })}
+          />
+        )}
+        {nodes && nodes.length > 0 && (
+          <Picker
+            testid="new-task-node"
+            label="Machine"
+            value={pick?.any ? "any" : (pick?.node?.node ?? null)}
+            options={[{ value: "any", label: "Any capable machine" }, ...nodes.map((n) => ({ value: n.node, label: n.online ? n.name : `${n.name} (offline)` }))]}
+            onPick={(v) => setWant({ ...want, machine: v as NodeId | "any" })}
+          />
+        )}
+        </div>
+        <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || !ready || !prompt.trim() || confirming}>{busy ? "Starting…" : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
+        </div>
+        <details class="task-advanced" open><summary>Task options</summary>
+        {pick?.harness && (<Picker
+                  testid="pick-floor"
+                  label="Approvals for the whole agent tree"
+                  value={effectiveFloor}
+                  options={(["per_tool", "escalation", "none"] as const).map((f) => ({ value: f, label: sandboxed && f === "none" ? "Within the selected workspace" : FLOOR_LABEL[f], disabled: !enforceable.includes(f) }))}
+                  onPick={(v) => setFloor(v as ApprovalFloor)}
+                />)}
         <label class="small check">
           <input type="checkbox" data-testid="new-task-follow-ups" checked={followUps} onChange={(e) => setFollowUps(e.currentTarget.checked)} /> Keep it open for follow-ups
         </label>
-        {hint && <p class="muted small">{hint}</p>}
+        {sandboxed && <p class="muted small sandbox-scope">Project access is limited to the session working copy. Choose a project before starting to work with your files.</p>}
+        </details>
+        {hint && <p class="muted small task-feedback">{hint}</p>}
         {confirming && ready && ready.model.source !== "gateway" && (
           <section class="first-use" role="alertdialog" aria-labelledby="first-use-title" data-testid="login-first-use">
             <h3 id="first-use-title">{label(ready.model.source, "first_use")}</h3>
@@ -340,10 +398,11 @@ export function NewTask({ nav, nodes }: { nav: Navigate; nodes: NodeView[] | nul
             {error}
           </p>
         )}
-        <button data-testid="start" class="btn primary wide" type="submit" disabled={busy || !ready || !prompt.trim() || confirming}>
-          {busy ? "Starting" : "Start"}
-        </button>
+
       </form>
-    </div>
+      {high && <button type="button" class="depth-link high-show-details" aria-expanded={showDetails} onClick={() => setShowDetails(!showDetails)}>{showDetails ? "Hide details" : "Show details"} ›</button>}
+      {!high && <section class="recipe-section"><h2>Or start from a recipe</h2><p class="muted small">A recipe sets the approach. Open one to describe your task.</p><div class="recipe-grid">{RECIPES.map((r) => <a class="recipe-card" key={r.id} href={`/high?recipe=${r.id}`} onClick={(e) => { e.preventDefault(); nav(`/high?recipe=${r.id}`); }}><strong>{r.title}</strong><span>{r.description}</span></a>)}</div></section>}
+      </section>
+    </Container>
   );
 }

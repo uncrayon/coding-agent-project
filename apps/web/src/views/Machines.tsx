@@ -9,7 +9,7 @@ import { ManageLink } from "./ManageLink.tsx";
 import type { Navigate } from "../main.tsx";
 import { usePoll, useReplication } from "../poll.ts";
 import { Tabs } from "./SessionList.tsx";
-import { harnessView, HARNESS_VIEW_LABEL, useCan, type Harness } from "../scope.ts";
+import { harnessView, HARNESS_VIEW_LABEL, useCan } from "../scope.ts";
 
 const LOGIN_PILL: Record<LoginState, string> = {
   signed_in: "ready",
@@ -82,7 +82,8 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
   const workspaces = n.capabilities.workspaces ?? [{ provider: "git-worktree", ready: true, detail: null }];
   return (
     <li
-      class="setting-row machine"
+      class="machine-card machine"
+      id={`machine-${n.node}`}
       data-testid="machine"
       data-node={n.node}
       data-name={n.name}
@@ -94,7 +95,7 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
     >
       <button type="button" class="machine-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span class={`dot ${n.online ? "on" : ""}`} />
-        <span class="mono">{n.name}</span>
+        <span class="machine-name">{n.name}</span>
         <span class="pill" data-state={n.online ? "ready" : "not_installed"}>
           {n.online ? "online" : `last seen ${n.last_seen ? relTime(n.last_seen) : "never"}`}
         </span>
@@ -108,7 +109,7 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
         {n.cp ? ` · linked to ${n.cp}` : ""}
       </span>
       <div class="chips">
-        {(n.capabilities.harnesses as Harness[]).map((h) => {
+        {n.capabilities.harnesses.map((h) => {
           const view = harnessView(h);
           return (
             <span key={h.id} class={`chip mono ${view === "ready" ? "" : "dim"}`} data-testid="harness-chip" data-harness={h.id} data-view={view} title={h.detail ?? HARNESS_VIEW_LABEL[view]}>
@@ -162,9 +163,10 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
 export function Machines({ nav }: { nav: Navigate }) {
   const { value: nodes } = usePoll<NodeView[]>(() => api.nodes(), []);
   return (
-    <main class="list" data-testid="machines">
+    <main class="list machines-page" data-testid="machines">
       <header class="topbar">
         <h1>Machines</h1>
+        <button type="button" class="btn secondary small-btn push" data-testid="open-machine-pairing" onClick={() => nav("/settings")}>Add a machine</button>
       </header>
       <Tabs nav={nav} at="machines" />
       {nodes === null ? (
@@ -172,12 +174,12 @@ export function Machines({ nav }: { nav: Navigate }) {
       ) : nodes.length === 0 ? (
         <p class="muted pad">No machine is paired.</p>
       ) : (
-        <ul class="rows">
-          {nodes.map((n) => (
-            <Machine key={n.node} n={n} nav={nav} />
-          ))}
-        </ul>
+        <div class="machines-body"><p class="muted">Run agents on any paired machine. Open a card to see its active agents.</p><MachineCards nodes={nodes} nav={nav} /></div>
       )}
     </main>
   );
+}
+
+export function MachineCards({ nodes, nav }: { nodes: NodeView[]; nav: Navigate }) {
+  return <ul class="machine-grid" aria-label="Machines">{nodes.map((n) => <Machine key={n.node} n={n} nav={nav} />)}</ul>;
 }

@@ -1,6 +1,10 @@
-import type { ApprovalModel, AuthMode, GatewayModel, NodeView } from "@alethio/protocol";
+import { applyTheme, readTheme, type Theme } from "../theme.ts";
+import type { ApprovalModel, AuthMode, HarnessId, NodeView } from "@alethio/protocol";
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api.ts";
+import { transport } from "../transport.ts";
+import { MachineCards } from "./Machines.tsx";
+import { STATE_WORDS, label } from "../logins.ts";
 import type { Navigate } from "../main.tsx";
 import { useReplication } from "../poll.ts";
 import { useDirectory } from "./SessionList.tsx";
@@ -17,81 +21,67 @@ const AUTH: Record<AuthMode, string> = {
   harness_login: "its own login",
 };
 
-/** Dollars per 1M tokens from nano-USD per 1M, without trailing zeros: 150_000_000 is "0.15". */
-const perMillion = (nanousd: number) => `$${(nanousd / 1e9).toFixed(6).replace(/\.?0+$/, "")}`;
+const HARNESS_NAMES: Record<string, { name: string; plate: string }> = {
+  "claude-code": { name: "Claude Code", plate: "CC" }, codex: { name: "Codex", plate: "CX" },
+  pi: { name: "Pi", plate: "PI" }, dsh: { name: "DeepSeek Harness", plate: "DS" }, opencode: { name: "OpenCode", plate: "OC" },
+};
+type HarnessInstallation = { node: NodeView; harness: Harness };
 
-function price(m: GatewayModel): string {
-  if (!m.price) return "no price";
-  const p = `${perMillion(m.price.input_cache_miss_nanousd_per_mtok)} in, ${perMillion(m.price.output_nanousd_per_mtok)} out per 1M`;
-  return m.price.tiered ? `${p}, peak/off-peak` : p;
+function OpenSetup() {
+  const can = useCan();
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const open = async () => {
+    setBusy(true);
+    try {
+      const reply = await fetch("cp://localhost/desktop/setup", { method: "POST" });
+      setMessage(reply.ok ? "Setup and pairing is open in its own window." : "Could not open setup. Use the app menu, then Setup and pairing.");
+    } catch {
+      setMessage("Could not open setup. Use the app menu, then Setup and pairing.");
+    }
+    setBusy(false);
+  };
+  return <div class="settings-setup">{transport() === "desktop" && can("act") ? <button type="button" class="btn secondary small-btn" data-testid="settings-open-setup" disabled={busy} onClick={() => void open()}>Open setup and pairing</button> : <span class="muted small">Add or change keys in that machine's app menu under Setup and pairing.</span>}{message && <p class="small muted" role="status">{message}</p>}</div>;
 }
 
-function HarnessRow({ h }: { h: Harness }) {
-  const view = harnessView(h);
-  return (
-    <li class="setting-row" data-testid="harness-row" data-harness={h.id} data-state={h.state}>
-      <div class="setting-head">
-        <span class="mono">{h.id}</span>
-        <span class="pill" data-testid="harness-chip" data-harness={h.id} data-view={view} data-state={view === "starting" || view === "retrying" ? "running" : h.state}>
-          {HARNESS_VIEW_LABEL[view]}
-        </span>
-      </div>
-      {h.state !== "not_installed" && (
-        <span class="mono muted small">
-          {h.version} · adapter {h.adapter_version}
-        </span>
-      )}
-      <span class="muted small">
-        {APPROVAL[h.approval_model]}; {AUTH[h.auth]}
-      </span>
-      {view === "retrying" && h.probe?.next_at && <span class="muted small">next try {new Date(h.probe.next_at).toLocaleTimeString()}</span>}
-      {h.state !== "ready" && h.detail && <span class="muted small detail">{h.detail}</span>}
-    </li>
-  );
-}
-
-function ModelRow({ m }: { m: GatewayModel }) {
-  return (
-    <li class="setting-row" data-testid="model-row" data-model={m.id} data-available={String(m.available)}>
-      <div class="setting-head">
-        <span class="mono">{m.id}</span>
-        <span class="pill" data-state={m.available ? "ready" : "not_installed"}>
-          {m.available ? "available" : "no key"}
-        </span>
-      </div>
-      <span class="muted small">
-        {m.provider} · {price(m)}
-      </span>
-    </li>
-  );
-}
-
-function NodeSection({ n }: { n: NodeView }) {
-  return (
-    <section class="settings-node" data-testid="settings-node" data-node={n.node}>
-      <h2 class="settings-node-head">
-        <span class={`dot ${n.online ? "on" : ""}`} />
-        {n.name}
-        <span class="muted small">{n.online ? "online" : "offline"}</span>
-      </h2>
-      <h3 class="settings-sub">Harnesses</h3>
-      <ul class="rows">
-        {n.capabilities.harnesses.map((h) => (
-          <HarnessRow key={h.id} h={h} />
-        ))}
-      </ul>
-      <h3 class="settings-sub">Gateway models</h3>
-      {n.capabilities.gateway.models.length === 0 ? (
-        <p class="muted small pad">This node reports no gateway models.</p>
-      ) : (
-        <ul class="rows">
-          {n.capabilities.gateway.models.map((m) => (
-            <ModelRow key={m.id} m={m} />
-          ))}
-        </ul>
-      )}
-    </section>
-  );
+function HarnessTable({ nodes }: { nodes: NodeView[] }) {
+  const installations = new Map<HarnessId, HarnessInstallation[]>();
+  for (const node of nodes) for (const harness of node.capabilities.harnesses) {
+    const group = installations.get(harness.id) ?? [];
+    group.push({ node, harness });
+    installations.set(harness.id, group);
+  }
+  return <div class="harness-table-wrap">
+    <table class="harness-table" aria-label="Harnesses and models">
+      <thead><tr><th scope="col">Harness</th><th scope="col">Login</th><th scope="col">Models</th><th scope="col">On machines</th></tr></thead>
+      <tbody>{[...installations].map(([id, group]) => {
+        const first = group.find(({ harness }) => harness.state === "ready") ?? group[0];
+        if (!first) return null;
+        const h = first.harness;
+        const view = harnessView(h);
+        const models = [...new Set(group.flatMap(({ harness }) => [...harness.models, ...(harness.logins ?? []).flatMap((l) => l.models)]))];
+        const offers = group.flatMap(({ node, harness }) => (harness.logins ?? []).map((offer) => ({ node, offer })));
+        const identity = HARNESS_NAMES[id] ?? { name: id, plate: id.slice(0, 2).toUpperCase() };
+        return <tr key={id} data-testid="harness-row" data-harness={id} data-state={h.state}>
+          <th scope="row"><span class="harness-identity"><span class="harness-plate">{identity.plate}</span>{identity.name}</span><span class="mono muted small">{h.state === "not_installed" ? "Not installed" : `${h.version} · adapter ${h.adapter_version}`}</span><span class="muted small">{APPROVAL[h.approval_model]}</span></th>
+          <td><span class="pill" data-testid="harness-chip" data-harness={h.id} data-view={view} data-state={view === "starting" || view === "retrying" ? "running" : h.state}>{HARNESS_VIEW_LABEL[view]}</span><span class="muted small">{AUTH[h.auth]}</span>
+            {offers.map(({ node, offer }) => <span key={`${node.node}:${offer.provider}`} class="muted small">{label(offer.provider, "title")} · {STATE_WORDS[offer.state]} on {node.name}</span>)}
+            {view === "retrying" && h.probe?.next_at && <span class="muted small">Next try {new Date(h.probe.next_at).toLocaleTimeString()}</span>}
+            {h.state !== "ready" && h.detail && <span class="muted small detail">{h.detail}</span>}
+          </td>
+          <td><div class="settings-models">{models.length ? models.map((model) => <span key={model} class="mono">{model}</span>) : <span class="muted small">No models reported</span>}</div></td>
+          <td>{group.map(({ node, harness }) => <span key={node.node} class="settings-installation"><span class={`dot ${node.online ? "on" : ""}`} /><a href={`#machine-${node.node}`}>{node.name}</a><span class="muted small">{HARNESS_VIEW_LABEL[harnessView(harness)]}</span></span>)}</td>
+        </tr>;
+      })}</tbody>
+    </table>
+    <div class="settings-keys"><span class="settings-eyebrow">API keys</span>
+      {[...new Set(nodes.flatMap((n) => n.capabilities.gateway.models.map((m) => m.provider)))].map((provider) => {
+        const ready = nodes.filter((n) => n.capabilities.gateway.models.some((m) => m.provider === provider && m.available));
+        return <span key={provider}>{provider}<span class="muted">{ready.length ? ` · configured on ${ready.map((n) => n.name).join(", ")}` : " · not set"}</span></span>;
+      })}
+      <span class="muted small">Keys stay on each machine and are used by its model gateway.</span><OpenSetup />
+    </div>
+  </div>;
 }
 
 /** The per-user approval setting: a phone changes it, every other device reads it (M5.1 §1.1). */
@@ -234,27 +224,34 @@ function PairAnother() {
   );
 }
 
+const SETTINGS_SECTIONS = [
+  ["general", "General"],["harnesses", "Harnesses & models"], ["machines", "Machines"], ["permissions", "Permissions & approvals"], ["pairing", "Pairing & replication"]] as const;
+
 export function Settings({ nav }: { nav: Navigate }) {
+  const [theme, setTheme] = useState<Theme>(readTheme);
   const { nodes } = useDirectory();
   const can = useCan();
-  return (
-    <main class="list" data-testid="settings">
-      <header class="topbar">
-        <button class="btn ghost" aria-label="Back to sessions" onClick={() => nav("/")}>
-          ‹
-        </button>
-        <h1>Harnesses & models</h1>
-      </header>
-      {nodes === null ? (
-        <p class="muted pad">Loading</p>
-      ) : nodes.length === 0 ? (
-        <p class="muted pad">No node is paired.</p>
-      ) : (
-        nodes.map((n) => <NodeSection key={n.node} n={n} />)
-      )}
-      <Approvals />
-      {can("act") && <Links nav={nav} />}
-      {can("grant") && <PairAnother />}
+  const [section, setSection] = useState<string>("harnesses");
+  return <div class="settings-layout" data-testid="settings">
+    <nav class="settings-navigation" aria-label="Settings">
+      <button class="settings-back" aria-label="Back to sessions" onClick={() => nav("/")}>‹ Back to sessions</button>
+      <span class="settings-eyebrow">Settings</span>
+      {SETTINGS_SECTIONS.map(([id, title]) => <a key={id} href={`#${id}`} data-testid="settings-nav" data-section={id} aria-current={section === id ? "page" : undefined} onClick={(e) => {
+        e.preventDefault(); setSection(id); document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }}>{title}</a>)}
+    </nav>
+    <main class="settings-content">
+
+      <section id="harnesses" class="settings-section"><div class="settings-heading"><h1>Harnesses & models</h1><p class="muted">{document.title} finds the harnesses installed on each machine. Provider keys and plan logins stay on that machine. One ChatGPT login serves its supported harnesses through the local broker.</p></div>
+        {nodes === null ? <p class="muted" role="status">Loading your harnesses…</p> : nodes.length === 0 ? <p class="muted">No machine is paired. Pair one below to see its harnesses and models.</p> : <HarnessTable nodes={nodes} />}
+      </section>
+      <section id="machines" class="settings-section"><div class="settings-heading"><h2>Machines</h2><p class="muted">Machines run the agents. Sessions live in the control plane, so their recorded work stays available when a machine goes offline.</p></div>
+        {nodes && nodes.length > 0 && <MachineCards nodes={nodes} nav={nav} />}{nodes?.length === 0 && <p class="muted">No machine is paired.</p>}
+        <a class="settings-inline-link" href="#pairing" data-testid="settings-add-machine" onClick={(e) => { e.preventDefault(); setSection("pairing"); document.getElementById("pairing")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>Add a machine ›</a>
+      </section>
+      <section id="permissions" class="settings-section"><div class="settings-heading"><h2>Permissions & approvals</h2><p class="muted">Choose where permission requests can be answered.</p></div><Approvals /></section>
+      <section id="pairing" class="settings-section"><div class="settings-heading"><h2>Pairing & replication</h2><p class="muted">Connect another device or open a copy of your control plane.</p></div>{can("grant") ? <PairAnother /> : <p class="muted">Pair new devices from a device with pairing permission.</p>}{can("act") && <Links nav={nav} />}</section>
+      <section id="general" class="settings-section"><div class="settings-heading"><h2>General</h2><p class="muted">Make the app comfortable to work in.</p></div><label class="setting-row">Appearance<select aria-label="Appearance" value={theme} onChange={(e) => { const t = e.currentTarget.value; if (t === "dark" || t === "light" || t === "system") { setTheme(t); applyTheme(t); } }}><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option></select></label></section>
     </main>
-  );
+  </div>;
 }

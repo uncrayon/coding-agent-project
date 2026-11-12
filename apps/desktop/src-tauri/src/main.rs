@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ipc;
+mod desktop_routes;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,12 +51,13 @@ impl<R: Runtime> TauriWindows<R> {
 
 impl<R: Runtime> Windows for TauriWindows<R> {
     /// `main` at `cp://localhost/`: it cannot navigate away or open a window, and it has no
-    /// capability, so the PWA cannot call the shell (docs/M5.1-PLAN.md §1.5).
+    /// general capability. Native actions are limited to desktop_routes.
     fn open(&self, main_url: &str, setup: bool) -> std::io::Result<()> {
         let url: tauri::Url = main_url.parse().map_err(std::io::Error::other)?;
         let mut main = WebviewWindowBuilder::new(&self.handle, "main", WebviewUrl::CustomProtocol(url))
             .title(&self.title)
-            .inner_size(1200.0, 820.0)
+            .inner_size(1440.0, 900.0)
+            .min_inner_size(640.0, 480.0)
             .on_navigation(|u| {
                 let ok = scheme::navigation_allowed(u);
                 if !ok {
@@ -64,7 +66,7 @@ impl<R: Runtime> Windows for TauriWindows<R> {
                 ok
             })
             .on_new_window(|u, _| {
-                eprintln!("desktop: main window refused a new window for {}://{}", u.scheme(), u.host_str().unwrap_or(""));
+                if scheme::external_allowed(&u) { let _ = alethio_desktop::logins::open_external(u.as_str()); }
                 NewWindowResponse::Deny
             });
         if cfg!(not(target_os = "macos")) {
@@ -116,6 +118,7 @@ async fn cp_forward(handle: &AppHandle, label: &str, req: Request<Vec<u8>>) -> R
         scheme::reply(tauri::http::StatusCode::from_u16(status).expect("a status"), &h, format!("{{\"error\":\"{error}\"}}").into_bytes())
     };
     let Some(core) = handle.try_state::<Arc<App>>() else { return json(503, "starting") };
+    if req.uri().path().starts_with("/desktop/") { return desktop_routes::handle(handle, label, req).await; }
     let up = match scheme::forward(label, &req, &core.held(), &core.target()) {
         Ok(up) => up,
         Err(refusal) => return refusal.reply(),

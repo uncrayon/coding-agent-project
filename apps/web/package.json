@@ -12,7 +12,8 @@
     "@alethio/protocol": "workspace:*",
     "@fontsource/ibm-plex-mono": "catalog:",
     "@fontsource/instrument-sans": "catalog:",
-    "preact": "catalog:"
+    "preact": "catalog:",
+    "marked": "18.0.11"
   },
   "devDependencies": {
     "@types/node": "catalog:",

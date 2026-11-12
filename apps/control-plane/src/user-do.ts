@@ -390,10 +390,10 @@ export class UserDO extends DurableObject<Env> {
     }
   }
 
-  /** `GET /api/me/settings`: the effective settings, an absent row being its default. */
   settings(): UserSettings {
     const v = this.one("SELECT value FROM settings WHERE key = 'approvals_from_phone_only'")?.value;
-    return { approvals_from_phone_only: v === undefined ? DEFAULT_SETTINGS.approvals_from_phone_only : v === "true" };
+    const hasPhone = !!this.one("SELECT 1 FROM devices WHERE kind = 'device' AND revoked_at IS NULL");
+    return { approvals_from_phone_only: v === undefined ? DEFAULT_SETTINGS.approvals_from_phone_only && hasPhone : v === "true" };
   }
 
   /** `PUT /api/me/settings`. Idempotent. */
