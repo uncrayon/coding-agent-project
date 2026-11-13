@@ -19,7 +19,9 @@ export function StatusGlyph({ state }: { state: SessionSummary["state"] }) {
 }
 
 export function Shell({ route, nav, children }: { route: Route; nav: Navigate; children: ComponentChildren }) {
-  const { sessions, nodes } = useDirectory();
+  const { sessions, nodes, pendingInbox } = useDirectory();
+  const pendingCount = pendingInbox?.length;
+  const inboxLabel = pendingCount === undefined ? "Inbox" : `Inbox, ${pendingCount} pending notification${pendingCount === 1 ? "" : "s"}`;
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState(false);
   const high = route.name === "high" || route.name === "high-session";
@@ -58,7 +60,18 @@ export function Shell({ route, nav, children }: { route: Route; nav: Navigate; c
         </a>)}</section>)}
         {sessions && rows.length === 0 && <p class="muted pad">{query ? "No matching sessions." : "Your tasks will appear here."}</p>}
       </div>
-      <div class="sidebar-machines">{nodes?.map((n) => <a key={n.node} href="/machines" onClick={(e) => { e.preventDefault(); go("/machines"); }}><span class={`dot ${n.online ? "on" : ""}`} /><span class="truncate">{n.name}</span><span class="mono">{n.online ? n.live_sessions ? `${n.live_sessions} running` : "online" : `offline ${relTime(n.last_seen)}`}</span></a>)}<a class="depth-link" href="/settings" onClick={(e) => { e.preventDefault(); go("/settings"); }}>Settings ›</a><a class="sidebar-inbox" href="/inbox" onClick={(e) => { e.preventDefault(); go("/inbox"); }}>Inbox</a></div>
+      <div class="sidebar-machines">
+        {nodes?.map((n) => <a key={n.node} href="/machines" onClick={(e) => { e.preventDefault(); go("/machines"); }}><span class={`dot ${n.online ? "on" : ""}`} /><span class="truncate">{n.name}</span><span class="mono">{n.online ? n.live_sessions ? `${n.live_sessions} running` : "online" : `offline ${relTime(n.last_seen)}`}</span></a>)}
+        <div class="sidebar-actions">
+          <a class="sidebar-action" href="/inbox" aria-label={inboxLabel} title={inboxLabel} aria-current={route.name === "inbox" ? "page" : undefined} onClick={(e) => { e.preventDefault(); go("/inbox"); }}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m3 6 9 7 9-7" /></svg>
+            {pendingCount !== undefined && pendingCount > 0 && <span class="sidebar-inbox-count" aria-hidden="true">{pendingCount > 99 ? "99+" : pendingCount}</span>}
+          </a>
+          <a class="sidebar-action" href="/settings" aria-label="Settings" title="Settings" aria-current={route.name === "settings" ? "page" : undefined} onClick={(e) => { e.preventDefault(); go("/settings"); }}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3-1 3-3 1-2 3 2 2-1 3 3 2 1 3h4l1-3 3-1 2-3-2-2 1-3-3-2-1-3z" /><circle cx="11" cy="11" r="3" /></svg>
+          </a>
+        </div>
+      </div>
     </aside>
     <div class="app-content">{children}</div>
   </div>;
