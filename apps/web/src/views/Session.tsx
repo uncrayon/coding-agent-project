@@ -156,10 +156,11 @@ function messageText(m: unknown): string {
   return parts.map((p) => (p.kind === "text" ? p.text : p.kind === "file_ref" ? `[file ${p.path}]` : "[data]")).join("\n");
 }
 
-function swarmText(n: SwarmNotice): string {
+function swarmText(n: SwarmNotice, session: SessionView["session"]): string {
   switch (n.kind) {
     case "limit":
-      if (n.limit === "nanousd" && n.action === "killed") return `API spending cap stopped this task. ${usd(n.spent)} spent of $${capDollars(n.cap)}. The remaining budget could not cover another request.`;
+      if (n.limit === "nanousd" && n.action === "killed") return `API spending cap stopped ${n.scope === session ? "this task" : "a helper"}. ${usd(n.spent)} used of $${capDollars(n.cap)}. The remaining budget could not cover another request.`;
+      if (n.limit === "nanousd" && n.action === "refused") return `API spending request refused. ${usd(n.spent)} used of $${capDollars(n.cap)}. Check the remaining allowance and the helper limit.`;
       return `${n.limit} limit ${n.action}: ${n.spent} of ${n.cap}`;
     case "deadlock":
       return `deadlock: ${n.cycle.join(" → ")} were waiting on each other`;
@@ -286,7 +287,7 @@ function BlockView({ b, v, ulid, warnings, nav, names, historyEnd, streamed = fa
     case "swarm":
       return (
         <p class="event-line swarm" data-testid="block-swarm" data-kind={b.notice.kind}>
-          {swarmText(b.notice)}
+          {swarmText(b.notice, v.session)}
         </p>
       );
     case "close_request":
@@ -567,7 +568,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
     <main class="session designed-session" data-testid="session" data-session-ulid={ulid} data-conn={ended ? "ended" : s.conn} data-reconnects={s.reconnects} data-last-seq={v.last_seq}>
       <header class="topbar session-head" data-testid="session-head">
         <button class="btn ghost session-back" aria-label="Back to sessions" onClick={() => nav("/")}>‹</button>
-        <h1 class="session-title">{v.title || summary?.title || "Session"}</h1>
+        <h1 class="session-title">{summary?.tree?.parent ? summary.tree.name : v.title || summary?.title || "Session"}</h1>
         <StatePill state={v.killing && live ? "killing" : v.state} />
         {pending.length > 0 && <a class="approval-count" data-testid="review-approval" href={`/s/${ulid}/approval/${encodeURIComponent(pending[0]?.request.request_id ?? "")}`} onClick={(e) => { e.preventDefault(); nav(`/s/${ulid}/approval/${encodeURIComponent(pending[0]?.request.request_id ?? "")}`); }}>{pending.length} approval{pending.length === 1 ? "" : "s"} waiting</a>}
         <div class="session-header-actions">

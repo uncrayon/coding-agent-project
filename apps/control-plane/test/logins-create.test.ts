@@ -1,6 +1,6 @@
 // M5.2 W1a (docs/M5.2-PLAN.md §1.4, §1.10): a session created on a plan login. The pure placement and
 // refusal rules, then the same rules end to end on real workerd with scripted nodes that offer logins.
-import { emptyView, parseApi, reduceSession, type Event, type HarnessId, type LoginOffer, type NodeCapabilities, type NodeId, type SessionId } from "@alethio/protocol";
+import { emptyView, parseApi, reduceSession, type Event, type ForkRef, type HarnessId, type LoginOffer, type NodeCapabilities, type NodeId, type SessionId } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, loginOffer, withLogins, type Draft } from "../dev/fake-node.ts";
@@ -211,7 +211,7 @@ describe("login create on workerd", () => {
     const tree = await s.api(`/api/trees/${root.slice("session:".length)}`, { cookie: p.cookie });
     assert.deepEqual(tree.body.limits.budget, { ...LIMITS.budget, nanousd: null });
     const brief = { goal: "read the project", acceptance: [{ id: "c", text: "report the result" }], report: "one line" };
-    const supported = await fake("n1").coord(root, "agents__spawn", { name: "plan-helper", harness: "dsh", model: MODEL, workspace: "share", brief });
+    const supported = await fake("n1").coord(root, "agents__spawn", { name: "plan-helper", harness: "dsh", model: MODEL, workspace: "fork", brief }, undefined, 30_000, { repo: "app", base: "0123456789abcdef0123456789abcdef01234567" } as ForkRef);
     assert.ok(supported.ok, supported.text);
     assert.ok(supported.data && typeof supported.data === "object" && !Array.isArray(supported.data));
     const parsed = parseApi("create_session_response", JSON.stringify({ session: supported.data.session }));
@@ -226,7 +226,7 @@ describe("login create on workerd", () => {
     const placement = (await events(s, p, child)).find((event) => event.type === "placement");
     assert.deepEqual(placement.payload.need.source, LOGIN);
     for (const [name, harness] of [["keyed-harness", "claude-code"], ["keyed-model", "codex"]]) {
-      const refused = await fake("n1").coord(child, "agents__spawn", { name, harness, model: "deepseek-flash", workspace: "share", brief });
+      const refused = await fake("n1").coord(child, "agents__spawn", { name, harness, model: "deepseek-flash", workspace: "fork", brief });
       assert.equal(refused.ok, false);
       assert.match(refused.text, /subscription/);
       assert.match(refused.text, /API-key fallback is disabled/);
@@ -273,7 +273,7 @@ describe("login create on workerd", () => {
     assert.deepEqual(placement.payload.need.source, { kind: "gateway" });
     const explicit = await create({ harness: "claude-code", model: "deepseek-flash", node: nodes.n1, source: { kind: "gateway" } });
     const sent = await fake("n1").job(explicit.body.session);
-    assert.equal(sent.body.kind === "start_session" && "source" in sent.body, false, "an explicit gateway is not sent either");
+    assert.deepEqual(sent.body.kind === "start_session" && sent.body.source, { kind: "gateway" }, "an explicit source is retained in the start job");
     const list = (await s.api("/api/sessions", { cookie: p.cookie })).body as { session: string; source: unknown }[];
     assert.equal(list.find((x) => x.session === absent.body.session)!.source, null);
     assert.deepEqual(list.find((x) => x.session === explicit.body.session)!.source, { kind: "gateway" });

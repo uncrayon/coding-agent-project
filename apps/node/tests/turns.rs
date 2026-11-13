@@ -31,6 +31,7 @@ async fn rig(name: &str) -> Rig {
 
 fn setup(session: &SessionId) -> AgentSetup {
     AgentSetup {
+        required_api_lease: None,
         root: session.clone(),
         parent: None,
         name: AgentName::parse("root").unwrap(),

@@ -275,6 +275,9 @@ pub struct CreateSessionRequest {
     /// M5.2. Absent or null is `gateway`.
     #[serde(default)]
     pub source: Option<ModelSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_helpers: Option<crate::agents::ApiHelpers>,
 }
 
 fn move_after_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {

@@ -19,6 +19,7 @@ const FEATURES: &[(&str, Needs)] = &[
     ("endpoints", Needs::Nothing),
     ("leases", Needs::Peer),
     ("logins", Needs::Nothing),
+    ("mixed_funding_v1", Needs::Peer),
     ("mirror", Needs::Flag("mirror")),
 ];
 
@@ -66,8 +67,8 @@ mod tests {
 
     #[test]
     fn a_verified_node_advertises_agents_endpoints_and_leases_and_mirror_only_when_asked() {
-        assert_eq!(advertised(&PeerSupport::Verified, &[]), ["agents", "capabilities", "endpoints", "leases", "logins"]);
-        assert_eq!(advertised(&PeerSupport::Verified, &["mirror"]), ["agents", "capabilities", "endpoints", "leases", "logins", "mirror"]);
+        assert_eq!(advertised(&PeerSupport::Verified, &[]), ["agents", "capabilities", "endpoints", "leases", "logins", "mixed_funding_v1"]);
+        assert_eq!(advertised(&PeerSupport::Verified, &["mirror"]), ["agents", "capabilities", "endpoints", "leases", "logins", "mixed_funding_v1", "mirror"]);
     }
 
     #[test]

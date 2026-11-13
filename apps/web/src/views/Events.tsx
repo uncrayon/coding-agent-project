@@ -14,7 +14,8 @@ const envelope = (row: RawRow) => row.event.type === "unknown" ? { ...row.event,
 export function EventsScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav: Navigate; onUnauthorized: () => void }) {
   const { state, session, ended, retry } = useSessionStream(ulid, onUnauthorized);
   const { value: sessions } = usePoll<SessionSummary[]>(() => api.sessions(), [ulid]);
-  const title = sessions?.find((s) => s.session === session)?.title || state.view.title || "Session";
+  const summary = sessions?.find((s) => s.session === session);
+  const title = summary?.tree?.parent ? summary.tree.name : summary?.title || state.view.title || "Session";
   const [type, setType] = useState("all");
   const [actor, setActor] = useState("all");
   const [search, setSearch] = useState("");

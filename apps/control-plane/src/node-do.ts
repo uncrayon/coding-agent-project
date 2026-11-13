@@ -174,7 +174,8 @@ export class NodeDO extends DurableObject<Env> {
     this.meta.set("name", f.name);
     await this.storeCapabilities(f.node, caps);
     const updates = caps.features?.includes("capabilities") ? { capability_updates: true } : {};
-    this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso(), ...(await this.whereAmI(caps)), ...updates });
+    const leases = caps.features?.includes("leases") ? { budget_leases: true } : {};
+    this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso(), ...(await this.whereAmI(caps)), ...updates, ...leases });
     this.meta.set("welcomed", this.meta.get("socket")!);
     if (caps.features?.includes("logins")) this.send(ws, { t: "logins_off", providers: config(this.env).loginsOff });
     this.sql.exec("UPDATE delivery SET in_flight_seq = NULL");

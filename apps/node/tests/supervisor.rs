@@ -98,6 +98,7 @@ async fn selected_project_instructions_distinguish_original_branch_from_working_
     let repo = RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() };
     let mut input = start("noperm check project status", "claude-code", repo);
     input.agent = Some(AgentSetup {
+        required_api_lease: None,
         root: session.clone(), parent: None, name: AgentName::parse("root").unwrap(), depth: 0,
         profile: None, role: None, skills: None, brief_md: None, checks: vec![],
         limits: SessionLimits::default(), floor: ApprovalFloor::Escalation, deny: vec![], tools: vec![],

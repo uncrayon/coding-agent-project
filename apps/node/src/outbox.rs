@@ -156,6 +156,22 @@ impl Store {
         &self.node
     }
 
+    pub fn load_gateway_lease(&self, root: &SessionId) -> Result<Option<String>> {
+        read_setting(&self.conn.lock().unwrap(), &format!("gateway_lease/{root}"))
+    }
+
+    pub fn save_gateway_lease(&self, root: &SessionId, state: &str) -> Result<()> {
+        write_setting(&self.conn.lock().unwrap(), &format!("gateway_lease/{root}"), state)
+    }
+
+    pub fn load_gateway_fence(&self, session: &SessionId) -> Result<Option<String>> {
+        read_setting(&self.conn.lock().unwrap(), &format!("gateway_fence/{session}"))
+    }
+
+    pub fn save_gateway_fence(&self, session: &SessionId, state: &str) -> Result<()> {
+        write_setting(&self.conn.lock().unwrap(), &format!("gateway_fence/{session}"), state)
+    }
+
     /// The registry snapshot of the last `start_session` job, for `alethio-node mcp list`.
     pub fn put_last_registry(&self, snapshot_json: &str) -> Result<()> {
         self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO last_registry(id, snapshot) VALUES (1, ?)", [snapshot_json])?;

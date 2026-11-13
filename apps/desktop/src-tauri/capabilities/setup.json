@@ -8,6 +8,7 @@
   "permissions": [
     "allow-desktop-status",
     "allow-set-provider-key",
+    "allow-delete-provider-key",
     "allow-pair-phone",
     "allow-reset-pairing",
     "allow-set-lan",

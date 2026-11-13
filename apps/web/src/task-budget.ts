@@ -7,6 +7,16 @@ export const MAX_TASK_CAP = 2_000_000_000;
 
 export type SpendChoice = { kind: "limited" | "unlimited"; draft: string | null };
 export type ParsedCap = { kind: "valid"; nanousd: TreeLimits["budget"]["nanousd"] } | { kind: "invalid"; message: string };
+export type ApiHelperChoice = { kind: "disabled" } | { kind: "enabled"; allowance: string; helper: string };
+
+export function parseHelperAllowance(choice: ApiHelperChoice): ParsedCap {
+  if (choice.kind === "disabled") return { kind: "valid", nanousd: null };
+  const allowance = parseTaskCap(choice.allowance);
+  const helper = parseTaskCap(choice.helper);
+  if (allowance.kind === "invalid" || helper.kind === "invalid") return { kind: "invalid", message: "Enter the total API allowance and the per-helper limit, each from $0.05 to $2.00." };
+  if (helper.nanousd === null || allowance.nanousd === null || helper.nanousd > allowance.nanousd) return { kind: "invalid", message: "The per-helper limit cannot exceed the total API allowance." };
+  return allowance;
+}
 
 export function parseTaskCap(value: string): ParsedCap {
   const text = value.trim();

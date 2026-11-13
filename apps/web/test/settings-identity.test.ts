@@ -92,10 +92,10 @@ async function cardStyle(page: Page, selector: string) {
   });
 }
 
-async function selectStyle(page: Page, selector: string) {
+async function controlStyle(page: Page, selector: string) {
   return page.locator(selector).evaluate((element) => {
     const style = getComputedStyle(element);
-    return { font: style.font, color: style.color, background: style.backgroundColor, border: style.border, radius: style.borderRadius, padding: style.padding, minHeight: style.minHeight, appearance: style.appearance, arrow: style.backgroundImage };
+    return { font: style.font, color: style.color, background: style.backgroundColor, border: style.border, radius: style.borderRadius, minHeight: style.minHeight };
   });
 }
 
@@ -118,7 +118,8 @@ for (const theme of ["dark", "light", "system"] as const) {
       assert.equal(expected.title.fontSize, "28px");
       const expectedCard = await cardStyle(source.page, ".settings-card:visible");
       assert.equal(expectedCard.radius, "6px");
-      const expectedSelect = await selectStyle(source.page, "#provider");
+      await source.page.getByRole("button", { name: "Add key", exact: true }).click();
+      const expectedSelect = await controlStyle(source.page, "#key");
       assert.equal(expectedSelect.radius, "4px");
       assert.equal(expectedSelect.minHeight, "40px");
       const chromeClip = { x: 0, y: 0, width: 220, height: 175 };
@@ -141,7 +142,8 @@ for (const theme of ["dark", "light", "system"] as const) {
           assert.deepEqual(await cardStyle(target.page, card), expectedCard, `${section} must keep the same card styling`);
           if (section === "general") {
             const select = target.page.getByLabel("Appearance", { exact: true });
-            assert.deepEqual(await selectStyle(target.page, '#general select'), expectedSelect);
+            assert.deepEqual(await controlStyle(target.page, '#general select'), expectedSelect);
+            assert.deepEqual(await select.evaluate((element) => { const style = getComputedStyle(element); return { appearance: style.appearance, padding: style.padding, arrow: style.backgroundImage.includes("linear-gradient") }; }), { appearance: "none", padding: "8px 36px 8px 12px", arrow: true });
             const box = await select.boundingBox();
             assert.ok(box && box.width <= 280 && box.height >= 40, JSON.stringify(box));
           }

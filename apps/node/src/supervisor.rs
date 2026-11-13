@@ -150,6 +150,10 @@ const RESULT_TEXT_MAX: usize = 16 << 10;
 /// What a tree's first session on this node asks its lease to be when its own caps are open.
 pub const DEFAULT_LEASE_WANT: alethio_protocol::LeaseAmount = alethio_protocol::LeaseAmount { tokens: 1_000_000, nanousd: 1_000_000_000 };
 
+fn lease_want(limits: SessionLimits, source: Resolved) -> LeaseAmount {
+    LeaseAmount { tokens: limits.tokens.unwrap_or(DEFAULT_LEASE_WANT.tokens), nanousd: match source { Resolved::Login(_) => 0, Resolved::Gateway => limits.nanousd.unwrap_or(DEFAULT_LEASE_WANT.nanousd) } }
+}
+
 /// End-of-turn step 2's ceiling (§1.8).
 const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -331,6 +335,13 @@ impl Supervisor {
     /// as live on its login and as sandboxed. With the gate released, refuses what the profile
     /// cannot hold and runs the self-test; a refusal unregisters the session.
     async fn decide(&self, session: &SessionId, start: &Start) -> Result<Decided, Refused> {
+        if let Some(setup) = start.agent.as_ref().filter(|a| a.required_api_lease.unwrap_or(false)) {
+            if start.source != ModelSource::Gateway || setup.limits.nanousd.is_none_or(|n| n == 0) {
+                return Err(Refused { location: "budget", detail: "api_helper_requires_explicit_finite_limit".into(), login: None });
+            }
+            self.cfg.local.gateway.validate_api_helper(&start.harness, &start.model)
+                .map_err(|e| Refused { location: "budget", detail: e.into(), login: None })?;
+        }
         let Some(c) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
             return match Resolved::from(&start.source) {
                 Resolved::Gateway => Ok(Decided { source: Resolved::Gateway, models: vec![], confined: None }),
@@ -702,7 +713,8 @@ impl Supervisor {
         if let Some(a) = &agent {
             local.gateway.set_limits(&session, a.limits);
             local.gateway.set_tree(&session, &a.root);
-            let want = alethio_protocol::LeaseAmount { tokens: a.limits.tokens.unwrap_or(DEFAULT_LEASE_WANT.tokens), nanousd: a.limits.nanousd.unwrap_or(DEFAULT_LEASE_WANT.nanousd) };
+            if a.required_api_lease.unwrap_or(false) { local.gateway.require_api_lease(&session); }
+            let want = lease_want(a.limits, resolved);
             local.gateway.leases().session_started(&a.root, want);
         }
         for u in &opened.untrusted {
@@ -1347,4 +1359,16 @@ pub fn recover(store: &Store, work_root: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     ws.recover_checkpoints(store)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn subscription_sessions_leave_api_credit_available_for_helpers_on_other_nodes() {
+        let limits = SessionLimits { tokens: Some(4_000_000), nanousd: Some(2_000_000_000) };
+        assert_eq!(lease_want(limits, Resolved::Login(LoginProvider::Openai)), LeaseAmount { tokens: 4_000_000, nanousd: 0 });
+        assert_eq!(lease_want(limits, Resolved::Gateway), LeaseAmount { tokens: 4_000_000, nanousd: 2_000_000_000 });
+    }
 }

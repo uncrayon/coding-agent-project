@@ -131,7 +131,7 @@ pub struct LeaseAmount {
 #[ts(export)]
 pub struct BudgetLease {
     pub grant: LeaseAmount,
-    /// This node's lifetime grant for the tree.
+    /// This node's granted amount less funds it has returned, including spent funds.
     pub total_granted: LeaseAmount,
     pub lease_id: String,
 }
@@ -231,6 +231,9 @@ pub enum CpToNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         capability_updates: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        budget_leases: Option<bool>,
     },
     Ack { session: SessionId, acks: Vec<AckEntry> },
     Reject {

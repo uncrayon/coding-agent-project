@@ -9,9 +9,9 @@ import { HARNESS_NAMES } from "../Shell.tsx";
 import { RECIPES, type Recipe } from "../recipes.ts";
 import { transport } from "../transport.ts";
 import { pickProject, projects, refreshProject, savedProjectChoice, type Project, type ProjectChoice } from "../projects.ts";
-import { TaskBudget } from "../TaskBudget.tsx";
+import { ApiHelperBudget, TaskBudget } from "../TaskBudget.tsx";
 import { ManageLink } from "./ManageLink.tsx";
-import { capDollars, DEFAULT_TASK_CAP, parseTaskCap, taskLimits, type ParsedCap, type SpendChoice } from "../task-budget.ts";
+import { capDollars, DEFAULT_TASK_CAP, parseHelperAllowance, parseTaskCap, taskLimits, type ApiHelperChoice, type ParsedCap, type SpendChoice } from "../task-budget.ts";
 
 interface Picks {
   harness: HarnessId | null;
@@ -200,6 +200,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const [showDetails, setShowDetails] = useState(false);
   const [picking, setPicking] = useState(false);
   const [spendChoice, setSpendChoice] = useState<SpendChoice>({ kind: "limited", draft: null });
+  const [apiHelpers, setApiHelpers] = useState<ApiHelperChoice>({ kind: "disabled" });
   const defaultCap = high && recipe ? recipe.budgetNanousd : DEFAULT_TASK_CAP;
   const budgetValue = spendChoice.draft ?? capDollars(defaultCap);
   const native = transport() === "desktop";
@@ -223,7 +224,11 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const { value: repos } = usePoll<RepoSummary[]>(() => api.repos(), []);
   const pick = nodes ? choose(nodes, want) : null;
   const funding = pick?.model?.source;
-  const parsedCap: ParsedCap = funding !== "gateway" || spendChoice.kind === "unlimited" ? { kind: "valid", nanousd: null } : parseTaskCap(budgetValue);
+  const helperAvailable = (pick?.any ? nodes ?? [] : pick?.node ? [pick.node] : []).some((item) => item.online && item.capabilities.features?.includes("mixed_funding_v1"));
+  const helperChoice: ApiHelperChoice = helperAvailable ? apiHelpers : { kind: "disabled" };
+  const helperCap = parseHelperAllowance(helperChoice);
+  const perHelperCap = helperChoice.kind === "enabled" ? parseTaskCap(helperChoice.helper) : null;
+  const parsedCap: ParsedCap = funding !== "gateway" ? helperCap : spendChoice.kind === "unlimited" ? { kind: "valid", nanousd: null } : parseTaskCap(budgetValue);
   const project = pick?.node?.node === localNode && pick.workspace === "git-worktree" ? selectedProject : null;
   const projectReady = !native || pick?.workspace !== "git-worktree" || project !== null || projectChoice.kind === "practice";
   const knownProjects = new Map(projectList.map((item) => [item.source, item]));
@@ -279,6 +284,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
       approval_floor: effectiveFloor,
       conversation: followUps,
       limits: taskLimits(parsedCap.nanousd, followUps, high ? recipe : undefined),
+      ...(ready.model.source !== "gateway" && helperChoice.kind === "enabled" && perHelperCap?.kind === "valid" && perHelperCap.nanousd !== null ? { api_helpers: { kind: "enabled" as const, max_helper_nanousd: perHelperCap.nanousd } } : {}),
       ...(allowOthers ? { nodes: "any" } : {}),
     });
     if (r.ok) {
@@ -330,6 +336,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           onInput={(e) => setPrompt(e.currentTarget.value)}
         />
         {funding === "gateway" ? <TaskBudget choice={spendChoice} value={budgetValue} onChange={setSpendChoice} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} error={spendChoice.draft !== null && parsedCap.kind === "invalid" ? parsedCap.message : null} /> : funding !== undefined && <section class="task-budget" aria-label="Plan usage"><div class="task-budget-explanation"><strong>{label(funding, "picker_note")}</strong><p>Your provider manages its usage limits. Token and time limits still apply.</p></div><ManageLink provider={funding} /></section>}
+        {funding !== undefined && funding !== "gateway" && <ApiHelperBudget choice={helperChoice} onChange={setApiHelpers} available={helperAvailable} error={helperCap.kind === "invalid" ? helperCap.message : null} />}
         <div class="composer-bar">{high && <span class="recipe-selection-label">Recipe · {recipe?.title ?? "Complete a task"}</span>}<div class="composer-pickers">
         <div class="chips current-machine" aria-label="Where it runs">
           <span class="chip" data-testid="chip-node">

@@ -11,7 +11,13 @@ h1, h2, h3, p { margin: 0; }
 input[type=password] { flex: 1; min-width: 100px; }
 .key-controls { margin-top: 8px; }
 #key-form label { color: var(--ink-muted); font-size: 12px; }
-.saved-keys { margin: 20px 0; display: grid; gap: 8px; }
+.provider-cards { margin: 20px 0; display: grid; gap: 16px; }
+.provider-card { border: 1px solid var(--line); border-radius: var(--radius-md); padding: 16px; background: var(--surface); }
+.provider-card-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.provider-status { font: 12px/18px var(--font-sans); color: var(--ink-muted); }
+.provider-status.warn { color: var(--status-waiting); margin: 0; }
+#key-form { padding: 20px 0 0; border-top: 1px solid var(--line); }
+.provider-card .confirm { margin-top: 12px; }
 .storage-details { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 20px; color: var(--ink-muted); font-size: 12px; }
 summary { cursor: pointer; }
 .code { font: 600 24px/1.2 var(--font-mono); letter-spacing: .06em; }

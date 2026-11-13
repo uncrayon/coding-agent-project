@@ -42,6 +42,8 @@ const USAGE: &str = "usage:
                      [--claude-bin <path|none>] [--node-bin <path>] [--harness-dir <dir>] [--probe-timeouts <ms,…>] [--status-lines]
   alethio-node secrets set <provider/<id> | mcp/<server>/<VAR> | a2a/<agent>/token> --stdin --data <dir>
   alethio-node secrets list --data <dir>
+  alethio-node secrets providers --data <dir>
+  alethio-node secrets delete provider/<id> --data <dir>
   alethio-node identity --data <dir>
   alethio-node mcp list --data <dir>
   alethio-node mcp trust <server> <launch_sha256> --data <dir>
@@ -416,6 +418,17 @@ fn identity_cmd(args: Args) -> Result<()> {
 
 fn secrets_cmd(args: Args) -> Result<()> {
     let data = private_dir(Path::new(&args.need("--data")?))?;
+    if args.0.first().map(String::as_str) == Some("providers") {
+        println!("{}", serde_json::to_string(&secrets::providers(&data.join("node.sqlite"))?)?);
+        return Ok(());
+    }
+    if args.0.first().map(String::as_str) == Some("delete") {
+        let provider = args.0.get(1).and_then(|name| name.strip_prefix("provider/")).ok_or("secrets delete requires provider/<id>")?;
+        let provider = alethio_protocol::ProviderId::parse(provider)?;
+        secrets::delete_provider(&data.join("node.sqlite"), &provider)?;
+        println!("SECRET provider/{provider} deleted");
+        return Ok(());
+    }
     if args.0.first().map(String::as_str) == Some("list") {
         for name in secrets::names(&data.join("node.sqlite")) {
             println!("SECRET {name}");

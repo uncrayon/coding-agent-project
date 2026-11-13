@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    ClaudeCli, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, SdkState, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
+    ClaudeCli, DeleteProviderKeyReply, DeleteProviderKeyRequest, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, ProviderKeyView, SdkState, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
 };
 
 mod cred;
@@ -119,7 +119,7 @@ pub struct App {
     opts: Options,
     supervisor: Supervisor,
     st: Mutex<State>,
-    keys_cache: Mutex<Option<(Instant, Vec<String>)>>,
+    keys_cache: Mutex<Option<(Instant, Vec<ProviderKeyView>)>>,
     cred: Mutex<cred::CredState>,
     /// One credential run at a time: boot, the setup window's commands and the watcher.
     cred_run: Mutex<()>,
@@ -412,9 +412,8 @@ impl App {
         Ok(())
     }
 
-    /// Names of stored provider keys, from `alethio-node secrets list` (names only, never values),
-    /// cached for a few seconds so a polling setup page does not start a process each second.
-    pub fn keys(&self) -> Vec<String> {
+    /// Names and observed health only, cached so Settings polls do not spawn a process each second.
+    pub fn keys(&self) -> Vec<ProviderKeyView> {
         let mut cache = self.keys_cache.lock().unwrap();
         if let Some((at, k)) = &*cache
             && at.elapsed() < Duration::from_secs(5) {
@@ -425,16 +424,15 @@ impl App {
         k
     }
 
-    fn list_keys(&self) -> Vec<String> {
+    fn list_keys(&self) -> Vec<ProviderKeyView> {
         let out = std::process::Command::new(&self.paths.alethio_node)
-            .args(["secrets", "list", "--data"])
+            .args(["secrets", "providers", "--data"])
             .arg(&self.dirs.node)
             .env_clear()
             .envs(stack::node_env(&self.host, &self.dirs, &self.paths))
             .stdin(std::process::Stdio::null())
             .output();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        text.lines().filter_map(|l| l.strip_prefix("SECRET provider/")).map(str::to_string).collect()
+        out.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default()
     }
 
     pub fn onboarding_complete(&self) -> bool {
@@ -651,6 +649,16 @@ impl App {
         match &reply {
             SetProviderKeyReply::Saved { provider } => self.log(&format!("key saved for {}", provider.as_str())),
             SetProviderKeyReply::Rejected { reason } => self.log(&format!("key refused: {reason}")),
+        }
+        reply
+    }
+
+    pub fn delete_provider_key(&self, req: DeleteProviderKeyRequest) -> DeleteProviderKeyReply {
+        let reply = crate::keys::delete(&self.paths, &self.dirs, &self.host, req, &self.key_providers);
+        *self.keys_cache.lock().unwrap() = None;
+        match &reply {
+            DeleteProviderKeyReply::Deleted { provider } => self.log(&format!("key deleted for {}", provider.as_str())),
+            DeleteProviderKeyReply::Rejected { reason } => self.log(&format!("key deletion refused: {reason}")),
         }
         reply
     }

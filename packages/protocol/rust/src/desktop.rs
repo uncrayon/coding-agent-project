@@ -90,11 +90,26 @@ pub enum PhonePairing {
     Locked,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderKeyHealth {
+    #[default]
+    Unchecked,
+    Ready,
+    Authentication,
+    Billing,
+    RateLimited,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ProviderKeyView {
     pub provider: ProviderId,
     pub set: bool,
+    #[serde(default)]
+    pub health: ProviderKeyHealth,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -290,6 +305,20 @@ impl std::fmt::Debug for SetProviderKeyRequest {
 #[ts(export)]
 pub enum SetProviderKeyReply {
     Saved { provider: ProviderId },
+    Rejected { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteProviderKeyRequest {
+    pub provider: ProviderId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export)]
+pub enum DeleteProviderKeyReply {
+    Deleted { provider: ProviderId },
     Rejected { reason: String },
 }
 

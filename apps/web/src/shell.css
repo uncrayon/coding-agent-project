@@ -141,6 +141,9 @@ kbd { font:500 11px/1 var(--font-mono); padding:3px 4px; border:1px solid curren
 .task-budget-explanation strong { color:var(--ink); font-weight:500; }
 .task-budget-explanation p { margin:2px 0 0; }
 .task-budget-error { flex-basis:100%; margin:0; font-size:12px; }
+.api-helper-limits { display:flex; flex-wrap:wrap; gap:12px 24px; margin:12px 0; }
+.api-helper-limits label { display:flex; flex-direction:column; gap:6px; color:var(--ink); font-size:12px; }
+.api-helper-budget .task-budget-explanation { max-width:760px; }
 .task-spend-cap { display:flex; justify-content:space-between; gap:12px; font-size:12px; color:var(--ink-muted); }
 .task-spend .inspector-stats { flex-wrap:wrap; gap:4px 12px; }
 

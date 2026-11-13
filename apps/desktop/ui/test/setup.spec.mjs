@@ -276,6 +276,7 @@ test("unsandboxed sessions disable the sign-in and offer Stop them", async (ctx)
 
 test("Settings shows one category and preserves the API key draft and focus across polls", async (ctx) => {
   const page = await ctx.page();
+  await page.locator('[data-provider="deepseek"]').getByRole("button", { name: "Add key", exact: true }).click();
   await page.locator(id("key-input")).fill("draft-not-a-real-key");
   await page.evaluate(() => poll());
   assert.equal(await page.locator(id("key-input")).inputValue(), "draft-not-a-real-key");
@@ -306,6 +307,7 @@ test("Settings opens fixed app sections and Back to tasks without another window
 
 test("leaving with an unsaved API key offers keep or explicit discard", async (ctx) => {
   const page = await ctx.page();
+  await page.locator('[data-provider="deepseek"]').getByRole("button", { name: "Add key", exact: true }).click();
   await page.locator(id("key-input")).fill("draft-not-a-real-key");
   await page.locator(id("open-main")).click();
   assert.equal((await callsOf(page, "open_main")).length, 0);
@@ -343,7 +345,7 @@ test("a ready first-run guide waits for an API key draft to be cleared", async (
   await page.evaluate(() => { window.__mock.status.onboarding.ready = true; });
   await page.evaluate(() => poll());
   assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
-  await page.locator(id("key-input")).fill("");
+  await page.locator("#key-cancel").click();
   await page.evaluate(() => poll());
   assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
 });
@@ -418,6 +420,7 @@ test("Settings categories and back control remain reachable in a 640 by 480 wind
 test("saving an API key sends only the named native request and clears the field", async (ctx) => {
   const page = await ctx.page();
   await page.evaluate(() => { window.__mock.replies.set_provider_key = { t: "saved", provider: "deepseek" }; });
+  await page.locator('[data-provider="deepseek"]').getByRole("button", { name: "Add key", exact: true }).click();
   await page.locator(id("key-input")).fill("not-a-real-provider-key");
   await page.locator(id("key-save")).click();
   await page.locator("#key-result").filter({ hasText: "Key saved for deepseek." }).waitFor();
@@ -425,6 +428,44 @@ test("saving an API key sends only the named native request and clears the field
   assert.equal(await page.locator(id("key-input")).inputValue(), "");
   assert.equal((await page.locator("body").innerText()).includes("not-a-real-provider-key"), false);
   assert.equal(await page.locator("#key-result").innerText(), "Key saved for deepseek.");
+});
+
+test("saved provider cards expose health and write-only replacement with confirmed deletion", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => { window.__mock.status.keys = [{ provider: "deepseek", set: true, health: "billing" }, { provider: "openrouter", set: false, health: "unchecked" }]; });
+  await page.evaluate(() => poll());
+  const deepseek = page.locator('[data-testid="provider-card"][data-provider="deepseek"]');
+  const openrouter = page.locator('[data-testid="provider-card"][data-provider="openrouter"]');
+  assert.equal(await deepseek.getByText("Billing needs attention", { exact: true }).count(), 1);
+  assert.equal(await openrouter.getByText("No key saved", { exact: true }).count(), 1);
+  assert.equal(await page.locator(id("key-input")).isVisible(), false);
+  await deepseek.getByRole("button", { name: "Update key", exact: true }).click();
+  assert.equal(await page.locator(id("key-input")).inputValue(), "");
+  assert.equal(await page.locator(id("key-input")).getAttribute("type"), "password");
+  assert.equal(await page.getByRole("button", { name: /reveal|copy key|show key/i }).count(), 0);
+  await page.locator("#key-cancel").click();
+  await deepseek.getByRole("button", { name: "Delete key", exact: true }).click();
+  assert.equal((await callsOf(page, "delete_provider_key")).length, 0);
+  await deepseek.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal((await callsOf(page, "delete_provider_key")).length, 0);
+  await deepseek.getByRole("button", { name: "Delete key", exact: true }).click();
+  await page.evaluate(() => { window.__mock.replies.delete_provider_key = { t: "deleted", provider: "deepseek" }; window.__mock.status.keys[0] = { provider: "deepseek", set: false, health: "unchecked" }; });
+  await deepseek.getByTestId("key-delete-confirm").click();
+  await page.getByText("DeepSeek key deleted.", { exact: true }).waitFor();
+  assert.deepEqual((await callsOf(page, "delete_provider_key")).map((call) => call.args), [{ req: { provider: "deepseek" } }]);
+  await deepseek.getByRole("button", { name: "Add key", exact: true }).waitFor();
+  await ctx.shot(page, "provider-keys");
+});
+
+test("provider deletion failure keeps controls available and does not invent missing state", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => { window.__mock.status.keys = [{ provider: "deepseek", set: true, health: "ready" }]; window.__mock.replies.delete_provider_key = { t: "rejected", reason: "Could not delete provider key." }; });
+  await page.evaluate(() => poll());
+  await page.getByRole("button", { name: "Delete key", exact: true }).click();
+  await page.getByTestId("key-delete-confirm").click();
+  await page.getByText("Could not delete provider key.", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Key active", { exact: true }).count(), 1);
+  assert.equal(await page.getByTestId("key-delete-confirm").isEnabled(), true);
 });
 
 test("first-run credential recovery stays visible and preserves the entered code during polling", async (ctx) => {

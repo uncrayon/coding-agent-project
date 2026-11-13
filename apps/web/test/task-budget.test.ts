@@ -3,7 +3,7 @@ import { after, before, test } from "node:test";
 import type { Browser } from "playwright";
 import { parseApi } from "@alethio/protocol";
 import { DEFAULT_LIMITS, INBOUND_LIMITS, limitsProblem } from "../../control-plane/src/limits.ts";
-import { capDollars, DEFAULT_TASK_CAP, MIN_TASK_CAP, parseTaskCap, taskLimits } from "../src/task-budget.ts";
+import { capDollars, DEFAULT_TASK_CAP, MIN_TASK_CAP, parseHelperAllowance, parseTaskCap, taskLimits } from "../src/task-budget.ts";
 import { savedProjectChoice } from "../src/projects.ts";
 import { RECIPES } from "../src/recipes.ts";
 import { ev, opening, SESSION, status } from "../../../packages/protocol/ts/test/events.ts";
@@ -153,6 +153,10 @@ test("spending controls follow the resolved model source for each subscription-c
 });
 
 test("budget parsing and complete limits stay within the control-plane policy", () => {
+  assert.deepEqual(parseHelperAllowance({ kind: "disabled" }), { kind: "valid", nanousd: null });
+  assert.equal(parseHelperAllowance({ kind: "enabled", allowance: "", helper: "" }).kind, "invalid");
+  assert.equal(parseHelperAllowance({ kind: "enabled", allowance: "0.50", helper: "1.00" }).kind, "invalid");
+  assert.deepEqual(parseHelperAllowance({ kind: "enabled", allowance: "2.00", helper: "1.00" }), { kind: "valid", nanousd: 2_000_000_000 });
   assert.deepEqual(parseTaskCap("0.10"), { kind: "valid", nanousd: 100_000_000 });
   assert.deepEqual(parseTaskCap("0.05"), { kind: "valid", nanousd: 50_000_000 });
   for (const invalid of ["", "NaN", "Infinity", "0", "-2", "0.001", "0.01", "0.04", "2.000000001"]) assert.equal(parseTaskCap(invalid).kind, "invalid");
@@ -168,6 +172,40 @@ test("budget parsing and complete limits stay within the control-plane policy", 
   for (const recipe of RECIPES) assert.equal(limitsProblem(taskLimits(recipe.budgetNanousd, true, recipe)), null);
 });
 
+test("a subscription task authorizes paid helpers only through explicit finite inputs", async () => {
+  const machine = node({ logins: signedIn() });
+  machine.capabilities.features = [...(machine.capabilities.features ?? []), "mixed_funding_v1"];
+  const screen = await open(browser, built, { me: me("desktop"), nodes: [machine], reply: CREATED }, "/new");
+  try {
+    await screen.page.locator('[data-testid="model-group"][data-source="openai"] [data-value]').first().click();
+    await screen.page.getByTestId("prompt").fill("Use a Claude Code DeepSeek helper to check status.");
+    const allow = screen.page.getByRole("checkbox", { name: "Allow paid API helpers", exact: true });
+    assert.equal(await allow.isChecked(), false);
+    assert.equal(await screen.page.getByRole("spinbutton").count(), 0);
+    await allow.check();
+    const total = screen.page.getByRole("spinbutton", { name: "Total API helper allowance in USD", exact: true });
+    const helper = screen.page.getByRole("spinbutton", { name: "Per-helper API limit in USD", exact: true });
+    assert.equal(await total.inputValue(), "1.00");
+    assert.equal(await helper.inputValue(), "0.25");
+    await total.fill("0.50");
+    await helper.fill("1.00");
+    assert.equal(await screen.page.getByTestId("start").isDisabled(), true);
+    await total.fill("2.00");
+    assert.equal(await screen.page.getByTestId("start").isEnabled(), true);
+    await screen.page.getByTestId("start").click();
+    await screen.page.getByRole("button", { name: "Got it", exact: true }).click();
+    await screen.page.waitForURL(`**/s/${SESSION_ULID}`);
+    const sent = screen.seen.find((request) => request.path === "/api/sessions" && request.method === "POST");
+    assert.ok(sent);
+    const parsed = parseApi("create_session_request", JSON.stringify(sent.body));
+    assert.ok(parsed.ok, parsed.ok ? "" : parsed.message);
+    assert.deepEqual(parsed.value.source, { kind: "login", provider: "openai" });
+    assert.deepEqual(parsed.value.api_helpers, { kind: "enabled", max_helper_nanousd: 1_000_000_000 });
+    assert.equal(parsed.value.limits?.budget.nanousd, 2_000_000_000);
+    assert.deepEqual(screen.errors, []);
+  } finally { await screen.close(); }
+});
+
 test("practice is never substituted for a missing or stale project selection", () => {
   const project = { id: "selected-one", name: "selected-one", label: "Project one", source: "/projects/one", base: "a".repeat(40), status: "## main" };
   for (const id of [null, "", "missing-project"]) assert.deepEqual(savedProjectChoice([project], id), { kind: "unselected" });
@@ -178,7 +216,17 @@ test("practice is never substituted for a missing or stale project selection", (
 test("a refused API request explains the dollar cap even with no recorded spend", async () => {
   const screen = await open(browser, built, { me: me("desktop"), sessions: [summary({ state: "cancelled", pending_approvals: 0 })], events: wireOf([...opening(), ev(6, "swarm", { kind: "limit", limit: "nanousd", scope: SESSION, spent: 0, cap: 10_000_000, action: "killed" }), status(7, "cancelled")]) }, `/s/${SESSION_ULID}`);
   try {
-    await screen.page.getByText("API spending cap stopped this task. $0.0000 spent of $0.01. The remaining budget could not cover another request.", { exact: true }).waitFor();
+    await screen.page.getByText("API spending cap stopped this task. $0.0000 used of $0.01. The remaining budget could not cover another request.", { exact: true }).waitFor();
+    assert.deepEqual(screen.errors, []);
+  } finally { await screen.close(); }
+});
+
+test("a helper budget refusal does not describe the subscription parent as stopped", async () => {
+  const screen = await open(browser, built, { me: me("desktop"), sessions: [summary({ state: "idle", conversation: { turn: 1, max_turns: 32, ends_at: "2099-01-01T00:00:00Z" }, pending_approvals: 0, source: { kind: "login", provider: "openai" } })], events: wireOf([...opening(), ev(6, "swarm", { kind: "limit", limit: "nanousd", scope: "session:01JC0000000000000000000009", spent: 0, cap: 250_000_000, action: "killed" }), status(7, "idle")]) }, `/s/${SESSION_ULID}`);
+  try {
+    await screen.page.getByText("API spending cap stopped a helper. $0.0000 used of $0.25. The remaining budget could not cover another request.", { exact: true }).waitFor();
+    assert.equal(await screen.page.getByText(/API spending cap stopped this task/).count(), 0);
+    assert.equal(await screen.page.getByRole("textbox", { name: "Follow-up message", exact: true }).isEnabled(), true);
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
 });

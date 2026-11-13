@@ -108,12 +108,12 @@ describe("render", () => {
 });
 
 describe("native tools", () => {
-  test("seventeen tools with schemas free of refs and unions; args parse strictly", () => {
+  test("eighteen tools with schemas free of refs and unions; args parse strictly", () => {
     const tools = nativeTools();
-    assert.equal(tools.length, 17);
+    assert.equal(tools.length, 18);
     const text = JSON.stringify(tools.map((t) => t.input_schema));
     for (const k of ["$ref", "$defs", "oneOf", "anyOf", "allOf"]) assert.ok(!text.includes(k), k);
-    assert.deepEqual(nativeTools(["agents"]).map((t) => t.tool), ["spawn", "wait", "status", "cancel", "send", "inbox", "ping"]);
+    assert.deepEqual(nativeTools(["agents"]).map((t) => t.tool), ["catalog", "spawn", "wait", "status", "cancel", "send", "inbox", "ping"]);
     assert.throws(() => parseArgs("agents__spawn", { name: "Alpha", workspace: "fork", brief: { goal: "g", acceptance: [{ id: "a", text: "t" }], report: "r" } }), ArgError);
     assert.throws(() => parseArgs("agents__spawn", { name: "alpha", workspace: "fork", brief: { goal: "g", acceptance: [], report: "r" } }), ArgError, "empty acceptance");
     assert.throws(() => parseArgs("agents__send", { to: "boss", kind: "inform", text: "x" }), ArgError);

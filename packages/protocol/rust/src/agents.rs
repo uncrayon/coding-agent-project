@@ -165,6 +165,20 @@ pub struct AgentSetup {
     /// Profile deny rules of this session and every ancestor, nearest first.
     pub deny: Vec<ToolRule>,
     pub tools: Vec<NativeTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub required_api_lease: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[ts(export)]
+pub enum ApiHelpers {
+    Disabled,
+    Enabled {
+        #[ts(type = "number")]
+        max_helper_nanousd: u64,
+    },
 }
 
 /// The end of one turn, written by the node before `status idle`.

@@ -71,6 +71,7 @@ async fn local(dir: &Path, store: &Arc<Store>) -> Local {
 
 fn setup(session: &SessionId) -> AgentSetup {
     AgentSetup {
+        required_api_lease: None,
         root: session.clone(),
         parent: None,
         name: AgentName::parse("root").unwrap(),

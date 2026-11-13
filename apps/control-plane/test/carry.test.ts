@@ -290,6 +290,18 @@ describe("carry-overs on workerd", () => {
     assert.equal(c.grant.tokens, 1, "a dimension with no cap grants what is asked");
   });
 
+  test("lease: rejoining after a return receives only net credit including prior spend", async () => {
+    const lead = await root({ cap: { tokens: null, nanousd: 1_000_000 } });
+    await spawn(lead, "returning", { node: "n2", on: n2 });
+    const first = await lease(n2, lead, { tokens: 0, nanousd: 1_000_000 });
+    assert.equal(first.total_granted.nanousd, 500_000);
+    const returned = await lease(n2, lead, { tokens: 0, nanousd: 0 }, { tokens: 0, nanousd: 100_000 });
+    assert.equal(returned.total_granted.nanousd, 100_000);
+    const rejoined = await lease(n2, lead, { tokens: 0, nanousd: 1_000_000 }, { tokens: 0, nanousd: 100_000 });
+    assert.equal(rejoined.grant.nanousd, 450_000);
+    assert.equal(rejoined.total_granted.nanousd, 550_000, "the returned 400000 is not included twice");
+  });
+
   test("lease: a return that under-reports spend gives back only what the gateway's charges leave", async () => {
     const cap = { tokens: null, nanousd: 1_000_000 };
     const lead = await root({ cap });

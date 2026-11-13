@@ -53,17 +53,19 @@
           </section>
           <section class="settings-card" aria-labelledby="h-key" id="keys-section">
             <h2 id="h-key">API providers</h2>
-            <p class="note">Optional when a subscription is ready. API usage is billed separately by the provider.</p>
-            <div id="keys" class="saved-keys"></div>
-            <form id="key-form" autocomplete="off">
-              <label for="provider">Provider</label>
+            <p class="note">API models and helpers use these keys. Usage is billed separately by each provider.</p>
+            <div id="keys" class="provider-cards"></div>
+            <form id="key-form" autocomplete="off" hidden>
+              <label for="key" id="key-editor-label">API key</label>
               <div class="row key-controls">
-                <select data-testid="key-provider" id="provider" aria-label="Provider"></select>
-                <input data-testid="key-input" id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the API key" aria-label="API key">
+                <input type="hidden" id="provider">
+                <input data-testid="key-input" id="key" type="password" autocomplete="new-password" spellcheck="false" placeholder="Paste a new API key" aria-label="New API key">
                 <button data-testid="key-save" id="key-save" type="submit">Save key</button>
+                <button id="key-cancel" type="button">Cancel</button>
               </div>
-              <p id="key-result" class="note" role="status"></p>
+              <p class="note">The saved key is never displayed. Updating replaces it for future requests.</p>
             </form>
+            <p id="key-result" class="note" role="status"></p>
             <details class="storage-details"><summary>Where API keys are stored</summary><p class="note" id="key-where"></p></details>
           </section>
         </div>

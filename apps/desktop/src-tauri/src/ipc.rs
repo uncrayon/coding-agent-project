@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use alethio_desktop::app::App;
 use alethio_desktop::logins::{OpenLinkRequest, SignInReply};
-use alethio_protocol::{ChatgptSignInRequest, ChatgptSignOutRequest, ClaimCodeReply, ClaimCodeRequest, DesktopStatus, ProductInfo, SetLoginOutcome, SetLoginRequest, SetProviderKeyReply, SetProviderKeyRequest};
+use alethio_protocol::{ChatgptSignInRequest, ChatgptSignOutRequest, ClaimCodeReply, ClaimCodeRequest, DeleteProviderKeyReply, DeleteProviderKeyRequest, DesktopStatus, ProductInfo, SetLoginOutcome, SetLoginRequest, SetProviderKeyReply, SetProviderKeyRequest};
 use tauri::{Manager, Runtime, State, WebviewWindow};
 
 /// The bundled page's origin: `tauri://localhost`, or `http(s)://tauri.localhost` where Tauri
@@ -58,6 +58,13 @@ pub async fn set_provider_key<R: Runtime>(window: WebviewWindow<R>, core: Core<'
     guard(&window)?;
     let core = core.inner().clone();
     blocking(move || core.set_provider_key(req)).await
+}
+
+#[tauri::command]
+pub async fn delete_provider_key<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, req: DeleteProviderKeyRequest) -> Result<DeleteProviderKeyReply, String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    blocking(move || core.delete_provider_key(req)).await
 }
 
 #[tauri::command]
@@ -196,6 +203,7 @@ macro_rules! setup_commands {
         tauri::generate_handler![
             $crate::ipc::desktop_status,
             $crate::ipc::set_provider_key,
+            $crate::ipc::delete_provider_key,
             $crate::ipc::pair_phone,
             $crate::ipc::reset_pairing,
             $crate::ipc::set_lan,
@@ -229,9 +237,10 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    const COMMANDS: [(&str, &str); 19] = [
+    const COMMANDS: [(&str, &str); 20] = [
         ("desktop_status", "{}"),
         ("set_provider_key", r#"{"req":{"provider":"deepseek","key":"sk-test"}}"#),
+        ("delete_provider_key", r#"{"req":{"provider":"deepseek"}}"#),
         ("pair_phone", "{}"),
         ("reset_pairing", "{}"),
         ("set_lan", r#"{"on":true}"#),
@@ -437,7 +446,7 @@ mod tests {
     /// A capability that grants the commands to every window and to the PWA's origin: with it
     /// the ACL no longer refuses, so what refuses is the guard.
     const WIDENED: &str = r#"{"identifier":"widened","windows":["*"],"webviews":["*"],"remote":{"urls":["http://127.0.0.1:*","cp://localhost/*"]},
-        "permissions":["allow-desktop-status","allow-set-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-finish-onboarding","allow-open-app-settings","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-stop-unsandboxed","allow-login-labels","allow-open-link"]}"#;
+        "permissions":["allow-desktop-status","allow-set-provider-key","allow-delete-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-finish-onboarding","allow-open-app-settings","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-stop-unsandboxed","allow-login-labels","allow-open-link"]}"#;
 
     #[test]
     fn every_native_command_rejects_remote_content_even_with_a_widened_capability() {

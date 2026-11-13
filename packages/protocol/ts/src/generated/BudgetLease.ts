@@ -3,6 +3,6 @@ import type { LeaseAmount } from "./LeaseAmount.ts";
 
 export type BudgetLease = { grant: LeaseAmount, 
 /**
- * This node's lifetime grant for the tree.
+ * This node's granted amount less funds it has returned, including spent funds.
  */
 total_granted: LeaseAmount, lease_id: string, };

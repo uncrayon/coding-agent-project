@@ -4,6 +4,7 @@
 import type {
   A2aName,
   AgentName,
+  ApiHelpers,
   ApprovalFloor,
   Budget,
   DeviceId,
@@ -81,6 +82,7 @@ export interface WaitEdge {
 }
 
 export interface TreeView {
+  api_helpers?: ApiHelpers;
   root: SessionId;
   floor: ApprovalFloor;
   limits: TreeLimits;

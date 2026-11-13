@@ -93,7 +93,7 @@ fn a_subscription_without_api_keys_or_phone_completes_first_run_and_relaunches_t
 fn an_interrupted_first_run_remains_incomplete_and_an_api_key_needs_a_matching_ready_model() {
     let f = Fixture::new();
     std::fs::write(f.res.join("gateway-profile.json"), r#"{"models":[{"id":"deepseek-flash","provider":"deepseek"}]}"#).unwrap();
-    std::fs::write(f.fake("keys"), "SECRET provider/deepseek\n").unwrap();
+    std::fs::write(f.fake("keys"), r#"[{"provider":"deepseek","set":true,"health":"unchecked"}]"#).unwrap();
     let app = f.app();
     app.boot(&Recorder::default()).unwrap();
     wait_for("node link", Duration::from_secs(5), || state(&app).node.state == LinkState::Connected);

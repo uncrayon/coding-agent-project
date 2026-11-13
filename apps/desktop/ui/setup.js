@@ -38,7 +38,7 @@ let claimError = "";
 let busy = false;
 const nativeViews = ["connections", "computer", "access", "onboarding"];
 const viewFromHash = () => nativeViews.includes(location.hash.slice(1)) ? location.hash.slice(1) : "connections";
-const ui = { view: viewFromHash(), keyAlternative: false, keyFailed: false, loginAction: { kind: "idle" }, finish: { kind: "idle" }, navigation: { kind: "idle" } };
+const ui = { view: viewFromHash(), keyAlternative: false, keyFailed: false, keyEditor: null, keyDeletion: null, loginAction: { kind: "idle" }, finish: { kind: "idle" }, navigation: { kind: "idle" } };
 
 /** `1234-567890123456` grouped 4-6-6. */
 const grouped = (code) => code.replace("-", "").replace(/^(\d{4})(\d{6})(\d{6})$/, "$1 $2 $3");
@@ -501,7 +501,7 @@ function loginsBlock(s) {
 }
 
 const signInActive = () => Object.values(loginUi).some((u) => u.signingIn || u.confirmOut || u.confirmStop) || (status?.logins ?? []).some((l) => l.sign_in?.t === "browser");
-const formActive = () => busy || ui.loginAction.kind !== "idle" || signInActive() || Object.values(loginUi).some((u) => u.consent) || $("key").value.length > 0 || confirming || confirmingViewOnly;
+const formActive = () => busy || ui.loginAction.kind !== "idle" || signInActive() || Object.values(loginUi).some((u) => u.consent) || ui.keyEditor !== null || ui.keyDeletion !== null || confirming || confirmingViewOnly;
 
 function move(id, target) {
   const el = $(id);
@@ -570,6 +570,77 @@ function renderNavigation() {
   });
 }
 
+const providerName = (provider) => ({ deepseek: "DeepSeek", openrouter: "OpenRouter" })[provider] ?? provider;
+const keyHealth = {
+  unchecked: ["Key saved", "The key has not been checked by an API request yet."],
+  ready: ["Key active", "This key has been used successfully."],
+  authentication: ["Key needs attention", "The provider rejected authentication. Update the key to try again."],
+  billing: ["Billing needs attention", "The provider reported a billing or credit problem. Check your provider account."],
+  rate_limited: ["Rate limited", "The provider asked to slow down. Try again later or check your provider limits."],
+  unavailable: ["Provider unavailable", "The last API request could not reach a working provider. Try again later."],
+};
+
+function editKey(provider) {
+  if (busy) return;
+  if (ui.keyEditor !== provider && $("key").value) {
+    $("key-result").textContent = "Save or cancel the current key update before choosing another provider.";
+    $("key").focus();
+    return;
+  }
+  ui.keyEditor = provider;
+  ui.keyDeletion = null;
+  $("provider").value = provider;
+  $("key-editor-label").textContent = `New ${providerName(provider)} API key`;
+  $("key-form").hidden = false;
+  $("key-result").textContent = "";
+  renderKeys();
+  $("key").focus();
+}
+
+function renderKeys() {
+  if (!status) return;
+  put($("keys"), JSON.stringify([status.keys, ui.keyDeletion, busy]), () => status.keys.map((key) => {
+    const name = providerName(key.provider);
+    const health = key.set ? keyHealth[key.health ?? "unchecked"] ?? keyHealth.unchecked : ["No key saved", "Add a key to use this provider's API models."];
+    const problem = key.set && !["unchecked", "ready"].includes(key.health ?? "unchecked");
+    return h("article", { class: "provider-card", "data-provider": key.provider, "data-testid": "provider-card" },
+      h("div", { class: "provider-card-heading" }, h("h3", {}, name), h("span", { class: `provider-status${problem ? " warn" : ""}`, "data-testid": key.set ? "key-saved" : "key-missing", role: problem ? "status" : undefined }, health[0])),
+      h("p", { class: "note" }, health[1]),
+      ui.keyDeletion === key.provider
+        ? h("div", { class: "confirm", role: "group", "aria-label": `Delete ${name} key` },
+          h("p", {}, `Delete the saved ${name} key? Future API requests to this provider will be unavailable. Requests already sent may finish.`),
+          h("div", { class: "row" }, h("button", { disabled: busy, class: "danger", "data-testid": "key-delete-confirm", on: { click: () => void deleteKey(key.provider) } }, "Delete key"),
+            h("button", { disabled: busy, on: { click: () => { ui.keyDeletion = null; renderKeys(); } } }, "Cancel")))
+        : h("div", { class: "row" }, h("button", { disabled: busy, "data-testid": "key-edit", on: { click: () => editKey(key.provider) } }, key.set ? "Update key" : "Add key"),
+          key.set && h("button", { disabled: busy, "data-testid": "key-delete", on: { click: () => { ui.keyDeletion = key.provider; renderKeys(); } } }, "Delete key")));
+  }));
+}
+
+async function deleteKey(provider) {
+  if (busy) return;
+  busy = true;
+  renderKeys();
+  try {
+    const reply = await invoke("delete_provider_key", { req: { provider } });
+    $("key-result").textContent = reply.t === "deleted" ? `${providerName(provider)} key deleted.` : reply.reason;
+    if (reply.t === "deleted") {
+      ui.keyDeletion = null;
+      if (ui.keyEditor === provider) cancelKey();
+    }
+  } catch {
+    $("key-result").textContent = "Could not confirm deletion. Check the key status before trying again.";
+  } finally {
+    busy = false;
+    await poll();
+  }
+}
+
+function cancelKey() {
+  $("key").value = "";
+  ui.keyEditor = null;
+  $("key-form").hidden = true;
+}
+
 async function navigate(cmd, args) {
   if (busy || ui.loginAction.kind === "running" || signInActive()) {
     ui.navigation = { kind: "failed", message: "Finish or cancel the current action before leaving Settings." };
@@ -593,8 +664,7 @@ function render() {
   $("computer-status").textContent = s.node.state === "connected" ? "This computer · connected" : "This computer · connecting";
   put($("phone"), JSON.stringify([s.phone, s.lan.address, confirming, s.credential.t === "needs_code"]), () => phoneBlock(s));
   $("lan").checked = s.lan.enabled;
-  put($("provider"), JSON.stringify(s.keys.map((k) => k.provider)), () => s.keys.map((k) => h("option", { value: k.provider }, k.provider)));
-  put($("keys"), JSON.stringify(s.keys), () => s.keys.filter((k) => k.set).map((k) => h("p", { "data-testid": "key-saved", "data-provider": k.provider }, `Key saved for ${k.provider}`)));
+  renderKeys();
   $("key-where").textContent = `Keys are stored in ${s.data_dir}, which any program you run as this user, agents included, can read.`;
   loginsBlock(s);
   $("login-action-status").textContent = ui.loginAction.kind === "running" ? "Updating connection…" : "";
@@ -630,6 +700,7 @@ $("key-form").addEventListener("submit", async (e) => {
     const r = await invoke("set_provider_key", { req });
     ui.keyFailed = r.t !== "saved";
     $("key-result").textContent = r.t === "saved" ? `Key saved for ${r.provider}.` : r.reason;
+    if (r.t === "saved") cancelKey();
   } catch (err) {
     ui.keyFailed = true;
     $("key-result").textContent = `${err}`;
@@ -638,12 +709,13 @@ $("key-form").addEventListener("submit", async (e) => {
   $("key-save").disabled = false;
   await poll();
 });
+$("key-cancel").addEventListener("click", cancelKey);
 $("lan").addEventListener("change", (e) => act("set_lan", { on: e.target.checked }));
 $("open-main").addEventListener("click", () => void navigate("open_main"));
 for (const button of document.querySelectorAll("button[data-view]")) button.addEventListener("click", () => { location.hash = button.dataset.view; });
 for (const button of document.querySelectorAll("button[data-app-section]")) button.addEventListener("click", () => void navigate("open_app_settings", { section: button.dataset.appSection }));
 addEventListener("hashchange", () => { ui.view = viewFromHash(); ui.navigation = { kind: "idle" }; $("settings-scroll").scrollTop = 0; renderLayout(); render(); });
-$("guide-use-key").addEventListener("click", () => { ui.keyAlternative = true; renderLayout(); $("key").focus(); });
+$("guide-use-key").addEventListener("click", () => { ui.keyAlternative = true; renderLayout(); const key = status?.keys.find((item) => !item.set) ?? status?.keys[0]; if (key) editKey(key.provider); });
 $("onboarding-retry").addEventListener("click", () => {
   if (busy || ui.loginAction.kind === "running" || signInActive()) return;
   ui.finish = { kind: "idle" }; ui.keyFailed = false; ui.loginAction = { kind: "idle" }; $("login-error").textContent = ""; void finishOnboarding();

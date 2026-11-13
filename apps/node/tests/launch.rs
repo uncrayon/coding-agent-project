@@ -290,6 +290,7 @@ mod lifecycle {
 
     fn setup(root: &SessionId, parent: Option<SessionId>) -> AgentSetup {
         AgentSetup {
+            required_api_lease: None,
             root: root.clone(),
             depth: u64::from(parent.is_some()),
             parent,
