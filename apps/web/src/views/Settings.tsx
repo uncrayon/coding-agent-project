@@ -3,6 +3,7 @@ import type { ApprovalModel, AuthMode, HarnessId, NodeView } from "@alethio/prot
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api.ts";
 import { transport } from "../transport.ts";
+import { openDesktopSettings, type NativeSettingsPage } from "../desktop-settings.ts";
 import { MachineCards } from "./Machines.tsx";
 import { STATE_WORDS, label } from "../logins.ts";
 import type { Navigate } from "../main.tsx";
@@ -26,23 +27,6 @@ const HARNESS_NAMES: Record<string, { name: string; plate: string }> = {
   pi: { name: "Pi", plate: "PI" }, dsh: { name: "DeepSeek Harness", plate: "DS" }, opencode: { name: "OpenCode", plate: "OC" },
 };
 type HarnessInstallation = { node: NodeView; harness: Harness };
-
-function OpenSetup() {
-  const can = useCan();
-  const [message, setMessage] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const open = async () => {
-    setBusy(true);
-    try {
-      const reply = await fetch("cp://localhost/desktop/setup", { method: "POST" });
-      setMessage(reply.ok ? "Setup and pairing is open in its own window." : "Could not open setup. Use the app menu, then Setup and pairing.");
-    } catch {
-      setMessage("Could not open setup. Use the app menu, then Setup and pairing.");
-    }
-    setBusy(false);
-  };
-  return <div class="settings-setup">{transport() === "desktop" && can("act") ? <button type="button" class="btn secondary small-btn" data-testid="settings-open-setup" disabled={busy} onClick={() => void open()}>Open setup and pairing</button> : <span class="muted small">Add or change keys in that machine's app menu under Setup and pairing.</span>}{message && <p class="small muted" role="status">{message}</p>}</div>;
-}
 
 function HarnessTable({ nodes }: { nodes: NodeView[] }) {
   const installations = new Map<HarnessId, HarnessInstallation[]>();
@@ -79,7 +63,7 @@ function HarnessTable({ nodes }: { nodes: NodeView[] }) {
         const ready = nodes.filter((n) => n.capabilities.gateway.models.some((m) => m.provider === provider && m.available));
         return <span key={provider}>{provider}<span class="muted">{ready.length ? ` · configured on ${ready.map((n) => n.name).join(", ")}` : " · not set"}</span></span>;
       })}
-      <span class="muted small">Keys stay on each machine and are used by its model gateway.</span><OpenSetup />
+      <span class="muted small">Keys stay on each machine and are used by its model gateway.</span>
     </div>
   </div>;
 }
@@ -171,7 +155,7 @@ type CodeKind = "device" | "node" | "desktop";
 const CODE_KINDS: [CodeKind, string, string][] = [
   ["device", "Phone", "Open the link on the phone, or enter the code there."],
   ["node", "Machine", "Enter the code where the new machine's node asks for a pairing code."],
-  ["desktop", "Desktop", "Enter the code in the desktop's setup window."],
+  ["desktop", "Desktop", "Enter the code in the other computer's Settings under Phone & access."],
 ];
 
 /** A code for another phone, a machine or a desktop (`POST /api/pair/codes`), minted on tap, shown once. */
@@ -231,27 +215,43 @@ export function Settings({ nav }: { nav: Navigate }) {
   const [theme, setTheme] = useState<Theme>(readTheme);
   const { nodes } = useDirectory();
   const can = useCan();
-  const [section, setSection] = useState<string>("harnesses");
+  const native = transport() === "desktop";
+  const [section, setSection] = useState<string>(() => SETTINGS_SECTIONS.some(([id]) => id === location.hash.slice(1)) ? location.hash.slice(1) : "harnesses");
+  const [nativeError, setNativeError] = useState<string | null>(null);
+  const openNative = async (page: NativeSettingsPage = "connections") => {
+    setNativeError(null);
+    try { await openDesktopSettings(page); }
+    catch (error) { setNativeError(error instanceof Error ? error.message : "Could not open Settings."); }
+  };
+  useEffect(() => {
+    if (native && !location.hash) void openNative();
+  }, []);
+  useEffect(() => {
+    if (native || location.hash) document.getElementById(section)?.scrollIntoView({ block: "start" });
+  }, [native, section]);
+  const sections = native ? [["machines", "Machines"], ["permissions", "Permissions"], ["general", "Appearance"]] as const : SETTINGS_SECTIONS;
   return <div class="settings-layout" data-testid="settings">
     <nav class="settings-navigation" aria-label="Settings">
       <button class="settings-back" aria-label="Back to sessions" onClick={() => nav("/")}>‹ Back to sessions</button>
       <span class="settings-eyebrow">Settings</span>
-      {SETTINGS_SECTIONS.map(([id, title]) => <a key={id} href={`#${id}`} data-testid="settings-nav" data-section={id} aria-current={section === id ? "page" : undefined} onClick={(e) => {
+      {native && ([['connections', 'Connections'], ['computer', 'This computer'], ['access', 'Phone & access']] satisfies [NativeSettingsPage, string][]).map(([page, title]) => <button class="settings-native-link" data-testid="settings-nav" key={page} onClick={() => void openNative(page)}>{title}</button>)}
+      {sections.map(([id, title]) => <a key={id} href={`#${id}`} data-testid="settings-nav" data-section={id} aria-current={section === id || native && section === "pairing" && id === "machines" ? "page" : undefined} onClick={(e) => {
         e.preventDefault(); setSection(id); document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }}>{title}</a>)}
+      }}>{native && id === "general" ? "Appearance" : native && id === "permissions" ? "Permissions" : title}</a>)}
     </nav>
     <main class="settings-content">
+      {nativeError && <p class="form-error" role="alert">{nativeError}</p>}
 
-      <section id="harnesses" class="settings-section"><div class="settings-heading"><h1>Harnesses & models</h1><p class="muted">{document.title} finds the harnesses installed on each machine. Provider keys and plan logins stay on that machine. One ChatGPT login serves its supported harnesses through the local broker.</p></div>
+      <section id="harnesses" class="settings-section" hidden={native && section !== "harnesses"}><div class="settings-heading"><h1>Harnesses & models</h1><p class="muted">{document.title} finds the harnesses installed on each machine. Provider keys and plan logins stay on that machine. One ChatGPT login serves its supported harnesses through the local broker.</p></div>
         {nodes === null ? <p class="muted" role="status">Loading your harnesses…</p> : nodes.length === 0 ? <p class="muted">No machine is paired. Pair one below to see its harnesses and models.</p> : <HarnessTable nodes={nodes} />}
       </section>
-      <section id="machines" class="settings-section"><div class="settings-heading"><h2>Machines</h2><p class="muted">Machines run the agents. Sessions live in the control plane, so their recorded work stays available when a machine goes offline.</p></div>
+      <section id="machines" class="settings-section" hidden={native && section !== "machines"}><div class="settings-heading"><h2>Machines</h2><p class="muted">Machines run the agents. Sessions live in the control plane, so their recorded work stays available when a machine goes offline.</p></div>
         {nodes && nodes.length > 0 && <MachineCards nodes={nodes} nav={nav} />}{nodes?.length === 0 && <p class="muted">No machine is paired.</p>}
         <a class="settings-inline-link" href="#pairing" data-testid="settings-add-machine" onClick={(e) => { e.preventDefault(); setSection("pairing"); document.getElementById("pairing")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>Add a machine ›</a>
       </section>
-      <section id="permissions" class="settings-section"><div class="settings-heading"><h2>Permissions & approvals</h2><p class="muted">Choose where permission requests can be answered.</p></div><Approvals /></section>
-      <section id="pairing" class="settings-section"><div class="settings-heading"><h2>Pairing & replication</h2><p class="muted">Connect another device or open a copy of your control plane.</p></div>{can("grant") ? <PairAnother /> : <p class="muted">Pair new devices from a device with pairing permission.</p>}{can("act") && <Links nav={nav} />}</section>
-      <section id="general" class="settings-section"><div class="settings-heading"><h2>General</h2><p class="muted">Make the app comfortable to work in.</p></div><label class="setting-row">Appearance<select aria-label="Appearance" value={theme} onChange={(e) => { const t = e.currentTarget.value; if (t === "dark" || t === "light" || t === "system") { setTheme(t); applyTheme(t); } }}><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option></select></label></section>
+      <section id="permissions" class="settings-section" hidden={native && section !== "permissions"}><div class="settings-heading"><h2>Permissions & approvals</h2><p class="muted">Choose where permission requests can be answered.</p></div><Approvals /></section>
+      <section id="pairing" class="settings-section" hidden={native && section !== "pairing"}><div class="settings-heading"><h2>Pairing & replication</h2><p class="muted">Connect another device or open a copy of your control plane.</p></div>{can("grant") ? <PairAnother /> : <p class="muted">Pair new devices from a device with pairing permission.</p>}{can("act") && <Links nav={nav} />}</section>
+      <section id="general" class="settings-section" hidden={native && section !== "general"}><div class="settings-heading"><h2>{native ? "Appearance" : "General"}</h2><p class="muted">Make the app comfortable to work in.</p></div><label class="setting-row">Appearance<select aria-label="Appearance" value={theme} onChange={(e) => { const t = e.currentTarget.value; if (t === "dark" || t === "light" || t === "system") { setTheme(t); applyTheme(t); } }}><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option></select></label></section>
     </main>
   </div>;
 }

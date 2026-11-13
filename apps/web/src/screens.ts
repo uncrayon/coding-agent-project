@@ -74,7 +74,6 @@ export const SCREENS: Screen[] = [
     path: "/settings",
     root: "settings",
     actions: [
-      { testid: "settings-open-setup", needs: "act", when: "native desktop" },
       { testid: "approvals-phone-only", needs: "settings" },
       { testid: "approvals-phone-only-state", needs: "settings", without: true },
       { testid: "pair-kind", needs: "grant" },
@@ -108,12 +107,12 @@ export const SCREENS: Screen[] = [
 
 /** PWA screens the desktop's main window never shows. */
 export const NOT_IN_DESKTOP_APP: Record<string, string> = {
-  pair: "the shell holds the desktop's credential; the setup window claims codes",
+  pair: "the shell holds the desktop's credential; native Settings claims codes",
 };
 
 /** Screens only the desktop app has, outside the PWA. */
 export const DESKTOP_ONLY: Record<string, string> = {
-  setup: "this computer's sidecars, harness health, keys, LAN and credential: nothing on a phone to configure",
+  setup: "bundled first-run guide and Settings in the main window; native keys, logins, recovery and computer health",
 };
 
 /** Buttons and links in views/ that are no action: navigation, a disclosure, or the confirming tap of a listed action. `*` matches a template part. */

@@ -28,6 +28,10 @@ struct AttemptLink { parent: String, session: String }
 #[serde(deny_unknown_fields)]
 struct RefreshProject { id: String }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenSettings { page: super::SettingsPage }
+
 fn valid_session(session: &str) -> bool {
     session.len() == 26 && session.bytes().all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
 }
@@ -54,9 +58,14 @@ fn attempt_group(root: &std::path::Path, session: &str, parent: Option<&str>) ->
     Ok(serde_json::json!({"root":group,"sessions":sessions}))
 }
 
-pub async fn handle(handle: &AppHandle, label: &str, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
+pub async fn handle<R: tauri::Runtime>(handle: &AppHandle<R>, label: &str, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
     if label != "main" { return failure(403, "This action is available only in the app's main window."); }
     let core = handle.state::<Arc<App>>().inner().clone();
+    if req.uri().path() == "/desktop/settings" {
+        if req.method() != "POST" || req.body().len() > 128 { return failure(400, "Choose a Settings page."); }
+        let action: OpenSettings = match serde_json::from_slice(req.body()) { Ok(action) => action, Err(_) => return failure(400, "Choose a Settings page.") };
+        return match super::TauriWindows::new(handle.clone(), &core).open_settings(action.page) { Ok(()) => json(200, serde_json::json!({"ok":true})), Err(e) => failure(500, e) };
+    }
     let held = core.held();
     let Held::Desktop(credential) = &held else { return failure(403, "Full control is needed on this computer."); };
     let client = handle.state::<reqwest::Client>();
@@ -68,9 +77,6 @@ pub async fn handle(handle: &AppHandle, label: &str, req: Request<Vec<u8>>) -> R
     if !permitted { return failure(403, "This computer no longer has permission to start work."); }
     let path = req.uri().path();
     let method = req.method().as_str();
-    if path == "/desktop/setup" && method == "POST" {
-        return match super::TauriWindows::new(handle.clone(), &core).open_setup() { Ok(()) => json(200, serde_json::json!({"ok":true})), Err(e) => failure(500, e) };
-    }
     let root = core.dirs.work.clone();
     let node = core.status.snapshot().node.node;
     if path == "/desktop/workspaces" && method == "GET" {
@@ -147,7 +153,7 @@ pub async fn handle(handle: &AppHandle, label: &str, req: Request<Vec<u8>>) -> R
 }
 
 #[cfg(target_os = "macos")]
-fn choose_folder(handle: &AppHandle) -> Result<Option<PathBuf>, String> {
+fn choose_folder<R: tauri::Runtime>(handle: &AppHandle<R>) -> Result<Option<PathBuf>, String> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.run_on_main_thread(move || {
         use objc2::MainThreadMarker;
@@ -168,6 +174,6 @@ fn choose_folder(handle: &AppHandle) -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn choose_folder(_: &AppHandle) -> Result<Option<PathBuf>, String> {
+fn choose_folder<R: tauri::Runtime>(_: &AppHandle<R>) -> Result<Option<PathBuf>, String> {
     Err("Choose a project from the macOS desktop app. Native folder selection is not available on this platform yet.".into())
 }

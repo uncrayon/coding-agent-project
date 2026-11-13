@@ -58,7 +58,7 @@ export function Shell({ route, nav, children }: { route: Route; nav: Navigate; c
         </a>)}</section>)}
         {sessions && rows.length === 0 && <p class="muted pad">{query ? "No matching sessions." : "Your tasks will appear here."}</p>}
       </div>
-      <div class="sidebar-machines">{nodes?.map((n) => <a key={n.node} href="/machines" onClick={(e) => { e.preventDefault(); go("/machines"); }}><span class={`dot ${n.online ? "on" : ""}`} /><span class="truncate">{n.name}</span><span class="mono">{n.online ? n.live_sessions ? `${n.live_sessions} running` : "online" : `offline ${relTime(n.last_seen)}`}</span></a>)}<a class="depth-link" href="/settings" onClick={(e) => { e.preventDefault(); go("/settings"); }}>Machines and harnesses ›</a><a class="sidebar-inbox" href="/inbox" onClick={(e) => { e.preventDefault(); go("/inbox"); }}>Inbox</a></div>
+      <div class="sidebar-machines">{nodes?.map((n) => <a key={n.node} href="/machines" onClick={(e) => { e.preventDefault(); go("/machines"); }}><span class={`dot ${n.online ? "on" : ""}`} /><span class="truncate">{n.name}</span><span class="mono">{n.online ? n.live_sessions ? `${n.live_sessions} running` : "online" : `offline ${relTime(n.last_seen)}`}</span></a>)}<a class="depth-link" href="/settings" onClick={(e) => { e.preventDefault(); go("/settings"); }}>Settings ›</a><a class="sidebar-inbox" href="/inbox" onClick={(e) => { e.preventDefault(); go("/inbox"); }}>Inbox</a></div>
     </aside>
     <div class="app-content">{children}</div>
   </div>;

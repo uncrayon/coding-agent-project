@@ -40,14 +40,14 @@ for (const [name, fn] of tests) {
     base,
     facts,
     labels: { openai: policy.labels.openai },
-    page: async () => {
+    page: async (path = "", holdStatus = false) => {
       const page = await context.newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(String(e)));
       page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
       page.errors = errors;
-      await page.addInitScript(mockIpc, { labels: { openai: policy.labels.openai } });
-      await page.goto(base);
+      await page.addInitScript(mockIpc, { labels: { openai: policy.labels.openai }, holdStatus });
+      await page.goto(`${base}${path}`);
       return page;
     },
     shot: async (page, label) => shots && (await page.screenshot({ path: join(shots, `${label}.png`) })),
@@ -82,13 +82,13 @@ console.log(`test result: ok. ${passed} passed; 0 failed`);
 console.log(`OK setup-ui button_disabled_until_consent=yes states=${VIEWS.join(",")} sandbox_note=yes unsandboxed_stop=yes`);
 
 /** Runs in the page before setup.js: the IPC the shell would provide. */
-function mockIpc({ labels }) {
+function mockIpc({ labels, holdStatus }) {
   const calls = [];
   const releases = {};
   const mock = {
     labels,
     replies: {},
-    holds: {},
+    holds: { desktop_status: holdStatus },
     status: {
       product: { name: "Alethio", identifier: "dev.alethio.test", version: "0" },
       sidecars: [],
@@ -101,17 +101,22 @@ function mockIpc({ labels }) {
       data_dir: "/data",
       credential: { t: "full", store: "keychain", approvals: "here" },
       logins: [],
+      onboarding: { complete: true, ready: false },
     },
   };
   window.__calls = calls;
   window.__mock = mock;
-  window.__release = (cmd, value) => releases[cmd]?.(value);
+  window.__release = (cmd, value) => releases[cmd]?.resolve(value);
+  window.__reject = (cmd, error) => releases[cmd]?.reject(error);
   window.__TAURI_INTERNALS__ = {
     invoke: async (cmd, args) => {
       if (cmd !== "desktop_status" && cmd !== "login_labels") calls.push({ cmd, args: JSON.parse(JSON.stringify(args ?? {})) });
-      if (cmd === "desktop_status") return JSON.parse(JSON.stringify(mock.status));
+      if (cmd === "desktop_status") {
+        if (mock.holds.desktop_status) return new Promise((resolve, reject) => (releases[cmd] = { resolve, reject }));
+        return JSON.parse(JSON.stringify(mock.status));
+      }
       if (cmd === "login_labels") return mock.labels;
-      if (mock.holds[cmd]) return new Promise((res) => (releases[cmd] = res));
+      if (mock.holds[cmd]) return new Promise((resolve, reject) => (releases[cmd] = { resolve, reject }));
       const r = mock.replies[cmd];
       if (r && r.__throw) throw r.__throw;
       return r === undefined ? null : r;

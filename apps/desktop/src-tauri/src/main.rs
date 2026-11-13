@@ -30,36 +30,74 @@ pub(crate) struct TauriWindows<R: Runtime = tauri::Wry> {
     webview_dir: PathBuf,
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SettingsPage { Connections, Computer, Access }
+
+impl SettingsPage {
+    fn fragment(self) -> &'static str { match self { Self::Connections => "connections", Self::Computer => "computer", Self::Access => "access" } }
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AppSettingsSection { Machines, Permissions, General }
+
+impl AppSettingsSection {
+    fn fragment(self) -> &'static str { match self { Self::Machines => "machines", Self::Permissions => "permissions", Self::General => "general" } }
+}
+
+fn bundled_url(fragment: &str) -> tauri::Url {
+    let origin = if cfg!(target_os = "windows") { "http://tauri.localhost/index.html" } else { "tauri://localhost/index.html" };
+    let mut url = tauri::Url::parse(origin).expect("fixed bundled URL");
+    url.set_fragment(Some(fragment));
+    url
+}
+
 impl<R: Runtime> TauriWindows<R> {
     pub(crate) fn new(handle: AppHandle<R>, core: &App) -> Self {
         let title = handle.config().product_name.clone().unwrap_or_else(|| "desktop".into());
         TauriWindows { handle, title, webview_dir: core.dirs.webview.clone() }
     }
 
-    fn open_setup(&self) -> tauri::Result<()> {
-        if let Some(w) = self.handle.get_webview_window("setup") {
-            return w.set_focus();
-        }
-        let mut s = WebviewWindowBuilder::new(&self.handle, "setup", WebviewUrl::App("index.html".into())).title(format!("{} setup", self.title)).inner_size(480.0, 720.0);
-        if cfg!(not(target_os = "macos")) {
-            s = s.data_directory(self.webview_dir.clone());
-        }
-        no_network_proxy(&s.build()?)
+    fn open_settings(&self, page: SettingsPage) -> Result<(), String> {
+        self.show_page(bundled_url(page.fragment()))
     }
 
+    fn focus_settings(&self) -> Result<(), String> {
+        let w = self.handle.get_webview_window("main").ok_or("Alethio is still starting. Try again in a moment.")?;
+        if w.url().is_ok_and(|current| ipc::allows("main", &current)) {
+            return w.show().and_then(|_| w.unminimize()).and_then(|_| w.set_focus()).map_err(|e| e.to_string());
+        }
+        self.open_settings(SettingsPage::Connections)
+    }
+
+    fn open_tasks(&self) -> Result<(), String> {
+        self.show_page(scheme::MAIN_URL.parse().expect("fixed task URL"))
+    }
+
+    fn open_app_settings(&self, section: AppSettingsSection) -> Result<(), String> {
+        let mut url: tauri::Url = scheme::MAIN_URL.parse().expect("fixed app URL");
+        url.set_path("/settings");
+        url.set_fragment(Some(section.fragment()));
+        self.show_page(url)
+    }
+
+    fn show_page(&self, url: tauri::Url) -> Result<(), String> {
+        let w = self.handle.get_webview_window("main").ok_or("Alethio is still starting. Try again in a moment.")?;
+        if w.url().map_err(|e| e.to_string())? != url { w.navigate(url).map_err(|e| e.to_string())?; }
+        w.show().and_then(|_| w.unminimize()).and_then(|_| w.set_focus()).map_err(|e| e.to_string())
+    }
 }
 
 impl<R: Runtime> Windows for TauriWindows<R> {
-    /// `main` at `cp://localhost/`: it cannot navigate away or open a window, and it has no
-    /// general capability. Native actions are limited to desktop_routes.
-    fn open(&self, main_url: &str, setup: bool) -> std::io::Result<()> {
-        let url: tauri::Url = main_url.parse().map_err(std::io::Error::other)?;
+    fn open(&self, main_url: &str, onboarding: bool) -> std::io::Result<()> {
+        let url: tauri::Url = if onboarding { bundled_url("onboarding") } else { main_url.parse().map_err(std::io::Error::other)? };
         let mut main = WebviewWindowBuilder::new(&self.handle, "main", WebviewUrl::CustomProtocol(url))
             .title(&self.title)
             .inner_size(1440.0, 900.0)
             .min_inner_size(640.0, 480.0)
             .on_navigation(|u| {
-                let ok = scheme::navigation_allowed(u);
+                let ok = scheme::navigation_allowed(u) || ipc::allows("main", u);
                 if !ok {
                     eprintln!("desktop: main window refused navigation to {}://{}", u.scheme(), u.host_str().unwrap_or(""));
                 }
@@ -73,16 +111,13 @@ impl<R: Runtime> Windows for TauriWindows<R> {
             main = main.data_directory(self.webview_dir.clone());
         }
         no_network_proxy(&main.build().map_err(std::io::Error::other)?).map_err(std::io::Error::other)?;
-        if setup {
-            self.open_setup().map_err(std::io::Error::other)?;
-        }
         Ok(())
     }
 
     /// Reloads the PWA after the held credential changed, so it reads `/api/me` again.
     fn navigate_main(&self, url: &str) {
         if let (Some(w), Ok(u)) = (self.handle.get_webview_window("main"), url.parse()) {
-            let _ = w.navigate(u);
+            if w.url().is_ok_and(|current| scheme::navigation_allowed(&current)) { let _ = w.navigate(u); }
         }
     }
 }
@@ -207,10 +242,10 @@ fn open_folder(dir: &std::path::Path) {
 
 fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let name = app.config().product_name.clone().unwrap_or_else(|| "desktop".into());
-    let setup = MenuItem::with_id(app, "setup", "Setup and pairing", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
     let folder = MenuItem::with_id(app, "data-folder", "Open data folder", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
-    let main = Submenu::with_items(app, name, true, &[&setup, &folder, &quit])?;
+    let main = Submenu::with_items(app, name, true, &[&settings, &folder, &quit])?;
     // On macOS, Cmd+C/V/X/A/Z reach a web view only through an Edit menu holding those items:
     // without one, pasting a key into the setup window does nothing.
     #[cfg(target_os = "macos")]
@@ -244,8 +279,8 @@ fn main() {
         .on_menu_event(|handle, event| {
             let core = handle.state::<Arc<App>>().inner().clone();
             match event.id().as_ref() {
-                "setup" => {
-                    let _ = TauriWindows::new(handle.clone(), &core).open_setup();
+                "settings" => {
+                    let _ = TauriWindows::new(handle.clone(), &core).focus_settings();
                 }
                 "data-folder" => open_folder(&core.dirs.root),
                 "quit" => begin_quit(handle.clone(), core),

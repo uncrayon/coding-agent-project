@@ -4,6 +4,10 @@
   grid-template-columns: 232px minmax(0, 1fr);
   background: var(--bg);
 }
+.settings-entry { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 14px; }
+.settings-entry svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.settings-native-link { text-align: left; min-height: 40px; padding: 6px 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--ink-muted); font: inherit; cursor: pointer; }
+.settings-native-link:hover { background: var(--surface-hover); color: var(--ink); }
 .settings-navigation {
   position: sticky;
   top: 0;
@@ -63,6 +67,7 @@
   max-width: 1040px;
   scroll-margin-top: 24px;
 }
+.settings-section[hidden] { display: none; }
 .settings-heading { display: flex; flex-direction: column; gap: 4px; }
 .settings-heading h1 { font: 600 28px/34px var(--font-sans); letter-spacing: -.01em; }
 .settings-heading h2 { font: 600 20px/26px var(--font-sans); }

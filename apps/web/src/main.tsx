@@ -13,6 +13,7 @@ import { Replication } from "./views/Replication.tsx";
 import { useReplication } from "./poll.ts";
 import { accessOf, NO_ACCESS, PermissionsContext, useCan, type Access } from "./scope.ts";
 import { transport } from "./transport.ts";
+import { openDesktopSettings } from "./desktop-settings.ts";
 import { DirectoryProvider } from "./directory.tsx";
 import { Shell } from "./Shell.tsx";
 import { applyTheme, readTheme } from "./theme.ts";
@@ -84,12 +85,17 @@ function ViewOnlyBanner() {
   );
 }
 
-/** The desktop's main window without a credential: the setup window, not this page, connects it. */
 function DesktopNeedsSetup() {
+  const [error, setError] = useState<string | null>(null);
+  const open = async () => {
+    try { await openDesktopSettings("access"); }
+    catch (error) { setError(error instanceof Error ? error.message : "Could not open Settings."); }
+  };
   return (
     <main class="center" data-testid="desktop-needs-setup">
-      <p>Finish connecting this computer in the setup window.</p>
-      <p class="muted small">Open it from the menu: Setup and pairing.</p>
+      <p>Finish connecting this computer in Settings.</p>
+      <button class="btn secondary" onClick={() => void open()}>Open Settings</button>
+      {error && <p class="form-error" role="alert">{error}</p>}
     </main>
   );
 }

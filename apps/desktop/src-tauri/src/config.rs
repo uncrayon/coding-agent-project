@@ -21,7 +21,11 @@ pub struct DesktopConfig {
     /// 32 random hex characters, written once: names the desktop credential's store item.
     #[serde(default)]
     pub install_id: String,
+    #[serde(default = "completed_before_onboarding")]
+    pub onboarding_complete: bool,
 }
+
+fn completed_before_onboarding() -> bool { true }
 
 impl DesktopConfig {
     /// Reads the file, or creates it with a port from `pick_port` when it is absent. A file that
@@ -30,7 +34,7 @@ impl DesktopConfig {
     pub fn load_or_create(path: &Path, pick_port: impl FnOnce() -> io::Result<u16>) -> io::Result<Self> {
         let mut c = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => DesktopConfig { port: pick_port()?, lan: false, pairing_epoch: 0, view_only: false, install_id: String::new() },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => DesktopConfig { port: pick_port()?, lan: false, pairing_epoch: 0, view_only: false, install_id: String::new(), onboarding_complete: false },
             Err(e) => return Err(e),
         };
         if c.install_id.is_empty() || !path.exists() {
@@ -63,6 +67,7 @@ mod tests {
         let p = d.path().join("desktop.json");
         let a = DesktopConfig::load_or_create(&p, || Ok(41234)).unwrap();
         assert_eq!((a.port, a.lan, a.pairing_epoch, a.view_only), (41234, false, 0, false));
+        assert!(!a.onboarding_complete);
         assert!(a.install_id.len() == 32 && a.install_id.bytes().all(|b| b.is_ascii_hexdigit()), "{}", a.install_id);
         let b = DesktopConfig::load_or_create(&p, || panic!("port picked twice")).unwrap();
         assert_eq!(a, b);
@@ -75,6 +80,7 @@ mod tests {
         std::fs::write(&p, r#"{"port":4000,"lan":true,"pairing_epoch":2}"#).unwrap();
         let a = DesktopConfig::load_or_create(&p, || panic!("no port pick")).unwrap();
         assert_eq!((a.port, a.lan, a.pairing_epoch, a.view_only), (4000, true, 2, false));
+        assert!(a.onboarding_complete, "existing installations do not repeat first run");
         assert_eq!(a.install_id.len(), 32);
         assert_eq!(DesktopConfig::load_or_create(&p, || panic!()).unwrap().install_id, a.install_id);
     }
