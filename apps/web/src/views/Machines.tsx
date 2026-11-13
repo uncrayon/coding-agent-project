@@ -9,6 +9,7 @@ import { ManageLink } from "./ManageLink.tsx";
 import type { Navigate } from "../main.tsx";
 import { usePoll, useReplication } from "../poll.ts";
 import { Tabs } from "./SessionList.tsx";
+import { HARNESS_NAMES } from "../Shell.tsx";
 import { harnessView, HARNESS_VIEW_LABEL, useCan } from "../scope.ts";
 
 const LOGIN_PILL: Record<LoginState, string> = {
@@ -44,7 +45,7 @@ function Login({ n, l }: { n: NodeView; l: MachineLogin }) {
           {STATE_WORDS[l.state]}
         </span>
       </div>
-      <span class="muted small">Used by {l.harnesses.join(", ")}</span>
+      <span class="muted small">Used by {l.harnesses.map((harness) => HARNESS_NAMES[harness] ?? harness).join(", ")}</span>
       {(l.state === "signed_out" || l.state === "expired") && <p class="muted small">Sign in from {n.name}'s Alethio window</p>}
       {acts && (canCheck(l.state) || canSignOut(l.state)) && (
         <div class="chips">
@@ -113,7 +114,7 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
           const view = harnessView(h);
           return (
             <span key={h.id} class={`chip mono ${view === "ready" ? "" : "dim"}`} data-testid="harness-chip" data-harness={h.id} data-view={view} title={h.detail ?? HARNESS_VIEW_LABEL[view]}>
-              {h.id}
+              {HARNESS_NAMES[h.id] ?? h.id}
               {view !== "ready" && <span class="chip-note"> · {HARNESS_VIEW_LABEL[view]}</span>}
             </span>
           );

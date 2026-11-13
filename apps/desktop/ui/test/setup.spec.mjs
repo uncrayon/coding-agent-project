@@ -237,7 +237,7 @@ test("manage opens manage_url through the opener and the window never leaves its
   assert.equal(page.url(), before);
   assert.equal(await page.locator("a").count(), 0, "no anchor can navigate the window");
   assert.equal((await page.content()).includes(ctx.labels.openai.manage_url), false, "the address is the shell's, not the page's");
-  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[href],[src],[action]")].map((e) => e.getAttribute("href") ?? e.getAttribute("src") ?? e.getAttribute("action"))), ["setup.css", "setup.js"]);
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[href],[src],[action]")].map((e) => e.getAttribute("href") ?? e.getAttribute("src") ?? e.getAttribute("action"))), ["appearance.js", "setup.css", "setup.js"]);
 });
 
 test("sandbox_failed offers Check", async (ctx) => {
@@ -515,4 +515,22 @@ test("an existing first-run retry cannot clear a pending sign-out action", async
   await page.evaluate(() => { window.__mock.replies.finish_onboarding = null; });
   await page.locator("#onboarding-retry").click();
   assert.equal((await callsOf(page, "finish_onboarding")).length, 2);
+});
+
+test("saved light appearance is applied before desktop status resolves", async (ctx) => {
+  const page = await ctx.page("?theme=light#connections", true);
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(241, 245, 246)");
+  await page.evaluate(() => { window.__mock.status.appearance.theme = "light"; window.__release("desktop_status", window.__mock.status); });
+  await page.locator("#header-status").filter({ hasText: "This computer is connected" }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+});
+
+test("system appearance follows OS changes while native status is still pending", async (ctx) => {
+  const page = await ctx.page("?theme=system#connections", true);
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  assert.equal((await calls(page)).length, 0);
 });

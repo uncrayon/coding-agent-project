@@ -1,4 +1,4 @@
-import { applyTheme, readTheme, type Theme } from "../theme.ts";
+import { readTheme, saveTheme, themePath, type Theme } from "../theme.ts";
 import type { ApprovalModel, AuthMode, HarnessId, NodeView } from "@alethio/protocol";
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api.ts";
@@ -210,13 +210,24 @@ function PairAnother() {
 
 const SETTINGS_SECTIONS = [
   ["general", "General"],["harnesses", "Harnesses & models"], ["machines", "Machines"], ["permissions", "Permissions & approvals"], ["pairing", "Pairing & replication"]] as const;
+type SettingsSection = typeof SETTINGS_SECTIONS[number][0];
+const SECTION_INFO: Record<SettingsSection, { title: string; description: string }> = {
+  general: { title: "Appearance", description: "Make the app comfortable to work in." },
+  harnesses: { title: "Harnesses & models", description: "Provider keys and plan logins stay on each machine. One ChatGPT login serves its supported harnesses through the local broker." },
+  machines: { title: "Machines", description: "Machines run the agents. Recorded work stays available when a machine goes offline." },
+  permissions: { title: "Permissions", description: "Choose where permission requests can be answered." },
+  pairing: { title: "Add a machine", description: "Connect another device or open a copy of your control plane." },
+};
+const isSection = (value: string): value is SettingsSection => SETTINGS_SECTIONS.some(([id]) => id === value);
 
 export function Settings({ nav }: { nav: Navigate }) {
   const [theme, setTheme] = useState<Theme>(readTheme);
+  const [themeSaving, setThemeSaving] = useState(false);
+  const [themeError, setThemeError] = useState<string | null>(null);
   const { nodes } = useDirectory();
   const can = useCan();
   const native = transport() === "desktop";
-  const [section, setSection] = useState<string>(() => SETTINGS_SECTIONS.some(([id]) => id === location.hash.slice(1)) ? location.hash.slice(1) : "harnesses");
+  const [section, setSection] = useState<SettingsSection>(() => { const hash = location.hash.slice(1); return isSection(hash) ? hash : native ? "machines" : "harnesses"; });
   const [nativeError, setNativeError] = useState<string | null>(null);
   const openNative = async (page: NativeSettingsPage = "connections") => {
     setNativeError(null);
@@ -227,31 +238,53 @@ export function Settings({ nav }: { nav: Navigate }) {
     if (native && !location.hash) void openNative();
   }, []);
   useEffect(() => {
-    if (native || location.hash) document.getElementById(section)?.scrollIntoView({ block: "start" });
+    if (!native && location.hash) document.getElementById(section)?.scrollIntoView({ block: "start" });
   }, [native, section]);
+  const selectSection = (id: SettingsSection) => {
+    setSection(id);
+    if (native) {
+      history.replaceState(null, "", themePath(`/settings#${id}`, readTheme()));
+      document.querySelector(".settings-scroll")?.scrollTo({ top: 0 });
+    } else document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  const changeTheme = async (value: string) => {
+    if (themeSaving || value !== "dark" && value !== "light" && value !== "system") return;
+    setThemeSaving(true); setThemeError(null);
+    try { await saveTheme(value); setTheme(value); }
+    catch (error) { setThemeError(error instanceof Error ? error.message : "Could not save appearance. Try again."); }
+    finally { setThemeSaving(false); }
+  };
   const sections = native ? [["machines", "Machines"], ["permissions", "Permissions"], ["general", "Appearance"]] as const : SETTINGS_SECTIONS;
-  return <div class="settings-layout" data-testid="settings">
+  const heading = (id: SettingsSection) => native ? null : <div class="settings-heading">{id === "harnesses" ? <h1>Harnesses &amp; models</h1> : <h2>{SETTINGS_SECTIONS.find(([key]) => key === id)?.[1]}</h2>}<p class="muted">{SECTION_INFO[id].description}</p></div>;
+  const content = <>
+    {nativeError && <p class="form-error" role="alert">{nativeError}</p>}
+    <section id="harnesses" class="settings-section" hidden={native && section !== "harnesses"}>{heading("harnesses")}
+      {nodes === null ? <p class="muted" role="status">Loading your harnesses…</p> : nodes.length === 0 ? <p class="muted">No machine is paired. Pair one below to see its harnesses and models.</p> : <HarnessTable nodes={nodes} />}
+    </section>
+    <section id="machines" class="settings-section" hidden={native && section !== "machines"}>{heading("machines")}
+      {nodes && nodes.length > 0 && <MachineCards nodes={nodes} nav={nav} />}{nodes?.length === 0 && <p class="muted">No machine is paired.</p>}
+      <a class="settings-inline-link" href="#pairing" data-testid="settings-add-machine" onClick={(e) => { e.preventDefault(); selectSection("pairing"); }}>Add a machine ›</a>
+    </section>
+    <section id="permissions" class={`settings-section${native ? " settings-card" : ""}`} hidden={native && section !== "permissions"}>{heading("permissions")}<Approvals /></section>
+    <section id="pairing" class={`settings-section${native ? " settings-card" : ""}`} hidden={native && section !== "pairing"}>{heading("pairing")}{can("grant") ? <PairAnother /> : <p class="muted">Pair new devices from a device with pairing permission.</p>}{can("act") && <Links nav={nav} />}</section>
+    <section id="general" class={`settings-section${native ? " settings-card" : ""}`} hidden={native && section !== "general"}>{heading("general")}<label class="setting-row">Appearance<select aria-label="Appearance" value={theme} disabled={themeSaving} onChange={(e) => void changeTheme(e.currentTarget.value)}><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option></select></label>{themeError && <p class="form-error" role="alert">{themeError}</p>}</section>
+  </>;
+  return <div class={native ? "settings-shell" : "settings-layout"} data-testid="settings">
     <nav class="settings-navigation" aria-label="Settings">
-      <button class="settings-back" aria-label="Back to sessions" onClick={() => nav("/")}>‹ Back to sessions</button>
-      <span class="settings-eyebrow">Settings</span>
+      {native && <div class="wordmark">Alethio</div>}
+      <button class={native ? "back" : "settings-back"} aria-label={native ? "Back to tasks" : "Back to sessions"} onClick={() => nav("/")}>{native ? "‹ Back to tasks" : "‹ Back to sessions"}</button>
+      <p class={native ? "eyebrow" : "settings-eyebrow"}>Settings</p>
       {native && ([['connections', 'Connections'], ['computer', 'This computer'], ['access', 'Phone & access']] satisfies [NativeSettingsPage, string][]).map(([page, title]) => <button class="settings-native-link" data-testid="settings-nav" key={page} onClick={() => void openNative(page)}>{title}</button>)}
+      {native && <div class="nav-divider" />}
       {sections.map(([id, title]) => <a key={id} href={`#${id}`} data-testid="settings-nav" data-section={id} aria-current={section === id || native && section === "pairing" && id === "machines" ? "page" : undefined} onClick={(e) => {
-        e.preventDefault(); setSection(id); document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }}>{native && id === "general" ? "Appearance" : native && id === "permissions" ? "Permissions" : title}</a>)}
+        e.preventDefault(); selectSection(id);
+      }}>{title}</a>)}
+      {native && <p class="navigation-note">Connections and keys stay on this computer.</p>}
     </nav>
-    <main class="settings-content">
-      {nativeError && <p class="form-error" role="alert">{nativeError}</p>}
-
-      <section id="harnesses" class="settings-section" hidden={native && section !== "harnesses"}><div class="settings-heading"><h1>Harnesses & models</h1><p class="muted">{document.title} finds the harnesses installed on each machine. Provider keys and plan logins stay on that machine. One ChatGPT login serves its supported harnesses through the local broker.</p></div>
-        {nodes === null ? <p class="muted" role="status">Loading your harnesses…</p> : nodes.length === 0 ? <p class="muted">No machine is paired. Pair one below to see its harnesses and models.</p> : <HarnessTable nodes={nodes} />}
-      </section>
-      <section id="machines" class="settings-section" hidden={native && section !== "machines"}><div class="settings-heading"><h2>Machines</h2><p class="muted">Machines run the agents. Sessions live in the control plane, so their recorded work stays available when a machine goes offline.</p></div>
-        {nodes && nodes.length > 0 && <MachineCards nodes={nodes} nav={nav} />}{nodes?.length === 0 && <p class="muted">No machine is paired.</p>}
-        <a class="settings-inline-link" href="#pairing" data-testid="settings-add-machine" onClick={(e) => { e.preventDefault(); setSection("pairing"); document.getElementById("pairing")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>Add a machine ›</a>
-      </section>
-      <section id="permissions" class="settings-section" hidden={native && section !== "permissions"}><div class="settings-heading"><h2>Permissions & approvals</h2><p class="muted">Choose where permission requests can be answered.</p></div><Approvals /></section>
-      <section id="pairing" class="settings-section" hidden={native && section !== "pairing"}><div class="settings-heading"><h2>Pairing & replication</h2><p class="muted">Connect another device or open a copy of your control plane.</p></div>{can("grant") ? <PairAnother /> : <p class="muted">Pair new devices from a device with pairing permission.</p>}{can("act") && <Links nav={nav} />}</section>
-      <section id="general" class="settings-section" hidden={native && section !== "general"}><div class="settings-heading"><h2>{native ? "Appearance" : "General"}</h2><p class="muted">Make the app comfortable to work in.</p></div><label class="setting-row">Appearance<select aria-label="Appearance" value={theme} onChange={(e) => { const t = e.currentTarget.value; if (t === "dark" || t === "light" || t === "system") { setTheme(t); applyTheme(t); } }}><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option></select></label></section>
-    </main>
+    {native ? <main class="settings-main">
+      <header class="settings-header"><div><p class="eyebrow">Settings</p><h1>{SECTION_INFO[section].title}</h1></div><p class="header-status" role="status">{nodes === null ? "Checking machines…" : `${nodes.filter((node) => node.online).length} ${nodes.filter((node) => node.online).length === 1 ? "machine" : "machines"} online`}</p></header>
+      <div class="settings-scroll"><div class="settings-panel"><p class="page-intro">{SECTION_INFO[section].description}</p><div class="settings-panels">{content}</div></div></div>
+      <footer class="settings-footer"><span>Alethio</span><span>Settings on this computer</span></footer>
+    </main> : <main class="settings-content">{content}</main>}
   </div>;
 }

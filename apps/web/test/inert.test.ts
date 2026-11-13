@@ -57,7 +57,7 @@ test("agent text renders inert", async () => {
   for (const x of await s.page.getByTestId("expand").all()) await x.click();
   const seen = await inspect(s.page);
   assert.equal(seen.imgs, 0, "no element from the text");
-  assert.deepEqual(seen.scripts, ["/reload.js", "/app.js"], "only the app's own scripts");
+  assert.deepEqual(seen.scripts, ["/theme.js", "/reload.js", "/app.js"], "only the app's own scripts");
   assert.ok(seen.hrefs.every((h) => h.startsWith("/")), `links: ${seen.hrefs.join(" ")}`);
   assert.equal(seen.pwned, undefined);
   assert.deepEqual(seen.csp, [], "nothing even reached the CSP");

@@ -441,6 +441,14 @@ impl App {
         self.st.lock().unwrap().config.as_ref().is_some_and(|c| c.onboarding_complete)
     }
 
+    pub fn appearance(&self) -> crate::config::Appearance {
+        self.st.lock().unwrap().config.as_ref().map(|c| c.appearance).unwrap_or_default()
+    }
+
+    pub fn set_appearance(&self, appearance: crate::config::Appearance) -> io::Result<()> {
+        self.save_config(|c| c.appearance = appearance)
+    }
+
     pub fn onboarding_ready(&self, status: &DesktopStatus) -> bool {
         use alethio_protocol::{CredentialView, HarnessState, LinkState, LoginState, ViewReason};
         if status.node.state != LinkState::Connected { return false; }
@@ -473,9 +481,11 @@ impl App {
 
     fn save_config(&self, f: impl FnOnce(&mut DesktopConfig)) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
-        let c = st.config.as_mut().ok_or_else(|| io::Error::other("not booted"))?;
-        f(c);
-        c.save(&self.dirs.config_file())
+        let mut candidate = st.config.clone().ok_or_else(|| io::Error::other("not booted"))?;
+        f(&mut candidate);
+        candidate.save(&self.dirs.config_file())?;
+        st.config = Some(candidate);
+        Ok(())
     }
 
     fn restart_workerd(&self) -> io::Result<Duration> {

@@ -46,9 +46,18 @@ impl AppSettingsSection {
     fn fragment(self) -> &'static str { match self { Self::Machines => "machines", Self::Permissions => "permissions", Self::General => "general" } }
 }
 
-fn bundled_url(fragment: &str) -> tauri::Url {
+fn with_theme(mut url: tauri::Url, theme: alethio_desktop::config::Theme) -> tauri::Url {
+    url.set_query(Some(match theme {
+        alethio_desktop::config::Theme::Dark => "theme=dark",
+        alethio_desktop::config::Theme::Light => "theme=light",
+        alethio_desktop::config::Theme::System => "theme=system",
+    }));
+    url
+}
+
+fn bundled_url(fragment: &str, theme: alethio_desktop::config::Theme) -> tauri::Url {
     let origin = if cfg!(target_os = "windows") { "http://tauri.localhost/index.html" } else { "tauri://localhost/index.html" };
-    let mut url = tauri::Url::parse(origin).expect("fixed bundled URL");
+    let mut url = with_theme(tauri::Url::parse(origin).expect("fixed bundled URL"), theme);
     url.set_fragment(Some(fragment));
     url
 }
@@ -60,7 +69,7 @@ impl<R: Runtime> TauriWindows<R> {
     }
 
     fn open_settings(&self, page: SettingsPage) -> Result<(), String> {
-        self.show_page(bundled_url(page.fragment()))
+        self.show_page(bundled_url(page.fragment(), self.handle.state::<Arc<App>>().appearance().theme))
     }
 
     fn focus_settings(&self) -> Result<(), String> {
@@ -72,14 +81,14 @@ impl<R: Runtime> TauriWindows<R> {
     }
 
     fn open_tasks(&self) -> Result<(), String> {
-        self.show_page(scheme::MAIN_URL.parse().expect("fixed task URL"))
+        self.show_page(with_theme(scheme::MAIN_URL.parse().expect("fixed task URL"), self.handle.state::<Arc<App>>().appearance().theme))
     }
 
     fn open_app_settings(&self, section: AppSettingsSection) -> Result<(), String> {
         let mut url: tauri::Url = scheme::MAIN_URL.parse().expect("fixed app URL");
         url.set_path("/settings");
         url.set_fragment(Some(section.fragment()));
-        self.show_page(url)
+        self.show_page(with_theme(url, self.handle.state::<Arc<App>>().appearance().theme))
     }
 
     fn show_page(&self, url: tauri::Url) -> Result<(), String> {
@@ -91,7 +100,8 @@ impl<R: Runtime> TauriWindows<R> {
 
 impl<R: Runtime> Windows for TauriWindows<R> {
     fn open(&self, main_url: &str, onboarding: bool) -> std::io::Result<()> {
-        let url: tauri::Url = if onboarding { bundled_url("onboarding") } else { main_url.parse().map_err(std::io::Error::other)? };
+        let theme = self.handle.state::<Arc<App>>().appearance().theme;
+        let url = if onboarding { bundled_url("onboarding", theme) } else { with_theme(main_url.parse().map_err(std::io::Error::other)?, theme) };
         let mut main = WebviewWindowBuilder::new(&self.handle, "main", WebviewUrl::CustomProtocol(url))
             .title(&self.title)
             .inner_size(1440.0, 900.0)
@@ -117,7 +127,7 @@ impl<R: Runtime> Windows for TauriWindows<R> {
     /// Reloads the PWA after the held credential changed, so it reads `/api/me` again.
     fn navigate_main(&self, url: &str) {
         if let (Some(w), Ok(u)) = (self.handle.get_webview_window("main"), url.parse()) {
-            if w.url().is_ok_and(|current| scheme::navigation_allowed(&current)) { let _ = w.navigate(u); }
+            if w.url().is_ok_and(|current| scheme::navigation_allowed(&current)) { let _ = w.navigate(with_theme(u, self.handle.state::<Arc<App>>().appearance().theme)); }
         }
     }
 }

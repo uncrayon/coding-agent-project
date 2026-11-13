@@ -61,6 +61,9 @@ fn attempt_group(root: &std::path::Path, session: &str, parent: Option<&str>) ->
 pub async fn handle<R: tauri::Runtime>(handle: &AppHandle<R>, label: &str, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
     if label != "main" { return failure(403, "This action is available only in the app's main window."); }
     let core = handle.state::<Arc<App>>().inner().clone();
+    if req.uri().path() == "/desktop/appearance" {
+        return appearance(&core, &req);
+    }
     if req.uri().path() == "/desktop/settings" {
         if req.method() != "POST" || req.body().len() > 128 { return failure(400, "Choose a Settings page."); }
         let action: OpenSettings = match serde_json::from_slice(req.body()) { Ok(action) => action, Err(_) => return failure(400, "Choose a Settings page.") };
@@ -150,6 +153,19 @@ pub async fn handle<R: tauri::Runtime>(handle: &AppHandle<R>, label: &str, req: 
         }?;
         serde_json::to_value(review).map_err(|e| e.to_string())
     }).await { Ok(Ok(v)) => json(200, v), Ok(Err(e)) => failure(409, e), Err(e) => failure(500, e) }
+}
+
+fn appearance(core: &App, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    if req.method() == "PUT" && req.body().len() <= 128 {
+        let appearance = match serde_json::from_slice::<alethio_desktop::config::Appearance>(req.body()) {
+            Ok(value) => value,
+            Err(_) => return failure(400, "Choose dark, light or system appearance."),
+        };
+        if let Err(error) = core.set_appearance(appearance) { return failure(500, error); }
+    } else if req.method() != "GET" {
+        return failure(400, "Choose dark, light or system appearance.");
+    }
+    json(200, serde_json::json!(core.appearance()))
 }
 
 #[cfg(target_os = "macos")]

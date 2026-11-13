@@ -102,6 +102,7 @@ function mockIpc({ labels, holdStatus }) {
       credential: { t: "full", store: "keychain", approvals: "here" },
       logins: [],
       onboarding: { complete: true, ready: false },
+      appearance: { theme: "dark" },
     },
   };
   window.__calls = calls;

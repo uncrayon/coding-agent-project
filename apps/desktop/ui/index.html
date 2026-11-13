@@ -1,15 +1,16 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost">
 <title>Settings</title>
+<script src="appearance.js"></script>
 <link rel="stylesheet" href="setup.css">
 <script src="setup.js" defer></script>
 </head>
 <body>
-<main class="settings-shell" data-testid="setup">
+<main class="settings-shell" data-ui="native" data-testid="setup">
   <nav class="settings-navigation" aria-label="Settings" id="settings-navigation">
     <div class="wordmark" data-product>Alethio</div>
     <button data-testid="open-main" id="open-main" class="back">‹ Back to tasks</button>
@@ -42,15 +43,15 @@
         <p class="note" id="onboarding-state" data-testid="onboarding-state" role="status"></p>
         <button type="button" id="onboarding-retry" hidden>Try opening tasks again</button>
       </div>
-      <div data-page="connections" id="connections-page">
+      <div class="settings-panel" data-page="connections" id="connections-page">
         <p class="page-intro">Choose how models are paid for. Connections stay on this computer.</p>
         <div id="connections-sections">
-          <section aria-labelledby="h-logins" id="logins-section" hidden>
+          <section class="settings-card" aria-labelledby="h-logins" id="logins-section" hidden>
             <h2 id="h-logins">Subscriptions</h2><div id="logins" data-testid="logins"></div>
             <p class="note" id="login-action-status" role="status"></p>
             <p class="note" id="login-error" data-testid="login-error" role="alert"></p>
           </section>
-          <section aria-labelledby="h-key" id="keys-section">
+          <section class="settings-card" aria-labelledby="h-key" id="keys-section">
             <h2 id="h-key">API providers</h2>
             <p class="note">Optional when a subscription is ready. API usage is billed separately by the provider.</p>
             <div id="keys" class="saved-keys"></div>
@@ -67,16 +68,16 @@
           </section>
         </div>
       </div>
-      <div data-page="computer" id="computer-page" hidden>
+      <div class="settings-panel" data-page="computer" id="computer-page" hidden>
         <p class="page-intro">Agent tools and the services running on this computer.</p>
-        <section aria-labelledby="h-stack"><h2 id="h-stack">Local services</h2><div id="stack" class="service-list"></div></section>
-        <section aria-labelledby="h-harnesses"><h2 id="h-harnesses">Agent tools</h2><div id="harnesses" class="chips"></div></section>
-        <section aria-labelledby="h-claude"><h2 id="h-claude">Claude Code installation</h2><div id="claude"></div></section>
+        <section class="settings-card" aria-labelledby="h-stack"><h2 id="h-stack">Local services</h2><div id="stack" class="service-list"></div></section>
+        <section class="settings-card" aria-labelledby="h-harnesses"><h2 id="h-harnesses">Agent tools</h2><div id="harnesses" class="chips"></div></section>
+        <section class="settings-card" aria-labelledby="h-claude"><h2 id="h-claude">Claude Code installation</h2><div id="claude"></div></section>
       </div>
-      <div data-page="access" id="access-page" hidden>
+      <div class="settings-panel" data-page="access" id="access-page" hidden>
         <p class="page-intro">Pair a phone if you want task updates and approvals on another device. It is optional.</p>
-        <div id="access-sections"><section aria-labelledby="h-access" id="credential-section"><h2 id="h-access">This computer's access</h2><div id="credential"></div><div id="view-only"></div></section></div>
-        <section aria-labelledby="h-phone"><h2 id="h-phone">Phone</h2><div id="phone"></div><label class="switch"><input type="checkbox" data-testid="lan-toggle" id="lan"> Listen on the local network</label></section>
+        <div id="access-sections"><section class="settings-card" aria-labelledby="h-access" id="credential-section"><h2 id="h-access">This computer's access</h2><div id="credential"></div><div id="view-only"></div></section></div>
+        <section class="settings-card" aria-labelledby="h-phone"><h2 id="h-phone">Phone</h2><div id="phone"></div><label class="switch"><input type="checkbox" data-testid="lan-toggle" id="lan"> Listen on the local network</label></section>
       </div>
       <div class="navigation-message" id="navigation-message" role="status"></div>
     </div>

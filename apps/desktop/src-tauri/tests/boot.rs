@@ -26,6 +26,40 @@ fn product() -> alethio_protocol::ProductInfo {
 }
 
 #[test]
+fn appearance_is_shared_by_settings_and_persists_across_relaunch() {
+    use alethio_desktop::config::{Appearance, Theme};
+    let f = Fixture::new();
+    let app = f.app();
+    app.boot(&Recorder::default()).unwrap();
+    assert_eq!(app.appearance(), Appearance { theme: Theme::Dark });
+    app.set_appearance(Appearance { theme: Theme::Light }).unwrap();
+    assert_eq!(app.appearance(), Appearance { theme: Theme::Light });
+    quit_and_check(&app);
+    drop(app);
+    let again = f.app();
+    again.boot(&Recorder::default()).unwrap();
+    assert_eq!(again.appearance(), Appearance { theme: Theme::Light });
+    quit_and_check(&again);
+}
+
+#[test]
+fn a_refused_appearance_save_keeps_the_current_theme_in_memory() {
+    use alethio_desktop::config::{Appearance, Theme};
+    let f = Fixture::new();
+    let app = f.app();
+    app.boot(&Recorder::default()).unwrap();
+    let path = app.dirs.config_file();
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(app.set_appearance(Appearance { theme: Theme::Light }).is_err());
+    assert_eq!(app.appearance(), Appearance { theme: Theme::Dark });
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, saved).unwrap();
+    quit_and_check(&app);
+}
+
+#[test]
 fn a_subscription_without_api_keys_or_phone_completes_first_run_and_relaunches_to_tasks() {
     let f = Fixture::new();
     std::fs::write(f.fake("logins-status"), r#"{"storage":"keychain","any_on":true,"logins":[{"provider":"openai","state":"signed_in","off":false,"sign_out_offered":true,"unsandboxed_live":0}]}"#).unwrap();

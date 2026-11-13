@@ -68,6 +68,18 @@
   scroll-margin-top: 24px;
 }
 .settings-section[hidden] { display: none; }
+.settings-shell .settings-panels > .settings-section { max-width: none; }
+.settings-shell .settings-card .settings-node { border: 0; padding: 0; }
+.settings-shell .settings-card .settings-sub { padding: 0; margin: 0 0 16px; color: var(--ink); text-transform: none; letter-spacing: 0; font: 600 18px/27px var(--font-sans); }
+.settings-shell .settings-card .setting-row { padding: 0; border: 0; }
+.settings-shell .settings-card .setting-head { justify-content: flex-start; }
+.settings-shell .settings-card .small { font-size: 12px; line-height: 18px; }
+.settings-shell #general .setting-row { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.settings-shell #general select { width: 240px; max-width: 100%; }
+.settings-shell .machine-card { padding: 24px; border-radius: var(--radius-md); background: var(--raised); }
+.settings-shell .machine-card .machine-head { padding: 0; border: 0; min-height: 0; }
+.settings-shell .machine-card .machine-head:hover { background: transparent; }
+.settings-shell .machine-card .chip { min-height: 24px; padding: 2px 6px; border-radius: var(--radius-xs); font-size: 11px; }
 .settings-heading { display: flex; flex-direction: column; gap: 4px; }
 .settings-heading h1 { font: 600 28px/34px var(--font-sans); letter-spacing: -.01em; }
 .settings-heading h2 { font: 600 20px/26px var(--font-sans); }

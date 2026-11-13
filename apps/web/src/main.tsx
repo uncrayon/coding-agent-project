@@ -16,7 +16,7 @@ import { transport } from "./transport.ts";
 import { openDesktopSettings } from "./desktop-settings.ts";
 import { DirectoryProvider } from "./directory.tsx";
 import { Shell } from "./Shell.tsx";
-import { applyTheme, readTheme } from "./theme.ts";
+import { applyTheme, initializeTheme, readTheme, themePath } from "./theme.ts";
 import { HighStart, HighSession } from "./views/High.tsx";
 import { EventsScreen } from "./views/Events.tsx";
 import { ApprovalScreen } from "./views/Approval.tsx";
@@ -195,7 +195,8 @@ function App() {
   }, []);
 
   const nav: Navigate = (path) => {
-    if (path !== location.pathname) history.pushState(null, "", path);
+    const target = themePath(path, readTheme());
+    if (target !== `${location.pathname}${location.search}${location.hash}`) history.pushState(null, "", target);
     setRoute(routeOf(path));
   };
 
@@ -246,4 +247,5 @@ function Screen({ route, nav, onUnauthorized }: { route: Route; nav: Navigate; o
   }
 }
 
+await initializeTheme();
 render(<App />, document.getElementById("app")!);

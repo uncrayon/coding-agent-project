@@ -24,6 +24,14 @@ function put(el, key, build) {
 }
 
 let status = null;
+let theme = document.documentElement.dataset.appearance ?? "dark";
+const systemTheme = matchMedia("(prefers-color-scheme: light)");
+function applyTheme(preference) {
+  theme = preference;
+  document.documentElement.dataset.appearance = theme;
+  document.documentElement.dataset.theme = theme === "system" ? systemTheme.matches ? "light" : "dark" : theme;
+}
+systemTheme.addEventListener("change", () => applyTheme(theme));
 let confirming = false;
 let confirmingViewOnly = false;
 let claimError = "";
@@ -602,6 +610,7 @@ function render() {
 async function poll() {
   try {
     status = await invoke("desktop_status");
+    applyTheme(status.appearance?.theme ?? "dark");
     render();
   } catch (e) {
     $("key-result").textContent = `${e}`;
