@@ -63,6 +63,7 @@ export function apiRefusal(n: NodeRow, harness: string, model: string): string |
   if (!route) return "model_not_configured";
   if (!route.available) return "provider_key_missing";
   if (!route.price) return "model_price_missing";
+  if (route.required_request_reserve_nanousd === undefined || !Number.isSafeInteger(route.required_request_reserve_nanousd) || route.required_request_reserve_nanousd <= 0) return "request_reserve_unavailable";
   return null;
 }
 

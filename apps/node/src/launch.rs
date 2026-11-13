@@ -250,6 +250,7 @@ pub fn enforces(harness: &HarnessId, floor: ApprovalFloor) -> bool {
 
 /// Claude Code asks before these tools once its session settings list them (M3 P0).
 const CLAUDE_PER_TOOL_ASK: [&str; 4] = ["Bash", "Edit", "Write", "WebFetch"];
+const CLAUDE_READ_PERMISSIONS: &str = include_str!("../data/claude-read-permissions.json");
 const CODEX_BASE_INSTRUCTIONS: &str = include_str!("../data/codex-base-instructions.md");
 
 /// Program, args, the profile's own env, home files and the ACP setup.
@@ -337,6 +338,9 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
         ],
         home_files: if i.floor == ApprovalFloor::PerTool {
             vec![HomeFile { path: ".claude/settings.json".into(), content: format!("{}\n", json!({ "permissions": { "ask": CLAUDE_PER_TOOL_ASK } })) }]
+        } else if i.floor == ApprovalFloor::None {
+            // Exact inspection forms; the SDK still checks shell composition and safety rules.
+            vec![HomeFile { path: ".claude/settings.json".into(), content: CLAUDE_READ_PERMISSIONS.into() }]
         } else {
             vec![]
         },

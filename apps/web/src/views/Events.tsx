@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { SessionSummary } from "@alethio/protocol";
 import { api } from "../api.ts";
+import { sessionTitle } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { usePoll } from "../poll.ts";
 import { useSessionStream } from "../session-stream.ts";
@@ -15,7 +16,7 @@ export function EventsScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav:
   const { state, session, ended, retry } = useSessionStream(ulid, onUnauthorized);
   const { value: sessions } = usePoll<SessionSummary[]>(() => api.sessions(), [ulid]);
   const summary = sessions?.find((s) => s.session === session);
-  const title = summary?.tree?.parent ? summary.tree.name : summary?.title || state.view.title || "Session";
+  const title = sessionTitle(state.view, summary);
   const [type, setType] = useState("all");
   const [actor, setActor] = useState("all");
   const [search, setSearch] = useState("");

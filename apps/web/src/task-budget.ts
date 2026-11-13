@@ -1,4 +1,4 @@
-import type { TreeLimits } from "@alethio/protocol";
+import type { NodeView, TreeLimits } from "@alethio/protocol";
 import type { Recipe } from "./recipes.ts";
 
 export const DEFAULT_TASK_CAP = 100_000_000;
@@ -8,6 +8,46 @@ export const MAX_TASK_CAP = 2_000_000_000;
 export type SpendChoice = { kind: "limited" | "unlimited"; draft: string | null };
 export type ParsedCap = { kind: "valid"; nanousd: TreeLimits["budget"]["nanousd"] } | { kind: "invalid"; message: string };
 export type ApiHelperChoice = { kind: "disabled" } | { kind: "enabled"; allowance: string; helper: string };
+
+export interface ApiHelperTarget {
+  model: string;
+  provider: string;
+  name: string;
+  reserve: number | null;
+}
+
+const PROVIDER_NAMES: Readonly<Record<string, string>> = { deepseek: "DeepSeek", openrouter: "OpenRouter" };
+export const providerName = (provider: string) => PROVIDER_NAMES[provider] ?? provider;
+
+export function apiHelperTargets(nodes: readonly NodeView[]): ApiHelperTarget[] {
+  const targets = new Map<string, ApiHelperTarget>();
+  for (const node of nodes) {
+    if (!node.online || !["agents", "leases", "mixed_funding_v1"].every((feature) => node.capabilities.features?.includes(feature))) continue;
+    for (const model of node.capabilities.gateway.models) {
+      if (!model.available || !model.price || !node.capabilities.harnesses.some((harness) => harness.state === "ready" && harness.models.includes(model.id))) continue;
+      const reserve = model.required_request_reserve_nanousd;
+      const target = { model: model.id, provider: model.provider, name: model.display_name ?? model.id, reserve: reserve !== undefined && Number.isSafeInteger(reserve) && reserve > 0 ? reserve : null };
+      const key = `${target.provider}/${target.model}`;
+      const previous = targets.get(key);
+      if (!previous || target.reserve !== null && (previous.reserve === null || target.reserve < previous.reserve)) targets.set(key, target);
+    }
+  }
+  return [...targets.values()];
+}
+
+export function helperLaunchProblem(choice: ApiHelperChoice, targets: readonly ApiHelperTarget[]): string | null {
+  if (choice.kind === "disabled") return null;
+  const allowance = parseHelperAllowance(choice);
+  const helper = parseTaskCap(choice.helper);
+  if (allowance.kind !== "valid" || allowance.nanousd === null || helper.kind !== "valid" || helper.nanousd === null) return null;
+  const helperLimit = helper.nanousd;
+  const totalLimit = allowance.nanousd;
+  if (targets.some((target) => target.reserve !== null && target.reserve <= helperLimit && target.reserve <= totalLimit)) return null;
+  const reserves = targets.flatMap((target) => target.reserve === null ? [] : [target.reserve]);
+  if (reserves.length === 0) return "No ready API helper has a verified request reservation. Check the provider connection or update this computer, or turn off paid API helpers.";
+  const minimum = Math.ceil(Math.min(...reserves) / 10_000_000) * 10_000_000;
+  return `No API helper fits these limits. Set the per-helper limit to at least $${capDollars(minimum)}, or turn off paid API helpers.`;
+}
 
 export function parseHelperAllowance(choice: ApiHelperChoice): ParsedCap {
   if (choice.kind === "disabled") return { kind: "valid", nanousd: null };

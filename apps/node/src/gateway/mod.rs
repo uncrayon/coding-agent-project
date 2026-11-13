@@ -78,6 +78,8 @@ pub struct ModelRoute {
     pub id: String,
     pub provider: ProviderId,
     pub upstream_model: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub price_id: Option<String>,
     /// From the provider's documentation (`source`, `as_of` in the JSON); carry-over d.
     #[serde(default)]
@@ -278,7 +280,7 @@ fn rfc3339_in(secs: u64) -> String {
 }
 
 fn plan_route(provider: &ProviderId, m: &PlanModel) -> ModelRoute {
-    ModelRoute { id: m.slug.clone(), provider: provider.clone(), upstream_model: m.slug.clone(), price_id: None, context_window: Some(m.context_window), max_output_tokens: Some(m.max_output) }
+    ModelRoute { id: m.slug.clone(), provider: provider.clone(), upstream_model: m.slug.clone(), display_name: None, price_id: None, context_window: Some(m.context_window), max_output_tokens: Some(m.max_output) }
 }
 
 /// Prints a node-log line the first time this process sees it.
@@ -659,6 +661,10 @@ impl Gateway {
         }
     }
 
+    fn required_request_reserve(&self, route: &ModelRoute, requested_output: u64) -> Option<u64> {
+        self.prices.upper_bound(route.price_id.as_deref()?, route.context_window?, route.max_output_tokens?.max(requested_output))
+    }
+
     pub fn models(&self) -> Vec<GatewayModel> {
         self.profile
             .models
@@ -669,6 +675,9 @@ impl Gateway {
                     id: m.id.clone(),
                     provider: m.provider.clone(),
                     available: self.secrets.get(&m.provider).is_some(),
+                    display_name: m.display_name.clone(),
+                    upstream_model: Some(m.upstream_model.clone()),
+                    required_request_reserve_nanousd: self.required_request_reserve(m, 0),
                     price: entry.map(|e| {
                         let base = e.tiers.last().expect("load checked");
                         GatewayPrice { input_cache_miss_nanousd_per_mtok: base.input_cache_miss, output_nanousd_per_mtok: base.output, tiered: e.tiers.len() > 1 }
@@ -906,7 +915,7 @@ impl Gateway {
         let input = limits::reserved_input(body.len());
         let cost = |output: u64| {
             if required {
-                return route.price_id.as_deref().and_then(|p| self.prices.upper_bound(p, route.context_window.unwrap_or(u64::MAX), route.max_output_tokens.unwrap_or(output).max(output))).unwrap_or(u64::MAX);
+                return self.required_request_reserve(&route, output).unwrap_or(u64::MAX);
             }
             let estimate = TokenCounts { input_total: input, input_cache_hit: 0, input_cache_miss: input, input_cache_write: 0, output, reasoning: None };
             route.price_id.as_deref().and_then(|p| self.prices.cost(p, &estimate, r.started_at)).map_or(0, |c| c.nanousd)

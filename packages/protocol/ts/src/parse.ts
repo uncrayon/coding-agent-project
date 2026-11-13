@@ -413,6 +413,9 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
           id: str(x.id, `${p}.id`),
           provider: providerId(x.provider, `${p}.provider`),
           available: bool(x.available, `${p}.available`),
+          ...(x.display_name == null ? {} : { display_name: str(x.display_name, `${p}.display_name`) }),
+          ...(x.upstream_model == null ? {} : { upstream_model: str(x.upstream_model, `${p}.upstream_model`) }),
+          ...(x.required_request_reserve_nanousd == null ? {} : { required_request_reserve_nanousd: uint(x.required_request_reserve_nanousd, `${p}.required_request_reserve_nanousd`) }),
           price: nullable(x.price, `${p}.price`, (q, qp) => {
             const y = obj(q, qp);
             return {

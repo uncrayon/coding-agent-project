@@ -37,7 +37,7 @@ describe("explicit API helpers under a subscription", () => {
     fake.capabilities(c);
     await until("updated capabilities", async () => {
       const got = (await s.api("/api/nodes", { cookie: p.cookie })).body.find((n: { node: string }) => n.node === p.node).capabilities as NodeCapabilities;
-      return JSON.stringify(got.features) === JSON.stringify(c.features) && JSON.stringify(got.gateway.models.map((m) => [m.id, m.available, m.price])) === JSON.stringify(c.gateway.models.map((m) => [m.id, m.available, m.price]));
+      return JSON.stringify(got.features) === JSON.stringify(c.features) && JSON.stringify(got.gateway.models) === JSON.stringify(c.gateway.models);
     });
   }
 
@@ -82,12 +82,36 @@ describe("explicit API helpers under a subscription", () => {
     const bypass = await api(planId, "paid-grandchild"); assert.equal(bypass.ok, false); assert.match(bypass.text, /cannot delegate/);
   });
 
+  test("the current half-dollar cap is refused before creating a helper, with exact provider and reservation evidence", async () => {
+    const { id } = await root({ limits: { ...LIMITS, budget: { ...LIMITS.budget, nanousd: 2_000_000_000 } }, api_helpers: { kind: "enabled", max_helper_nanousd: 500_000_000 } });
+    const realBounds = { ...CAPS, gateway: { models: CAPS.gateway.models.map((m) => m.id === "deepseek-flash" ? { ...m, required_request_reserve_nanousd: 786_432_000 } : m) } };
+    await capabilities(realBounds);
+    try {
+      const catalog = await fake.coord(id, "agents__catalog", {});
+      assert.equal(catalog.ok, true);
+      const targets = (catalog.data as { targets: { model: string; harness: string; provider: string; display_name: string; available: boolean; reason: string; required_request_reserve_nanousd: number }[] }).targets;
+      const direct = targets.find((t) => t.model === "deepseek-flash" && t.harness === "claude-code");
+      assert.deepEqual({ provider: direct?.provider, display_name: direct?.display_name, available: direct?.available, reason: direct?.reason, reserve: direct?.required_request_reserve_nanousd }, { provider: "deepseek", display_name: "DeepSeek-V4.1-Flash", available: false, reason: "helper_budget_below_reservation", reserve: 786_432_000 });
+      assert.ok(targets.some((t) => t.model.startsWith("openrouter/") && t.provider === "openrouter" && t.reason === "provider_key_missing"));
+      const refused = await api(id, "unrunnable", { budget: { nanousd: 500_000_000 } });
+      assert.equal(refused.ok, false); assert.equal(refused.code, "limit");
+      assert.deepEqual(refused.data, { reason: "helper_budget_below_reservation", provider: "deepseek", model: "deepseek-flash", required_request_reserve_nanousd: 786_432_000, requested_budget_nanousd: 500_000_000, max_helper_nanousd: 500_000_000, remaining_allowance_nanousd: 2_000_000_000 });
+      assert.match(refused.text, /No helper was created/);
+      assert.equal((await tree(id)).body.agents.length, 1);
+      assert.equal(fake.frames.some((f) => f.t === "job" && f.body.kind === "start_session" && f.body.agent?.root === id && f.body.agent?.parent !== null), false);
+      const { id: authorized } = await root({ api_helpers: { kind: "enabled", max_helper_nanousd: 1_000_000_000 } });
+      const started = await api(authorized, "sufficient", { budget: { nanousd: 786_432_000 } });
+      assert.equal(started.ok, true, started.text);
+    } finally { await capabilities(CAPS); }
+  });
+
   test("placement rechecks key, pricing, model and enforcement support on the chosen node", async () => {
     const { id } = await root({ api_helpers: { kind: "enabled", max_helper_nanousd: 750_000_000 } });
     const disabled = [
       { ...CAPS, features: (CAPS.features ?? []).filter((f) => f !== "mixed_funding_v1") },
       { ...CAPS, gateway: { models: CAPS.gateway.models.map((m) => ({ ...m, available: false })) } },
       { ...CAPS, gateway: { models: CAPS.gateway.models.map((m) => ({ ...m, price: null })) } },
+      { ...CAPS, gateway: { models: CAPS.gateway.models.map(({ required_request_reserve_nanousd: _, ...m }) => m) } },
     ];
     try { for (const c of disabled) { await capabilities(c); const r = await api(id, "unavailable"); assert.equal(r.ok, false, r.text); } }
     finally { await capabilities(CAPS); }
@@ -152,6 +176,17 @@ describe("explicit API helpers under a subscription", () => {
     const close = await fake.job(child); assert.ok(close.body.kind === "close"); assert.equal(close.body.reason, "limit"); fake.ack(close);
     assert.equal((await events(s, p, id)).some((e) => e.type === "close_request"), false);
     assert.equal((await tree(id)).body.spent.nanousd, 0);
+    const late = call(0, "rejected_budget"); late.payload = { ...(late.payload as ModelCall), cost: null, tokens: null, error: "tree_budget_reached" };
+    await fake.emit(child, [late]);
+    await fake.emit(child, [{ type: "result", payload: { turn: 1, text: "", stop_reason: "cancelled", checks: [] } }, { type: "status", payload: { state: "cancelled", stop_reason: "cancelled" } }]);
+    await until("failure result delivered", async () => (await events(s, p, id)).some((e) => e.type === "agent_message"));
+    const expected = { reason: "session_budget_reached_nanousd", scope: "session", limit: "nanousd", spent: 0, cap: 250_000_000 };
+    const inbox = await fake.coord(id, "agents__inbox", { since: "msg_00000000000000000000000000" });
+    assert.equal(inbox.ok, true); assert.match(inbox.text, /session_budget_reached_nanousd/);
+    assert.deepEqual((inbox.data as { messages: { data: { budget_refusal: unknown } }[] }).messages[0]?.data?.budget_refusal, expected);
+    const waited = await fake.coord(id, "agents__wait", { agents: ["small-helper"], timeout_ms: 0 });
+    assert.equal(waited.ok, true); assert.match(waited.text, /session budget.*could not cover/);
+    assert.deepEqual((waited.data as { finished: { budget_refusal: unknown }[] }).finished[0]?.budget_refusal, expected);
     const report = await fake.coord(id, "board__add", { task: "small-refusal", title: "Helper cap cannot fit its first request" }); assert.equal(report.ok, true, report.text);
   });
 

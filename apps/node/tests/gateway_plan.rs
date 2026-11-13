@@ -315,7 +315,7 @@ async fn rig_keyed(name: &str, listed: &[&str], plan: bool, keyed_status: u16, k
     secrets::set(&db, "provider/deepseek", "sk-test-key").unwrap();
     let (providers, mcp) = secrets::open(&db).unwrap();
     let deepseek = ProviderId::parse("deepseek").unwrap();
-    let keyed_route = |id: &str| ModelRoute { id: id.into(), provider: deepseek.clone(), upstream_model: "deepseek-flash".into(), price_id: None, context_window: None, max_output_tokens: None };
+    let keyed_route = |id: &str| ModelRoute { id: id.into(), provider: deepseek.clone(), upstream_model: "deepseek-flash".into(), display_name: None, price_id: None, context_window: None, max_output_tokens: None };
     let profile = GatewayProfile {
         providers: vec![
             ProviderRoute { id: deepseek.clone(), base: BTreeMap::from([(Wire::OpenaiResponses, keyed)]), auth: ProviderAuth::Key(KeyHeader::Bearer) },

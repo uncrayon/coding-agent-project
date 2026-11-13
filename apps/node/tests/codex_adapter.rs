@@ -59,7 +59,7 @@ async fn local(dir: &Path, store: &Arc<Store>) -> Local {
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let profile = GatewayProfile {
         providers: vec![ProviderRoute { id: deepseek.clone(), base: BTreeMap::from([(Wire::OpenaiResponses, up)]), auth: ProviderAuth::Key(KeyHeader::Bearer) }],
-        models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
+        models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), display_name: None, price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
         helper_models: vec![],
     };
     let tokens = Arc::new(Tokens::default());

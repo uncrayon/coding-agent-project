@@ -2,7 +2,7 @@ import { pendingApprovals, TERMINAL, type ApprovalState, type Block, type JsonVa
 import type { ConversationInfo, SessionSummary, TreeView } from "@alethio/protocol";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, requestId, ulidOf, type Failure } from "../api.ts";
-import { tokens } from "../format.ts";
+import { sessionTitle, tokens } from "../format.ts";
 import { failureWords, label, sourceKey, type SourceKey } from "../logins.ts";
 import { ManageLink } from "./ManageLink.tsx";
 import type { Navigate } from "../main.tsx";
@@ -151,9 +151,14 @@ function partyLabel(p: Party): string {
 
 const ORIGIN_LABEL: Record<string, string> = { brief: "Brief from the parent agent", send_back: "Sent back by the response validator", wake: "Coordination digest", a2a: "Inbound A2A message" };
 
-function messageText(m: unknown): string {
-  const parts = (m as { parts?: { kind: string; text?: string; path?: string }[] }).parts ?? [];
-  return parts.map((p) => (p.kind === "text" ? p.text : p.kind === "file_ref" ? `[file ${p.path}]` : "[data]")).join("\n");
+function messageText(message: JsonValue): string {
+  const parts = isObj(message) && Array.isArray(message.parts) ? message.parts : [];
+  return parts.flatMap((part) => {
+    if (!isObj(part)) return [];
+    if (part.kind === "text" && typeof part.text === "string") return [part.text];
+    if (part.kind === "file_ref" && typeof part.path === "string") return [`[file ${part.path}]`];
+    return [];
+  }).join("\n") || "Structured details are available in Events.";
 }
 
 function swarmText(n: SwarmNotice, session: SessionView["session"]): string {
@@ -161,13 +166,15 @@ function swarmText(n: SwarmNotice, session: SessionView["session"]): string {
     case "limit":
       if (n.limit === "nanousd" && n.action === "killed") return `API spending cap stopped ${n.scope === session ? "this task" : "a helper"}. ${usd(n.spent)} used of $${capDollars(n.cap)}. The remaining budget could not cover another request.`;
       if (n.limit === "nanousd" && n.action === "refused") return `API spending request refused. ${usd(n.spent)} used of $${capDollars(n.cap)}. Check the remaining allowance and the helper limit.`;
+      if (n.limit === "wall_ms" && n.action === "killed") return `Time limit stopped ${n.scope === session ? "this task" : "a helper"}. The allowed time was ${n.cap >= 60_000 ? `${Math.round(n.cap / 60_000)} minutes` : `${Math.round(n.cap / 1000)} seconds`}.`;
+      if (n.limit === "tokens" && n.action === "killed") return `Token limit stopped ${n.scope === session ? "this task" : "a helper"}. ${tokens(n.spent)} used of ${tokens(n.cap)} tokens.`;
       return `${n.limit} limit ${n.action}: ${n.spent} of ${n.cap}`;
     case "deadlock":
       return `deadlock: ${n.cycle.join(" → ")} were waiting on each other`;
     case "stuck":
       return `${n.agent} made no progress for ${Math.round(n.idle_ms / 1000)} s${n.pinged ? `; pinged ${n.pinged}` : ""}`;
     case "killed":
-      return `killed by ${partyLabel(n.by as unknown as Party)}: ${n.subtree.length} session(s), ${n.reason}`;
+      return n.reason === "limit" ? "Stopped because a session limit was reached." : `Stopped by ${partyLabel(n.by as unknown as Party)}: ${n.subtree.length} session(s), ${n.reason}`;
   }
 }
 
@@ -284,12 +291,15 @@ function BlockView({ b, v, ulid, warnings, nav, names, historyEnd, streamed = fa
           board {b.op.op} {b.op.key}: {b.op.ok ? `ok, v${b.op.version}` : `refused${b.op.refusal ? `, ${b.op.refusal}` : ""}`}
         </p>
       );
-    case "swarm":
+    case "swarm": {
+      const notice = b.notice;
+      if (notice.kind === "killed" && notice.reason === "limit" && v.blocks.some((earlier) => earlier.kind === "swarm" && earlier.seq < b.seq && earlier.notice.kind === "limit" && (notice.subtree.includes(earlier.notice.scope) || earlier.notice.scope === v.session && earlier.notice.action === "refused"))) return null;
       return (
         <p class="event-line swarm" data-testid="block-swarm" data-kind={b.notice.kind}>
           {swarmText(b.notice, v.session)}
         </p>
       );
+    }
     case "close_request":
       return (
         <p class="event-line" data-testid="block-close" data-reason={b.close.reason}>
@@ -503,14 +513,14 @@ export function SessionDetails({ ulid, view, summary, sessions, names, nav, proj
   return (
     <aside class="session-inspector" aria-label="Session details" data-testid="session-inspector">
       <section class="inspector-agents">
-        <div class="inspector-label"><h2>AGENTS</h2><span class="mono muted">{tree?.agents.length ?? 1}{tree ? ` · depth ${Math.max(0, ...tree.agents.map((a) => a.depth))}` : ""}</span></div>
+        <div class="inspector-label"><h2>AGENTS</h2><span class="mono muted">{tree?.agents.length ?? (summary ? 1 : "—")}{tree ? ` · depth ${Math.max(0, ...tree.agents.map((a) => a.depth))}` : ""}</span></div>
         {tree?.agents.length ? tree.agents.map((agent) => (
           <a key={agent.session} class={`inspector-agent ${agent.session === view.session ? "selected" : ""}`} style={{ paddingLeft: `${10 + agent.depth * 14}px` }} href={`/s/${ulidOf(agent.session)}`} data-testid="inspector-agent" onClick={(e) => { e.preventDefault(); nav(`/s/${ulidOf(agent.session)}`); }}>
             <div><span class={`agent-status state-${agent.state}`} aria-label={agent.state}>●</span><strong>{agent.name}</strong><span class="mono muted">{sessions?.find((item) => item.session === agent.session)?.source?.kind === "login" ? "Plan" : usd(agent.spent.nanousd)}</span></div>
             <span class="agent-harness mono">{agent.harness} · {agent.model}</span>
             <span class="muted small">{agentNode(agent.session)}{agent.pending_approvals ? ` · ${agent.pending_approvals} approval${agent.pending_approvals === 1 ? "" : "s"}` : ""}</span>
           </a>
-        )) : <div class="inspector-agent"><strong>{summary?.tree?.name ?? "main"}</strong><span class="agent-harness mono">{summary?.harness ?? "Agent"} · {summary?.model ?? ""}</span></div>}
+        )) : summary ? <div class="inspector-agent"><strong>{summary.tree?.name ?? "Agent"}</strong><span class="agent-harness mono">{summary.harness} · {summary.model}</span></div> : <p class="muted small">Loading agent details…</p>}
         {tree && <a class="depth-link" href={`/trees/${root}`} onClick={(e) => { e.preventDefault(); nav(`/trees/${root}`); }}>Open task tree ›</a>}
       </section>
       <SessionBudget view={view} tree={tree} source={summary === null ? null : sourceKey(summary.source)} />
@@ -568,7 +578,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
     <main class="session designed-session" data-testid="session" data-session-ulid={ulid} data-conn={ended ? "ended" : s.conn} data-reconnects={s.reconnects} data-last-seq={v.last_seq}>
       <header class="topbar session-head" data-testid="session-head">
         <button class="btn ghost session-back" aria-label="Back to sessions" onClick={() => nav("/")}>‹</button>
-        <h1 class="session-title">{summary?.tree?.parent ? summary.tree.name : v.title || summary?.title || "Session"}</h1>
+        <h1 class="session-title">{sessionTitle(v, summary)}</h1>
         <StatePill state={v.killing && live ? "killing" : v.state} />
         {pending.length > 0 && <a class="approval-count" data-testid="review-approval" href={`/s/${ulid}/approval/${encodeURIComponent(pending[0]?.request.request_id ?? "")}`} onClick={(e) => { e.preventDefault(); nav(`/s/${ulid}/approval/${encodeURIComponent(pending[0]?.request.request_id ?? "")}`); }}>{pending.length} approval{pending.length === 1 ? "" : "s"} waiting</a>}
         <div class="session-header-actions">
@@ -594,7 +604,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
             <section class="timeline" ref={timeline} aria-live="polite">
               {v.last_seq === 0 && <p class="muted">Connecting to this session…</p>}
               {v.blocks.map((b, i) => <div class={`timeline-block timeline-${b.kind}`} key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`}>
-                {b.kind === "message" && b.channel === "answer" && <div class="message-heading"><strong>{summary?.tree?.name ?? "main"}</strong><span class="harness-plate">{summary?.harness === "claude-code" ? "CC" : summary?.harness === "codex" ? "CX" : summary?.harness === "pi" ? "PI" : "DS"}</span><span>{summary?.harness ?? "Agent"}</span><span class="mono muted">{v.usage?.served_model ?? summary?.model}</span></div>}
+                {b.kind === "message" && b.channel === "answer" && <div class="message-heading">{summary ? <><strong>{summary.tree?.name ?? "Agent"}</strong><span class="harness-plate">{summary.harness === "claude-code" ? "CC" : summary.harness === "codex" ? "CX" : summary.harness === "pi" ? "PI" : "DS"}</span><span>{summary.harness}</span><span class="mono muted">{v.usage?.served_model ?? summary.model}</span></> : <span class="muted">Loading agent details…</span>}</div>}
                 <BlockView b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} historyEnd={history.current.end ?? 0} streamed={b.kind === "result" && hasStreamedAnswer(v.blocks, i)} />
                 {b.kind === "prompt" && b.origin.kind === "human" && <div class="prompt-caption mono">you · #{b.seq}</div>}
               </div>)}
@@ -614,8 +624,8 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
         <SessionDetails ulid={ulid} view={v} summary={summary} sessions={sessions} names={names} nav={nav} project={project} />
       </div>
       <footer class="session-statusbar">
-        <span><span class="online-dot" />{summary?.tree?.name ?? "main"} on {machine}</span>
-        {(v.usage || v.spend.calls > 0) && <span class="usage" data-testid="usage">{v.usage && `${tokens(v.usage.used)} / ${tokens(v.usage.size)} tokens`}{v.usage && v.spend.calls > 0 && !plan && " · "}{v.spend.calls > 0 && !plan && <span data-testid="spend" data-nanousd={v.spend.nanousd} title={`${v.spend.priced_calls} of ${v.spend.calls} calls priced`}>{usd(v.spend.nanousd)} gateway</span>}</span>}
+        <span><span class="online-dot" />{summary ? `${summary.tree?.name ?? "Agent"} on ${machine}` : "Loading agent details…"}</span>
+        {(v.usage || v.spend.calls > 0) && <span class="usage" data-testid="usage">{v.usage && `${tokens(v.usage.used)} / ${tokens(v.usage.size)} tokens`}{summary && v.usage && v.spend.calls > 0 && !plan && " · "}{summary && v.spend.calls > 0 && !plan && <span data-testid="spend" data-nanousd={v.spend.nanousd} title={`${v.spend.priced_calls} of ${v.spend.calls} calls priced`}>{usd(v.spend.nanousd)} gateway</span>}</span>}
         <span class="session-event-count">#{v.last_seq} · {ended ? "disconnected" : s.conn === "live" ? "live" : "connecting"}</span>
       </footer>
     </main>

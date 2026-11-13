@@ -30,7 +30,11 @@ const config = {
 };
 writeFileSync(join(tauriDir, "tauri.product.json"), `${JSON.stringify(config, null, 2)}\n`);
 
-if (!argv.includes("--no-stage")) run(process.execPath, [join(import.meta.dirname, "stage.mjs"), ...(target ? ["--node-bin", join(repo, `target/${target}/release/alethio-node`)] : [])]);
+if (!argv.includes("--no-stage")) {
+  run("pnpm", ["--filter", "@alethio/web", "build"], { cwd: repo });
+  run("pnpm", ["--filter", "@alethio/control-plane", "build"], { cwd: repo });
+  run(process.execPath, [join(import.meta.dirname, "stage.mjs"), ...(target ? ["--node-bin", join(repo, `target/${target}/release/alethio-node`)] : [])]);
+}
 const tauri = join(import.meta.dirname, "node_modules/.bin/tauri");
 if (!existsSync(tauri)) throw new Error("no tauri CLI; run pnpm install --frozen-lockfile");
 const bundles = join(repo, "target", ...(target ? [target] : []), "release/bundle");

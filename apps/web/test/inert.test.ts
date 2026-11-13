@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import type { Browser, Page } from "playwright";
-import { ev, REQ1, SESSION_ULID, status } from "../../../packages/protocol/ts/test/events.ts";
+import { ev, opening, REQ1, SESSION_ULID, status } from "../../../packages/protocol/ts/test/events.ts";
 import { me, summary } from "./fixtures.ts";
 import { bundle, launch, open, wireOf, type Bundle } from "./pwa.ts";
 
@@ -66,6 +66,23 @@ test("agent text renders inert", async () => {
   assert.ok(seen.text.includes(`${IMG}.md`) && seen.text.includes(`${IMG}/diff.patch`), "file names and diff paths show as text");
   assert.deepEqual(s.errors, []);
   await s.close();
+});
+
+test("a structured helper refusal keeps its explanation without a data placeholder", async () => {
+  const events = wireOf([...opening(), ev(6, "agent_message", { ...agentMessage, message: { ...agentMessage.message, parts: [{ kind: "text", text: "The helper stopped at its $0.50 limit before a provider request." }, { kind: "data", data: { budget_refusal: { reason: "session_budget_reached_nanousd", cap: 500_000_000 } } }] } })]);
+  const s = await open(browser, b, { me: me("device"), sessions: [summary({ last_seq: 6 })], events }, `/s/${SESSION_ULID}`);
+  try {
+    const message = s.page.getByTestId("block-agent-message");
+    await message.waitFor();
+    assert.match(await message.innerText(), /\$0\.50 limit before a provider request/);
+    assert.doesNotMatch(await message.innerText(), /\[data\]/);
+    await s.page.getByTestId("session-events").click();
+    const row = s.page.getByTestId("event-row").filter({ hasText: "agent_message" });
+    await row.locator("summary").click();
+    const raw = JSON.parse(await row.getByTestId("event-envelope").textContent() ?? "{}");
+    assert.equal(raw.payload.message.parts[1].data.budget_refusal.cap, 500_000_000);
+    assert.deepEqual(s.errors, []);
+  } finally { await s.close(); }
 });
 
 test("a work item link gets an href only for https:", async () => {

@@ -192,6 +192,12 @@ fn launch_config_per_floor_matches_the_p0_table() {
     let per_tool = with_floor("claude-code", ApprovalFloor::PerTool, None).unwrap();
     let settings = per_tool.home_files.iter().find(|f| f.path == ".claude/settings.json").expect("per_tool writes ask rules");
     assert!(settings.content.contains(r#""ask":["Bash","Edit","Write","WebFetch"]"#), "{}", settings.content);
+    let workspace = with_floor("claude-code", ApprovalFloor::None, None).unwrap();
+    let reads = workspace.home_files.iter().find(|f| f.path == ".claude/settings.json").expect("workspace launch writes narrow read rules");
+    let policy: serde_json::Value = serde_json::from_str(&reads.content).unwrap();
+    assert_eq!(policy, serde_json::from_str::<serde_json::Value>(include_str!("../data/claude-read-permissions.json")).unwrap());
+    assert!(policy["permissions"]["allow"].as_array().unwrap().iter().all(|rule| !rule.as_str().unwrap().contains('*')));
+    assert_eq!(workspace.acp.config, vec![("mode".into(), serde_json::json!("default"))]);
     assert!(with_floor("claude-code", ApprovalFloor::Escalation, None).unwrap().home_files.is_empty());
     assert!(with_floor("codex", ApprovalFloor::Escalation, None).is_ok());
     for (h, f) in [("codex", ApprovalFloor::PerTool), ("dsh", ApprovalFloor::Escalation), ("pi", ApprovalFloor::Escalation)] {
@@ -1020,7 +1026,7 @@ mod codex_sandbox {
             let deepseek = ProviderId::parse("deepseek").unwrap();
             let profile = GatewayProfile {
                 providers: vec![ProviderRoute { id: deepseek.clone(), base: BTreeMap::from([(Wire::OpenaiResponses, up)]), auth: ProviderAuth::Key(KeyHeader::Bearer) }],
-                models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
+                models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), display_name: None, price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
                 helper_models: vec![],
             };
             let tokens = Arc::new(Tokens::default());

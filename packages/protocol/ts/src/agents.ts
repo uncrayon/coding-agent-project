@@ -49,7 +49,16 @@ export interface Spent {
 
 export type ResultVerdict = "accept" | "accept_unchecked" | "escalate" | "failed" | "killed";
 
+export interface BudgetRefusal {
+  reason: string;
+  scope: "session" | "tree";
+  limit: "tokens" | "nanousd" | null;
+  spent: number | null;
+  cap: number | null;
+}
+
 export interface AgentStatus {
+  budget_refusal?: BudgetRefusal;
   name: AgentName;
   session: SessionId;
   harness: HarnessId;

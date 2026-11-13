@@ -43,7 +43,7 @@ export function node(o: NodeOpts = {}): NodeView {
         auth: "gateway_api_key",
         ...(o.logins?.[id] ? { logins: o.logins[id] } : {}),
       })),
-      gateway: { models: models.map((id) => ({ id, provider: gateway[id] ? "deepseek" : "openrouter", available: gateway[id]!, price: null })) },
+      gateway: { models: models.map((id) => ({ id, provider: gateway[id] ? "deepseek" : "openrouter", available: gateway[id]!, price: { input_cache_miss_nanousd_per_mtok: 150000000, output_nanousd_per_mtok: 600000000, tiered: true } })) },
       workspaces: [{ provider: "git-worktree", ready: true, detail: null }],
     },
     cp: "local",

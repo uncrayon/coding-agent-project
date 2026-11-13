@@ -11,7 +11,7 @@ import { transport } from "../transport.ts";
 import { pickProject, projects, refreshProject, savedProjectChoice, type Project, type ProjectChoice } from "../projects.ts";
 import { ApiHelperBudget, TaskBudget } from "../TaskBudget.tsx";
 import { ManageLink } from "./ManageLink.tsx";
-import { capDollars, DEFAULT_TASK_CAP, parseHelperAllowance, parseTaskCap, taskLimits, type ApiHelperChoice, type ParsedCap, type SpendChoice } from "../task-budget.ts";
+import { apiHelperTargets, capDollars, DEFAULT_TASK_CAP, helperLaunchProblem, parseHelperAllowance, parseTaskCap, providerName, taskLimits, type ApiHelperChoice, type ParsedCap, type SpendChoice } from "../task-budget.ts";
 
 interface Picks {
   harness: HarnessId | null;
@@ -127,11 +127,11 @@ function Picker({ testid, label, options, value, onPick }: { testid: string; lab
 
 const DEFAULT_EFFORT = "default";
 
-function ModelGroups({ groups, model, onPick }: { groups: Group[]; model: Selected | null; onPick: (s: Selected) => void }) {
+function ModelGroups({ groups, model, names, onPick }: { groups: Group[]; model: Selected | null; names: ReadonlyMap<string, string>; onPick: (s: Selected) => void }) {
   const { open, setOpen, root } = usePicker();
   return (
     <div class="picker task-picker model-picker" ref={root} data-testid="pick-model">
-      <button type="button" class="picker-trigger" aria-expanded={open} onClick={() => setOpen(!open)}><span>Model</span><span>{model?.model ?? "Choose a model"} <small>⌄</small></span></button>
+      <button type="button" class="picker-trigger" aria-expanded={open} onClick={() => setOpen(!open)}><span>Model</span><span>{model ? model.source === "gateway" ? names.get(model.model) ?? model.model : model.model : "Choose a model"} <small>⌄</small></span></button>
       <div class={`picker-options ${open ? "open" : ""}`}>
       {groups.map((g) => (
         <div key={g.source} class="model-group" data-testid="model-group" data-source={g.source} data-enabled={String(g.enabled)}>
@@ -150,7 +150,7 @@ function ModelGroups({ groups, model, onPick }: { groups: Group[]; model: Select
                   disabled={!c.enabled}
                   onClick={() => { onPick({ source: g.source, model: c.slug }); setOpen(false); }}
                 >
-                  {c.slug}
+                  {g.source === "gateway" && names.has(c.slug) ? <>{names.get(c.slug)} <small>{c.slug}</small></> : c.slug}
                 </button>
               ))}
             </div>
@@ -224,10 +224,31 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
   const { value: repos } = usePoll<RepoSummary[]>(() => api.repos(), []);
   const pick = nodes ? choose(nodes, want) : null;
   const funding = pick?.model?.source;
-  const helperAvailable = (pick?.any ? nodes ?? [] : pick?.node ? [pick.node] : []).some((item) => item.online && item.capabilities.features?.includes("mixed_funding_v1"));
+  const chosenModel = pick?.model;
+  const chosenHarness = pick?.harness?.id;
+  const parentNodes = pick?.any ? (nodes ?? []).filter((node) => {
+    if (!node.online || !chosenHarness || !chosenModel) return false;
+    if (!pick.workspace || !readyWorkspaces(node).includes(pick.workspace)) return false;
+    if (chosenModel.source !== "gateway" && !node.capabilities.features?.includes("logins")) return false;
+    const harness = node.capabilities.harnesses.find((harness) => harness.id === chosenHarness && harness.state === "ready");
+    if (!harness) return false;
+    return chosenModel.source === "gateway" ? harness.models.includes(chosenModel.model) && node.capabilities.gateway.models.some((model) => model.id === chosenModel.model && model.available) : harness.logins?.some((login) => login.provider === chosenModel.source && login.state === "signed_in" && login.models.includes(chosenModel.model)) === true;
+  }) : pick?.node ? [pick.node] : [];
+  const remoteHelpers = allowOthers && pick?.workspace === "repo";
+  const helperPools = remoteHelpers ? [(nodes ?? []).filter((node) => node.online && readyWorkspaces(node).includes("repo"))] : parentNodes.map((node) => [node]);
+  const helperNodes = [...new Map(helperPools.flat().map((node) => [node.node, node])).values()];
+  const helperAvailable = helperNodes.some((item) => item.online && item.capabilities.features?.includes("mixed_funding_v1"));
+  const helperTargets = apiHelperTargets(helperNodes);
+  const modelNames = new Map(parentNodes.flatMap((node) => node.capabilities.gateway.models.filter((model) => model.display_name).map((model) => [model.id, `${model.display_name} · ${providerName(model.provider)}`] as const)));
   const helperChoice: ApiHelperChoice = helperAvailable ? apiHelpers : { kind: "disabled" };
   const helperCap = parseHelperAllowance(helperChoice);
   const perHelperCap = helperChoice.kind === "enabled" ? parseTaskCap(helperChoice.helper) : null;
+  const helperProblem = funding !== undefined && funding !== "gateway" ? helperPools.map((pool) => {
+    const problem = helperLaunchProblem(helperChoice, apiHelperTargets(pool));
+    return problem && pick?.any && !remoteHelpers ? `On ${pool[0]?.name ?? "the task machine"}: ${problem} Choose a specific machine or allow helpers on other machines.` : problem;
+  }).find((problem) => problem !== null) ?? null : null;
+  const rootPriceProblem = funding === "gateway" && spendChoice.kind === "limited" && parentNodes.some((node) => !node.capabilities.gateway.models.find((model) => model.id === chosenModel?.model)?.price) ? "Pricing is unavailable for this API route. Choose a priced model or explicitly select Unlimited spend; a stopping threshold cannot be enforced without pricing." : null;
+  const budgetProblem = helperProblem ?? rootPriceProblem;
   const parsedCap: ParsedCap = funding !== "gateway" ? helperCap : spendChoice.kind === "unlimited" ? { kind: "valid", nanousd: null } : parseTaskCap(budgetValue);
   const project = pick?.node?.node === localNode && pick.workspace === "git-worktree" ? selectedProject : null;
   const projectReady = !native || pick?.workspace !== "git-worktree" || project !== null || projectChoice.kind === "practice";
@@ -257,13 +278,13 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
 
   const start = async (e: Event) => {
     e.preventDefault();
-    if (busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim()) return;
+    if (busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || budgetProblem !== null || !prompt.trim()) return;
     if (ready.model.source !== "gateway" && !firstUseSeen(ready.model.source)) return setConfirming(true);
     await submit();
   };
 
   const submit = async () => {
-    if (busy || picking || !ready || !projectReady || parsedCap.kind !== "valid") return;
+    if (busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || budgetProblem !== null) return;
     setConfirming(false);
     setBusy(true);
     setError(null);
@@ -335,8 +356,8 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           value={prompt}
           onInput={(e) => setPrompt(e.currentTarget.value)}
         />
-        {funding === "gateway" ? <TaskBudget choice={spendChoice} value={budgetValue} onChange={setSpendChoice} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} error={spendChoice.draft !== null && parsedCap.kind === "invalid" ? parsedCap.message : null} /> : funding !== undefined && <section class="task-budget" aria-label="Plan usage"><div class="task-budget-explanation"><strong>{label(funding, "picker_note")}</strong><p>Your provider manages its usage limits. Token and time limits still apply.</p></div><ManageLink provider={funding} /></section>}
-        {funding !== undefined && funding !== "gateway" && <ApiHelperBudget choice={helperChoice} onChange={setApiHelpers} available={helperAvailable} error={helperCap.kind === "invalid" ? helperCap.message : null} />}
+        {funding === "gateway" ? <TaskBudget choice={spendChoice} value={budgetValue} onChange={setSpendChoice} preset={high && recipe ? `Recipe default · $${capDollars(defaultCap)}` : `App default · $${capDollars(defaultCap)}`} error={spendChoice.draft !== null && parsedCap.kind === "invalid" ? parsedCap.message : rootPriceProblem} /> : funding !== undefined && <section class="task-budget" aria-label="Plan usage"><div class="task-budget-explanation"><strong>{label(funding, "picker_note")}</strong><p>Your provider manages its usage limits. Token and time limits still apply.</p></div><ManageLink provider={funding} /></section>}
+        {funding !== undefined && funding !== "gateway" && <ApiHelperBudget choice={helperChoice} onChange={setApiHelpers} available={helperAvailable} targets={helperTargets} error={helperCap.kind === "invalid" ? helperCap.message : helperProblem} />}
         <div class="composer-bar">{high && <span class="recipe-selection-label">Recipe · {recipe?.title ?? "Complete a task"}</span>}<div class="composer-pickers">
         <div class="chips current-machine" aria-label="Where it runs">
           <span class="chip" data-testid="chip-node">
@@ -375,7 +396,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
             )}
             {pick.harness && (
               <>
-                <ModelGroups groups={pick.groups} model={pick.model} onPick={(m) => setWant({ ...want, model: m })} />
+                <ModelGroups groups={pick.groups} model={pick.model} names={modelNames} onPick={(m) => setWant({ ...want, model: m })} />
 
                 <Picker
                   testid="pick-effort"
@@ -407,7 +428,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           />
         )}
         </div>
-        <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || !prompt.trim() || confirming}>{busy ? "Starting…" : project ? `${high ? "Start" : "Run"} in ${project.label}` : native && projectChoice.kind === "practice" ? `${high ? "Start" : "Run"} in practice` : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
+        <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || budgetProblem !== null || !prompt.trim() || confirming}>{busy ? "Starting…" : project ? `${high ? "Start" : "Run"} in ${project.label}` : native && projectChoice.kind === "practice" ? `${high ? "Start" : "Run"} in practice` : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
         </div>
         <details class="task-advanced" open><summary>Task options</summary>
         {pick?.harness && (<Picker

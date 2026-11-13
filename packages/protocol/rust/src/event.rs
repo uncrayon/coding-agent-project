@@ -365,6 +365,16 @@ pub struct GatewayModel {
     /// The provider's key is in the node's secrets.
     pub available: bool,
     pub price: Option<GatewayPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_model: Option<String>,
+    /// Conservative dollars held before each required-lease request, not its expected charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub required_request_reserve_nanousd: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]

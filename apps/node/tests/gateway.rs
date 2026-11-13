@@ -116,8 +116,8 @@ async fn rig_on_node(c: Canned, limits: Option<TestLimits>, node: Option<NodeId>
     let profile = GatewayProfile {
         providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: ProviderAuth::Key(KeyHeader::Bearer) }],
         models: vec![
-            ModelRoute { id: "deepseek-flash".into(), provider: deepseek.clone(), upstream_model: "deepseek-flash".into(), price_id: Some("deepseek-flash".into()), context_window: Some(1_000_000), max_output_tokens: Some(384_000) },
-            ModelRoute { id: "alias".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: None, max_output_tokens: None },
+            GatewayProfile::bundled().models.remove(0),
+            ModelRoute { id: "alias".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), display_name: None, price_id: None, context_window: None, max_output_tokens: None },
         ],
         helper_models: vec![alethio_node::gateway::HelperRule { harness: HarnessId::parse("claude-code").unwrap(), pattern: "claude-*-haiku*".into() }],
     };
@@ -179,14 +179,14 @@ async fn a_mixed_api_helper_needs_a_real_lease_and_sufficient_priced_room_before
     assert_eq!(r.calls(1).await[0].error.as_deref(), Some("tree_budget_reached"));
 
     let r = rig(canned("anthropic_messages-json.json"), None).await;
-    required_helper(&r, 250_000_000, true);
+    required_helper(&r, 500_000_000, true);
     let refusal = r.post("/anthropic/v1/messages", &anthropic_req(false)).await;
     assert_eq!(refusal.status(), 429);
     let body: Value = refusal.json().await.unwrap();
-    assert_eq!(body["error"]["minimum_reservation_nanousd"], 760_800_000);
-    assert_eq!(body["error"]["remaining_helper_nanousd"], 250_000_000);
-    assert_eq!(body["error"]["helper_cap_nanousd"], 250_000_000);
-    assert!(body["error"]["message"].as_str().unwrap().contains("$0.7608"));
+    assert_eq!(body["error"]["minimum_reservation_nanousd"], 786_432_000);
+    assert_eq!(body["error"]["remaining_helper_nanousd"], 500_000_000);
+    assert_eq!(body["error"]["helper_cap_nanousd"], 500_000_000);
+    assert!(body["error"]["message"].as_str().unwrap().contains("$0.7864"));
     assert!(r.seen.lock().unwrap().is_empty());
     assert_eq!(r.calls(1).await[0].error.as_deref(), Some("session_budget_reached_nanousd"));
 }
@@ -203,9 +203,9 @@ async fn a_missing_successful_usage_keeps_the_full_provider_bound_and_blocks_ano
     assert_eq!(response.status(), 200);
     response.bytes().await.unwrap();
     let calls = r.calls(1).await;
-    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd, 760_800_000);
+    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd, 786_432_000);
     assert_eq!(calls[0].error.as_deref(), Some("usage_uncertain_full_reservation_retained"));
-    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd, 760_800_000);
+    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd, 786_432_000);
     r.gateway.set_limits(&r.session, SessionLimits { tokens: Some(1_000_000), nanousd: Some(1_000_000_000) });
     r.gateway.require_api_lease(&r.session);
     assert_eq!(r.post("/anthropic/v1/messages", &anthropic_req(false)).await.status(), 429);
@@ -224,8 +224,8 @@ async fn a_provider_that_accepts_the_request_then_disconnects_retains_the_uncert
     let calls = r.calls(1).await;
     assert_eq!(calls[0].outcome, ModelCallOutcome::UpstreamError);
     assert_eq!(calls[0].error.as_deref(), Some("usage_uncertain_full_reservation_retained"));
-    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd, 760_800_000);
-    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd, 760_800_000);
+    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd, 786_432_000);
+    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd, 786_432_000);
     assert_eq!(r.post("/anthropic/v1/messages", &anthropic_req(false)).await.status(), 429);
     assert_eq!(r.seen.lock().unwrap().len(), 1);
 }
@@ -254,9 +254,9 @@ async fn a_late_transport_failure_after_tree_teardown_keeps_its_admitted_budget_
     assert_eq!(pending.await.unwrap(), 502);
     let calls = r.calls(1).await;
     assert_eq!(calls[0].error.as_deref(), Some("usage_uncertain_full_reservation_retained"));
-    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd, 760_800_000);
+    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd, 786_432_000);
     let ledger: Value = serde_json::from_str(&r.store.load_gateway_lease(&root).unwrap().unwrap()).unwrap();
-    assert_eq!(ledger["held"]["spent_nanousd"], 760_800_000);
+    assert_eq!(ledger["held"]["spent_nanousd"], 786_432_000);
     assert_eq!(ledger["held"]["reserved_nanousd"], 0);
 }
 
@@ -279,12 +279,12 @@ async fn cancelling_the_request_future_after_dispatch_never_leaves_a_dangling_re
     assert_eq!(r.gateway.drain(&r.session,Duration::ZERO).await.cut,0);
     let fence: Value = serde_json::from_str(&r.store.load_gateway_fence(&r.session).unwrap().unwrap()).unwrap();
     assert_eq!(fence["reserved_nanousd"],0);
-    assert_eq!(fence["nanousd"],760_800_000);
+    assert_eq!(fence["nanousd"],786_432_000);
     assert_eq!(r.gateway.leases().held(&root).unwrap().reserved_nanousd,0);
-    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd,760_800_000);
+    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd,786_432_000);
     let calls = r.calls(1).await;
     assert_eq!(calls[0].error.as_deref(),Some("usage_uncertain_full_reservation_retained"));
-    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd,760_800_000);
+    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd,786_432_000);
 }
 
 #[tokio::test]
@@ -300,7 +300,7 @@ async fn cancelling_a_request_waiting_for_its_first_lease_refunds_the_unsent_res
     tokio::time::timeout(Duration::from_secs(2),async {
         loop {
             let fence: Value = serde_json::from_str(&r.store.load_gateway_fence(&r.session).unwrap().unwrap()).unwrap();
-            if fence["reserved_nanousd"] == 760_800_000 { break; }
+            if fence["reserved_nanousd"] == 786_432_000 { break; }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
@@ -332,13 +332,13 @@ async fn disconnecting_the_http_client_after_dispatch_settles_the_uncertain_rese
     let calls = tokio::time::timeout(Duration::from_secs(2),r.calls(1)).await.unwrap();
     assert_eq!(calls[0].outcome,ModelCallOutcome::ClientAborted);
     assert_eq!(calls[0].error.as_deref(),Some("usage_uncertain_full_reservation_retained"));
-    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd,760_800_000);
+    assert_eq!(calls[0].cost.as_ref().unwrap().nanousd,786_432_000);
     assert_eq!(r.gateway.drain(&r.session,Duration::ZERO).await.cut,0);
     let fence: Value = serde_json::from_str(&r.store.load_gateway_fence(&r.session).unwrap().unwrap()).unwrap();
     assert_eq!(fence["reserved_nanousd"],0);
-    assert_eq!(fence["nanousd"],760_800_000);
+    assert_eq!(fence["nanousd"],786_432_000);
     assert_eq!(r.gateway.leases().held(&root).unwrap().reserved_nanousd,0);
-    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd,760_800_000);
+    assert_eq!(r.gateway.leases().held(&root).unwrap().spent_nanousd,786_432_000);
 }
 
 #[tokio::test]
@@ -616,7 +616,7 @@ async fn upstream_sees_beta_true_and_no_other_query_parameter() {
 fn bundled_profile_carries_model_metadata_for_deepseek_flash() {
     let p = GatewayProfile::bundled();
     let m = p.models.iter().find(|m| m.id == "deepseek-flash").unwrap();
-    assert_eq!((m.context_window, m.max_output_tokens), (Some(1_000_000), Some(384_000)));
+    assert_eq!((m.context_window, m.max_output_tokens), (Some(1_048_576), Some(393_216)));
 }
 
 #[tokio::test]
@@ -713,6 +713,10 @@ async fn wire_models_endpoints_match_the_documented_shapes() {
     assert_eq!(o["data"][0], json!({"id": "deepseek-flash", "object": "model", "created": 0, "owned_by": "deepseek"}));
     let models = r.gateway.models();
     assert!(models[0].available && models[0].price.as_ref().unwrap().tiered);
+    assert_eq!(models[0].display_name.as_deref(), Some("DeepSeek-V4.1-Flash"));
+    assert_eq!(models[0].upstream_model.as_deref(), Some("deepseek-flash"));
+    assert_eq!(models[0].required_request_reserve_nanousd, Some(786_432_000));
+    assert_eq!(models[1].required_request_reserve_nanousd, None);
 }
 
 #[tokio::test]
