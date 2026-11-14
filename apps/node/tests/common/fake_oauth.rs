@@ -223,7 +223,7 @@ fn key() -> &'static Key {
             .output()
             .expect("openssl runs");
         assert!(out.status.success(), "openssl genpkey: {}", String::from_utf8_lossy(&out.stderr));
-        let pair = RsaKeyPair::from_pkcs8(&std::fs::read(&path).unwrap()).unwrap();
+        let pair = RsaKeyPair::from_der(&std::fs::read(&path).unwrap()).unwrap();
         let (n, e) = rsa_public(pair.public().as_ref());
         Key { pair, n: URL_SAFE_NO_PAD.encode(n), e: URL_SAFE_NO_PAD.encode(e) }
     })
