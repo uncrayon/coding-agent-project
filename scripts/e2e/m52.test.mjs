@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 import { needleForms, searchTrees } from "./canaries.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
 import { acceptedGaps, applicableGaps, checkGaps, gateRefusal, printGapLines } from "./m52-gap.mjs";
 import { isLoopback, logViolations, outboundViolations, parseLsof } from "./m52-guards.mjs";
+import { nodeCapabilities, restartNode } from "./m52-stack.mjs";
 
 const LINE = "GATE G1=GO_GAP provisional 2026-11-11 rev=11 harnesses=codex,pi,dsh gaps=plan_calls_by_agent,grant_plaintext_same_uid,sandbox_ipc_reach:com.apple.logd pending_gaps=tool_shape_gap";
 const P0 = `${LINE}\nGAP row_recorded_gap\n`;
@@ -114,6 +118,63 @@ test("nodeHttp sends the Host it is given, and adminRoutes reads the routes from
     writeFileSync(join(dir, "apps/node/src/local_http.rs"), 'm.get("/admin/logins/status"); m.post("/admin/logins/chatgpt/sign-in"); m.get("/openai/v1/models");');
     assert.deepEqual(adminRoutes(dir), ["/admin/logins/chatgpt/sign-in", "/admin/logins/status"]);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restart waits for the current process's welcome despite persisted capabilities", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "m52-restart-"));
+  const dirs = Object.fromEntries(["cp", "data", "logs", "envcap"].map((name) => [name, join(dir, name)]));
+  for (const path of Object.values(dirs)) mkdirSync(path, { recursive: true });
+  const cpDir = join(dirs.cp, "control-plane-NodeDO");
+  mkdirSync(cpDir);
+  const db = new DatabaseSync(join(cpDir, "node.sqlite"));
+  db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+  db.prepare("INSERT INTO meta VALUES ('capabilities', ?)").run(JSON.stringify({ harnesses: ["codex"] }));
+  db.close();
+  assert.deepEqual(nodeCapabilities(dirs.cp), { harnesses: ["codex"] });
+
+  const reservation = createServer();
+  await new Promise((ok) => reservation.listen(0, "127.0.0.1", ok));
+  const port = reservation.address().port;
+  await new Promise((ok) => reservation.close(ok));
+  const nodeBin = join(dir, "node.mjs");
+  writeFileSync(nodeBin, `#!${process.execPath}
+import { createServer } from "node:http";
+let ready = false;
+createServer((req, res) => {
+  if (req.url === "/ready" && req.method === "POST") {
+    ready = true;
+    console.error("connector: welcomed");
+  }
+  res.writeHead(req.url === "/admin/logins/status" && !ready ? 503 : 200).end();
+}).listen(Number(process.argv[process.argv.indexOf("--local-port") + 1]), "127.0.0.1");
+`, { mode: 0o755 });
+  const stack = {
+    dirs, nodeBin, port: port - 4, env: {}, profilePath: join(dir, "profile.json"), planPath: join(dir, "plan.json"),
+    node: { proc: { exitCode: 0 }, lines: [{ line: "connector: welcomed" }] },
+  };
+  const url = `http://127.0.0.1:${port}`;
+  const restarting = restartNode(stack);
+  restarting.catch(() => {});
+  try {
+    const deadline = Date.now() + 5000;
+    while (await fetch(`${url}/openai/v1/models`).then(() => false, () => true)) {
+      assert.ok(Date.now() < deadline, "the fixture node never bound HTTP");
+      await sleep(25);
+    }
+    assert.equal((await fetch(`${url}/admin/logins/status`)).status, 503);
+    const state = await Promise.race([restarting.then(() => "returned"), sleep(2500).then(() => "waiting")]);
+    assert.equal(state, "waiting", "restart returned before the current process's connector welcome");
+    await fetch(`${url}/ready`, { method: "POST" });
+    const node = await restarting;
+    assert.deepEqual(node.lines.map(({ line }) => line), ["connector: welcomed"]);
+    assert.equal((await fetch(`${url}/admin/logins/status`)).status, 200);
+  } finally {
+    await fetch(`${url}/ready`, { method: "POST" }).catch(() => {});
+    await Promise.race([restarting.catch(() => {}), sleep(1000)]);
+    stack.node.proc.kill("SIGKILL");
+    await stack.node.exited;
     rmSync(dir, { recursive: true, force: true });
   }
 });

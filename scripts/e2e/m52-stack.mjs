@@ -165,7 +165,7 @@ function startNode(stack, extra = [], extraEnv = {}) {
  * Stops the node with `signal` and starts it again over the same data dir. `plan` is merged over the
  * overlay file (`PLAN_DATA`'s caps and timings), `extra` is more `serve` arguments, `env` more
  * environment (the test switches that are environment variables). Returns once the node's loopback
- * port answers and its control-plane link has had time to say hello.
+ * port answers, the current process receives its control-plane welcome, and NodeDO has capabilities.
  */
 export async function restartNode(stack, { signal = "SIGTERM", plan = null, extra = [], env = {} } = {}) {
   const old = stack.node;
@@ -181,7 +181,7 @@ export async function restartNode(stack, { signal = "SIGTERM", plan = null, extr
   }
   stack.node = startNode(stack, extra, env);
   await untilServing(stack);
-  await sleep(2000);
+  await untilHello(stack);
   return stack.node;
 }
 
@@ -234,7 +234,7 @@ async function untilHello(stack, ms = 60_000) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     if (stack.node.proc.exitCode !== null) throw new Error(`node exited ${stack.node.proc.exitCode}: ${stack.node.lines.slice(-5).map((l) => l.line).join(" | ")}`);
-    if (nodeCapabilities(stack.dirs.cp)) return;
+    if (stack.node.lines.some(({ line }) => line === "connector: welcomed") && nodeCapabilities(stack.dirs.cp)) return;
     await sleep(250);
   }
   throw new Error("the node's hello never reached NodeDO");
