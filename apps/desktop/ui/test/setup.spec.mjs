@@ -1,0 +1,275 @@
+// The setup window's "Your logins" block (docs/M5.2-PLAN.md §4) against a mocked IPC.
+import assert from "node:assert/strict";
+
+export const VIEWS = ["signed_out", "signing_in", "signed_in", "expired", "not_eligible", "unavailable", "locked", "key_gone", "refresh_stopped", "backoff", "revoke_failed", "sandbox_failed", "no_sandbox"];
+export const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+
+const login = (o = {}) => ({ provider: "openai", state: "signed_out", sign_in: { t: "idle" }, used_by: ["codex", "pi", "dsh"], unsandboxed_live: 0, sign_out_offered: false, ...o });
+const id = (x) => `[data-testid="${x}"]`;
+const row = (page) => page.locator(id("login-openai"));
+const calls = (page) => page.evaluate(() => window.__calls);
+const callsOf = async (page, cmd) => (await calls(page)).filter((c) => c.cmd === cmd);
+
+/** Puts `logins` in the next desktop_status, polls once, and records the row's view. */
+async function show(ctx, page, logins, replies = {}) {
+  await page.evaluate(([l, r]) => {
+    window.__mock.status.logins = l;
+    Object.assign(window.__mock.replies, r);
+  }, [logins, replies]);
+  await page.evaluate(() => poll());
+  if (logins.length) {
+    await row(page).waitFor();
+    const view = await row(page).getAttribute("data-view");
+    ctx.facts.states.add(view);
+    return view;
+  }
+}
+
+const text = (page, testid) => page.locator(id(testid)).innerText();
+
+test("login views reach desktop_status", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => poll());
+  assert.equal(await page.locator("#logins-section").isHidden(), true, "no logins, no block");
+  assert.equal(await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]), "signed_in");
+  assert.equal(await page.locator("#logins-section").isVisible(), true);
+  assert.equal(await row(page).getAttribute("data-state"), "signed_in");
+  assert.equal(await page.locator("#h-logins").textContent(), "Your logins");
+  assert.equal(await row(page).locator("h3").innerText(), ctx.labels.openai.title);
+  assert.equal(await row(page).locator("p").first().innerText(), "Signed in. Used by codex, pi and dsh.");
+  await ctx.shot(page, "signed_in");
+});
+
+test("signed out shows the intro, the sandbox note and a sign-in button that is disabled until consent", async (ctx) => {
+  const page = await ctx.page();
+  assert.equal(await show(ctx, page, [login()]), "signed_out");
+  const L = ctx.labels.openai;
+  assert.equal(await row(page).locator("p").first().innerText(), L.intro.replace("{used_by}", "codex, pi and dsh"));
+  const note = await text(page, "login-openai-sandbox-note");
+  assert.ok(note.startsWith("While you are signed in, every session on this computer runs in a sandbox. Agents cannot read your SSH keys, npm token or gh login, so git push over SSH and private package installs fail inside a session."), note);
+  assert.ok(note.endsWith("If agents ran here before without it, restart this computer first."), note);
+  assert.equal(await page.locator(id("login-openai-consent")).locator("xpath=..").innerText(), L.consent);
+  const button = page.locator(id("login-openai-sign-in"));
+  assert.equal(await button.innerText(), L.button);
+  assert.equal(await button.isDisabled(), true, "disabled before the box is ticked");
+  await page.locator(id("login-openai-consent")).check();
+  assert.equal(await button.isDisabled(), false);
+  await page.locator(id("login-openai-consent")).uncheck();
+  assert.equal(await button.isDisabled(), true, "disabled again when the box is cleared");
+  ctx.facts.button_disabled_until_consent = true;
+  ctx.facts.sandbox_note = true;
+  await ctx.shot(page, "signed_out");
+});
+
+test("sign-in opens the URL from the node's JSON lines in the browser", async (ctx) => {
+  const page = await ctx.page();
+  const origin = new URL(page.url()).origin;
+  const url = "https://auth.openai.com/oauth/authorize?state=s3cr3t";
+  await page.evaluate(() => (window.__mock.holds.chatgpt_sign_in = true));
+  await show(ctx, page, [login()]);
+  await page.locator(id("login-openai-consent")).check();
+  await page.locator(id("login-openai-sign-in")).click();
+  assert.deepEqual((await callsOf(page, "chatgpt_sign_in")).map((c) => c.args), [{ req: { consent_background_use: true } }]);
+  assert.equal(await show(ctx, page, [login({ sign_in: { t: "browser", url } })]), "signing_in");
+  assert.equal(await text(page, "login-openai-waiting"), "Finish signing in in your browser.");
+  assert.match(await row(page).innerText(), /New sessions on this computer already run in the sandbox\./);
+  await ctx.shot(page, "signing_in");
+  await page.locator(id("login-openai-reopen")).click();
+  assert.deepEqual((await callsOf(page, "open_link")).map((c) => c.args), [{ req: { link: "sign_in" } }], "the window names the link; the shell holds the address");
+  assert.equal((await page.content()).includes("s3cr3t"), false, "the sign-in address is not in the page");
+  assert.equal(new URL(page.url()).origin, origin);
+  await page.evaluate(() => window.__release("chatgpt_sign_in", { t: "done" }));
+  assert.equal(await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]), "signed_in");
+});
+
+test("cancel runs logins chatgpt cancel", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login({ sign_in: { t: "browser", url: "https://auth.openai.com/x" } })]);
+  await page.locator(id("login-openai-cancel")).click();
+  assert.deepEqual((await callsOf(page, "chatgpt_cancel")).map((c) => c.args), [{}]);
+});
+
+test("sign-out runs logins chatgpt sign-out after the confirmation", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })], { chatgpt_sign_out: { kind: "ok", revoke_failed: true } });
+  await page.locator(id("login-openai-sign-out")).click();
+  assert.equal((await callsOf(page, "chatgpt_sign_out")).length, 0, "nothing runs before the confirmation");
+  assert.equal(await page.locator(id("login-openai-sign-out-confirm")).isVisible(), true);
+  await page.locator(id("login-openai-sign-out-cancel")).click();
+  assert.equal(await page.locator(id("login-openai-sign-out-confirm")).count(), 0);
+  await page.locator(id("login-openai-sign-out")).click();
+  await page.locator(id("login-openai-sign-out-confirm")).click();
+  assert.deepEqual((await callsOf(page, "chatgpt_sign_out")).map((c) => c.args), [{ req: { forget_registration: false, without_revoking: false } }]);
+  await show(ctx, page, [login()]);
+  assert.equal(await text(page, "login-openai-failure"), ctx.labels.openai.revoke_failed, "a sign-out whose revocation failed says so");
+});
+
+test("not_eligible offers sign-out, and other_account offers sign-out and forget", async (ctx) => {
+  const page = await ctx.page();
+  assert.equal(await show(ctx, page, [login({ state: "not_eligible", sign_out_offered: true })]), "not_eligible");
+  assert.equal(await row(page).locator("p").first().innerText(), ctx.labels.openai.not_eligible);
+  assert.equal(await page.locator(id("login-openai-manage")).innerText(), ctx.labels.openai.manage);
+  assert.equal(await page.locator(id("login-openai-sign-out")).isVisible(), true);
+
+  await show(ctx, page, [login({ sign_out_offered: true })], { chatgpt_sign_in: { t: "failed", why: "other_account", revoke_failed: false }, chatgpt_sign_out: { kind: "ok", revoke_failed: false } });
+  await page.locator(id("login-openai-consent")).check();
+  await page.locator(id("login-openai-sign-in")).click();
+  await page.locator(id("login-openai-failure")).waitFor();
+  assert.equal(await text(page, "login-openai-failure"), ctx.labels.openai.other_account);
+  assert.equal(await page.locator(id("login-openai-sign-out")).isVisible(), true);
+  await page.locator(id("login-openai-forget")).click();
+  await page.locator(id("login-openai-sign-out-confirm")).click();
+  assert.deepEqual((await callsOf(page, "chatgpt_sign_out")).map((c) => c.args), [{ req: { forget_registration: true, without_revoking: false } }]);
+});
+
+test("every state with sign_out_offered offers sign-out, expired and sandbox_failed included", async (ctx) => {
+  const page = await ctx.page();
+  const cases = [
+    ["signed_in", {}],
+    ["expired", {}],
+    ["not_eligible", {}],
+    ["unavailable", {}],
+    ["unavailable", { detail: "locked" }],
+    ["unavailable", { detail: "key_gone" }],
+    ["unavailable", { detail: "refresh_stopped" }],
+    ["unavailable", { detail: "backoff" }],
+    ["sandbox_failed", {}],
+    ["signed_out", { detail: "revoke_failed" }],
+  ];
+  for (const [state, extra] of cases) {
+    await show(ctx, page, [login({ state, sign_out_offered: true, ...extra })]);
+    assert.equal(await page.locator(id("login-openai-sign-out")).count(), 1, `${state} ${JSON.stringify(extra)} offers sign-out`);
+    await show(ctx, page, [login({ state, sign_out_offered: false, ...extra })]);
+    assert.equal(await page.locator(id("login-openai-sign-out")).count(), 0, `${state} ${JSON.stringify(extra)} without sign_out_offered does not`);
+  }
+  await show(ctx, page, [login({ state: "expired", sign_out_offered: true })]);
+  await page.locator(id("login-openai-sign-out")).click();
+  assert.match(await text(page, "login-openai-sign-out-panel"), /turns the sandbox off/);
+  assert.equal(await page.locator(id("login-openai-sign-in")).count(), 1, "expired also offers a new sign-in");
+});
+
+test("backoff shows its words and Check", async (ctx) => {
+  const page = await ctx.page();
+  assert.equal(await show(ctx, page, [login({ state: "unavailable", detail: "backoff" })]), "backoff");
+  assert.equal(await text(page, "login-openai-detail"), ctx.labels.openai.backoff);
+  await page.locator(id("login-openai-check")).click();
+  assert.deepEqual((await callsOf(page, "logins_check")).map((c) => c.args), [{}]);
+});
+
+test("locked shows its words, and sign out anyway calls chatgpt_sign_out with without_revoking", async (ctx) => {
+  const page = await ctx.page();
+  assert.equal(await show(ctx, page, [login({ state: "unavailable", detail: "locked", sign_out_offered: true })], { chatgpt_sign_out: { kind: "ok", revoke_failed: false } }), "locked");
+  assert.equal(await text(page, "login-openai-detail"), ctx.labels.openai.locked);
+  assert.equal(await page.locator(id("login-openai-check")).isVisible(), true);
+  await page.locator(id("login-openai-sign-out")).click();
+  assert.match(await text(page, "login-openai-sign-out-panel"), /Unlock your login keychain first/);
+  await ctx.shot(page, "locked");
+  await page.locator(id("login-openai-sign-out-anyway")).click();
+  assert.deepEqual((await callsOf(page, "chatgpt_sign_out")).map((c) => c.args), [{ req: { forget_registration: false, without_revoking: true } }]);
+});
+
+test("a sign-out the node refuses as locked offers Sign out anyway", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })], { chatgpt_sign_out: { kind: "refused", why: "locked" } });
+  await page.locator(id("login-openai-sign-out")).click();
+  assert.equal(await page.locator(id("login-openai-sign-out-anyway")).count(), 0, "not offered before the node says the key is locked");
+  await page.locator(id("login-openai-sign-out-confirm")).click();
+  await page.locator(id("login-openai-sign-out-anyway")).waitFor();
+  assert.match(await text(page, "login-openai-sign-out-panel"), /Unlock the keychain and sign out again/);
+});
+
+test("revoke_failed after a boot shows its words", async (ctx) => {
+  const page = await ctx.page();
+  assert.equal(await show(ctx, page, [login({ detail: "revoke_failed" })]), "revoke_failed");
+  assert.equal(await row(page).getAttribute("data-state"), "signed_out");
+  assert.equal(await text(page, "login-openai-revoke-failed"), ctx.labels.openai.revoke_failed);
+  assert.equal(await page.locator(id("login-openai-sign-in")).count(), 1, "the sign-in is still there below it");
+});
+
+test("key_gone and refresh_stopped show their words", async (ctx) => {
+  const page = await ctx.page();
+  for (const detail of ["key_gone", "refresh_stopped"]) {
+    assert.equal(await show(ctx, page, [login({ state: "unavailable", detail, sign_out_offered: true })]), detail);
+    assert.equal(await text(page, "login-openai-detail"), ctx.labels.openai[detail]);
+  }
+});
+
+test("every unavailable row offers Check", async (ctx) => {
+  const page = await ctx.page();
+  for (const detail of [undefined, "locked", "key_gone", "refresh_stopped", "backoff"]) {
+    await show(ctx, page, [login({ state: "unavailable", detail })]);
+    assert.equal(await page.locator(id("login-openai-check")).count(), 1, `unavailable ${detail ?? "plain"}`);
+  }
+  assert.equal(await text(page, "login-openai-detail"), ctx.labels.openai.backoff);
+  await show(ctx, page, [login({ state: "unavailable" })]);
+  assert.equal(await row(page).locator("p").first().innerText(), ctx.labels.openai.unavailable);
+  assert.equal(await page.locator(id("login-openai-manage")).count(), 1);
+});
+
+test("a PortBusy sign-in shows port_busy", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login()], { chatgpt_sign_in: { t: "failed", why: "port_busy", revoke_failed: false } });
+  await page.locator(id("login-openai-consent")).check();
+  await page.locator(id("login-openai-sign-in")).click();
+  await page.locator(id("login-openai-failure")).waitFor();
+  assert.equal(await text(page, "login-openai-failure"), ctx.labels.openai.port_busy);
+  assert.equal(await page.locator(id("login-openai-sign-in")).isDisabled(), false, "a retry keeps the consent just given");
+});
+
+test("a sign-in that needs a new registration says so, and a revoke that failed says so too", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login({ state: "expired" })], { chatgpt_sign_in: { t: "failed", why: "exchange:invalid_client", revoke_failed: true } });
+  await page.locator(id("login-openai-consent")).check();
+  await page.locator(id("login-openai-sign-in")).click();
+  await page.locator(id("login-openai-failure")).waitFor();
+  assert.equal(await text(page, "login-openai-failure"), ctx.labels.openai.reregister);
+  assert.equal(await text(page, "login-openai-revoke-failed"), ctx.labels.openai.revoke_failed);
+});
+
+test("manage opens manage_url through the opener and the window never leaves its local origin", async (ctx) => {
+  const page = await ctx.page();
+  const before = page.url();
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]);
+  const manage = page.locator(id("login-openai-manage"));
+  await manage.click();
+  assert.deepEqual((await callsOf(page, "open_link")).map((c) => c.args), [{ req: { link: "manage" } }]);
+  assert.equal(page.url(), before);
+  assert.equal(await page.locator("a").count(), 0, "no anchor can navigate the window");
+  assert.equal((await page.content()).includes(ctx.labels.openai.manage_url), false, "the address is the shell's, not the page's");
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[href],[src],[action]")].map((e) => e.getAttribute("href") ?? e.getAttribute("src") ?? e.getAttribute("action"))), ["setup.css", "setup.js"]);
+});
+
+test("sandbox_failed offers Check", async (ctx) => {
+  const page = await ctx.page();
+  assert.equal(await show(ctx, page, [login({ state: "sandbox_failed", sign_out_offered: true })]), "sandbox_failed");
+  assert.match(await row(page).innerText(), /The sandbox check failed on this computer, so logins are off and every session here is refused until a Check passes or you sign out\./);
+  await page.locator(id("login-openai-check")).click();
+  assert.equal((await callsOf(page, "logins_check")).length, 1);
+  await ctx.shot(page, "sandbox_failed");
+});
+
+test("no_sandbox says it is not available on Linux yet", async (ctx) => {
+  const page = await ctx.page();
+  assert.equal(await show(ctx, page, [login({ state: "no_sandbox" })]), "no_sandbox");
+  assert.equal(await row(page).locator("p").innerText(), "Not available on Linux yet.");
+  assert.equal(await page.locator(id("login-openai-sign-in")).count(), 0);
+});
+
+test("unsandboxed sessions disable the sign-in and offer Stop them", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login({ unsandboxed_live: 2 })], { stop_unsandboxed: { __throw: "not yet: the node cannot stop these sessions from here until M5.2 L1b lands" } });
+  assert.equal(await text(page, "login-unsandboxed-live"), "2 sessions on this computer started before any login was on and run without the sandbox. Finish or stop them, then try again.");
+  await page.locator(id("login-openai-consent")).check();
+  assert.equal(await page.locator(id("login-openai-sign-in")).isDisabled(), true, "ticking the box does not enable it");
+  await page.locator(id("login-unsandboxed-stop")).click();
+  assert.equal((await callsOf(page, "stop_unsandboxed")).length, 0, "Stop them asks first");
+  await ctx.shot(page, "unsandboxed");
+  await page.locator(id("login-unsandboxed-stop-confirm")).click();
+  assert.equal((await callsOf(page, "stop_unsandboxed")).length, 1);
+  await page.locator(`${id("login-error")}:not(:empty)`).waitFor();
+  assert.match(await text(page, "login-error"), /not yet/);
+  await show(ctx, page, [login({ unsandboxed_live: 0 })]);
+  assert.equal(await page.locator(id("login-openai-sign-in")).isDisabled(), false, "the box stays ticked and the button comes back when none are left");
+  ctx.facts.unsandboxed_stop = true;
+});

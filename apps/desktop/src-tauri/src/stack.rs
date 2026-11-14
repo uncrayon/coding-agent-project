@@ -210,10 +210,15 @@ pub fn workerd_args(dirs: &AppDirs, paths: &Paths, listen: &Listen) -> Vec<OsStr
 }
 
 /// `spec` run under `alethio-node guard --parent <shell pid>`: the guard leads the group, and
-/// stops it when the shell process exits, whichever thread asked for the sidecar.
+/// stops it when the shell process exits, whichever thread asked for the sidecar. A passed fd
+/// reaches the guard as fd 3, and the guard drops every descriptor above 2 but the one it is told
+/// to keep.
 pub fn guarded(guard_bin: &Path, parent: u32, grace: Duration, spec: SidecarSpec) -> SidecarSpec {
-    let mut args: Vec<OsString> =
-        vec!["guard".into(), "--parent".into(), parent.to_string().into(), "--grace-ms".into(), grace.as_millis().to_string().into(), "--".into(), spec.program.into_os_string()];
+    let mut args: Vec<OsString> = vec!["guard".into(), "--parent".into(), parent.to_string().into(), "--grace-ms".into(), grace.as_millis().to_string().into()];
+    if spec.pass_fd.is_some() {
+        args.extend(["--keep-fd".into(), HELD_FD.to_string().into()]);
+    }
+    args.extend(["--".into(), spec.program.into_os_string()]);
     args.extend(spec.args);
     SidecarSpec { program: guard_bin.to_path_buf(), args, ..spec }
 }
@@ -527,12 +532,13 @@ mod tests {
         let (dirs, paths) = fixture();
         let s = specs(&HostEnv::default(), &dirs, &paths, &Resolved { port: 4000, claude: None }, &Listen { port: 4000, fd: 9, lan: None, lan_host: None }, &[], 0, None);
         assert_eq!((s.workerd.pass_fd, s.node.pass_fd), (Some(9), None), "only workerd gets the listener");
-        for (spec, grace) in [(&s.workerd, "2000"), (&s.node, "5000")] {
+        let me = std::process::id().to_string();
+        for (spec, guard) in [(&s.workerd, vec!["guard", "--parent", &me, "--grace-ms", "2000", "--keep-fd", "3", "--"]), (&s.node, vec!["guard", "--parent", &me, "--grace-ms", "5000", "--"])] {
             assert_eq!(spec.program, paths.alethio_node);
             let a: Vec<&str> = spec.args.iter().map(|a| a.to_str().unwrap()).collect();
-            assert_eq!(&a[..6], ["guard", "--parent", &std::process::id().to_string(), "--grace-ms", grace, "--"]);
+            assert_eq!(&a[..guard.len()], guard);
         }
-        assert_eq!(s.workerd.args[6], paths.workerd.as_os_str());
+        assert_eq!(s.workerd.args[8], paths.workerd.as_os_str());
         assert_eq!(s.node.args[7], "serve");
     }
 

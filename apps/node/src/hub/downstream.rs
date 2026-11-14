@@ -1,5 +1,5 @@
 //! One downstream MCP server: a stdio JSON-RPC child in its own process group, with an env
-//! built from empty and an empty per-session working directory.
+//! built from empty, an empty per-session working directory and no descriptor above 2.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
 
 use crate::tokens::lock_recover;
@@ -31,21 +31,22 @@ pub struct Downstream {
 }
 
 impl Downstream {
-    pub async fn spawn(command: &str, args: &[String], env: Vec<(String, String)>, cwd: &Path, log: &Path) -> Result<Arc<Self>, String> {
-        std::fs::create_dir_all(cwd).map_err(|e| e.to_string())?;
+    pub async fn spawn(launch: &crate::process::LaunchSpec, log: &Path) -> Result<Arc<Self>, String> {
+        use std::os::unix::process::CommandExt as _;
+        std::fs::create_dir_all(&launch.cwd).map_err(|e| e.to_string())?;
         let stderr = std::fs::File::create(log).map_err(|e| e.to_string())?;
-        let mut child = Command::new(command)
-            .args(args)
+        let mut cmd = std::process::Command::new(&launch.program);
+        cmd.args(&launch.args)
             .env_clear()
-            .envs(env)
-            .current_dir(cwd)
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&launch.cwd)
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("spawn {command}: {e}"))?;
+            .stderr(Stdio::piped());
+        crate::process::sandbox::close_fds_above_2(&mut cmd, None);
+        let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().map_err(|e| format!("spawn {}: {e}", launch.program.display()))?;
+        crate::process::copy_stderr(&mut child, stderr);
         let pid = child.id().ok_or("child exited at once")?;
         crate::process::track(pid as i32);
         let stdin = child.stdin.take().expect("piped");

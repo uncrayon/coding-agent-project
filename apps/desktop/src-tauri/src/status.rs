@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use alethio_protocol::{ClaudeCli, CredentialView, HarnessInfo, LanView, LinkState, NodeLinkView, NodeStatusLine, PhoneState, RunState, SidecarName, SidecarView};
+use alethio_protocol::{ClaudeCli, CredentialView, HarnessInfo, LanView, LinkState, LoginView, NodeLinkView, NodeStatusLine, PhoneState, RunState, SidecarName, SidecarView};
 
 use crate::supervisor::Sink;
 
@@ -27,6 +27,9 @@ pub struct Snapshot {
     pub phone: PhoneState,
     pub claude: ClaudeCli,
     pub credential: CredentialView,
+    /// The node's login states as of the last refresh. Not part of `RunState`: the file carries no
+    /// login, and no sign-in URL.
+    pub logins: Vec<LoginView>,
 }
 
 pub struct Status {
@@ -48,6 +51,7 @@ impl Status {
                 phone: PhoneState::Unpaired,
                 claude,
                 credential: CredentialView::Checking,
+                logins: vec![],
             }),
         }
     }

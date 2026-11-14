@@ -1,66 +1,156 @@
-//! The auth broker's policy table (ARCHITECTURE §6.2, M2 §1.6). Harnesses own their logins; API
-//! keys stay in the node; no OAuth token is ever copied between harnesses. M2 launches only
-//! `gateway_api_key`, so every `harness_login` path ends in a refusal with its reason.
+//! Who may launch on which login (M5.2 §1.2, §1.5). The node compiles the only pairs any build
+//! may launch, the bundled `login-policy.json` can only narrow them, and a `LoginsOff` list
+//! narrows them again. A login source never falls back to the gateway.
 
-use alethio_protocol::{AuthMode, HarnessId, ProviderId};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
+use alethio_protocol::login_policy::{LoginPolicy, login_policy};
+use alethio_protocol::{HarnessId, LoginProvider, LoginRefusal, LoginState, ModelSource, SessionId};
+
+use crate::logins::chatgpt::PlanModel;
+use crate::tokens::{Grant, TokenRoute};
+
+pub const LOGIN_PAIRS: &[(LoginProvider, &str)] = &[(LoginProvider::Openai, "codex"), (LoginProvider::Openai, "pi"), (LoginProvider::Openai, "dsh")];
+
+/// Where a launch's model calls go once the pair, the login's state and its model are settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubscriptionUse {
-    /// The provider's terms forbid a subscription login outside its own client.
-    Forbidden,
-    /// Allowed only through a broker that owns the login; not built in M2.
-    BrokerOnly,
-    NotOffered,
+pub enum Resolved {
+    Gateway,
+    Login(LoginProvider),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct ProviderPolicy {
-    pub provider: &'static str,
-    pub subscription: SubscriptionUse,
-    pub login_owner: Option<&'static str>,
-    pub api_key: &'static str,
-}
-
-pub const POLICIES: [ProviderPolicy; 4] = [
-    ProviderPolicy { provider: "anthropic", subscription: SubscriptionUse::Forbidden, login_owner: Some("claude-code"), api_key: "provider/anthropic" },
-    ProviderPolicy { provider: "openai", subscription: SubscriptionUse::BrokerOnly, login_owner: None, api_key: "provider/openai" },
-    ProviderPolicy { provider: "deepseek", subscription: SubscriptionUse::NotOffered, login_owner: None, api_key: "provider/deepseek" },
-    ProviderPolicy { provider: "openrouter", subscription: SubscriptionUse::NotOffered, login_owner: None, api_key: "provider/openrouter" },
-];
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum BrokerRefusal {
-    ForbiddenByPolicy(String),
-    Unsupported(String),
-}
-
-impl std::fmt::Display for BrokerRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ForbiddenByPolicy(m) => write!(f, "forbidden_by_policy: {m}"),
-            Self::Unsupported(m) => write!(f, "unsupported: {m}"),
+impl From<&ModelSource> for Resolved {
+    fn from(source: &ModelSource) -> Self {
+        match source {
+            ModelSource::Gateway => Self::Gateway,
+            ModelSource::Login { provider } => Self::Login(*provider),
         }
     }
 }
 
-pub fn policy(provider: &ProviderId) -> Option<&'static ProviderPolicy> {
-    POLICIES.iter().find(|p| p.provider == provider.as_str())
+/// `LOGIN_PAIRS ∩ policy ∖ off`. Rebuilt from the whole off list on every `LoginsOff`, so a later
+/// frame can restore pairs but never add one the release lacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectivePairs(Vec<(LoginProvider, HarnessId)>);
+
+impl EffectivePairs {
+    pub fn new(off: &[LoginProvider]) -> Self {
+        Self::from_policy(login_policy(), off)
+    }
+
+    pub fn from_policy(policy: &LoginPolicy, off: &[LoginProvider]) -> Self {
+        let pairs = LOGIN_PAIRS
+            .iter()
+            .filter(|(p, h)| policy.allows(*p, h) && !off.contains(p))
+            .map(|(p, h)| (*p, HarnessId::parse(*h).expect("LOGIN_PAIRS holds valid harness ids")))
+            .collect();
+        Self(pairs)
+    }
+
+    pub fn allows(&self, provider: LoginProvider, harness: &HarnessId) -> bool {
+        self.0.iter().any(|(p, h)| *p == provider && h == harness)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(LoginProvider, HarnessId)> {
+        self.0.iter()
+    }
 }
 
-pub fn check(harness: &HarnessId, auth: AuthMode, login_provider: Option<&ProviderId>) -> Result<(), BrokerRefusal> {
-    match auth {
-        AuthMode::GatewayApiKey => Ok(()),
-        AuthMode::HarnessLogin => {
-            let provider = login_provider.ok_or_else(|| BrokerRefusal::Unsupported("harness_login needs a provider".into()))?;
-            let p = policy(provider).ok_or_else(|| BrokerRefusal::Unsupported(format!("no policy for {provider}")))?;
-            match p.subscription {
-                SubscriptionUse::Forbidden if p.login_owner != Some(harness.as_str()) => {
-                    Err(BrokerRefusal::ForbiddenByPolicy(format!("a {provider} login is only for {}", p.login_owner.unwrap_or("nobody"))))
+/// Live sessions launched on a login, per provider. `check` reads it; the launch registers under
+/// `launch_gate` and releases when the session ends.
+#[derive(Default)]
+pub struct LiveLogins {
+    by_session: Mutex<HashMap<SessionId, LoginProvider>>,
+}
+
+impl LiveLogins {
+    pub fn register(&self, session: SessionId, provider: LoginProvider) {
+        self.by_session.lock().unwrap_or_else(PoisonError::into_inner).insert(session, provider);
+    }
+
+    pub fn release(&self, session: &SessionId) {
+        self.by_session.lock().unwrap_or_else(PoisonError::into_inner).remove(session);
+    }
+
+    pub fn count(&self, provider: LoginProvider) -> u32 {
+        self.sessions(provider).len() as u32
+    }
+
+    pub fn sessions(&self, provider: LoginProvider) -> Vec<SessionId> {
+        self.by_session.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(_, p)| **p == provider).map(|(s, _)| s.clone()).collect()
+    }
+}
+
+/// The launch decision. Pure: `state` and `models` are the broker's snapshot read at spawn time,
+/// with no network call. The first refusal wins, in this order: the pair, the login's state, the
+/// model, then `max_live`.
+pub fn check(
+    harness: &HarnessId,
+    source: &ModelSource,
+    model: &str,
+    pairs: &EffectivePairs,
+    state: LoginState,
+    models: &[PlanModel],
+    live: &LiveLogins,
+) -> Result<Resolved, LoginRefusal> {
+    let resolved = Resolved::from(source);
+    let Resolved::Login(provider) = resolved else { return Ok(resolved) };
+    if !pairs.allows(provider, harness) {
+        return Err(LoginRefusal::ForbiddenByPolicy);
+    }
+    match state {
+        LoginState::SignedIn => {}
+        LoginState::SignedOut => return Err(LoginRefusal::SignedOut),
+        LoginState::Expired => return Err(LoginRefusal::Expired),
+        LoginState::NotEligible => return Err(LoginRefusal::NotEligible),
+        LoginState::Unavailable => return Err(LoginRefusal::Unavailable),
+        LoginState::NoSandbox => return Err(LoginRefusal::NoSandbox),
+        LoginState::SandboxFailed => return Err(LoginRefusal::SandboxFailed),
+    }
+    if !models.iter().any(|m| m.slug == model) {
+        return Err(LoginRefusal::Unavailable);
+    }
+    let max_live = login_policy().providers.get(&provider).map_or(0, |p| p.max_live);
+    if live.count(provider) >= max_live {
+        return Err(LoginRefusal::Busy);
+    }
+    Ok(resolved)
+}
+
+/// `chatgpt-plan.json`'s `helper_models`: per harness, the plan models its helper calls use.
+fn helper_models(harness: &HarnessId) -> &'static [String] {
+    #[derive(serde::Deserialize)]
+    struct Data {
+        helper_models: BTreeMap<String, Vec<String>>,
+    }
+    static HELPERS: OnceLock<BTreeMap<String, Vec<String>>> = OnceLock::new();
+    let all = HELPERS.get_or_init(|| {
+        serde_json::from_str::<Data>(include_str!("../data/chatgpt-plan.json")).expect("bundled chatgpt-plan.json loads").helper_models
+    });
+    all.get(harness.as_str()).map_or(&[], Vec::as_slice)
+}
+
+/// The grant for a session on `resolved`. A gateway session gets M5.1's grant. A plan session
+/// gets its own plan model, then the harness's configured helper models that `listed` (the
+/// broker's cache) has. A helper the account does not list is left out and logged, because the
+/// session's model already answers for it (§1.5).
+pub fn grant(session: SessionId, harness: HarnessId, resolved: Resolved, model: &str, listed: &[PlanModel]) -> Grant {
+    match resolved {
+        Resolved::Gateway => Grant::gateway(session, harness, model.to_string()),
+        Resolved::Login(_) => {
+            let mut models = vec![model.to_string()];
+            for slug in helper_models(&harness) {
+                if models.contains(slug) {
+                    continue;
                 }
-                SubscriptionUse::Forbidden => Err(BrokerRefusal::Unsupported("harness_login not built (M2)".into())),
-                SubscriptionUse::BrokerOnly => Err(BrokerRefusal::Unsupported("broker not built (M2)".into())),
-                SubscriptionUse::NotOffered => Err(BrokerRefusal::Unsupported(format!("{provider} offers no subscription login"))),
+                if listed.iter().any(|m| &m.slug == slug) {
+                    models.push(slug.clone());
+                } else {
+                    eprintln!("plan_helper_unlisted {slug}");
+                }
             }
+            Grant { session, harness, route: TokenRoute::Plan, models }
         }
     }
 }
@@ -72,29 +162,114 @@ mod tests {
     fn h(s: &str) -> HarnessId {
         HarnessId::parse(s).unwrap()
     }
-    fn p(s: &str) -> ProviderId {
-        ProviderId::parse(s).unwrap()
+    fn plan(slug: &str) -> PlanModel {
+        PlanModel { slug: slug.into(), display_name: slug.into(), context_window: 1, max_output: 1 }
     }
+    fn session() -> SessionId {
+        SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap()
+    }
+    fn full() -> EffectivePairs {
+        EffectivePairs::new(&[])
+    }
+    fn run(harness: &str, pairs: &EffectivePairs, state: LoginState, model: &str, listed: &[&str], live: &LiveLogins) -> Result<Resolved, LoginRefusal> {
+        let models: Vec<PlanModel> = listed.iter().map(|s| plan(s)).collect();
+        check(&h(harness), &ModelSource::Login { provider: LoginProvider::Openai }, model, pairs, state, &models, live)
+    }
+    const OPENAI: Resolved = Resolved::Login(LoginProvider::Openai);
 
     #[test]
-    fn harness_login_anthropic_for_codex_is_forbidden_by_policy() {
-        assert!(matches!(check(&h("codex"), AuthMode::HarnessLogin, Some(&p("anthropic"))), Err(BrokerRefusal::ForbiddenByPolicy(_))));
-    }
-
-    #[test]
-    fn harness_login_anthropic_for_claude_code_is_unsupported_in_m2() {
-        assert_eq!(check(&h("claude-code"), AuthMode::HarnessLogin, Some(&p("anthropic"))), Err(BrokerRefusal::Unsupported("harness_login not built (M2)".into())));
-    }
-
-    #[test]
-    fn harness_login_openai_for_codex_is_unsupported_broker() {
-        assert_eq!(check(&h("codex"), AuthMode::HarnessLogin, Some(&p("openai"))), Err(BrokerRefusal::Unsupported("broker not built (M2)".into())));
-    }
-
-    #[test]
-    fn gateway_api_key_is_allowed_for_every_harness() {
-        for x in ["claude-code", "codex", "dsh", "pi"] {
-            assert_eq!(check(&h(x), AuthMode::GatewayApiKey, None), Ok(()));
+    fn every_pair_in_login_policy_json_is_in_login_pairs() {
+        let mut seen = 0;
+        for (provider, p) in &login_policy().providers {
+            for harness in &p.harnesses {
+                assert!(LOGIN_PAIRS.iter().any(|(lp, lh)| lp == provider && lh == harness), "{provider:?} {harness} is not in LOGIN_PAIRS");
+                seen += 1;
+            }
         }
+        assert_eq!(seen, 3);
+    }
+
+    #[test]
+    fn no_loginsoff_list_makes_the_effective_set_exceed_login_pairs_and_policy() {
+        let ceiling = full();
+        assert_eq!(ceiling.iter().count(), 3);
+        let mut lists: Vec<Vec<LoginProvider>> = vec![vec![]];
+        for _ in 0..3 {
+            let grown: Vec<_> = lists.iter().map(|l| [l.clone(), vec![LoginProvider::Openai]].concat()).collect();
+            lists.extend(grown);
+        }
+        for off in &lists {
+            let eff = EffectivePairs::new(off);
+            for (p, harness) in eff.iter() {
+                assert!(ceiling.allows(*p, harness), "{off:?} added {p:?} {harness}");
+                assert!(!off.contains(p), "{off:?} left {p:?} on");
+            }
+            assert_eq!(eff.iter().count(), if off.is_empty() { 3 } else { 0 }, "{off:?}");
+        }
+        let text = include_str!("../../../packages/protocol/data/login-policy.json").replace(r#""harnesses": ["codex", "pi", "dsh"]"#, r#""harnesses": ["pi"]"#);
+        let narrower = LoginPolicy::parse(&text).unwrap();
+        let eff = EffectivePairs::from_policy(&narrower, &[]);
+        assert_eq!(eff.iter().map(|(_, harness)| harness.as_str()).collect::<Vec<_>>(), ["pi"]);
+    }
+
+    #[test]
+    fn an_openai_login_is_refused_for_claude_code() {
+        let r = run("claude-code", &full(), LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &LiveLogins::default());
+        assert_eq!(r, Err(LoginRefusal::ForbiddenByPolicy));
+    }
+
+    #[test]
+    fn a_pair_outside_the_effective_set_is_forbidden_by_policy() {
+        let live = LiveLogins::default();
+        let off = EffectivePairs::new(&[LoginProvider::Openai]);
+        for harness in ["codex", "pi", "dsh"] {
+            assert_eq!(run(harness, &off, LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &live), Err(LoginRefusal::ForbiddenByPolicy), "{harness}");
+            assert_eq!(run(harness, &full(), LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &live), Ok(OPENAI), "{harness}");
+        }
+    }
+
+    #[test]
+    fn a_login_over_max_live_is_busy() {
+        let live = LiveLogins::default();
+        let max = login_policy().providers[&LoginProvider::Openai].max_live;
+        assert_eq!(max, 4);
+        let sessions: Vec<SessionId> = (0..max).map(|_| session()).collect();
+        for s in &sessions {
+            assert_eq!(run("codex", &full(), LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &live), Ok(OPENAI));
+            live.register(s.clone(), LoginProvider::Openai);
+        }
+        assert_eq!(run("codex", &full(), LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &live), Err(LoginRefusal::Busy));
+        live.release(&sessions[0]);
+        assert_eq!(live.count(LoginProvider::Openai), 3);
+        assert_eq!(run("codex", &full(), LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &live), Ok(OPENAI));
+    }
+
+    #[test]
+    fn a_login_start_whose_model_broker_models_does_not_list_is_unavailable() {
+        let live = LiveLogins::default();
+        assert_eq!(run("pi", &full(), LoginState::SignedIn, "gpt-9", &["gpt-5.5"], &live), Err(LoginRefusal::Unavailable));
+        assert_eq!(run("pi", &full(), LoginState::SignedIn, "gpt-5.5", &[], &live), Err(LoginRefusal::Unavailable));
+    }
+
+    #[test]
+    fn a_login_whose_state_is_not_signed_in_is_refused_with_that_state() {
+        let live = LiveLogins::default();
+        for (state, why) in [
+            (LoginState::SignedOut, LoginRefusal::SignedOut),
+            (LoginState::Expired, LoginRefusal::Expired),
+            (LoginState::NotEligible, LoginRefusal::NotEligible),
+            (LoginState::Unavailable, LoginRefusal::Unavailable),
+            (LoginState::NoSandbox, LoginRefusal::NoSandbox),
+            (LoginState::SandboxFailed, LoginRefusal::SandboxFailed),
+        ] {
+            assert_eq!(run("codex", &full(), state, "gpt-5.5", &["gpt-5.5"], &live), Err(why));
+        }
+    }
+
+    #[test]
+    fn a_gateway_source_resolves_to_the_gateway_whatever_the_login_is() {
+        let off = EffectivePairs::new(&[LoginProvider::Openai]);
+        let r = check(&h("claude-code"), &ModelSource::Gateway, "deepseek-flash", &off, LoginState::SignedOut, &[], &LiveLogins::default());
+        assert_eq!(r, Ok(Resolved::Gateway));
     }
 }

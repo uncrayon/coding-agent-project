@@ -2,11 +2,13 @@
 import type { ForkRef } from "./ForkRef.ts";
 import type { HubCallId } from "./HubCallId.ts";
 import type { LeaseAmount } from "./LeaseAmount.ts";
+import type { LoginCallId } from "./LoginCallId.ts";
 import type { NodeCapabilities } from "./NodeCapabilities.ts";
 import type { NodeEvent } from "./NodeEvent.ts";
 import type { NodeId } from "./NodeId.ts";
 import type { Seq } from "./Seq.ts";
 import type { SessionId } from "./SessionId.ts";
+import type { SetLoginOutcome } from "./SetLoginOutcome.ts";
 import type { JsonValue } from "./JsonValue.ts";
 
-export type NodeToCp = { "t": "hello", protocol: number, node: NodeId, name: string, version: string, capabilities: NodeCapabilities, pending_events: number, } | { "t": "capabilities", capabilities: NodeCapabilities, } | { "t": "events", session: SessionId, events: Array<NodeEvent>, } | { "t": "job_ack", session: SessionId, seq: Seq, result: { ok: true } | { ok: false, reason: string }, } | { "t": "coord", call: HubCallId, session: SessionId, tool: string, args: JsonValue, fork: ForkRef | null, } | { "t": "budget_lease", root: SessionId, want: LeaseAmount, held: LeaseAmount, spent: LeaseAmount, };
+export type NodeToCp = { "t": "hello", protocol: number, node: NodeId, name: string, version: string, capabilities: NodeCapabilities, pending_events: number, } | { "t": "capabilities", capabilities: NodeCapabilities, } | { "t": "events", session: SessionId, events: Array<NodeEvent>, } | { "t": "job_ack", session: SessionId, seq: Seq, result: { ok: true } | { ok: false, reason: string }, } | { "t": "coord", call: HubCallId, session: SessionId, tool: string, args: JsonValue, fork: ForkRef | null, } | { "t": "budget_lease", root: SessionId, want: LeaseAmount, held: LeaseAmount, spent: LeaseAmount, } | { "t": "set_login_result", call: LoginCallId, outcome: SetLoginOutcome, };

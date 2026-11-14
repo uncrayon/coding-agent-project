@@ -14,8 +14,9 @@ local session on the user's Mac Pro. Read this first, then `CLAUDE.md`,
 | M3 agent graph, A2A | Done, verified. | `main` |
 | M4 run anywhere | Done, verified (five fix rounds; see §5). | `main` at `49c9b90` |
 | M5 desktop app (DMG) | Done, verified on Linux, macOS CI green on arm64 and x64. | `main` at `b9a464a` |
-| **M5.1 every device a full client** | **Accepted on Linux, not pushed.** Waiting for the user's go to push (§2). | branch `wip/m5.1` |
-| M5.2 light and ARM | Planned (§4). | |
+| M5.1 every device a full client | Done, verified (§2). | `main` at `d03b2be` |
+| **M5.2 your own logins** | **Phase 1 built on `feat/m5-2-phase1`, hermetic acceptance passed, the live ChatGPT leg waits for the user.** G1 is `GO_GAP provisional` (`docs/M5.2-P0.md`): the user still answers T1's other-tools clause and the 13 standing GAPs. Passed 2026-11-11: `e2e-m5.2` hermetic twice on the Mac and on Linux; `e2e-m5.1`, `e2e-m5`, `e2e-m3` on the Evo; the DMG's `ci-mac-check`; `scripts/e2e/live-keyed.mjs` with real DeepSeek and OpenRouter keys on Codex, Pi and dsh. Next: the user signs in to ChatGPT in the DMG, then P0-L (L1 to L6), U4L, U5 and U6. Phase 2 and 3 are drafts. | `docs/M5.2-PLAN.md` (Phase 1), `docs/M5.2-P0.md`, `docs/M5.2-PHASE2-PLAN.md`, `docs/M5.2-PHASE3-PLAN.md` |
+| M5.3 light and ARM | Planned (§4). | |
 | M6 computer use | Plan written. | `docs/M6-PLAN.md` |
 | M7 high-level mode | Not planned yet. | ARCHITECTURE §9 |
 
@@ -133,7 +134,7 @@ last CI run nearly hit its step limits (DMG packing 20 of 22 min on arm64,
 ## 4. Roadmap (agreed with the user, recorded in ARCHITECTURE §12)
 
 1. **M5.1** every device a full client (§2).
-2. **M5.2 light and ARM:** a headless install of the node and workerd as a
+2. **M5.3 light and ARM:** a headless install of the node and workerd as a
    service (systemd, launchd); linux-arm64 builds; a client-only desktop mode
    that connects to a remote control plane instead of running sidecars;
    memory-based session limits per machine; ARM acceptance under emulation

@@ -2,14 +2,18 @@
 //! allowlist passes through from the node's env, and the profile adds the rest. A harness's
 //! only credential is its session token; no provider key and no node token is in any profile.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use alethio_protocol::{ApprovalFloor, ApprovalModel, AuthMode, Effort, HarnessId, HarnessInfo, HarnessState, ProviderId};
+use alethio_protocol::{ApprovalFloor, ApprovalModel, AuthMode, Effort, HarnessId, HarnessInfo, HarnessState, LoginProvider};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub mod probe;
 
-use crate::auth::{self, BrokerRefusal};
+use crate::auth::Resolved;
+use crate::logins::chatgpt::PlanModel;
 use crate::process::LaunchSpec;
 use crate::tokens::SessionToken;
 
@@ -74,7 +78,8 @@ pub enum LaunchRefusal {
     Unsupported(String),
     /// The tree's approval floor is stricter than this harness can enforce (M3 §1.3).
     FloorUnenforced(ApprovalFloor),
-    Broker(BrokerRefusal),
+    /// A login source has no launch profile yet (S2d); it is never launched as the gateway.
+    NoLoginProfile(LoginProvider),
     UnmappedEffort(Effort),
     RepoMcpConfig(String),
 }
@@ -84,7 +89,7 @@ impl std::fmt::Display for LaunchRefusal {
         match self {
             Self::Unsupported(m) => write!(f, "unsupported harness {m}"),
             Self::FloorUnenforced(fl) => write!(f, "floor_unenforceable {}", serde_json::to_value(fl).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()),
-            Self::Broker(r) => write!(f, "{r}"),
+            Self::NoLoginProfile(p) => write!(f, "no_login_profile {}", serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()),
             Self::UnmappedEffort(e) => write!(f, "unmapped_effort {}", e.as_str()),
             Self::RepoMcpConfig(p) => write!(f, "repo_mcp_config {p}"),
         }
@@ -95,8 +100,8 @@ pub struct LaunchInput<'a> {
     pub harness: &'a HarnessId,
     pub model: &'a str,
     pub effort: Option<Effort>,
-    pub auth: AuthMode,
-    pub login_provider: Option<&'a ProviderId>,
+    /// Settled by `auth::check` before the launch; a login never builds the gateway profile.
+    pub source: Resolved,
     pub paths: &'a HarnessPaths,
     pub home: &'a Path,
     pub cwd: &'a Path,
@@ -109,6 +114,124 @@ pub struct LaunchInput<'a> {
     pub floor: ApprovalFloor,
     /// From the gateway profile; Codex needs it in its model catalog (carry-over d).
     pub context_window: Option<u64>,
+    /// The tree runs under the sandbox profile (§1.9). Codex's own sandbox cannot nest inside it
+    /// (P0-A row 6a), so the profile is Codex's boundary and Codex runs without its own.
+    pub sandboxed: bool,
+    /// A login source's granted models with the broker's metadata, as the grant orders them
+    /// (the session's model, then its helpers); empty on the gateway.
+    pub plan_models: &'a [PlanModel],
+}
+
+/// What `chatgpt-plan.json` says about the slugs a plan profile writes (§1.5 and G1's §1.5).
+#[derive(Deserialize)]
+struct PlanData {
+    model_defaults: BTreeMap<String, SlugDefaults>,
+    tool_shape_flags: BTreeMap<String, Vec<String>>,
+    dsh_patch_path: String,
+}
+
+#[derive(Deserialize)]
+struct SlugDefaults {
+    context_window: u64,
+    max_output: u64,
+    /// Pi's `thinkingLevelMap` for the slug without its `null`s: each level it offers and the
+    /// value that level sends.
+    thinking_level_map: BTreeMap<String, String>,
+}
+
+static PLAN_DATA: LazyLock<PlanData> = LazyLock::new(|| serde_json::from_str(include_str!("../data/chatgpt-plan.json")).expect("bundled chatgpt-plan.json loads"));
+
+/// pi-ai's thinking levels, least to most.
+const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The compat flags a plan profile copies from Pi's table. `supportsMidConvoEffort` is never one:
+/// the shaper drops the `configuration_update` items it sends, so the effort would fall to the
+/// default unseen.
+const TOOL_FLAGS: [&str; 2] = ["supportsAdditionalTools", "supportsMidConvoSystemMessages"];
+
+/// The slugs Codex 0.165.0 bundles model metadata for; any other slug falls back to generic
+/// metadata (P0-A row 19), so it gets a catalog entry.
+pub const CODEX_BUNDLED: [&str; 12] = [
+    "codex-auto-review",
+    "gpt-5.5",
+    "gpt-5.6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-daybreak-blue-latest",
+    "gpt-daybreak-red-latest",
+];
+
+/// The levels Codex's `model_reasoning_effort` takes.
+const CODEX_LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The route name dsh's patch declares for the plan.
+const DSH_PLAN_ROUTE: &str = "alethio-chatgpt";
+
+/// The route name dsh's patch declares for a gateway model dsh's own DeepSeek route lacks.
+const DSH_GATEWAY_ROUTE: &str = "alethio";
+
+/// The models dsh 0.2.1-rc.5's `deepseek-official` route offers on an endpoint other than
+/// DeepSeek's own; it refuses any other model option.
+pub const DSH_DEEPSEEK_MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-pro"];
+
+/// What dsh's gateway efforts send on the Responses wire; `max` is `xhigh`, as Codex sends it.
+const DSH_GATEWAY_EFFORTS: [(&str, &str); 3] = [("low", "low"), ("high", "high"), ("max", "xhigh")];
+
+/// One granted plan model as a plan profile writes it.
+struct PlanSlug<'a> {
+    slug: &'a str,
+    name: &'a str,
+    context_window: u64,
+    max_output: u64,
+    levels: &'static BTreeMap<String, String>,
+    flags: Vec<&'static str>,
+}
+
+impl PlanSlug<'_> {
+    /// The level name a harness takes for `e`, when the slug offers one: `Max` is the slug's
+    /// `max`, else its `xhigh`.
+    fn level(&self, e: Effort) -> Option<&'static str> {
+        let wanted: &[&'static str] = match e {
+            Effort::Low => &["low"],
+            Effort::Medium => &["medium"],
+            Effort::High => &["high"],
+            Effort::Max => &["max", "xhigh"],
+        };
+        wanted.iter().copied().find(|l| self.levels.contains_key(*l))
+    }
+
+    /// pi-ai's `thinkingLevelMap`: every level, `null` where the slug offers none, so an `off`
+    /// the slug lacks sends no reasoning field.
+    fn thinking_level_map(&self) -> Value {
+        LEVELS.iter().map(|l| (l.to_string(), self.levels.get(*l).map_or(Value::Null, |w| json!(w)))).collect::<serde_json::Map<_, _>>().into()
+    }
+}
+
+/// The session's model first, then the other granted models, each with the broker's limits, or
+/// `model_defaults`' when the broker's listing lacks the slug.
+fn plan_slugs<'a>(i: &'a LaunchInput) -> Vec<PlanSlug<'a>> {
+    let data = &*PLAN_DATA;
+    let fallback = &data.model_defaults["*"];
+    std::iter::once(i.model)
+        .chain(i.plan_models.iter().map(|m| m.slug.as_str()).filter(|s| *s != i.model))
+        .map(|slug| {
+            let defaults = data.model_defaults.get(slug).unwrap_or(fallback);
+            let listed = i.plan_models.iter().find(|m| m.slug == slug);
+            PlanSlug {
+                slug,
+                name: listed.map_or(slug, |m| m.display_name.as_str()),
+                context_window: listed.map_or(defaults.context_window, |m| m.context_window),
+                max_output: listed.map_or(defaults.max_output, |m| m.max_output),
+                levels: &defaults.thinking_level_map,
+                flags: TOOL_FLAGS.into_iter().filter(|f| data.tool_shape_flags.get(slug).is_some_and(|fs| fs.iter().any(|x| x == f))).collect(),
+            }
+        })
+        .collect()
 }
 
 /// The floors each harness enforces through its launch config (M3 P0). A floor is a minimum:
@@ -154,6 +277,23 @@ struct Profile {
     /// The second argument is a scratch dir for anything a version command writes.
     versions: fn(&HarnessPaths, &Path) -> Versions,
     build: fn(&LaunchInput, Option<&str>) -> Built,
+    /// The profile on a login source. A harness without one is refused rather than launched as
+    /// the gateway.
+    plan: Option<PlanProfile>,
+}
+
+struct PlanProfile {
+    /// The granted models, the session's first, and the effort's harness-side value.
+    build: fn(&LaunchInput, &[PlanSlug], Option<&str>) -> Built,
+    efforts: PlanEfforts,
+}
+
+/// Where a plan launch maps its effort.
+enum PlanEfforts {
+    /// The profile's `efforts` table, as on the gateway.
+    Table,
+    /// The levels the session's slug offers (G1's §1.5): the harness refuses any other.
+    Slug,
 }
 
 fn pkg_version(p: &Path) -> Option<String> {
@@ -203,46 +343,82 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
     }
 }
 
-/// One catalog entry for the session model, so Codex has its metadata (carry-over d). The base
-/// instructions are the ones Codex 0.165.0 sends under its fallback metadata, byte for byte.
-fn codex_catalog(model: &str, context_window: u64) -> String {
-    let levels: Vec<Value> = ["low", "medium", "high", "xhigh"].iter().map(|e| json!({ "effort": e, "description": e })).collect();
-    let entry = json!({
-        "slug": model, "display_name": model, "supported_reasoning_levels": levels, "shell_type": "shell_command",
-        "visibility": "list", "supported_in_api": true, "priority": 1, "support_verbosity": false,
-        "truncation_policy": { "mode": "tokens", "limit": 10000 }, "experimental_supported_tools": [],
-        "context_window": context_window, "base_instructions": CODEX_BASE_INSTRUCTIONS,
-    });
-    format!("{}\n", json!({ "models": [entry] }))
+/// One model in Codex's catalog: slug, display name, context window and reasoning levels.
+type CatalogEntry<'a> = (&'a str, &'a str, u64, Vec<&'a str>);
+
+/// Catalog entries so Codex has each model's metadata (carry-over d). The base instructions are
+/// the ones Codex 0.165.0 sends under its fallback metadata, byte for byte.
+fn codex_catalog(entries: &[CatalogEntry]) -> String {
+    let models: Vec<Value> = entries
+        .iter()
+        .map(|(slug, name, context_window, levels)| {
+            let levels: Vec<Value> = levels.iter().map(|e| json!({ "effort": e, "description": e })).collect();
+            json!({
+                "slug": slug, "display_name": name, "supported_reasoning_levels": levels, "shell_type": "shell_command",
+                "visibility": "list", "supported_in_api": true, "priority": 1, "support_verbosity": false,
+                "truncation_policy": { "mode": "tokens", "limit": 10000 }, "experimental_supported_tools": [],
+                "context_window": context_window, "base_instructions": CODEX_BASE_INSTRUCTIONS,
+            })
+        })
+        .collect();
+    format!("{}\n", json!({ "models": models }))
 }
 
-fn codex_config(i: &LaunchInput, effort: Option<&str>) -> String {
+/// Codex's session mode (an `AgentMode` of codex-acp, which sends its approval policy and sandbox
+/// on every turn) with the approval policy and sandbox mode that mode stands for. Under the
+/// profile Codex asks for no approval, and the profile denies what a person would have refused.
+struct CodexMode {
+    id: &'static str,
+    approval: &'static str,
+    sandbox: &'static str,
+}
+
+fn codex_mode(i: &LaunchInput) -> CodexMode {
+    if i.sandboxed {
+        CodexMode { id: "agent-full-access", approval: "never", sandbox: "danger-full-access" }
+    } else {
+        CodexMode { id: "workspace-write", approval: "on-request", sandbox: "workspace-write" }
+    }
+}
+
+/// `catalog`: a `model-catalog.json` is written beside the config. `plan`: the provider takes
+/// OpenAI's recipe for a custom plan provider (P0-A row 12).
+fn codex_config(i: &LaunchInput, effort: Option<&str>, catalog: bool, plan: bool) -> String {
     let mut t = toml::Table::new();
     t.insert("model".into(), i.model.into());
     t.insert("model_provider".into(), "alethio".into());
     if let Some(e) = effort {
         t.insert("model_reasoning_effort".into(), e.into());
     }
-    t.insert("approval_policy".into(), "on-request".into());
-    t.insert("sandbox_mode".into(), "workspace-write".into());
+    t.insert("approval_policy".into(), codex_mode(i).approval.into());
+    t.insert("sandbox_mode".into(), codex_mode(i).sandbox.into());
     let mut provider = toml::Table::new();
     provider.insert("name".into(), "alethio".into());
     provider.insert("base_url".into(), format!("{}/openai/v1", i.local).into());
     provider.insert("env_key".into(), "ALETHIO_GATEWAY_TOKEN".into());
     provider.insert("wire_api".into(), "responses".into());
+    if plan {
+        provider.insert("supports_websockets".into(), false.into());
+        provider.insert("requires_openai_auth".into(), false.into());
+    }
     let mut providers = toml::Table::new();
     providers.insert("alethio".into(), provider.into());
     t.insert("model_providers".into(), providers.into());
+    // Codex 0.165 otherwise exports metrics to ab.chatgpt.com once analytics is on, and syncs
+    // OpenAI's curated plugins from chatgpt.com and github.com at startup, on any provider.
+    t.insert("analytics".into(), toml::Table::from_iter([("enabled".to_string(), false.into())]).into());
     let mut features = toml::Table::new();
-    features.insert("shell_snapshot".into(), false.into());
+    for f in ["shell_snapshot", "plugins"] {
+        features.insert(f.into(), false.into());
+    }
     t.insert("features".into(), features.into());
-    if i.context_window.is_some() {
+    if catalog {
         t.insert("model_catalog_json".into(), s(&i.home.join(".codex/model-catalog.json")).into());
     }
     toml::to_string(&t).expect("toml")
 }
 
-fn codex(i: &LaunchInput, effort: Option<&str>) -> Built {
+fn codex_with(i: &LaunchInput, effort: Option<&str>, catalog: Option<String>, plan: bool) -> Built {
     Built {
         program: i.paths.node_bin.clone(),
         args: vec![s(&nm(i.paths, "codex", "@agentclientprotocol/codex-acp").join("dist/index.js"))],
@@ -250,43 +426,139 @@ fn codex(i: &LaunchInput, effort: Option<&str>) -> Built {
             ("CODEX_HOME", s(&i.home.join(".codex"))),
             ("ALETHIO_GATEWAY_TOKEN", i.token.expose().into()),
             ("NO_BROWSER", "1".into()),
-            ("INITIAL_AGENT_MODE", "workspace-write".into()),
+            ("INITIAL_AGENT_MODE", codex_mode(i).id.into()),
         ],
-        home_files: [HomeFile { path: ".codex/config.toml".into(), content: codex_config(i, effort) }]
+        home_files: [HomeFile { path: ".codex/config.toml".into(), content: codex_config(i, effort, catalog.is_some(), plan) }]
             .into_iter()
-            .chain(i.context_window.map(|w| HomeFile { path: ".codex/model-catalog.json".into(), content: codex_catalog(i.model, w) }))
+            .chain(catalog.map(|content| HomeFile { path: ".codex/model-catalog.json".into(), content }))
             .collect(),
         acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config: vec![], rename: true },
     }
 }
 
+fn codex(i: &LaunchInput, effort: Option<&str>) -> Built {
+    let catalog = i.context_window.map(|w| codex_catalog(&[(i.model, i.model, w, vec!["low", "medium", "high", "xhigh"])]));
+    codex_with(i, effort, catalog, false)
+}
+
+/// The real slug, the plan provider flags, and a catalog entry for each granted slug Codex does
+/// not bundle (G1's §1.5).
+fn codex_plan(i: &LaunchInput, slugs: &[PlanSlug], effort: Option<&str>) -> Built {
+    let entries: Vec<CatalogEntry> = slugs
+        .iter()
+        .filter(|m| !CODEX_BUNDLED.contains(&m.slug))
+        .map(|m| (m.slug, m.name, m.context_window, CODEX_LEVELS.into_iter().filter(|l| m.levels.contains_key(*l)).collect()))
+        .collect();
+    codex_with(i, effort, (!entries.is_empty()).then(|| codex_catalog(&entries)), true)
+}
+
+/// A DeepSeek model goes over dsh's own route to the gateway's Messages wire, any other gateway
+/// model over a patched route to its Responses wire.
 fn dsh(i: &LaunchInput, effort: Option<&str>) -> Built {
+    if !DSH_DEEPSEEK_MODELS.contains(&i.model) {
+        let efforts: serde_json::Map<String, Value> = DSH_GATEWAY_EFFORTS.iter().map(|(l, w)| (l.to_string(), json!(w))).collect();
+        let mut model = json!({ "id": i.model, "name": i.model, "reasoningEfforts": efforts });
+        if let Some(w) = i.context_window {
+            model["contextWindow"] = json!(w);
+        }
+        return dsh_routed(i, DSH_GATEWAY_ROUTE, vec![model], effort);
+    }
     let mut config = vec![("model".to_string(), json!(serde_json::to_string(&["deepseek-official", i.model]).expect("json")))];
     if let Some(e) = effort {
         config.push(("reasoning_effort".into(), json!(e)));
     }
+    let mut env = dsh_env(i);
+    env.extend([("DEEPSEEK_BASE_URL", format!("{}/anthropic", i.local)), ("DEEPSEEK_API_KEY", i.token.expose().into())]);
     Built {
         program: i.paths.node_bin.clone(),
-        args: vec![s(&nm(i.paths, "dsh", "@deepseek-ai/dsh").join("lib/bin.js")), "--profile".into(), "acp".into()],
-        env: vec![
-            ("DSH_HOME", s(&i.home.join(".dsh"))),
-            ("DSH_AGENTS_HOME", s(&i.home.join(".agents"))),
-            ("DSH_TELEMETRY_DISABLED", "1".into()),
-            ("DEEPSEEK_BASE_URL", format!("{}/anthropic", i.local)),
-            ("DEEPSEEK_API_KEY", i.token.expose().into()),
-        ],
+        args: dsh_args(i),
+        env,
         home_files: vec![],
         acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config, rename: false },
     }
 }
 
+fn dsh_args(i: &LaunchInput) -> Vec<String> {
+    vec![s(&nm(i.paths, "dsh", "@deepseek-ai/dsh").join("lib/bin.js")), "--profile".into(), "acp".into()]
+}
+
+/// dsh's own variables. Under the profile dsh's own Seatbelt confinement of each shell call cannot
+/// nest, and dsh then refuses the call, so it runs `danger-full-access` and the profile confines it,
+/// as Codex does (P0-A row 6a). dsh's modes govern files only, so no network limit is lost.
+fn dsh_env(i: &LaunchInput) -> Vec<(&'static str, String)> {
+    let mut env = vec![("DSH_HOME", s(&i.home.join(".dsh"))), ("DSH_AGENTS_HOME", s(&i.home.join(".agents"))), ("DSH_TELEMETRY_DISABLED", "1".into())];
+    if i.sandboxed {
+        env.push(("DSH_PERMISSION_MODE", "danger-full-access".into()));
+    }
+    env
+}
+
+/// dsh's `alethio-chatgpt` route to the gateway's plan route (§1.5). Each slug's efforts come
+/// from its thinking levels; an `off` the slug lacks stays undeclared, which dsh turns into "send
+/// no reasoning field". The patch carries no compat flags: dsh 0.2.1-rc.5 refuses
+/// `supportsAdditionalTools` and `supportsMidConvoSystemMessages` on a route it does not ship, and
+/// then cannot start the session, so dsh's tools stay bare.
+fn dsh_plan(i: &LaunchInput, slugs: &[PlanSlug], effort: Option<&str>) -> Built {
+    let models: Vec<Value> = slugs
+        .iter()
+        .map(|m| {
+            let efforts: serde_json::Map<String, Value> = LEVELS.iter().filter_map(|l| m.levels.get(*l).map(|w| (l.to_string(), json!(w)))).collect();
+            let reasoning = if efforts.keys().any(|l| l != "off") { Value::Object(efforts) } else { json!(false) };
+            json!({ "id": m.slug, "name": m.name, "contextWindow": m.context_window, "reasoningEfforts": reasoning })
+        })
+        .collect();
+    dsh_routed(i, DSH_PLAN_ROUTE, models, effort)
+}
+
+/// dsh on `route`, a pi-ai route its patch declares to the gateway's Responses wire under the
+/// session token, with `models` (the session's first).
+fn dsh_routed(i: &LaunchInput, route: &str, models: Vec<Value>, effort: Option<&str>) -> Built {
+    let providers = json!({ route: { "apiKeyEnv": "ALETHIO_GATEWAY_TOKEN", "api": "openai-responses", "baseURL": format!("{}/openai/v1", i.local), "models": models } });
+    let patch = json!([{ "id": "llm-pi-ai", "config": { "providers": providers } }]);
+    let mut config = vec![("model".to_string(), json!(serde_json::to_string(&[route, i.model]).expect("json")))];
+    if let Some(e) = effort {
+        config.push(("reasoning_effort".into(), json!(e)));
+    }
+    let patch_path = PLAN_DATA.dsh_patch_path.strip_prefix("<home>/").expect("dsh_patch_path is under <home>");
+    let mut env = dsh_env(i);
+    env.push(("ALETHIO_GATEWAY_TOKEN", i.token.expose().into()));
+    Built {
+        program: i.paths.node_bin.clone(),
+        args: dsh_args(i),
+        env,
+        // JSON is YAML, and dsh reads it as such.
+        home_files: vec![HomeFile { path: patch_path.into(), content: format!("{}\n", serde_json::to_string_pretty(&patch).expect("json")) }],
+        acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config, rename: false },
+    }
+}
+
 fn pi(i: &LaunchInput, effort: Option<&str>) -> Built {
+    pi_with(i, effort, vec![json!({ "id": i.model, "name": i.model, "reasoning": true, "contextWindow": 128000, "maxTokens": 8192 })])
+}
+
+/// One entry per granted slug under its real slug, with the broker's limits, the slug's thinking
+/// levels and the tool-shape flags Pi's own table gives it (§1.5, G1's §1.5).
+fn pi_plan(i: &LaunchInput, slugs: &[PlanSlug], effort: Option<&str>) -> Built {
+    let models = slugs
+        .iter()
+        .map(|m| {
+            let mut e = json!({ "id": m.slug, "name": m.name, "reasoning": !m.levels.is_empty(), "thinkingLevelMap": m.thinking_level_map(), "contextWindow": m.context_window, "maxTokens": m.max_output });
+            if !m.flags.is_empty() {
+                e["compat"] = m.flags.iter().map(|f| (f.to_string(), json!(true))).collect::<serde_json::Map<_, _>>().into();
+            }
+            e
+        })
+        .collect();
+    pi_with(i, effort, models)
+}
+
+fn pi_with(i: &LaunchInput, effort: Option<&str>, models: Vec<Value>) -> Built {
     let pretty = |v: Value| format!("{}\n", serde_json::to_string_pretty(&v).expect("json"));
     let models = json!({ "providers": { "alethio": {
         "baseUrl": format!("{}/openai/v1", i.local),
         "api": "openai-responses",
         "apiKey": "$ALETHIO_GATEWAY_TOKEN",
-        "models": [{ "id": i.model, "name": i.model, "reasoning": true, "contextWindow": 128000, "maxTokens": 8192 }],
+        "models": models,
     }}});
     let mut settings = json!({ "defaultProvider": "alethio", "defaultModel": i.model, "quietStartup": true, "skills": [s(&i.cwd.join(".agents/skills")), s(&i.home.join(".pi/agent/skills"))] });
     if let Some(e) = effort {
@@ -307,7 +579,8 @@ fn pi(i: &LaunchInput, effort: Option<&str>) -> Built {
 }
 
 /// The Claude profile under a shell that leaves a background `sleep` in the harness group,
-/// so a test can see whether the whole group dies.
+/// so a test can see whether the whole group dies. It also launches on a login source, so the
+/// session lifecycle can be tested before the real plan profiles exist.
 #[cfg(feature = "test-auto-allow")]
 fn test_panic(i: &LaunchInput, effort: Option<&str>) -> Built {
     let mut b = claude_code(i, effort);
@@ -334,6 +607,7 @@ const PROFILES: &[Profile] = &[
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
         versions: |p, tmp| (claude_version(&p.claude_bin, tmp), pkg_version(&nm(p, "claude-code", "@agentclientprotocol/claude-agent-acp/package.json"))),
         build: claude_code,
+        plan: None,
     },
     Profile {
         id: "codex",
@@ -343,6 +617,7 @@ const PROFILES: &[Profile] = &[
         entry: "codex/node_modules/@agentclientprotocol/codex-acp/dist/index.js",
         versions: |p, _| (codex_version(p), pkg_version(&nm(p, "codex", "@agentclientprotocol/codex-acp/package.json"))),
         build: codex,
+        plan: Some(PlanProfile { build: codex_plan, efforts: PlanEfforts::Table }),
     },
     Profile {
         id: "dsh",
@@ -355,6 +630,7 @@ const PROFILES: &[Profile] = &[
             (v.clone(), v)
         },
         build: dsh,
+        plan: Some(PlanProfile { build: dsh_plan, efforts: PlanEfforts::Slug }),
     },
     Profile {
         id: "pi",
@@ -364,6 +640,7 @@ const PROFILES: &[Profile] = &[
         entry: "pi/node_modules/pi-acp/dist/index.js",
         versions: |p, _| (pkg_version(&nm(p, "pi", "@earendil-works/pi-coding-agent/package.json")), pkg_version(&nm(p, "pi", "pi-acp/package.json"))),
         build: pi,
+        plan: Some(PlanProfile { build: pi_plan, efforts: PlanEfforts::Slug }),
     },
     #[cfg(feature = "test-auto-allow")]
     Profile {
@@ -374,6 +651,7 @@ const PROFILES: &[Profile] = &[
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
         versions: |_, _| (None, None),
         build: test_panic,
+        plan: Some(PlanProfile { build: |i, _, e| test_panic(i, e), efforts: PlanEfforts::Table }),
     },
 ];
 
@@ -396,18 +674,22 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     if !enforces(i.harness, i.floor) {
         return Err(LaunchRefusal::FloorUnenforced(i.floor));
     }
-    auth::check(i.harness, i.auth, i.login_provider).map_err(LaunchRefusal::Broker)?;
-    if i.auth != AuthMode::GatewayApiKey {
-        return Err(LaunchRefusal::Broker(BrokerRefusal::Unsupported("harness_login not built (M2)".into())));
-    }
-    let effort = match i.effort {
-        None => None,
-        Some(e) => Some(p.efforts.iter().find(|(x, _)| *x == e).map(|(_, v)| *v).ok_or(LaunchRefusal::UnmappedEffort(e))?),
+    let plan = match i.source {
+        Resolved::Gateway => None,
+        Resolved::Login(provider) => Some((p.plan.as_ref().ok_or(LaunchRefusal::NoLoginProfile(provider))?, plan_slugs(i))),
+    };
+    let effort = match (i.effort, &plan) {
+        (None, _) => None,
+        (Some(e), Some((PlanProfile { efforts: PlanEfforts::Slug, .. }, slugs))) => Some(slugs[0].level(e).ok_or(LaunchRefusal::UnmappedEffort(e))?),
+        (Some(e), _) => Some(p.efforts.iter().find(|(x, _)| *x == e).map(|(_, v)| *v).ok_or(LaunchRefusal::UnmappedEffort(e))?),
     };
     if let Some(f) = p.refuse_repo_files.iter().find(|f| std::fs::symlink_metadata(i.cwd.join(f)).is_ok()) {
         return Err(LaunchRefusal::RepoMcpConfig(f.to_string()));
     }
-    let b = (p.build)(i, effort);
+    let b = match &plan {
+        None => (p.build)(i, effort),
+        Some((pp, slugs)) => (pp.build)(i, slugs, effort),
+    };
     let mut env: Vec<(String, String)> = BASE_ALLOW
         .iter()
         .chain(PROXY_ALLOW.iter())
@@ -448,6 +730,7 @@ fn info(p: &Profile, paths: &HarnessPaths, models: &[String], tmp: &Path) -> Har
         approval_model: p.approval,
         auth: AuthMode::GatewayApiKey,
         probe: None,
+        logins: Vec::new(),
     }
 }
 

@@ -25,7 +25,7 @@ async fn serve(trusted_pid: Option<i32>) -> (String, Arc<Store>, SessionId, Stri
     let in_group = session.clone();
     let check = PeerCheck { groups: Arc::new(move || vec![(in_group.clone(), 1)]), trusted_pid };
     let server = local_http::bind(0, tokens.clone(), gateway, hub, Some(check)).await.unwrap();
-    let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into() }).expose().to_string();
+    let token = tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("codex").unwrap(), "deepseek-flash".into())).expose().to_string();
     (format!("http://{}", server.addr), store, session, token, dir)
 }
 

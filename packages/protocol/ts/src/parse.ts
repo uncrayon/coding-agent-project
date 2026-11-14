@@ -8,6 +8,7 @@
 // - A node event outside the node allow-list is `forbidden`.
 
 import type * as P from "./generated/index.ts";
+import { LOGIN_PROVIDERS, loginPairAllowed } from "./login-policy.ts";
 
 export type ParseErrorCode = "malformed" | "too_large" | "forbidden";
 export type Parsed<T> = { ok: true; value: T } | { ok: false; code: ParseErrorCode; message: string };
@@ -279,6 +280,95 @@ function harnessProbe(v: unknown, p: string): P.HarnessProbe {
   };
 }
 
+const loginProvider = oneOf<P.LoginProvider>(LOGIN_PROVIDERS);
+const loginState = oneOf<P.LoginState>(["signed_in", "signed_out", "expired", "not_eligible", "unavailable", "no_sandbox", "sandbox_failed"]);
+const loginRefusal = oneOf<P.LoginRefusal>([
+  "forbidden_by_policy",
+  "node_too_old",
+  "busy",
+  "signed_out",
+  "expired",
+  "not_eligible",
+  "unavailable",
+  "no_sandbox",
+  "sandbox_failed",
+  "unsandboxed_sessions_live",
+  "already_signed_in",
+  "locked",
+]);
+const capScope = oneOf<P.CapScope>(["turn", "hour"]);
+const loginDetail = oneOf<P.LoginDetail>(["locked", "key_gone", "refresh_stopped", "backoff", "revoke_failed"]);
+const loginCallId = branded<P.LoginCallId>("LoginCallId", (s) => ULID.test(s));
+
+function modelSource(v: unknown, p: string): P.ModelSource {
+  const o = obj(v, p);
+  const kind = str(o.kind, `${p}.kind`);
+  switch (kind) {
+    case "gateway":
+      return { kind };
+    case "login":
+      return { kind, provider: loginProvider(o.provider, `${p}.provider`) };
+    default:
+      return fail(`${p}.kind`, `unknown model source ${JSON.stringify(kind)}`);
+  }
+}
+
+function loginFailure(v: unknown, p: string): P.LoginFailure {
+  const o = obj(v, p);
+  const kind = str(o.kind, `${p}.kind`);
+  switch (kind) {
+    case "expired":
+    case "signed_out":
+    case "off":
+    case "sandbox_failed":
+    case "not_eligible":
+    case "unavailable":
+      return { kind };
+    case "rate_limited":
+      return { kind, until: nullable(o.until, `${p}.until`, timestamp) };
+    case "call_cap":
+      return { kind, scope: capScope(o.scope, `${p}.scope`), until: nullable(o.until, `${p}.until`, timestamp) };
+    case "unsupported_request":
+      return { kind, param: str(o.param, `${p}.param`) };
+    default:
+      return fail(`${p}.kind`, `unknown login failure ${JSON.stringify(kind)}`);
+  }
+}
+
+function loginAction(v: unknown, p: string): P.LoginAction {
+  const o = obj(v, p);
+  const kind = str(o.kind, `${p}.kind`);
+  if (kind === "sign_out" || kind === "check") return { kind };
+  return fail(`${p}.kind`, `unknown login action ${JSON.stringify(kind)}`);
+}
+
+function setLoginOutcome(v: unknown, p: string): P.SetLoginOutcome {
+  const o = obj(v, p);
+  const kind = str(o.kind, `${p}.kind`);
+  switch (kind) {
+    case "ok":
+      return { kind, revoke_failed: o.revoke_failed === undefined ? false : bool(o.revoke_failed, `${p}.revoke_failed`) };
+    case "refused":
+      return { kind, why: loginRefusal(o.why, `${p}.why`) };
+    default:
+      return fail(`${p}.kind`, `unknown login outcome ${JSON.stringify(kind)}`);
+  }
+}
+
+/** A harness's offers: every pair is in the login policy, a provider is offered once, and `models` is empty exactly when the state is not `signed_in`. */
+function loginOffers(v: unknown, p: string, harness: P.HarnessId): P.LoginOffer[] {
+  const offers = arr(v, p, (x, xp): P.LoginOffer => {
+    const o = obj(x, xp);
+    return { provider: loginProvider(o.provider, `${xp}.provider`), state: loginState(o.state, `${xp}.state`), models: arr(o.models, `${xp}.models`, str) };
+  });
+  offers.forEach((offer, i) => {
+    if (!loginPairAllowed(offer.provider, harness)) fail(`${p}[${i}]`, `the login policy has no ${offer.provider} on ${harness}`);
+    if (offers.slice(0, i).some((o) => o.provider === offer.provider)) fail(`${p}[${i}]`, `${offer.provider} is offered twice`);
+    if ((offer.state === "signed_in") === (offer.models.length === 0)) fail(`${p}[${i}]`, "models must be non-empty exactly when the state is signed_in");
+  });
+  return offers;
+}
+
 function capabilities(v: unknown, path: string): P.NodeCapabilities {
   const o = obj(v, path);
   const g = obj(o.gateway, `${path}.gateway`);
@@ -289,8 +379,10 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
     os: str(o.os, `${path}.os`),
     harnesses: arr(o.harnesses, `${path}.harnesses`, (h, p): P.HarnessInfo => {
       const x = obj(h, p);
+      const id = harnessId(x.id, `${p}.id`);
+      const logins = x.logins === undefined ? [] : loginOffers(x.logins, `${p}.logins`, id);
       return pick({
-        id: harnessId(x.id, `${p}.id`),
+        id,
         version: str(x.version, `${p}.version`),
         adapter_version: str(x.adapter_version, `${p}.adapter_version`),
         models: arr(x.models, `${p}.models`, str),
@@ -300,7 +392,8 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
         approval_model: oneOf<P.ApprovalModel>(["per_tool", "escalation_only", "none"])(x.approval_model, `${p}.approval_model`),
         auth: oneOf<P.AuthMode>(["gateway_api_key", "harness_login"])(x.auth, `${p}.auth`),
         probe: nullable(x.probe, `${p}.probe`, harnessProbe),
-      }, ["probe"]);
+        logins: logins.length === 0 ? undefined : logins,
+      }, ["probe", "logins"]);
     }),
     gateway: {
       models: arr(g.models, `${path}.gateway.models`, (m, p): P.GatewayModel => {
@@ -536,6 +629,14 @@ function credentialView(v: unknown): P.CredentialView {
       return fail("$.t", `unknown credential view ${JSON.stringify(t)}`);
   }
 }
+function signIn(v: unknown, p: string): P.SignIn {
+  const o = obj(v, p);
+  const t = str(o.t, `${p}.t`);
+  if (t === "browser") return { t, url: str(o.url, `${p}.url`) };
+  if (t === "idle") return { t };
+  return fail(`${p}.t`, `unknown sign-in ${JSON.stringify(t)}`);
+}
+
 const phoneState = oneOf<P.PhoneState>(["unpaired", "paired", "locked"]);
 
 function approvalDecision(v: unknown, path: string): P.ApprovalDecision {
@@ -748,8 +849,9 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
         stop_reason: nullable(o.stop_reason, `${p}.stop_reason`, str),
         detail: nullable(o.detail, `${p}.detail`, str),
         turn: nullable(o.turn, `${p}.turn`, uint),
+        login: nullable(o.login, `${p}.login`, loginFailure),
       },
-      ["stop_reason", "detail", "turn"],
+      ["stop_reason", "detail", "turn", "login"],
     );
   }],
   ["harness_update", (v, p): P.HarnessUpdate => {
@@ -762,7 +864,7 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
   }],
   ["model_call", (v, p): P.ModelCall => {
     const o = obj(v, p);
-    return {
+    return pick({
       call_id: modelCallId(o.call_id, `${p}.call_id`),
       wire: oneOf<P.Wire>(["anthropic_messages", "openai_responses"])(o.wire, `${p}.wire`),
       provider: providerId(o.provider, `${p}.provider`),
@@ -806,7 +908,8 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
       request_bytes: uint(o.request_bytes, `${p}.request_bytes`),
       response_bytes: uint(o.response_bytes, `${p}.response_bytes`),
       error: nullable(o.error, `${p}.error`, str),
-    };
+      upstream_request_id: nullable(o.upstream_request_id, `${p}.upstream_request_id`, str),
+    }, ["upstream_request_id"]);
   }],
   ["mcp_call", (v, p): P.McpCall => {
     const o = obj(v, p);
@@ -958,7 +1061,12 @@ const BODIES = new Map<string, (v: unknown, path: string) => unknown>([
       node: nodeId(o.node, `${p}.node`),
       previous: nullable(o.previous, `${p}.previous`, nodeId),
       reason: oneOf<P.PlacementReason>(["requested", "same_as_spawner", "capability", "moved_offline"])(o.reason, `${p}.reason`),
-      need: { harness: harnessId(n.harness, `${p}.need.harness`), model: str(n.model, `${p}.need.model`), provider: workspaceProvider(n.provider, `${p}.need.provider`) },
+      need: {
+        harness: harnessId(n.harness, `${p}.need.harness`),
+        model: str(n.model, `${p}.need.model`),
+        provider: workspaceProvider(n.provider, `${p}.need.provider`),
+        source: n.source === undefined ? { kind: "gateway" } : modelSource(n.source, `${p}.need.source`),
+      },
       candidates: arr(o.candidates, `${p}.candidates`, (c, cp): P.PlacementCandidate => {
         const x = obj(c, cp);
         return {
@@ -1111,6 +1219,8 @@ function nodeToCp(v: unknown): P.NodeToCp {
       };
     case "budget_lease":
       return { t, root: sessionId(o.root, "$.root"), want: leaseAmount(o.want, "$.want"), held: leaseAmount(o.held, "$.held"), spent: leaseAmount(o.spent, "$.spent") };
+    case "set_login_result":
+      return { t, call: loginCallId(o.call, "$.call"), outcome: setLoginOutcome(o.outcome, "$.outcome") };
     default:
       return fail("$.t", `unknown frame ${JSON.stringify(t)}`);
   }
@@ -1155,7 +1265,8 @@ function job(v: unknown, path: string): P.Job {
         repo: repoRef(o.repo, `${path}.repo`),
         registry: registrySnapshot(o.registry, `${path}.registry`),
         agent: nullable(o.agent, `${path}.agent`, agentSetup),
-      }, ["agent"]);
+        source: nullable(o.source, `${path}.source`, modelSource),
+      }, ["agent", "source"]);
     case "approval_decision":
       return { kind, decision: approvalDecision(o.decision, `${path}.decision`) };
     case "cancel":
@@ -1216,6 +1327,10 @@ function cpToNode(v: unknown): P.CpToNode {
         lease: { grant: leaseAmount(l.grant, "$.lease.grant"), total_granted: leaseAmount(l.total_granted, "$.lease.total_granted"), lease_id: str(l.lease_id, "$.lease.lease_id") },
       };
     }
+    case "set_login":
+      return { t, call: loginCallId(o.call, "$.call"), provider: loginProvider(o.provider, "$.provider"), action: loginAction(o.action, "$.action") };
+    case "logins_off":
+      return { t, providers: arr(o.providers, "$.providers", loginProvider) };
     default:
       return fail("$.t", `unknown frame ${JSON.stringify(t)}`);
   }
@@ -1259,6 +1374,7 @@ function sessionSummary(v: unknown, p: string): P.SessionSummary {
       };
     }),
     conversation: nullable(o.conversation, `${p}.conversation`, conversationInfo),
+    source: nullable(o.source, `${p}.source`, modelSource),
   }, ["tree", "conversation"]);
 }
 
@@ -1287,6 +1403,11 @@ function apiError(v: unknown): P.ApiError {
       return { error, needs: permission(o.needs, "$.needs") };
     case "turn_limit":
       return { error, max_turns: u32(o.max_turns, "$.max_turns") };
+    case "login_unavailable":
+      return { error, provider: loginProvider(o.provider, "$.provider"), why: loginRefusal(o.why, "$.why") };
+    case "node_offline":
+    case "node_timeout":
+      return { error };
     case "unknown_outcome":
     case "no_route":
     case "already_member":
@@ -1634,6 +1755,7 @@ const API = {
         return n;
       }),
       conversation: nullable(o.conversation, "$.conversation", bool),
+      source: nullable(o.source, "$.source", modelSource),
     }, ["limits", "approval_floor"]);
   },
   create_session_response: (v: unknown): P.CreateSessionResponse => ({ session: sessionId(obj(v, "$").session, "$.session") }),
@@ -1845,6 +1967,28 @@ const API = {
     if (t === "rejected") return { t, reason: str(o.reason, "$.reason") };
     return fail("$.t", `unknown claim reply ${JSON.stringify(t)}`);
   },
+  model_source: (v: unknown): P.ModelSource => modelSource(v, "$"),
+  set_login_request: (v: unknown): P.SetLoginRequest => {
+    const o = obj(v, "$");
+    return { provider: loginProvider(o.provider, "$.provider"), action: loginAction(o.action, "$.action") };
+  },
+  login_view: (v: unknown): P.LoginView => {
+    const o = obj(v, "$");
+    return pick({
+      provider: loginProvider(o.provider, "$.provider"),
+      state: loginState(o.state, "$.state"),
+      sign_in: signIn(o.sign_in, "$.sign_in"),
+      used_by: arr(o.used_by, "$.used_by", harnessId),
+      unsandboxed_live: u32(o.unsandboxed_live, "$.unsandboxed_live"),
+      detail: nullable(o.detail, "$.detail", loginDetail),
+      sign_out_offered: o.sign_out_offered === undefined ? false : bool(o.sign_out_offered, "$.sign_out_offered"),
+    }, ["detail"]);
+  },
+  chatgpt_sign_in_request: (v: unknown): P.ChatgptSignInRequest => ({ consent_background_use: bool(obj(v, "$").consent_background_use, "$.consent_background_use") }),
+  chatgpt_sign_out_request: (v: unknown): P.ChatgptSignOutRequest => {
+    const o = obj(v, "$");
+    return { forget_registration: bool(o.forget_registration, "$.forget_registration"), without_revoking: bool(o.without_revoking, "$.without_revoking") };
+  },
 };
 
 export type ApiBody = keyof typeof API;
@@ -1876,8 +2020,8 @@ export function parseApi<K extends ApiBody>(name: K, text: string): Parsed<Retur
 }
 
 export const EVENT_TYPES = [...BODIES.keys(), "unknown"];
-const NODE_TO_CP = ["hello", "capabilities", "events", "job_ack", "coord", "budget_lease"];
-const CP_TO_NODE = ["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant"];
+const NODE_TO_CP = ["hello", "capabilities", "events", "job_ack", "coord", "budget_lease", "set_login_result"];
+const CP_TO_NODE = ["welcome", "ack", "reject", "job.start_session", "job.approval_decision", "job.cancel", "job.prompt", "job.close", "job.mirror_push", "coord_reply", "moved", "budget_grant", "set_login", "logins_off"];
 
 /** Every variant the fixture corpus must cover; equal to the Rust `list-variants` output. */
 export const VARIANTS = [

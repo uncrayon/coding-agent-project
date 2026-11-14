@@ -177,6 +177,7 @@ const FIXTURES: Record<string, { name: string; calls: Record<string, unknown[]> 
       nodeGone: ["node:00000000000000000000000001"],
       placementNodes: [],
       nodeViews: [],
+      setLogin: ["node:00000000000000000000000001", { provider: "openai", action: { kind: "check" } }],
       deviceLive: ["device:00000000000000000000000001"],
       pairState: [],
       useLoginNonce: ["0".repeat(32), 4102444800],

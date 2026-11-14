@@ -1,7 +1,8 @@
 //! The node's loopback HTTP/1.1 server (M2 §1.8): one per node process on 127.0.0.1, serving the
-//! model gateway and the MCP hub to harnesses. Every request needs a loopback `Host`, no
-//! `Origin`, and a session token; each connection runs in its own task, so a panicking handler
-//! ends that connection and nothing else.
+//! model gateway and the MCP hub to harnesses, and `/admin/logins/*` to the node's own commands
+//! (M5.2 §1.6). Every request needs a loopback `Host` and no `Origin`; an admin route needs the
+//! node token and every other route a session token. Each connection runs in its own task, so a
+//! panicking handler ends that connection and nothing else.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -23,6 +24,7 @@ use tokio::sync::mpsc;
 
 use crate::gateway::Gateway;
 use crate::hub::Hub;
+use crate::logins::{Consent, Logins, SignOutOpts, refusal_name, sign_out_outcome};
 use crate::peer::{self, Peer};
 use crate::tokens::{TokenState, Tokens};
 
@@ -108,6 +110,44 @@ fn route(method: &Method, path: &str) -> Route {
     }
 }
 
+/// The node's own side of the server: `/admin/logins/*`, answered only to the node token.
+#[derive(Clone)]
+pub struct Admin {
+    pub node_token: String,
+    pub logins: Arc<Logins>,
+}
+
+#[derive(Clone, Copy)]
+enum AdminRoute {
+    Status,
+    Check,
+    SignIn,
+    Cancel,
+    SignOut,
+    StopUnsandboxed,
+}
+
+const ADMIN_ROUTES: [(&str, Method, AdminRoute); 6] = [
+    ("/admin/logins/status", Method::GET, AdminRoute::Status),
+    ("/admin/logins/chatgpt/check", Method::POST, AdminRoute::Check),
+    ("/admin/logins/chatgpt/sign-in", Method::POST, AdminRoute::SignIn),
+    ("/admin/logins/chatgpt/cancel", Method::POST, AdminRoute::Cancel),
+    ("/admin/logins/chatgpt/sign-out", Method::POST, AdminRoute::SignOut),
+    ("/admin/logins/stop-unsandboxed", Method::POST, AdminRoute::StopUnsandboxed),
+];
+
+/// Every admin path with its method.
+pub fn admin_routes() -> impl Iterator<Item = (&'static str, Method)> {
+    ADMIN_ROUTES.iter().map(|(p, m, _)| (*p, m.clone()))
+}
+
+const MAX_ADMIN_BODY: usize = 4 << 10;
+
+/// Compares in time that depends only on the lengths.
+fn same_token(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 struct Ctx {
     port: u16,
     tokens: Arc<Tokens>,
@@ -115,6 +155,7 @@ struct Ctx {
     hub: Arc<Hub>,
     peers: Option<PeerCheck>,
     git: Option<crate::gitproxy::GitUpstream>,
+    admin: Option<Admin>,
 }
 
 async fn read(body: Incoming, limit: usize) -> Result<Bytes, Response<Body>> {
@@ -128,6 +169,9 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
     let (parts, body) = req.into_parts();
     if !loopback_host(&parts.headers, ctx.port) || parts.headers.contains_key("origin") {
         return full(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if parts.uri.path().starts_with("/admin/") {
+        return admin(&ctx, &parts, body).await;
     }
     let is_git = matches!(route(&parts.method, parts.uri.path()), Route::Git);
     let presented = if is_git { basic_token(&parts.headers) } else { bearer(&parts.headers).map(str::to_string) };
@@ -166,7 +210,7 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
             Err(r) => r,
         },
         Route::Models { .. } if revoked => full(StatusCode::UNAUTHORIZED, "unauthorized"),
-        Route::Models { anthropic } => ctx.gateway.models_response(anthropic),
+        Route::Models { anthropic } => ctx.gateway.models_response(state.grant(), anthropic),
         Route::Mcp => match read(body, MAX_HUB_BODY).await {
             Ok(bytes) => ctx.hub.handle(&state, bearer(&parts.headers).unwrap_or(""), &parts.method, &parts.headers, bytes).await,
             Err(r) => r,
@@ -180,15 +224,106 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
     }
 }
 
+/// `/admin/*`: the node token, compared before any session-token lookup; a known session token
+/// is 403 whatever its peer, anything else 401.
+async fn admin(ctx: &Ctx, parts: &http::request::Parts, body: Incoming) -> Response<Body> {
+    let presented = bearer(&parts.headers).unwrap_or("");
+    let admin = match &ctx.admin {
+        Some(a) if !presented.is_empty() && same_token(presented, &a.node_token) => a,
+        _ if ctx.tokens.lookup(presented).is_some() => return full(StatusCode::FORBIDDEN, "admin_needs_node_token"),
+        _ => return full(StatusCode::UNAUTHORIZED, "unauthorized"),
+    };
+    let Some((_, method, route)) = ADMIN_ROUTES.iter().find(|(p, ..)| *p == parts.uri.path()) else {
+        return full(StatusCode::NOT_FOUND, "not found");
+    };
+    if parts.method != method {
+        return full(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let body: Value = match read(body, MAX_ADMIN_BODY).await {
+        Ok(b) if b.is_empty() => serde_json::json!({}),
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(v) => v,
+            Err(_) => return full(StatusCode::BAD_REQUEST, "the body is not JSON"),
+        },
+        Err(r) => return r,
+    };
+    let logins = &admin.logins;
+    let json = |v: Value| json_response(StatusCode::OK, &v);
+    match route {
+        AdminRoute::Status => json(serde_json::to_value(logins.status()).expect("the status serializes")),
+        AdminRoute::Check => {
+            let state = logins.check(alethio_protocol::LoginProvider::Openai).await;
+            json(serde_json::json!({ "provider": "openai", "state": state }))
+        }
+        AdminRoute::Cancel => {
+            logins.chatgpt_cancel().await;
+            json(serde_json::json!({}))
+        }
+        AdminRoute::SignOut => match serde_json::from_value::<SignOutOpts>(body) {
+            Ok(o) => json(serde_json::to_value(sign_out_outcome(logins.chatgpt_sign_out(o).await)).expect("an outcome serializes")),
+            Err(_) => full(StatusCode::BAD_REQUEST, "forget_registration and without_revoking are booleans"),
+        },
+        AdminRoute::SignIn => sign_in(logins.clone(), body["consent_background_use"] == Value::Bool(true)).await,
+        AdminRoute::StopUnsandboxed => json(serde_json::json!({ "stopped": logins.stop_unsandboxed().await })),
+    }
+}
+
+/// The attempt's steps as JSON lines, to this caller only: the URL is never logged or stored.
+async fn sign_in(logins: Arc<Logins>, consent: bool) -> Response<Body> {
+    use futures::StreamExt as _;
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (tx, rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        let steps = match logins.chatgpt_sign_in(Consent { background_use: consent }).await {
+            Ok(steps) => steps,
+            Err(why) => {
+                let _ = started.send(Err(why));
+                return;
+            }
+        };
+        let _ = started.send(Ok(()));
+        let mut steps = std::pin::pin!(steps);
+        while let Some(step) = steps.next().await {
+            let mut line = serde_json::to_vec(&step).expect("a step serializes");
+            line.push(b'\n');
+            if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                return;
+            }
+        }
+    });
+    match start.await {
+        Ok(Ok(())) => {
+            let mut r = Response::new(streaming(rx));
+            r.headers_mut().insert("content-type", "application/x-ndjson".parse().expect("valid"));
+            r
+        }
+        Ok(Err(why)) => json_response(StatusCode::CONFLICT, &serde_json::json!({ "refused": refusal_name(why) })),
+        Err(_) => full(StatusCode::INTERNAL_SERVER_ERROR, "the sign-in ended"),
+    }
+}
+
 pub async fn bind(port: u16, tokens: Arc<Tokens>, gateway: Arc<Gateway>, hub: Arc<Hub>, peers: Option<PeerCheck>) -> std::io::Result<LocalServer> {
-    bind_with_git(port, tokens, gateway, hub, peers, None).await
+    bind_node(port, tokens, gateway, hub, peers, None, None).await
 }
 
 /// [`bind`] with the loopback `/git` endpoint forwarding to `git` (M4 §1.7).
 pub async fn bind_with_git(port: u16, tokens: Arc<Tokens>, gateway: Arc<Gateway>, hub: Arc<Hub>, peers: Option<PeerCheck>, git: Option<crate::gitproxy::GitUpstream>) -> std::io::Result<LocalServer> {
+    bind_node(port, tokens, gateway, hub, peers, git, None).await
+}
+
+/// [`bind_with_git`] with the admin routes (M5.2 §1.6).
+pub async fn bind_node(
+    port: u16,
+    tokens: Arc<Tokens>,
+    gateway: Arc<Gateway>,
+    hub: Arc<Hub>,
+    peers: Option<PeerCheck>,
+    git: Option<crate::gitproxy::GitUpstream>,
+    admin: Option<Admin>,
+) -> std::io::Result<LocalServer> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
-    let ctx = Arc::new(Ctx { port: addr.port(), tokens, gateway, hub, peers, git });
+    let ctx = Arc::new(Ctx { port: addr.port(), tokens, gateway, hub, peers, git, admin });
     tokio::spawn(async move {
         loop {
             let (stream, _) = match listener.accept().await {

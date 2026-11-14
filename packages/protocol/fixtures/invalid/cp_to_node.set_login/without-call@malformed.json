@@ -1,0 +1,7 @@
+{
+  "t": "set_login",
+  "provider": "openai",
+  "action": {
+    "kind": "check"
+  }
+}

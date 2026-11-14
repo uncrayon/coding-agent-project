@@ -159,7 +159,7 @@ async function deploymentEnv(port: number): Promise<Record<string, string>> {
     env.ALETHIO_CP_URL = opt["cp-url"] ?? `http://127.0.0.1:${port}`;
   }
   if (opt["outbound-via"]) env.ALETHIO_OUTBOUND_VIA = opt["outbound-via"];
-  for (const k of ["ALETHIO_REPL_TICK_MS", "ALETHIO_LIVENESS_MS"]) if (process.env[k]) env[k] = process.env[k]!;
+  for (const k of ["ALETHIO_REPL_TICK_MS", "ALETHIO_LIVENESS_MS", "LOGINS_OFF"]) if (process.env[k]) env[k] = process.env[k]!;
   if (opt["force-after-ms"]) env.ALETHIO_FORCE_AFTER_MS = opt["force-after-ms"];
   if (opt["allow-wipe-for"]) env.ALETHIO_WIPE_UNTIL = new Date(Date.now() + Number(opt["allow-wipe-for"]) * 60_000).toISOString();
   const wanted = [opt["repl-secret-stdin"] && "ALETHIO_REPL_SECRET", opt["seal-key-stdin"] && "ALETHIO_SEAL_KEY"].filter(Boolean) as string[];

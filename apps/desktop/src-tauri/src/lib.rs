@@ -12,6 +12,7 @@ pub mod dirs;
 pub mod http;
 pub mod keys;
 pub mod lan;
+pub mod logins;
 pub mod qr;
 pub mod scheme;
 pub mod secret_store;

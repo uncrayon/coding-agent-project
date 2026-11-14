@@ -215,6 +215,18 @@ export const ROUTES: Route[] = [
 
   ["GET", /^\/api\/nodes$/, READ, false, async (c) => json(await user(c.env).nodeViews())],
 
+  // M5.2: sign out of a plan login on a machine, or ask it to Check. Sign-in has no route: it runs on the machine.
+  [
+    "POST",
+    new RegExp(`^/api/nodes/${ULID}/login$`),
+    ACT,
+    false,
+    async (c) => {
+      const req = await body(c, "set_login_request");
+      return req ? reply(await user(c.env).setLogin(`node:${c.params[0]}` as NodeId, req)) : badRequest();
+    },
+  ],
+
   ["GET", /^\/api\/sessions$/, READ, false, async (c) => json(await user(c.env).listSessions())],
 
   [

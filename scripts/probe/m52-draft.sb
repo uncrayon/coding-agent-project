@@ -1,0 +1,133 @@
+;; Draft SBPL of docs/M5.2-PLAN.md §1.9 (LoginGrant::None), hand-written for P0-A rows 6a, 13, 14,
+;; 17 and 22 before S1's generator exists. Every path is a -D parameter; nothing is spliced in.
+;; SBPL takes the last rule that matches, so the order below is §1.9's order.
+;;
+;; Parameters: HOME, HOME_READABLE0 to HOME_READABLE7 (subpaths under HOME the tree reads: the harness
+;; tree or the toolchain dirs; unused slots repeat the first),
+;; DATA_DIR, WORK_ROOT, CRED_OUTSIDE, USER_TEMP, USER_CACHE, CP_DIR, SESSION_HOME, WORKTREE,
+;; SESSION_TMP, GITDIR, RO_CODEX, RO_CLAUDE, RO_PI, RO_DSH, NET ("loopback" for a Codex tree
+;; under danger-full-access, anything else for no network limit). The service names, socket paths,
+;; re-denied names and writable devices are apps/node/data/sandbox-paths.json's; m52-probe.test.mjs
+;; checks they match.
+(version 1)
+(allow default)
+
+;; (1) reads under HOME and /Library/Keychains
+(deny file-read* (subpath (param "HOME")) (subpath "/Library/Keychains"))
+;; (2) home_readable
+(allow file-read*
+  (subpath (param "HOME_READABLE0")) (subpath (param "HOME_READABLE1"))
+  (subpath (param "HOME_READABLE2")) (subpath (param "HOME_READABLE3"))
+  (subpath (param "HOME_READABLE4")) (subpath (param "HOME_READABLE5"))
+  (subpath (param "HOME_READABLE6")) (subpath (param "HOME_READABLE7")))
+;; the default-deny under HOME also covers HOME's own entry; path resolution needs it
+(allow file-read-metadata (literal (param "HOME")))
+;; realpath of a readable subpath stats each parent under HOME (node does for ~/.nvm)
+(allow file-read-metadata
+  (path-ancestors (param "HOME_READABLE0")) (path-ancestors (param "HOME_READABLE1"))
+  (path-ancestors (param "HOME_READABLE2")) (path-ancestors (param "HOME_READABLE3"))
+  (path-ancestors (param "HOME_READABLE4")) (path-ancestors (param "HOME_READABLE5"))
+  (path-ancestors (param "HOME_READABLE6")) (path-ancestors (param "HOME_READABLE7")))
+;; (3) denied_anywhere
+(deny file-read* file-write*
+  (subpath (param "DATA_DIR"))
+  (subpath (param "WORK_ROOT"))
+  (subpath (param "CRED_OUTSIDE"))
+  (subpath (param "USER_TEMP"))
+  (subpath (param "USER_CACHE"))
+  (subpath (param "CP_DIR"))
+  (subpath "/private/var/db/diagnostics")
+  (subpath "/private/var/db/uuidtext")
+  (subpath "/Volumes"))
+;; (4) carve_outs, and the metadata of their ancestors, which path canonicalization needs
+(allow file-read*
+  (subpath (param "SESSION_HOME"))
+  (subpath (param "WORKTREE"))
+  (subpath (param "SESSION_TMP"))
+  (subpath (param "GITDIR")))
+(allow file-read-metadata
+  (path-ancestors (param "SESSION_HOME")) (path-ancestors (param "WORKTREE"))
+  (path-ancestors (param "SESSION_TMP")) (path-ancestors (param "GITDIR")))
+;; (5) credential file names re-denied inside the readable tree
+(deny file-read*
+  (require-all
+    (require-any
+      (subpath (param "HOME_READABLE0")) (subpath (param "HOME_READABLE1"))
+      (subpath (param "HOME_READABLE2")) (subpath (param "HOME_READABLE3"))
+      (subpath (param "HOME_READABLE4")) (subpath (param "HOME_READABLE5"))
+      (subpath (param "HOME_READABLE6")) (subpath (param "HOME_READABLE7")))
+    (regex #"/(credentials|credentials\.toml|\.npmrc|etc/npmrc|pip\.conf|\.netrc|auth\.json)$")))
+
+;; writes: denied everywhere but the session's own dirs and a few devices
+(deny file-write*)
+(allow file-write*
+  (subpath (param "SESSION_HOME"))
+  (subpath (param "WORKTREE"))
+  (subpath (param "SESSION_TMP"))
+  (subpath (param "GITDIR"))
+  (subpath "/dev/null")
+  (subpath "/dev/zero")
+  (subpath "/dev/tty")
+  (subpath "/dev/dtracehelper")
+  (subpath "/dev/fd"))
+;; read_only files and fixed_dirs
+(deny file-write*
+  (literal (param "RO_CODEX"))
+  (literal (param "RO_CLAUDE"))
+  (literal (param "RO_PI"))
+  (literal (param "RO_DSH"))
+  (literal (param "SESSION_HOME"))
+  (literal (param "WORKTREE")))
+
+;; no second name for a denied file
+(deny file-link file-clone
+  (subpath (param "HOME"))
+  (subpath "/Library/Keychains")
+  (subpath (param "DATA_DIR"))
+  (subpath (param "WORK_ROOT"))
+  (subpath (param "CRED_OUTSIDE"))
+  (subpath (param "USER_TEMP"))
+  (subpath (param "USER_CACHE"))
+  (subpath (param "CP_DIR"))
+  (subpath "/private/var/db/diagnostics")
+  (subpath "/private/var/db/uuidtext")
+  (subpath "/Volumes"))
+(allow file-link file-clone
+  (subpath (param "SESSION_HOME"))
+  (subpath (param "WORKTREE"))
+  (subpath (param "SESSION_TMP")))
+
+;; services that act for the agent: mach-lookup denied but mach_allow, no Apple Events, and no
+;; unix socket but the session's own dirs and unix_socket_allow
+(deny mach-lookup)
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.dnssd.service")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
+(deny appleevent-send)
+(deny network-outbound (remote unix-socket))
+(allow network-outbound
+  (remote unix-socket (subpath (param "SESSION_HOME")))
+  (remote unix-socket (subpath (param "WORKTREE")))
+  (remote unix-socket (subpath (param "SESSION_TMP")))
+  (remote unix-socket (subpath (param "GITDIR")))
+  (remote unix-socket (path-literal "/private/var/run/syslog"))
+  (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+
+;; other processes: no process info, task port or signal outside this sandbox
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
+(deny mach-priv-task-port mach-task-name)
+(allow mach-task-name (target same-sandbox))
+(deny signal)
+(allow signal (target same-sandbox))
+
+;; a Codex tree under danger-full-access reaches loopback only
+(when (equal? (param "NET") "loopback")
+  (deny network-outbound (remote ip))
+  (allow network-outbound (remote ip "localhost:*")))

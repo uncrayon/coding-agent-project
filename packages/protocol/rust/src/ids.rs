@@ -187,6 +187,10 @@ string_id!(
     /// `hc_<ulid>`, minted by the hub per tool call.
     HubCallId, is_hub_call_id
 );
+string_id!(
+    /// A bare ULID, minted by the control plane per `SetLogin` (M5.2).
+    LoginCallId, is_ulid
+);
 
 string_id!(
     /// `^[a-z][a-z0-9-]{0,23}$`, unique in a tree; the root is `root`.

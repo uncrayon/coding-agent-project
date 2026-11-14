@@ -77,6 +77,7 @@ describe("viewer", () => {
         "ALTER TABLE pairing_codes_m4 RENAME TO pairing_codes",
         "DROP TABLE settings",
         "ALTER TABLE sessions DROP COLUMN conversation",
+        "ALTER TABLE sessions DROP COLUMN source",
         "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
       ],
       "SELECT 1 FROM sqlite_master WHERE name = 'devices'",
@@ -97,7 +98,7 @@ describe("viewer", () => {
       s.sql("UserDO", "SELECT kind FROM devices ORDER BY kind").map((r) => r.kind),
       ["device", "node", "viewer"],
     );
-    assert.equal(s.sql("UserDO", "SELECT value FROM meta WHERE key = 'schema_version'")[0]!.value, "10", "the M5 and M5.1 steps ran");
+    assert.equal(s.sql("UserDO", "SELECT value FROM meta WHERE key = 'schema_version'")[0]!.value, "11", "the M5, M5.1 and M5.2 steps ran");
     await s.restart();
   });
 

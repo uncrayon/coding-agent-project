@@ -5,6 +5,7 @@
 //! Process facts come from the OS module (`linux.rs` or `macos.rs`).
 
 pub mod guard;
+pub mod sandbox;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 mod sys;
@@ -64,6 +65,17 @@ pub fn spawn(spec: &LaunchSpec, stderr: Stdio) -> std::io::Result<Spawned> {
     let start_time = proc_start_time(pid).ok_or_else(|| std::io::Error::other("no process entry for child"))?;
     track(pid);
     Ok(Spawned { child, pgid: pid, start_time })
+}
+
+/// Copies a child's piped stderr into `log`. The child gets a pipe, not the file: under the
+/// profile the log's dir is denied, and a program that checks its stdio (node aborts when
+/// `fstat` of fd 2 fails) would not start.
+pub fn copy_stderr(child: &mut tokio::process::Child, log: std::fs::File) {
+    if let Some(mut err) = child.stderr.take() {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut err, &mut tokio::fs::File::from_std(log)).await;
+        });
+    }
 }
 
 /// Records a group spawned elsewhere (the hub's MCP servers) so `kill_all` covers it.

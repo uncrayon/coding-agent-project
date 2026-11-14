@@ -1,0 +1,6 @@
+{
+  "provider": "openai",
+  "action": {
+    "kind": "sign_in"
+  }
+}

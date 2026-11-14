@@ -7,7 +7,7 @@ pub mod policy;
 pub mod trust;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -107,6 +107,14 @@ impl HubSession {
     }
 }
 
+/// A sandboxed session's hub servers (M5.2 §1.9): each runs under its own spec, with its
+/// working dir and log under `dir` (`<work_root>/hub/<session>`), which no agent can reach.
+pub struct HubSandbox {
+    pub sandbox: Arc<crate::process::sandbox::Sandbox>,
+    pub session: crate::process::sandbox::SessionRef,
+    pub dir: PathBuf,
+}
+
 /// What `open` did, for the `compiled` event and the session's error events.
 #[derive(Debug, Default)]
 pub struct HubOpened {
@@ -189,6 +197,11 @@ impl Hub {
     /// Spawns the session's trusted servers and builds its exposed tool map. Untrusted servers
     /// are listed, not spawned.
     pub async fn open(&self, session: &SessionId, harness: &HarnessId, snapshot: &RegistrySnapshot, session_home: &Path, agent: Option<&AgentSetup>) -> HubOpened {
+        self.open_with(session, harness, snapshot, session_home, agent, None).await
+    }
+
+    /// `open`, with the session's servers under `sandbox` when its launch took the profile.
+    pub async fn open_with(&self, session: &SessionId, harness: &HarnessId, snapshot: &RegistrySnapshot, session_home: &Path, agent: Option<&AgentSetup>, sandbox: Option<&HubSandbox>) -> HubOpened {
         let mut out = HubOpened::default();
         let mut servers = HashMap::new();
         let mut exposed = BTreeMap::new();
@@ -207,9 +220,17 @@ impl Hub {
                     None => out.errors.push(format!("mcp server {name}: secret mcp/{name}/{var} is not set on this node")),
                 }
             }
-            let dir = session_home.join("mcp").join(name.as_str());
-            let log = session_home.join("mcp").join(format!("{name}.stderr"));
-            let started = match Downstream::spawn(command, args, vars, &dir, &log).await {
+            let base = sandbox.map_or_else(|| session_home.join("mcp"), |s| s.dir.clone());
+            let dir = base.join(name.as_str());
+            let log = base.join(format!("{name}.stderr"));
+            let mut launch = crate::process::LaunchSpec { program: command.into(), args: args.clone(), env: vars, cwd: dir.clone() };
+            if let Some(s) = sandbox
+                && let Err(e) = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| s.sandbox.hub_spec(&s.session, &dir)).and_then(|spec| s.sandbox.wrap(&spec, &mut launch))
+            {
+                out.errors.push(format!("mcp server {name}: {e}"));
+                continue;
+            }
+            let started = match Downstream::spawn(&launch, &log).await {
                 Ok(d) => d,
                 Err(e) => {
                     out.errors.push(format!("mcp server {name}: {e}"));

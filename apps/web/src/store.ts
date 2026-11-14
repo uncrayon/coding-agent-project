@@ -2,6 +2,7 @@
 // reads a session only here, never through GET .../events. A reconnect resumes with
 // `after = last_seq`, and the reducer drops any overlap.
 import { emptyView, parseApi, reduceSession, type Actor, type Event, type EventId, type Seq, type SessionId, type SessionView } from "@alethio/protocol";
+import { refusalOf, type LoginNotice } from "./logins.ts";
 
 /** Why a stream stopped for good. Only `unreachable` offers a retry. */
 export type Ended = "unauthorized" | "forbidden" | "not_found" | "unreachable";
@@ -42,6 +43,10 @@ export interface StreamState {
   error: string | null;
   /** `error` events from the hub, compiler or gateway, by seq, so the timeline shows them as warnings. */
   warnings: Record<number, string>;
+  /** Why a plan session's turn or start failed, oldest first (M5.2 §4). The session view has no field for it. */
+  logins: LoginNotice[];
+  /** The provider request id of the latest failed call, and the plan calls this turn made so far. */
+  plan: { requestId: string | null; turnCalls: number };
 }
 
 export const initialStream = (session: SessionId): StreamState => ({
@@ -52,6 +57,8 @@ export const initialStream = (session: SessionId): StreamState => ({
   attempts: 0,
   error: null,
   warnings: {},
+  logins: [],
+  plan: { requestId: null, turnCalls: 0 },
 });
 
 export const endedReason = (c: Conn): Ended | null => (typeof c === "object" ? c.ended : null);
@@ -74,14 +81,23 @@ function row(e: Event): RawRow {
 export function ingest(s: StreamState, text: string): StreamState {
   const frame = parseApi("stream_frame", text);
   if (!frame.ok) return { ...s, error: `bad stream frame: ${frame.message}` };
-  let { view, raw, warnings } = s;
+  let { view, raw, warnings, logins, plan } = s;
   for (const e of frame.value.events) {
     if (e.seq <= view.last_seq) continue;
     raw = [...raw, row(e)];
     view = reduceSession(view, e);
     if (e.type === "error" && WARNING_SOURCES.has(e.payload.where)) warnings = { ...warnings, [e.seq]: e.payload.where };
+    if (e.type === "model_call") {
+      const c = e.payload;
+      plan = { requestId: c.upstream_request_id ?? plan.requestId, turnCalls: plan.turnCalls + (c.outcome === "rejected_limit" ? 0 : 1) };
+    } else if (e.type === "status") {
+      const { login, detail, state } = e.payload;
+      const refusal = state === "failed" ? refusalOf(detail) : null;
+      if (login || refusal) logins = [...logins, { seq: e.seq, failure: login ?? null, refusal, requestId: plan.requestId, turnCalls: plan.turnCalls }];
+      if (state === "running" || login) plan = { requestId: null, turnCalls: 0 };
+    }
   }
-  return view === s.view ? s : { ...s, view, raw, warnings };
+  return view === s.view ? s : { ...s, view, raw, warnings, logins, plan };
 }
 
 export interface SocketLike {

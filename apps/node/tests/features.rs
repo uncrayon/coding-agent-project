@@ -49,7 +49,7 @@ fn claude(hello: &Value) -> &Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_peer_self_test_fails_advertises_neither_agents_nor_leases_and_its_harnesses_are_broken() {
     let hello = hello_of(Some("fail")).await;
-    assert_eq!(features(&hello), ["capabilities", "endpoints"]);
+    assert_eq!(features(&hello), ["capabilities", "endpoints", "logins"]);
     let h = claude(&hello);
     assert_eq!(h["state"], "broken");
     assert_eq!(h["detail"], "peer binding unavailable: forced by ALETHIO_TEST_PEER_SELF_TEST");
@@ -57,9 +57,22 @@ async fn a_node_whose_peer_self_test_fails_advertises_neither_agents_nor_leases_
     assert_eq!(codex["state"], "not_installed", "a harness that is not installed stays not_installed");
 }
 
+/// The check `ci-mac-check.sh` makes on the release binary, made here on the test build's own.
+#[test]
+fn a_build_without_test_fake_upstream_carries_no_test_only_switch_name() {
+    let bin = std::fs::read(env!("CARGO_BIN_EXE_alethio-node")).unwrap();
+    let names = ["--gateway-profile", "--no-sandbox", "--registration", "--plan-data", "ALETHIO_TEST_OPENAI", "ALETHIO_TEST_REDACT_OFF", "ALETHIO_TEST_PLANT_TOKEN"];
+    let found: Vec<&str> = names.into_iter().filter(|n| bin.windows(n.len()).any(|w| w == n.as_bytes())).collect();
+    if cfg!(feature = "test-fake-upstream") {
+        assert_eq!(found, names);
+    } else {
+        assert_eq!(found, Vec::<&str>::new());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_peer_self_test_passes_advertises_agents_and_leases() {
     let hello = hello_of(None).await;
-    assert_eq!(features(&hello), ["agents", "capabilities", "endpoints", "leases"]);
+    assert_eq!(features(&hello), ["agents", "capabilities", "endpoints", "leases", "logins"]);
     assert_eq!(claude(&hello)["state"], "ready");
 }

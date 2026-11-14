@@ -350,6 +350,9 @@ async function uiMain() {
     return c.length && c;
   }).catch(async (e) => fail(`${e.message}; setup page: ${await wd.exec("return document.querySelector('main').innerText + ' | ' + document.getElementById('key-result').textContent")}`));
   facts.push(`setup shows sidecars and harnesses (${chips.join(",")})`);
+  const loginRow = await until("the login row in the setup window", 30_000, () => wd.exec("const e = document.querySelector('[data-testid=login-openai]'); return e && { state: e.dataset.state, view: e.dataset.view }"));
+  if (loginRow.view !== loginRow.state) fail(`the login row shows ${JSON.stringify(loginRow)}`);
+  facts.push(`setup shows the login row (openai:${loginRow.state})`);
 
   const key = `sk-smoke-${randomBytes(16).toString("hex")}`;
   await wd.exec("const s = document.querySelector('[data-testid=key-provider]'); s.value = 'deepseek'; s.dispatchEvent(new Event('change'))");
@@ -395,6 +398,14 @@ async function uiMain() {
     ["claim_code", { req: { code: "0421-123456789012" } }],
     ["set_view_only", { on: true }],
     ["retry_credential", {}],
+    ["set_login", { req: { provider: "openai", action: { kind: "check" } } }],
+    ["logins_check", {}],
+    ["chatgpt_sign_in", { req: { consent_background_use: false } }],
+    ["chatgpt_cancel", {}],
+    ["chatgpt_sign_out", { req: { forget_registration: false, without_revoking: false } }],
+    ["stop_unsandboxed", {}],
+    ["login_labels", {}],
+    ["open_link", { req: { link: "manage" } }],
   ];
   const results = await wd.execAsync(
     "const done = arguments[arguments.length - 1]; const i = window.__TAURI_INTERNALS__; if (!i) return done(arguments[0].map(() => 'absent'));" +
@@ -422,6 +433,7 @@ async function uiMain() {
   await wd.req("DELETE", `/session/${wd.id}`).catch(() => {});
   console.log(`OK ui: ${facts.join(", ")}`);
   console.log(`OK smoke dev credential=${runCred.t} store=${runCred.store} main=${new URL(mainUrl).protocol}//${new URL(mainUrl).host} desktop_rows=${desktopRows} viewer_rows=${viewerRowsNow} listener=${listener}`);
+  console.log(`OK smoke dev logins=openai:${loginRow.state}`);
 }
 
 let code = 0;

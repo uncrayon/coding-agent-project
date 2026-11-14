@@ -13,6 +13,9 @@
 //                session header name the agent's machine, and the child shows its placement block.
 // --machines     the Machines view with one online machine and one offline, their harnesses and
 //                workspace providers, and the live agents of a machine.
+// --picker       the New task model picker against a node whose plan login takes each state: the
+//                gateway and plan groups with the picker note, the one reason an off group gives
+//                at both widths, the first-use confirmation, and the start job's source.
 // --replication  a second workerd as a replica of the first: the sync replica is marked, a hand-off
 //                needs two taps, a login link opens the replica once, which is read-only and cannot
 //                be force-promoted while its primary answers.
@@ -36,12 +39,12 @@ import { EVENT_TYPES } from "@alethio/protocol";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
-import { AGENT_CAPABILITIES, FAKE_CAPABILITIES, FakeNode } from "../../control-plane/dev/fake-node.ts";
+import { AGENT_CAPABILITIES, FAKE_CAPABILITIES, FakeNode, loginOffer, withLogins } from "../../control-plane/dev/fake-node.ts";
 import { add, CSP_COUNTER, emptyTotal, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
 import { SCREENS } from "../src/screens.ts";
 import { stack } from "./stack.mjs";
 
-const MODES = ["screens", "settings", "session", "tree", "machines", "replication", "inbox", "desktop", "design", "parity"];
+const MODES = ["screens", "settings", "session", "tree", "machines", "picker", "replication", "inbox", "desktop", "design", "parity"];
 const { values: flags } = parseArgs({ options: Object.fromEntries(MODES.map((m) => [m, { type: "boolean" }])) });
 const runAll = MODES.every((m) => !flags[m]);
 const repo = join(import.meta.dirname, "../../..");
@@ -892,6 +895,103 @@ async function desktop(browser) {
   }
 }
 
+async function picker(browser) {
+  const dir = join(root, `view-picker-${Date.now()}`);
+  const s = await stack(dir);
+  try {
+    const { context, page } = await phone(browser, s);
+    await pair(page, s.codes.device);
+    const cookie = await cookieHeader(context);
+    const { node, token } = await s.claimNode("laptop");
+    const fake = await FakeNode.connect(s.url, token, node);
+    const harnesses = ["codex", "pi", "dsh"];
+    const caps = (state) => withLogins(agentCaps(harnesses), Object.fromEntries(harnesses.map((h) => [h, [loginOffer(state, ["gpt-5-codex", "gpt-5"])]])));
+    await fake.hello("laptop", caps("signed_in"));
+    await fake.ping();
+    const offered = async (state) => {
+      const until = Date.now() + 10_000;
+      for (;;) {
+        const nodes = (await http(s, cookie, "/api/nodes")).body;
+        if (nodes[0]?.capabilities.harnesses.find((h) => h.id === "codex")?.logins?.[0]?.state === state) return;
+        if (Date.now() > until) throw new Error(`the control plane never showed ${state}`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    };
+    const WORDS = {
+      signed_out: "Sign in on laptop's Alethio window",
+      expired: "Sign-in expired on laptop",
+      not_eligible: "ChatGPT plan usage is not available for this account. Check Usage in your ChatGPT settings.",
+      unavailable: "No models available on laptop right now",
+      no_sandbox: "Not available on Linux yet",
+    };
+    const seen = { groups: [], reasons: [], noKey: false };
+    const readNewTask = async (size) => {
+      await page.setViewportSize(size);
+      await page.goto("/new");
+      await page.locator("[data-testid=model-group][data-source=openai]").waitFor();
+      return page.evaluate(() => ({
+        groups: [...document.querySelectorAll("[data-testid=model-group]")].map((g) => g.dataset.source),
+        enabled: Object.fromEntries([...document.querySelectorAll("[data-testid=model-group]")].map((g) => [g.dataset.source, g.dataset.enabled])),
+        reasons: [...document.querySelectorAll("[data-testid=model-group-reason]")].map((r) => [r.dataset.reason, r.textContent]),
+        chips: [...document.querySelectorAll("[data-testid=model-group] [data-value]")].map((c) => `${c.dataset.source}:${c.dataset.value}`),
+        note: document.querySelector("[data-testid=model-group-note]")?.textContent,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      }));
+    };
+    for (const state of ["signed_in", ...Object.keys(WORDS)]) {
+      fake.capabilities(caps(state));
+      await offered(state);
+      for (const size of WIDTHS) {
+        const at = `${state} ${size.width}x${size.height}`;
+        const got = await readNewTask(size);
+        await page.screenshot({ path: join(shots, `12-picker-${state}-${size.width}.png`) });
+        expect(`picker_groups ${at}`, got.groups.join(",") === "gateway,openai", got.groups.join(","));
+        expect(`picker_overflow ${at}`, got.overflow <= 0, String(got.overflow));
+        expect(`picker_note ${at}`, got.note === "Using ChatGPT plan", String(got.note));
+        if (state === "signed_in") {
+          for (const c of ["openai:gpt-5-codex", "openai:gpt-5"]) expect(`picker_chip ${at}`, got.chips.includes(c), got.chips.join(","));
+          if (!seen.groups.length) seen.groups = got.groups;
+        } else {
+          const login = got.reasons.filter(([code]) => code !== "no_key");
+          expect(`picker_reason ${at}`, got.enabled.openai === "false" && login.length === 1 && login[0][0] === state && login[0][1] === WORDS[state] && !got.chips.some((c) => c.startsWith("openai:")), JSON.stringify(got));
+          if (!seen.reasons.includes(state)) seen.reasons.push(state);
+        }
+        if (got.reasons.some(([code]) => code === "no_key")) seen.noKey = true;
+      }
+    }
+    console.log(`OBSERVE picker groups=${seen.groups.join(",")} widths=${WIDTHS.map((w) => `${w.width}x${w.height}`).join(",")} reasons=${[...seen.reasons, ...(seen.noKey ? ["no_key"] : [])].join(",")}`);
+
+    fake.capabilities(caps("signed_in"));
+    await offered("signed_in");
+    await page.setViewportSize(WIDTHS[0]);
+    await page.goto("/new");
+    await page.locator("[data-testid=model-group][data-source=openai] [data-value=gpt-5]").click();
+    await page.getByTestId("prompt").fill("create hello.txt containing hi");
+    await page.locator("[data-testid=start]:not([disabled])").click();
+    await page.getByTestId("login-first-use").waitFor();
+    const asked = await page.getByTestId("login-first-use").innerText();
+    await page.screenshot({ path: join(shots, "13-picker-first-use.png") });
+    await page.getByTestId("login-first-use-confirm").click();
+    const job = await fake.job(undefined, 10_000);
+    fake.ack(job);
+    await page.getByTestId("session").waitFor();
+    await fake.emit(job.session, [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running", turn: 1 } }]);
+    await page.getByTestId("session-source").waitFor();
+    const head = await page.getByTestId("session-head").innerText();
+    await page.screenshot({ path: join(shots, "14-session-plan.png") });
+    const source = job.body.kind === "start_session" ? job.body.source : undefined;
+    observe("picker_start", `job source ${JSON.stringify(source)}, asked first_use ${asked.includes("You're using your ChatGPT plan") && asked.includes("Got it")}, header ${JSON.stringify(head.replace(/\s+/g, " "))}`);
+    expect("picker_job_source", JSON.stringify(source) === JSON.stringify({ kind: "login", provider: "openai" }) && job.body.model === "gpt-5", JSON.stringify(job.body));
+    expect("picker_first_use", asked.includes("You're using your ChatGPT plan") && asked.includes("Eligible usage in this app uses your ChatGPT plan.") && asked.includes("Got it"), asked);
+    expect("picker_session_header", head.includes("Using ChatGPT plan") && head.includes("Manage usage") && head.includes("0 plan calls"), head);
+    fake.close();
+    await context.close();
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const HOSTILE_IMG = `<img src=x onerror="window.__pwned=1">`;
 const HOSTILE = `${HOSTILE_IMG}<script>window.__pwned=1</script><a href="javascript:window.__pwned=1">j</a> cp://localhost/api/me`;
 const PARITY_KINDS = {
@@ -932,7 +1032,7 @@ async function parity(browser) {
 
     const { node, token } = await L.claimNode("laptop");
     const fake = await FakeNode.connect(L.url, token, node);
-    await fake.hello("laptop", agentCaps(["claude-code", "codex", "pi", "dsh"]));
+    await fake.hello("laptop", withLogins(agentCaps(["claude-code", "codex", "pi", "dsh"]), { codex: [loginOffer("unavailable")] }));
     const work = await pendingSession(L, phoneCookie, fake, node, { file_path: `${HOSTILE_IMG}.md`, content: `content ${HOSTILE}` }, {
       prompt: `prompt ${HOSTILE}`,
       conversation: true,
@@ -952,7 +1052,7 @@ async function parity(browser) {
 
     const total = emptyTotal();
     const params = { session: work.ulid, tree: work.ulid };
-    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item"];
+    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login"];
     const run = async (label, page, o = {}) => {
       await page.goto("/");
       const me = o.unpaired ? null : await page.evaluate(async () => (await fetch("/api/me")).json());
@@ -1159,6 +1259,7 @@ try {
   if (runAll || flags.session) await session(browser);
   if (runAll || flags.tree) await tree(browser);
   if (runAll || flags.machines) await machines(browser);
+  if (runAll || flags.picker) await picker(browser);
   if (runAll || flags.replication) await replication(browser);
   if (runAll || flags.inbox) await inbox(browser);
   if (runAll || flags.desktop) await desktop(browser);

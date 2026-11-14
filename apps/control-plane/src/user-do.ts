@@ -26,11 +26,14 @@ import type {
   SourceName,
   GithubEvent,
   ReplClass,
+  SetLoginOutcome,
+  SetLoginRequest,
 } from "@alethio/protocol";
 import { PROVIDER_OF } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { config, node, registry, session, swarm, type Env } from "./env.ts";
-import { needOf, place, refusal, type Need, type NodeRow } from "./placement.ts";
+import { firstRefusal, forbiddenByPolicy, loginOf } from "./logins.ts";
+import { loginCandidates, needOf, place, refusal, type Need, type NodeRow } from "./placement.ts";
 import { githubSignatureOk, hex, seal, unseal } from "./seal.ts";
 import { evaluate, type GithubSource } from "./sources.ts";
 import { DEFAULT_LIMITS, enforces, LIMITS_MAX, limitsProblem } from "./limits.ts";
@@ -112,6 +115,8 @@ const SCHEMA = [
     "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "ALTER TABLE sessions ADD COLUMN conversation TEXT",
   ],
+  // M5.2: the model source a session was created with, as JSON; null is the gateway.
+  ["ALTER TABLE sessions ADD COLUMN source TEXT"],
 ];
 
 /** Stands in for the device of sessions no device started (inbound A2A); never authenticated. */
@@ -168,6 +173,7 @@ function queuedSummary(a: InitArgs): SessionSummary {
     effort: a.effort ?? null,
     registry_version: (a.registry?.version ?? 0) as RegistryVersion,
     spend_nanousd: 0,
+    source: a.source ?? null,
     ...(a.tree ? { tree: a.tree } : {}),
   };
 }
@@ -637,6 +643,15 @@ export class UserDO extends DurableObject<Env> {
     return (this.one("SELECT coalesce(n.last_seen, d.last_seen) AS t FROM devices d LEFT JOIN nodes n ON n.node = d.device_id WHERE d.device_id = ?", n)?.t as string | null) ?? null;
   }
 
+  /**
+   * The phone's `SetLogin` (docs/M5.2-PLAN.md §1.4): the node's own answer, or why it did not come.
+   * Not a replicated write: it changes nothing here, and the node's socket is on this deployment or not.
+   */
+  async setLogin(target: NodeId, req: SetLoginRequest): Promise<SetLoginOutcome | Failure> {
+    if (!this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", target)) return fail(404, { error: "not_found" });
+    return node(this.env, target).setLogin(req);
+  }
+
   /** `GET /api/nodes`: each node with its capabilities, deployment and live agents. */
   async nodeViews(): Promise<NodeView[]> {
     const nodes = await this.placementNodes();
@@ -695,8 +710,13 @@ export class UserDO extends DurableObject<Env> {
     if (problem) return fail(400, { error: "bad_limits", message: problem });
     const floor = req.approval_floor ?? "escalation";
     if (!enforces(req.harness, floor)) return fail(409, { error: "floor_unenforceable" });
-    const need: Need = { harness: req.harness, model: req.model, provider: PROVIDER_OF[req.repo.provider], pinned, spawner: null, allowed: req.nodes ?? "any", exclude: [], agents: conversation };
-    const placed = place(need, await this.placementNodes());
+    const login = loginOf(req.source);
+    if (login && forbiddenByPolicy(login, req.harness, config(this.env).loginsOff)) return fail(409, { error: "login_unavailable", provider: login.provider, why: "forbidden_by_policy" });
+    const need: Need = { harness: req.harness, model: req.model, provider: PROVIDER_OF[req.repo.provider], pinned, spawner: null, allowed: req.nodes ?? "any", exclude: [], agents: conversation, ...(req.source ? { source: req.source } : {}) };
+    const nodes = await this.placementNodes();
+    const placed = place(need, nodes);
+    const why = login && !placed.ok ? firstRefusal(loginCandidates(need, nodes), req.harness, login, req.model) : null;
+    if (login && why) return fail(409, { error: "login_unavailable", provider: login.provider, why });
     if (!placed.ok) return placed.error === "not_allowed" ? fail(409, { error: "not_allowed", message: refusal(placed) }) : fail(409, { error: "no_capable_node" });
     const at = placed.node;
     const snapshot = (await registry(this.env).snapshot())!;
@@ -741,6 +761,7 @@ export class UserDO extends DurableObject<Env> {
       move_after_ms: req.move_after_ms ?? DEFAULT_MOVE_AFTER_MS,
       allowed: req.nodes ?? [at],
       ...(conversation ? { conversation: { max_turns: limits.max_turns, wall_ms: limits.budget.wall_ms! } } : {}),
+      ...(req.source ? { source: req.source } : {}),
     };
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("INSERT INTO create_requests(client_request_id, session, init_done, request, tree) VALUES (?, ?, 0, ?, ?)", req.client_request_id, args.session, JSON.stringify(args), JSON.stringify(tree));
@@ -856,7 +877,7 @@ export class UserDO extends DurableObject<Env> {
       }
       const created = await this.createSession(
         NO_DEVICE,
-        { client_request_id: o.message_id, prompt: o.prompt, node: e.node, harness: o.profile.harness!, model: o.profile.model!, repo, effort: o.profile.effort, limits: o.limits, approval_floor: e.approval_floor ?? "per_tool", nodes: null, on_offline: null, move_after_ms: null, conversation: null },
+        { client_request_id: o.message_id, prompt: o.prompt, node: e.node, harness: o.profile.harness!, model: o.profile.model!, repo, effort: o.profile.effort, limits: o.limits, approval_floor: e.approval_floor ?? "per_tool", nodes: null, on_offline: null, move_after_ms: null, conversation: null, source: null },
         {
           origin: "a2a",
           endpoint: e.name,
@@ -919,11 +940,11 @@ export class UserDO extends DurableObject<Env> {
     if (cur && Number(cur.last_seq) > s.last_seq) return;
     this.sql.exec(
       `INSERT INTO sessions(session, title, state, node, harness, model, created_at, updated_at, last_seq, pending_approvals,
-         effort, registry_version, spend_nanousd, tree, conversation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         effort, registry_version, spend_nanousd, tree, conversation, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(session) DO UPDATE SET title = excluded.title, state = excluded.state, node = excluded.node, harness = excluded.harness,
          model = excluded.model, created_at = excluded.created_at, updated_at = excluded.updated_at, last_seq = excluded.last_seq,
          pending_approvals = excluded.pending_approvals, effort = excluded.effort, registry_version = excluded.registry_version,
-         spend_nanousd = excluded.spend_nanousd, tree = excluded.tree, conversation = excluded.conversation`,
+         spend_nanousd = excluded.spend_nanousd, tree = excluded.tree, conversation = excluded.conversation, source = excluded.source`,
       s.session,
       s.title,
       s.state,
@@ -939,6 +960,7 @@ export class UserDO extends DurableObject<Env> {
       s.spend_nanousd,
       s.tree ? JSON.stringify(s.tree) : null,
       s.conversation ? JSON.stringify(s.conversation) : null,
+      s.source ? JSON.stringify(s.source) : null,
     );
   }
 
@@ -947,7 +969,7 @@ export class UserDO extends DurableObject<Env> {
       .exec("SELECT * FROM sessions ORDER BY created_at DESC, session DESC")
       .toArray()
       .map((r) => {
-        const { tree, conversation, ...rest } = r;
+        const { tree, conversation, source, ...rest } = r;
         return {
           ...rest,
           last_seq: Number(r.last_seq),
@@ -956,6 +978,7 @@ export class UserDO extends DurableObject<Env> {
           spend_nanousd: Number(r.spend_nanousd),
           ...(tree ? { tree: JSON.parse(String(tree)) } : {}),
           ...(conversation ? { conversation: JSON.parse(String(conversation)) } : {}),
+          source: source ? JSON.parse(String(source)) : null,
         } as unknown as SessionSummary;
       });
   }

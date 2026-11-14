@@ -1,0 +1,42 @@
+{
+  "seq": 5,
+  "epoch": 16,
+  "session": "session:01JC2G7Q8M3X9K4T5V6W7Y8Z9A",
+  "v": 1,
+  "eid": "node:01JC2G7Q8M3X9K4T5V6W7Y8Z9B/ev_01JC2G7Q8M3X9K4T5V6W7Y8Z93",
+  "ts": "2026-11-05T08:00:00.123Z",
+  "actor": {
+    "kind": "agent",
+    "harness": "claude-code"
+  },
+  "causation_id": null,
+  "node_seq": 3,
+  "type": "model_call",
+  "payload": {
+    "call_id": "mc_01JC2G7Q8M3X9K4T5V6W7Y8Z9G",
+    "wire": "anthropic_messages",
+    "provider": "deepseek",
+    "requested_model": "deepseek-flash",
+    "upstream_model": "deepseek-flash",
+    "served_model": null,
+    "stream": true,
+    "request_effort": "low",
+    "request_tools": [
+      "Bash",
+      "mcp__alethio__tickets__ticket"
+    ],
+    "status": 401,
+    "outcome": "rejected_revoked",
+    "partial": false,
+    "tokens": null,
+    "cost": null,
+    "usage_raw": null,
+    "started_at": "2026-11-05T08:00:00.123Z",
+    "ttfb_ms": null,
+    "duration_ms": 900,
+    "request_bytes": 1200,
+    "response_bytes": 3400,
+    "error": null,
+    "upstream_request_id": 7
+  }
+}

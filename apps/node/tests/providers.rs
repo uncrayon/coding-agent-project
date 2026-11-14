@@ -86,7 +86,7 @@ async fn an_unknown_provider_in_a_job_is_a_failed_status_not_a_panic() {
     let sup = Supervisor::new(store.clone(), Config { data_dir: dir.join("data"), work_root: dir.join("work"), paths, policy: Policy::AskUser, local });
     let s = session();
     let repo = RepoRef::Dolt { node, db: DoltDb::parse("inventory").unwrap() };
-    let start = Start { prompt: "hi".into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None };
+    let start = Start { prompt: "hi".into(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None, source: ModelSource::Gateway };
     let report = sup.start(s.clone(), start).unwrap().unwrap().await.expect("the session task did not panic");
     assert_eq!(report.state, "failed");
     let events = store.events(&s).unwrap();

@@ -271,7 +271,7 @@ impl WorkspaceProvider for DoltProvider {
         let ulid = end.session.as_str()["session:".len()..].to_string();
         let clone = self.clone_path(&ulid);
         let status_eid = store.mint_eid();
-        let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None, turn: None });
+        let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None, turn: None, login: None });
         let state = state_name(end.state);
         let dirty = clone.join(".dolt").exists() && self.dolt.value(&clone, "select count(*) from dolt_status")? != "0";
         if !dirty {

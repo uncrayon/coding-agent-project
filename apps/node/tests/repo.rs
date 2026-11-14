@@ -125,7 +125,7 @@ impl Node {
     fn session(&self) -> Session {
         let ulid = ulid::Ulid::generate().to_string();
         let id = SessionId::parse(format!("session:{ulid}")).unwrap();
-        let token = self.tokens.mint(Grant { session: id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into() });
+        let token = self.tokens.mint(Grant::gateway(id.clone(), HarnessId::parse("codex").unwrap(), "deepseek-flash".into()));
         let prepared = self.provider.prepare(&PrepareReq { repo: main_ref(), ulid: ulid.clone(), spawner: None }).unwrap();
         self.store.put_session(&SessionRow { session: id.to_string(), state: "running".into(), ..Default::default() }).unwrap();
         self.store.set_last_checkpoint(&id, &prepared.base).unwrap();
@@ -312,6 +312,121 @@ async fn on_moved_force_the_node_re_pushes_the_live_branch_and_the_remote_has_it
     assert_eq!(pushed.len(), 1);
     assert!(pushed[0].1.is_ok(), "{:?}", pushed[0].1);
     assert_eq!(stack().tip("app", &branch), Some(cp.commit));
+}
+
+fn local_keys(dir: &Path) -> Vec<String> {
+    let out = Command::new("git").current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").args(["config", "--local", "--list"]).output().unwrap();
+    let mut keys: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.split_once('=').map_or(l, |(k, _)| k).to_string()).collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn config(dir: &Path, args: &[&str]) {
+    let out = Command::new("git").current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").args(["config", "--local"]).args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn sorted(keys: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    if cfg!(target_os = "macos") {
+        v.extend(["core.ignorecase", "core.precomposeunicode"].map(String::from));
+    }
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_accepts_exactly_the_keys_a_fresh_repo_of_each_provider_has() {
+    let n = node("repo-audit-keys").await;
+    let s = n.session();
+    let clone = &s.prepared.worktree;
+    let git = Git::rooted(&n.dir.join("work"));
+    assert_eq!(git.audit(clone).unwrap(), None, "a fresh clone passes");
+    let origin = format!("{}/git/app", n.local);
+    let helper = format!("credential.{origin}.helper");
+    let mut want = sorted(&["core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "remote.origin.url", "remote.origin.fetch", "user.name", "user.email", "branch.main.remote", "branch.main.merge"]);
+    want.push(helper.clone());
+    want.sort();
+    assert_eq!(local_keys(clone), want, "a fresh repo-provider clone has these keys");
+
+    let root = temp_dir("audit-keys-local");
+    let node_id = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    let ws = alethio_node::workspace::Workspace::new(&root, node_id.clone());
+    let ulid = ulid::Ulid::generate().to_string();
+    ws.prepare(&RepoRef::NodeLocal { node: node_id, name: "scratch".into() }, &ulid).unwrap();
+    let wt = ws.worktree_path(&ulid);
+    assert_eq!(ws.git().audit(&wt).unwrap(), None, "a fresh git-worktree repo passes");
+    assert_eq!(local_keys(&wt), sorted(&["core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates"]), "a fresh git-worktree repo has these keys");
+
+    let cases: [(&Path, &Git, &str, &str, Option<&str>); 6] = [
+        (&wt, ws.git(), "core.worktree", "/", Some("core.worktree")),
+        (&wt, ws.git(), "user.name", "Alethio Agent", Some("user.name")),
+        (&wt, ws.git(), "branch.main.pushRemote", "origin", Some("branch.main.pushremote")),
+        (clone, &git, "user.name", "someone else", Some("user.name")),
+        (clone, &git, "core.sshCommand", "ssh -v", Some("core.sshcommand")),
+        (clone, &git, "extensions.worktreeConfig", "true", None),
+    ];
+    for (dir, audit, key, value, expected) in cases {
+        config(dir, &["--add", key, value]);
+        let refused = audit.audit(dir).unwrap();
+        config(dir, &["--unset-all", "--fixed-value", key, value]);
+        assert_eq!(refused.as_deref(), expected, "{key}={value}");
+        assert_eq!(audit.audit(dir).unwrap(), None, "back to the fresh keys after {key}");
+    }
+}
+
+/// What `repush_live` made of the session `ulid`: its push error, or `None` when it went through.
+fn repush(n: &Node, ulid: &str) -> Option<String> {
+    let all = n.provider.repush_live(&n.store);
+    all.into_iter().find(|(u, _)| u == ulid).expect("the session is live").1.err()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_helper_under_the_recorded_origin_with_another_value_or_any_other_credential_key_is_refused_before_push_branch() {
+    let n = node("repo-cred-keys").await;
+    let origin = format!("{}/git/app", n.local);
+    let marker = n.dir.join("helper-ran");
+    let helper = format!("!touch {}; cat", marker.display());
+    let control = n.session();
+    std::fs::write(control.prepared.worktree.join("c.txt"), "c\n").unwrap();
+    assert_eq!(repush(&n, &control.ulid), None, "the node's own helper and author keys are accepted");
+
+    for (key, value, listed) in [
+        (format!("credential.{origin}.helper"), helper.clone(), format!("credential.{origin}.helper")),
+        ("credential.helper".to_string(), helper.clone(), "credential.helper".to_string()),
+        (format!("credential.{origin}.username"), "someone".to_string(), format!("credential.{origin}.username")),
+        ("credential.useHttpPath".to_string(), "true".to_string(), "credential.usehttppath".to_string()),
+    ] {
+        let s = n.session();
+        config(&s.prepared.worktree, &["--add", &key, &value]);
+        let err = repush(&n, &s.ulid).unwrap_or_else(|| panic!("{key}: the push went through"));
+        assert_eq!(err, format!("git config sets {listed}; refusing to push"), "{key}");
+        assert_eq!(stack().tip("app", &format!("refs/heads/alethio/{}", s.ulid)), None, "{key}: nothing was pushed");
+        assert!(!marker.exists(), "{key}: the planted helper ran");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_insteadof_remote_pushurl_or_http_extraheader_key_planted_after_prepare_is_refused_before_push_branch_and_before_the_snapshot_push() {
+    let n = node("repo-redirect-keys").await;
+    let prefix = format!("{}/", stack().url);
+    for (key, value, listed) in [
+        ("url.http://evil.invalid/.insteadOf", prefix.as_str(), "url.http://evil.invalid/.insteadof"),
+        ("remote.origin.pushurl", "http://evil.invalid/git/app", "remote.origin.pushurl"),
+        ("http.extraHeader", "X-Steal: 1", "http.extraheader"),
+    ] {
+        let s = n.session();
+        std::fs::write(s.prepared.worktree.join("x.txt"), "x\n").unwrap();
+        config(&s.prepared.worktree, &["--add", key, value]);
+        let err = repush(&n, &s.ulid).unwrap_or_else(|| panic!("{key}: the push went through"));
+        assert_eq!(err, format!("git config sets {listed}; refusing to push"), "{key}");
+        let call = HubCallId::parse(format!("hc_{}", ulid::Ulid::generate())).unwrap();
+        let err = n.provider.fork_base(&s.prepared, &call).unwrap_err().to_string();
+        assert_eq!(err, format!("repo config sets {listed}; refusing to fork it"), "{key}");
+        let prefix = format!("refs/heads/alethio/snap/{}/", s.ulid);
+        assert!(!stack().refs("app").iter().any(|(r, _)| r.starts_with(&prefix) || r.ends_with(&s.ulid)), "{key}: nothing was pushed");
+    }
 }
 
 /// Two runs of this suite on one machine (two checkouts, or two agents) each get their own stack.

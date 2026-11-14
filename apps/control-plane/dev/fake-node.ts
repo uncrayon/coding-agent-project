@@ -7,7 +7,7 @@
 // its approval_decision job before the replay goes on. Events get node eids and node_seq. A
 // later turn's `prompt` job (a conversation's follow-up) is answered with one turn whose result
 // is the prompt's text, ending `idle`.
-import type { Actor, CpToNode, EventId, ForkRef, HarnessId, Job, NodeCapabilities, NodeEvent, ProviderId, NodeId, Seq, SessionId } from "@alethio/protocol";
+import type { Actor, CpToNode, EventId, ForkRef, HarnessId, Job, LoginCallId, LoginOffer, LoginProvider, LoginState, NodeCapabilities, NodeEvent, ProviderId, NodeId, Seq, SessionId, SetLoginOutcome } from "@alethio/protocol";
 
 import { parseArgs } from "node:util";
 import { ulid } from "../src/util.ts";
@@ -40,8 +40,32 @@ export const AGENT_CAPABILITIES: NodeCapabilities = {
   max_live_sessions: 12,
 };
 
-type JobFrame = Extract<CpToNode, { t: "job" }>;
+/** One login offer. `signed_in` carries `models` and any other state none, as the parser requires. */
+export function loginOffer(state: LoginState, models: string[] = ["gpt-5-codex"], provider: LoginProvider = "openai"): LoginOffer {
+  return { provider, state, models: state === "signed_in" ? models : [] };
+}
 
+/**
+ * `caps` as an M5.2 node reports it: the `logins` feature (named only together with `capabilities`)
+ * and, per harness id, the offers that harness carries.
+ */
+export function withLogins(caps: NodeCapabilities, offers: Record<string, LoginOffer[]>, feature = true): NodeCapabilities {
+  return {
+    ...caps,
+    ...(feature ? { features: [...new Set([...(caps.features ?? []), "capabilities", "logins"])] } : {}),
+    harnesses: caps.harnesses.map((h) => {
+      const logins = offers[h.id];
+      return logins ? { ...h, logins } : h;
+    }),
+  };
+}
+
+/** The fake's default login node: every OpenAI harness signed in with one plan model. */
+export const LOGIN_CAPABILITIES: NodeCapabilities = withLogins(AGENT_CAPABILITIES, { codex: [loginOffer("signed_in")], pi: [loginOffer("signed_in")], dsh: [loginOffer("signed_in")] });
+
+type JobFrame = Extract<CpToNode, { t: "job" }>;
+type SetLoginFrame = Extract<CpToNode, { t: "set_login" }>;
+type LoginsOffFrame = Extract<CpToNode, { t: "logins_off" }>;
 export interface Draft {
   type: NodeEvent["type"];
   payload: unknown;
@@ -138,6 +162,20 @@ export class FakeNode {
    */
   capabilities(capabilities: NodeCapabilities): void {
     this.send({ t: "capabilities", capabilities });
+  }
+
+  /** The next `SetLogin` the control plane sends; answer it with `setLoginResult`. */
+  setLogin(ms?: number): Promise<SetLoginFrame> {
+    return this.next<SetLoginFrame>((f) => f.t === "set_login", ms);
+  }
+
+  setLoginResult(call: LoginCallId, outcome: SetLoginOutcome): void {
+    this.send({ t: "set_login_result", call, outcome });
+  }
+
+  /** The next `LoginsOff` frame. With `fresh`, only one sent from now on. */
+  loginsOff(fresh = false, ms?: number): Promise<LoginsOffFrame> {
+    return this.next<LoginsOffFrame>((f) => f.t === "logins_off", ms, fresh);
   }
 
   /** A native tool call as a hub forwards it (M3 §1.6), and its reply. */

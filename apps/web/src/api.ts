@@ -1,6 +1,6 @@
 // The PWA's HTTP boundary. Every response body goes through the protocol parser before the UI
 // sees it; a failure is a typed `ApiError`, a parse failure or a network failure.
-import { parseApi, type ApiBody, type ApiError, type BoardView, type EventsPage, type PairKind, type TreeView, type UserSettings, type WorkItem } from "@alethio/protocol";
+import { parseApi, type ApiBody, type ApiError, type BoardView, type EventsPage, type PairKind, type SetLoginRequest, type TreeView, type UserSettings, type WorkItem } from "@alethio/protocol";
 import { PAGE_LIMIT, type Page } from "./transport.ts";
 
 export type Failure = ApiError | { error: "network" } | { error: "malformed"; status: number };
@@ -70,6 +70,17 @@ async function send(method: "POST" | "PUT", path: string, body: unknown): Promis
   }
 }
 
+export type SetLoginResult = { ok: true; revoke_failed: boolean } | { ok: false; failure: Failure };
+
+/** `SetLogin` through the control plane: the node's own answer, or why none came (409 refusal, 503, 504). */
+async function setLogin(node: string, req: SetLoginRequest): Promise<SetLoginResult> {
+  const r = await send("POST", `/api/nodes/${ulidOf(node)}/login`, req);
+  if (r.status === 0) return { ok: false, failure: { error: "network" } };
+  if (r.ok) return r.body?.kind === "ok" ? { ok: true, revoke_failed: r.body.revoke_failed === true } : { ok: false, failure: { error: "malformed", status: r.status } };
+  const err = parseApi("api_error", JSON.stringify(r.body ?? {}));
+  return { ok: false, failure: err.ok ? err.value : { error: "malformed", status: r.status } };
+}
+
 export interface RepoSummary {
   repo: string;
   trunk: string;
@@ -94,6 +105,7 @@ export const api = {
   settings: () => call("GET", "/api/me/settings", "user_settings"),
   putSettings: (s: UserSettings) => send("PUT", "/api/me/settings", s),
   nodes: () => call("GET", "/api/nodes", "node_view_list"),
+  setLogin,
   replication: () => call("GET", "/api/replication", "replication_status"),
   handoff: (to: string, client_request_id: string) => send("POST", "/api/replication/handoff", { to, client_request_id }),
   force: (acknowledge_lag: number, client_request_id: string) => send("POST", "/api/replication/force", { acknowledge_lag, client_request_id }),

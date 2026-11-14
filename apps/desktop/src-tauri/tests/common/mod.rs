@@ -36,6 +36,24 @@ serve)
   while :; do sleep 1 & wait $!; done ;;
 secrets)
   [ -f "$fake/keys" ] && cat "$fake/keys"; exit 0 ;;
+logins)
+  echo "$*" >> "$fake/logins-argv"
+  offline=no; for a in "$@"; do [ "$a" = "--offline" ] && offline=yes; done
+  if [ -f "$fake/node-down" ] && [ "$offline" = no ]; then echo "alethio-node: node not running" >&2; exit 1; fi
+  case "$1 $2" in
+  "status --json") cat "$fake/logins-status" ;;
+  "check chatgpt") echo '{}' ;;
+  "stop-unsandboxed --data") echo '{"stopped":2}' ;;
+  "chatgpt cancel") echo '{"step":"failed","why":"cancelled","revoke_failed":false}' >> "$fake/sign-in-end"; touch "$fake/sign-in-release" ;;
+  "chatgpt sign-out") if [ -f "$fake/sign-out-outcome" ]; then cat "$fake/sign-out-outcome"; else echo '{"kind":"ok","revoke_failed":false}'; fi ;;
+  "chatgpt sign-in")
+    if [ -f "$fake/sign-in-refused" ]; then cat "$fake/sign-in-refused"; exit 1; fi
+    printf '{"step":"open_browser","url":"%s"}\n' "$(cat "$fake/sign-in-url")"
+    while [ ! -f "$fake/sign-in-release" ]; do sleep 0.05; done
+    cat "$fake/sign-in-end"
+    case "$(tail -n 1 "$fake/sign-in-end")" in *'"done"'*) exit 0 ;; *) exit 1 ;; esac ;;
+  *) echo "fake alethio-node: logins $*" >&2; exit 2 ;;
+  esac ;;
 *) echo "fake alethio-node: $cmd" >&2; exit 2 ;;
 esac
 "#;

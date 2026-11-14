@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use alethio_protocol::{ApprovalFloor, AuthMode, HarnessInfo, HarnessProbe, HarnessState};
+use alethio_protocol::{ApprovalFloor, HarnessInfo, HarnessProbe, HarnessState};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -302,8 +302,7 @@ async fn in_home(p: &Profile, paths: &HarnessPaths, home: &Path, timeout: Durati
         harness: &id,
         model: "probe",
         effort: None,
-        auth: AuthMode::GatewayApiKey,
-        login_provider: None,
+        source: crate::auth::Resolved::Gateway,
         paths,
         home,
         cwd: home,
@@ -313,6 +312,8 @@ async fn in_home(p: &Profile, paths: &HarnessPaths, home: &Path, timeout: Durati
         node_env: &node_env,
         floor: ApprovalFloor::None,
         context_window: None,
+        sandboxed: false,
+        plan_models: &[],
     };
     let l = launch(&input).map_err(|e| ProbeError::Spawn(e.to_string()))?;
     let _ = std::fs::create_dir_all(home.join(super::SESSION_TMP));

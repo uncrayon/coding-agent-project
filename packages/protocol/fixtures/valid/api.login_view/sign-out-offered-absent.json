@@ -1,0 +1,9 @@
+{
+  "provider": "openai",
+  "state": "expired",
+  "sign_in": {
+    "t": "idle"
+  },
+  "used_by": [],
+  "unsandboxed_live": 2
+}

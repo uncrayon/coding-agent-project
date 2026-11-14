@@ -4,15 +4,19 @@ import {
   type CpEndpoint,
   type CpId,
   type CpToNode,
+  type LoginCallId,
+  type LoginProvider,
   type NodeCapabilities,
   type NodeEvent,
   type NodeId,
   type NodeToCp,
   type SessionId,
+  type SetLoginOutcome,
+  type SetLoginRequest,
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { config, session, swarm, user, type Env } from "./env.ts";
-import { iso, Meta, migrate, ulid } from "./util.ts";
+import { fail, iso, Meta, migrate, ulid, type Failure } from "./util.ts";
 
 const SCHEMA = [
   ["CREATE TABLE delivery(session TEXT PRIMARY KEY, acked_seq INTEGER, in_flight_seq INTEGER)"],
@@ -36,6 +40,8 @@ export class NodeDO extends DurableObject<Env> {
   private meta: Meta;
   /** Per-session tail of event forwarding, so batches append in arrival order. */
   private chains = new Map<string, Promise<void>>();
+  /** `SetLogin` calls waiting for their `SetLoginResult`, by call id. Memory only: a call never outlives its request. */
+  private calls = new Map<string, { ws: CfWebSocket; provider: LoginProvider; settle: (r: SetLoginOutcome | Failure) => void }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -97,6 +103,8 @@ export class NodeDO extends DurableObject<Env> {
         return void this.coord(ws, frame);
       case "budget_lease":
         return this.budgetLease(ws, frame);
+      case "set_login_result":
+        return this.setLoginResult(ws, frame);
     }
   }
 
@@ -168,6 +176,7 @@ export class NodeDO extends DurableObject<Env> {
     const updates = caps.features?.includes("capabilities") ? { capability_updates: true } : {};
     this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso(), ...(await this.whereAmI(caps)), ...updates });
     this.meta.set("welcomed", this.meta.get("socket")!);
+    if (caps.features?.includes("logins")) this.send(ws, { t: "logins_off", providers: config(this.env).loginsOff });
     this.sql.exec("UPDATE delivery SET in_flight_seq = NULL");
     const sessions = await user(this.env).nodeSessions(f.node);
     for (const s of sessions) this.sql.exec("INSERT OR IGNORE INTO delivery(session, acked_seq, in_flight_seq) VALUES (?, 0, NULL)", s);
@@ -221,6 +230,41 @@ export class NodeDO extends DurableObject<Env> {
     if (!still || still.in_flight_seq !== null || still.acked_seq !== row.acked_seq || this.welcomed() !== ws) return;
     this.sql.exec("UPDATE delivery SET in_flight_seq = ?, sent = 1 WHERE session = ?", job.seq, sessionId);
     this.send(ws, { t: "job", session: sessionId, seq: job.seq, eid: job.eid, body: job.body });
+  }
+
+  /**
+   * The phone's `SetLogin` (docs/M5.2-PLAN.md §1.4): sends the frame once and answers from the node's
+   * `SetLoginResult`. 503 when the node is not connected or its socket closes first, 504 when it stays
+   * connected and does not answer in time. Never retried: a repeat is the person's.
+   */
+  async setLogin(req: SetLoginRequest): Promise<SetLoginOutcome | Failure> {
+    const ws = this.welcomed();
+    const status = this.status();
+    if (!ws || !status.online) return fail(503, { error: "node_offline" });
+    if (!status.capabilities?.features?.includes("logins")) return fail(409, { error: "login_unavailable", provider: req.provider, why: "node_too_old" });
+    const call = ulid() as LoginCallId;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const answer = new Promise<SetLoginOutcome | Failure>((settle) => {
+      this.calls.set(call, { ws, provider: req.provider, settle });
+      timer = setTimeout(() => settle(fail(504, { error: "node_timeout" })), config(this.env).setLoginTimeoutMs);
+    });
+    try {
+      this.send(ws, { t: "set_login", call, provider: req.provider, action: req.action });
+    } catch {
+      this.calls.get(call)?.settle(fail(503, { error: "node_offline" }));
+    }
+    try {
+      return await answer;
+    } finally {
+      clearTimeout(timer);
+      this.calls.delete(call);
+    }
+  }
+
+  private setLoginResult(ws: CfWebSocket, f: Frame<"set_login_result">): void {
+    const waiting = this.calls.get(f.call);
+    if (!waiting || waiting.ws !== ws) return;
+    waiting.settle(f.outcome.kind === "ok" ? f.outcome : fail(409, { error: "login_unavailable", provider: waiting.provider, why: f.outcome.why }));
   }
 
   /** Called by a SessionDO after it appends a command. */
@@ -279,6 +323,7 @@ export class NodeDO extends DurableObject<Env> {
     } catch {
       // Already closed.
     }
+    for (const waiting of this.calls.values()) if (waiting.ws === ws) waiting.settle(fail(503, { error: "node_offline" }));
     const id = this.meta.get("node");
     if (current && id) await user(this.env).nodeGone(id as NodeId).catch(() => {});
   }

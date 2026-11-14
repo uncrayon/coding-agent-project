@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 test-auto-allow = []
+test-fake-upstream = []
 docker = []
 
 [dependencies]
@@ -19,6 +20,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 reqwest.workspace = true
+ring = "=0.17.14"
 toml.workspace = true
 alethio-protocol = { path = "../../packages/protocol/rust" }
 futures.workspace = true
@@ -31,6 +33,11 @@ time.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "fs"] }
 tokio-tungstenite.workspace = true
 ulid.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

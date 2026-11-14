@@ -2,6 +2,7 @@
 import type { ConversationInfo } from "./ConversationInfo.ts";
 import type { Effort } from "./Effort.ts";
 import type { HarnessId } from "./HarnessId.ts";
+import type { ModelSource } from "./ModelSource.ts";
 import type { NodeId } from "./NodeId.ts";
 import type { RegistryVersion } from "./RegistryVersion.ts";
 import type { Seq } from "./Seq.ts";
@@ -21,4 +22,8 @@ tree?: TreeRef,
 /**
  * M5.1: absent unless the session is a conversation root.
  */
-conversation?: ConversationInfo, };
+conversation?: ConversationInfo, 
+/**
+ * M5.2. Absent (an M5.1 summary) is null: `gateway`.
+ */
+source: ModelSource | null, };

@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alethio_node::gateway::pricing::{PriceTable, nanousd, tier_at};
-use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderRoute, TestLimits};
+use alethio_node::gateway::{Gateway, GatewayProfile, KeyHeader, ModelRoute, ProviderAuth, ProviderRoute, TestLimits};
 use alethio_node::hub::Hub;
 use alethio_node::hub::trust::TrustTable;
 use alethio_node::outbox::Store;
-use alethio_node::tokens::{Grant, Tokens};
+use alethio_node::tokens::{Grant, TokenRoute, Tokens};
 use alethio_node::{local_http, secrets};
 use alethio_protocol::*;
 use serde_json::{Value, json};
@@ -106,7 +106,7 @@ async fn rig(c: Canned, limits: Option<TestLimits>) -> Rig {
     base.insert(Wire::OpenaiResponses, upstream.clone());
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let profile = GatewayProfile {
-        providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: KeyHeader::Bearer }],
+        providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: ProviderAuth::Key(KeyHeader::Bearer) }],
         models: vec![
             ModelRoute { id: "deepseek-flash".into(), provider: deepseek.clone(), upstream_model: "deepseek-flash".into(), price_id: Some("deepseek-flash".into()), context_window: Some(1_000_000), max_output_tokens: Some(384_000) },
             ModelRoute { id: "alias".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: None, max_output_tokens: None },
@@ -118,7 +118,7 @@ async fn rig(c: Canned, limits: Option<TestLimits>) -> Rig {
     let hub = Hub::new(store.clone(), mcp, TrustTable::new(&db));
     let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub, None).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
-    let token = tokens.mint(Grant { session: session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into() }).expose().to_string();
+    let token = tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("claude-code").unwrap(), "deepseek-flash".into())).expose().to_string();
     Rig { url: format!("http://{}", server.addr), store, tokens, gateway, session, token, seen, _dir: dir }
 }
 
@@ -265,7 +265,7 @@ fn bundled_profile_carries_model_metadata_for_deepseek_flash() {
 async fn wire_model_mapping_rewrites_only_the_model_and_helpers_map_to_the_session_model() {
     let mut r = rig(canned("anthropic_messages-json.json"), None).await;
     let session_model = r.token.clone();
-    r.token = r.tokens.mint(Grant { session: r.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "alias".into() }).expose().to_string();
+    r.token = r.tokens.mint(Grant::gateway(r.session.clone(), HarnessId::parse("claude-code").unwrap(), "alias".into())).expose().to_string();
     r.post("/anthropic/v1/messages", &json!({"model": "alias", "max_tokens": 8})).await;
     r.token = session_model;
     r.post("/anthropic/v1/messages", &json!({"model": "claude-3-5-haiku-latest", "max_tokens": 8})).await;
@@ -434,7 +434,7 @@ fn pricing_non_integer_price_rejected_at_load() {
 fn openrouter_route_builds_url_and_bearer_without_a_call() {
     let p = GatewayProfile::bundled();
     let or = p.providers.iter().find(|x| x.id.as_str() == "openrouter").unwrap();
-    assert_eq!(or.auth, KeyHeader::Bearer);
+    assert_eq!(or.auth, ProviderAuth::Key(KeyHeader::Bearer));
     assert_eq!(or.base[&Wire::AnthropicMessages], "https://openrouter.ai/api");
     assert_eq!(or.base[&Wire::OpenaiResponses], "https://openrouter.ai/api/v1");
     let m = p.models.iter().find(|m| m.provider.as_str() == "openrouter").unwrap();
@@ -468,4 +468,36 @@ async fn a_call_after_the_session_fence_is_rejected_budget_and_not_sent() {
     let calls = r.calls(2).await;
     assert_eq!(calls[1].outcome, ModelCallOutcome::RejectedBudget);
     assert_eq!(r.seen.lock().unwrap().len(), 1, "the second call never went upstream");
+}
+
+#[tokio::test]
+async fn a_gateway_token_resolves_its_one_model_and_its_harness_s_helper_names_as_in_m5_1() {
+    let r = rig(canned("anthropic_messages-json.json"), None).await;
+    let mut own = anthropic_req(false);
+    own["model"] = json!("deepseek-flash");
+    assert_eq!(r.post("/anthropic/v1/messages", &own).await.status(), 200);
+    let mut helper = anthropic_req(false);
+    helper["model"] = json!("claude-3-5-haiku-latest");
+    assert_eq!(r.post("/anthropic/v1/messages", &helper).await.status(), 200);
+    let mut other = anthropic_req(false);
+    other["model"] = json!("alias");
+    assert_eq!(r.post("/anthropic/v1/messages", &other).await.status(), 403);
+    let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for s in &seen {
+        assert_eq!(serde_json::from_slice::<Value>(&s.body).unwrap()["model"], "deepseek-flash");
+    }
+}
+
+#[tokio::test]
+async fn a_plan_token_with_no_plan_route_resolves_nothing() {
+    let mut r = rig(canned("anthropic_messages-json.json"), None).await;
+    let grant = Grant { session: r.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), route: TokenRoute::Plan, models: vec!["deepseek-flash".into(), "alias".into()] };
+    r.token = r.tokens.mint(grant).expose().to_string();
+    for (model, status) in [("deepseek-flash", 403), ("alias", 403), ("claude-3-5-haiku-latest", 404)] {
+        let mut req = anthropic_req(false);
+        req["model"] = json!(model);
+        assert_eq!(r.post("/anthropic/v1/messages", &req).await.status(), status, "{model}: a keyed id is out of a plan token's scope, an unknown one is not found");
+    }
+    assert!(r.seen.lock().unwrap().is_empty(), "nothing went upstream");
 }

@@ -3,6 +3,7 @@
 import type {
   HarnessId,
   IneligibleWhy,
+  ModelSource,
   NodeAllow,
   NodeCapabilities,
   NodeId,
@@ -12,6 +13,7 @@ import type {
   WorkspaceInfo,
   WorkspaceProviderId,
 } from "@alethio/protocol";
+import { loginOf, offerRefusal } from "./logins.ts";
 
 /** A node as placement sees it. `caps` is null for a node that has not said hello under M4 code. */
 export interface NodeRow {
@@ -36,6 +38,8 @@ export interface Need {
   exclude: NodeId[];
   /** M5.1: a conversation's later turns go only to a node that runs agent trees. */
   agents?: boolean;
+  /** M5.2: absent is the gateway. A login source is placed only where the harness offers it signed in. */
+  source?: ModelSource;
 }
 
 export type Placed =
@@ -45,6 +49,10 @@ export type Placed =
 /** An M3 hello lists no workspaces: the git worktree is implied. */
 const IMPLIED: WorkspaceInfo[] = [{ provider: "git-worktree", ready: true, detail: null }];
 
+const LOGIN_ROW = (n: NodeRow, need: Need) => {
+  const login = loginOf(need.source);
+  return login !== null && offerRefusal(n, need.harness, login, need.model) !== null;
+};
 const harnessOf = (n: NodeRow, need: Need) => n.caps?.harnesses.find((h) => h.id === need.harness);
 const workspaceOf = (n: NodeRow, need: Need) => (n.caps ? (n.caps.workspaces ?? IMPLIED).find((w) => w.provider === need.provider) : undefined);
 
@@ -59,6 +67,8 @@ const CHECKS: readonly [IneligibleWhy, (n: NodeRow, need: Need) => boolean][] = 
   // IneligibleWhy has no value for a missing feature; a node whose harness cannot take later turns lacks the harness this session needs.
   ["harness_missing", (n, need) => need.agents === true && n.caps !== null && !(n.caps.features ?? []).includes("agents")],
   ["harness_not_ready", (n, need) => harnessOf(n, need) !== undefined && harnessOf(n, need)!.state !== "ready"],
+  // IneligibleWhy has no value for a login; the refusal in words is firstRefusal's (logins.ts).
+  ["harness_not_ready", LOGIN_ROW],
   ["workspace_missing", (n, need) => n.caps !== null && !workspaceOf(n, need)],
   ["workspace_not_ready", (n, need) => workspaceOf(n, need) !== undefined && !workspaceOf(n, need)!.ready],
   ["offline", (n) => !n.online],
@@ -68,6 +78,12 @@ const CAPABILITY = new Set<IneligibleWhy>(["harness_missing", "harness_not_ready
 
 function whys(n: NodeRow, need: Need): IneligibleWhy[] {
   return CHECKS.filter(([, failing]) => failing(n, need)).map(([why]) => why);
+}
+
+/** The machines that could run a login create but for the login itself: the pool its refusal is read from. */
+export function loginCandidates(need: Need, nodes: NodeRow[]): NodeRow[] {
+  const blocking = CHECKS.filter(([why, failing]) => failing !== LOGIN_ROW && (CAPABILITY.has(why) || why === "not_allowed"));
+  return nodes.filter((n) => n.caps !== null && !need.exclude.includes(n.node) && (need.pinned === null || n.node === need.pinned) && !blocking.some(([, failing]) => failing(n, need)));
 }
 
 export function place(need: Need, nodes: NodeRow[]): Placed {
@@ -95,7 +111,7 @@ export function place(need: Need, nodes: NodeRow[]): Placed {
 }
 
 /** The `need` part of a `placement` event. */
-export const needOf = (need: Need): PlacementNeed => ({ harness: need.harness, model: need.model, provider: need.provider });
+export const needOf = (need: Need): PlacementNeed => ({ harness: need.harness, model: need.model, provider: need.provider, source: need.source ?? { kind: "gateway" } });
 
 /** One line for a refusal: each ineligible machine and why. */
 export function refusal(p: Extract<Placed, { ok: false }>): string {

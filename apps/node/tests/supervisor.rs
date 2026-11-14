@@ -31,7 +31,7 @@ async fn rig(name: &str) -> Rig {
 }
 
 fn start(prompt: &str, harness: &str, repo: RepoRef) -> Start {
-    Start { prompt: prompt.into(), harness: HarnessId::parse(harness).unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None }
+    Start { prompt: prompt.into(), harness: HarnessId::parse(harness).unwrap(), model: "deepseek-flash".into(), effort: None, repo, registry: RegistrySnapshot::empty(), agent: None, source: ModelSource::Gateway }
 }
 
 impl Rig {
@@ -123,6 +123,22 @@ async fn approval_gates_the_write_and_checkpoint_follows() {
     let frame = format!(r#"{{"t":"events","session":"{s}","events":{}}}"#, serde_json::to_string(&events).unwrap());
     alethio_protocol::parse_node_to_cp(&frame).expect("every logged event passes the control plane's node parser and allow-list");
     assert!(r.store.session(&s).unwrap().unwrap().adapter_pgid.is_none(), "group cleared after the turn");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wire_log_masks_a_secret_the_harness_prints_as_the_events_do() {
+    let r = rig("sup-wire-redact").await;
+    let secret = "wire-secret-0123456789";
+    r.store.redactor.add(secret);
+    let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+    let repo = RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() };
+    let h = r.sup.start(session.clone(), start(&format!("noperm {secret}"), "claude-code", repo)).unwrap().unwrap();
+    h.await.unwrap();
+    let answer: String = r.store.events(&session).unwrap().iter().filter_map(|e| if let EventBody::MessageChunk(c) = &e.body { Some(c.text.clone()) } else { None }).collect();
+    assert!(answer.ends_with("heard: noperm <redacted:secret>"), "{answer}");
+    let wire = std::fs::read_to_string(r.dir.join("data/wire").join(format!("{}.jsonl", &session.as_str()[8..]))).unwrap();
+    assert!(!wire.contains(secret), "the wire log holds the secret");
+    assert_eq!(wire.matches("noperm <redacted:secret>").count(), 2, "the prompt out and the answer in, both masked: {wire}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

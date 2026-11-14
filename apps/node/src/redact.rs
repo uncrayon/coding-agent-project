@@ -5,10 +5,13 @@
 //! `<redacted:pattern>`. Only the matched span is replaced.
 
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alethio_protocol::EventBody;
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::test_hooks::TestHooks;
 
 pub const SECRET: &str = "<redacted:secret>";
 pub const PATTERN: &str = "<redacted:pattern>";
@@ -110,15 +113,33 @@ fn pem_blocks(s: &str) -> Vec<(usize, usize)> {
 pub struct Redactor {
     exact: RwLock<Vec<String>>,
     patterns: Vec<SecretPattern>,
+    /// `ALETHIO_TEST_REDACT_OFF` (§6 X's negative control): nothing is scrubbed, so a search
+    /// that finds no token shows that none reached a log, not that the redactor masked one.
+    off: AtomicBool,
 }
 
 impl Default for Redactor {
     fn default() -> Self {
-        Self { exact: RwLock::default(), patterns: patterns() }
+        Self { exact: RwLock::default(), patterns: patterns(), off: AtomicBool::new(false) }
     }
 }
 
+/// The line `serve` logs for `ALETHIO_TEST_PLANT_TOKEN` (§6 X): a control value the leak search
+/// must find in the node log. Only a `test-fake-upstream` build parses the switch.
+pub fn planted(h: &TestHooks) -> Option<String> {
+    h.plant_token.as_ref().map(|t| format!("redact: planted control token {t}"))
+}
+
 impl Redactor {
+    /// Turns the redactor off for `ALETHIO_TEST_REDACT_OFF`. A build without
+    /// `test-fake-upstream` parses no switch, so `redact_off` is false there.
+    pub fn apply_test_hooks(&self, h: &TestHooks) {
+        if h.redact_off {
+            eprintln!("redact: off for this test run");
+            self.off.store(true, Ordering::SeqCst);
+        }
+    }
+
     pub fn add(&self, value: &str) {
         if value.len() < MIN_EXACT {
             return;
@@ -134,6 +155,9 @@ impl Redactor {
     pub fn text(&self, s: &str) -> (String, usize) {
         let mut out = s.to_string();
         let mut n = 0;
+        if self.off.load(Ordering::SeqCst) {
+            return (out, n);
+        }
         for v in self.exact.read().unwrap_or_else(|e| e.into_inner()).iter() {
             if out.contains(v.as_str()) {
                 n += out.matches(v.as_str()).count();
@@ -241,5 +265,69 @@ mod tests {
         r.add("short");
         assert_eq!(r.text("x sentinel-xyz-0123456789 y short").0, "x <redacted:secret> y short");
         assert!(r.has_exact(&serde_json::json!({"a": ["zz sentinel-xyz-0123456789"]})));
+    }
+
+    /// The tool output of an agent that printed a login's tokens, as a `tool_result` event.
+    fn tool_output(text: &str) -> EventBody {
+        let payload = serde_json::json!({"tool_call_id": "call_1", "op": "patch", "status": "completed", "content": [{"type": "text", "text": text}], "raw": {"output": text}});
+        EventBody::from_parts(1, "tool_result".into(), payload).unwrap()
+    }
+
+    #[test]
+    fn a_jwt_an_sk_ant_oat_token_the_hex_keychain_prefix_and_each_token_json_key_are_redacted_from_tool_output() {
+        use alethio_protocol::{Actor, NodeId, SessionId};
+        let dir = tempfile::tempdir().unwrap();
+        let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+        let store = crate::outbox::Store::open(&dir.path().join("node.sqlite"), node.clone()).unwrap();
+        let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+        let jwt = format!("eyJ{}.{}.{}", "h".repeat(20), "p".repeat(20), "s".repeat(20));
+        let lines = [
+            (format!("access {jwt} ok"), "access <redacted:pattern> ok"),
+            (format!("CLAUDE_TOKEN=sk-ant-oat01-{}", "a".repeat(30)), "CLAUDE_TOKEN=<redacted:pattern>"),
+            (format!("refresh sk-ant-ort01-{}", "b".repeat(30)), "refresh <redacted:pattern>"),
+            (format!("keychain 7b22636c6175646541694f6175746822{}", "3a7b".repeat(8)), "keychain <redacted:pattern>"),
+            ("{\"claudeAiOauth\":{\"accessToken\":\"x\",\"expiresAt\":1}".to_string(), "{<redacted:pattern>,\"expiresAt\":1}"),
+        ];
+        let keys = ["accessToken", "refreshToken", "access_token", "refresh_token", "id_token"];
+        let json_lines = keys.iter().flat_map(|k| {
+            let value = format!("v{}", "x".repeat(24));
+            [(format!("{{\"{k}\":\"{value}\"}}"), "{<redacted:pattern>\"}".to_string()), (format!("{{\"{k}\": \"{value}\"}}"), "{<redacted:pattern>\"}".to_string())]
+        });
+        let cases: Vec<(String, String)> = lines.into_iter().map(|(a, b)| (a, b.to_string())).chain(json_lines).collect();
+        for (printed, _) in &cases {
+            let draft = crate::outbox::Draft { eid: store.mint_eid(), actor: Actor::Node { node: node.clone() }, causation_id: None, body: tool_output(printed) };
+            store.append(&session, vec![draft]).unwrap();
+        }
+        let stored: Vec<Value> = store.events(&session).unwrap().into_iter().map(|e| serde_json::to_value(e.body).unwrap()).collect();
+        for ((printed, want), got) in cases.iter().zip(&stored) {
+            assert_eq!(got["payload"]["content"][0]["text"], *want, "{printed}");
+            assert_eq!(got["payload"]["raw"]["output"], *want, "{printed}");
+        }
+    }
+
+    #[test]
+    fn the_redactor_off_switch_and_the_planted_token_hook_exist_only_under_test_fake_upstream() {
+        let env = |k: &str| match k {
+            "ALETHIO_TEST_OPENAI" => Some("http://127.0.0.1:9/".to_string()),
+            "ALETHIO_TEST_REDACT_OFF" => Some("1".to_string()),
+            "ALETHIO_TEST_PLANT_TOKEN" => Some("plant-control-0123456789".to_string()),
+            _ => None,
+        };
+        let hooks = TestHooks::parse(&[], env).unwrap();
+        let (r, bare) = (Redactor::default(), Redactor::default());
+        r.apply_test_hooks(&hooks);
+        bare.apply_test_hooks(&TestHooks::default());
+        r.add("sentinel-xyz-0123456789");
+        bare.add("sentinel-xyz-0123456789");
+        let printed = "key sk-ant-oat01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and sentinel-xyz-0123456789";
+        assert_eq!(bare.text(printed), ("key <redacted:pattern> and <redacted:secret>".to_string(), 2), "without the switch the redactor scrubs");
+        if cfg!(feature = "test-fake-upstream") {
+            assert_eq!(r.text(printed), (printed.to_string(), 0));
+            assert_eq!(planted(&hooks).as_deref(), Some("redact: planted control token plant-control-0123456789"));
+        } else {
+            assert_eq!(r.text(printed), ("key <redacted:pattern> and <redacted:secret>".to_string(), 2));
+            assert_eq!(planted(&hooks), None);
+        }
+        assert_eq!(planted(&TestHooks::default()), None);
     }
 }

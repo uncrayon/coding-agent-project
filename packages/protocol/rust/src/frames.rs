@@ -78,6 +78,33 @@ pub enum NodeToCp {
     },
     /// Ask for more of a tree's budget; report what this node holds and has spent (§1.13 (f)).
     BudgetLease { root: SessionId, want: LeaseAmount, held: LeaseAmount, spent: LeaseAmount },
+    /// M5.2: the node's answer to one `SetLogin`, matched by `call`.
+    SetLoginResult { call: LoginCallId, outcome: SetLoginOutcome },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum SetLoginOutcome {
+    /// `revoke_failed`: a sign-out deleted the grant but its revocation failed or was not
+    /// proven; the phone shows the provider's `revoke_failed` label. Absent is false.
+    Ok {
+        #[serde(default)]
+        revoke_failed: bool,
+    },
+    Refused { why: crate::api::LoginRefusal },
+}
+
+/// Phase 2 adds `On { notice }` and `Off` for the Claude switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum LoginAction {
+    SignOut,
+    /// `Logins::check` on the node.
+    Check,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -156,6 +183,10 @@ pub enum Job {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         agent: Option<crate::agents::AgentSetup>,
+        /// M5.2: sent only for a login source, and only to a node whose hello names `logins`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source: Option<ModelSource>,
     },
     ApprovalDecision { decision: ApprovalDecision },
     Cancel,
@@ -220,6 +251,12 @@ pub enum CpToNode {
     },
     /// Only to a node whose hello names feature `leases`.
     BudgetGrant { root: SessionId, lease: BudgetLease },
+    /// M5.2, node-level (no session, no seq): the phone signs out of ChatGPT or asks for a Check.
+    /// Sent only to a node whose hello names `logins`.
+    SetLogin { call: LoginCallId, provider: LoginProvider, action: LoginAction },
+    /// M5.2: the providers turned off remotely. Replaces the last list. Sent after every welcome
+    /// and on change. It can only narrow the login policy.
+    LoginsOff { providers: Vec<LoginProvider> },
 }
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -281,4 +318,4 @@ pub fn check_node_event(e: &NodeEvent) -> Result<(), String> {
     Ok(())
 }
 
-crate::object_only!(NodeToCp, AckEntry, RejectReason, Job, CpToNode, ForkRef, LeaseAmount, BudgetLease);
+crate::object_only!(NodeToCp, AckEntry, RejectReason, Job, CpToNode, ForkRef, LeaseAmount, BudgetLease, SetLoginOutcome, LoginAction);

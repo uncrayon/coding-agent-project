@@ -3,7 +3,7 @@
 //! job arrives, and cancels on request. Jobs reach a running session through its command
 //! channel; a session that is not running answers every decision or cancel with `ok: false`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,9 +27,12 @@ use crate::gateway::Gateway;
 use crate::hub::Hub;
 use crate::hub::trust::sha256_hex;
 use crate::launch::{AcpSetup, HarnessPaths, LaunchInput, McpEntry, ProxyEnv, launch};
-use crate::tokens::{Grant, SessionToken, Tokens};
+use crate::auth::{self, EffectivePairs, LiveLogins, Resolved};
+use crate::logins::chatgpt::PlanModel;
+use crate::tokens::{SessionToken, Tokens};
 use crate::mapping::{Inbound, Mapped, Mapper, fit, truncate};
 use crate::outbox::{Draft, SessionRow, Store};
+use crate::process::sandbox::{LaunchGate, Network, Sandbox, SessionRef, SessionWorkspace};
 use crate::process::{self, LaunchSpec};
 use crate::workspace::provider::{Launch, PeerGroup, PrepareReq, Providers, WorkspaceProvider};
 use crate::workspace::{self, Workspace};
@@ -61,6 +64,69 @@ pub struct Local {
     pub proxy_env: ProxyEnv,
 }
 
+/// How launches are confined while a login is on (M5.2 §1.9). A supervisor without one launches
+/// every session as M5.1 did.
+pub struct Confine {
+    pub logins: Arc<dyn LoginGate>,
+    /// Why there is none when the node could not build one: every sandboxed launch then fails.
+    pub sandbox: Result<Arc<Sandbox>, String>,
+    /// `--no-sandbox` (`test-fake-upstream` only): every launch as M5.1, for §6's control run.
+    pub no_sandbox: bool,
+    /// `--env-capture-leaf <dir>` (`test-fake-upstream` only): before each harness, the same
+    /// launch with `/usr/bin/env -0` as its program writes the env it got to `<dir>/<ulid>.env`.
+    pub env_capture: Option<PathBuf>,
+}
+
+/// What a launch reads of the node's logins (M5.2 §1.5). The supervisor calls both inside
+/// `LaunchGate::decide`'s `register`, so they read one snapshot under `launch_gate`, and neither
+/// makes a network call. `Logins` is the node's; tests pass a stub.
+pub trait LoginGate: LaunchGate {
+    /// The spawn-time check. `models` is what `models` read for the source's provider.
+    fn check(&self, start: &Start, models: &[PlanModel], live: &LiveLogins) -> Result<Resolved, LoginRefusal>;
+    /// The broker's cached models, which also fill a plan grant.
+    fn models(&self, p: LoginProvider) -> Vec<PlanModel>;
+}
+
+impl LoginGate for crate::logins::Logins {
+    fn check(&self, start: &Start, models: &[PlanModel], live: &LiveLogins) -> Result<Resolved, LoginRefusal> {
+        let ModelSource::Login { provider } = start.source else { return Ok(Resolved::Gateway) };
+        let off: Vec<LoginProvider> = [provider].into_iter().filter(|p| self.is_off(*p)).collect();
+        auth::check(&start.harness, &start.source, &start.model, &EffectivePairs::new(&off), self.state(provider), models, live)
+    }
+
+    fn models(&self, p: LoginProvider) -> Vec<PlanModel> {
+        crate::logins::Logins::models(self, p)
+    }
+}
+
+/// A launch's decision, taken once under `launch_gate`: the sandbox and the session's paths.
+struct Confined {
+    sandbox: Arc<Sandbox>,
+    session: SessionRef,
+}
+
+/// What `decide` settled: where the model calls go, the models a plan grant may name, and the
+/// profile, if any.
+struct Decided {
+    source: Resolved,
+    models: Vec<PlanModel>,
+    confined: Option<Confined>,
+}
+
+/// Why a launch was refused before anything ran: the error event's location, the status
+/// detail and the login failure the status carries.
+struct Refused {
+    location: &'static str,
+    detail: String,
+    login: Option<LoginFailure>,
+}
+
+impl Refused {
+    fn login(why: LoginRefusal) -> Self {
+        Refused { location: "login", detail: format!("login_unavailable {}", crate::logins::refusal_name(why)), login: None }
+    }
+}
+
 /// Everything a `start_session` job carries.
 #[derive(Clone, Debug)]
 pub struct Start {
@@ -72,6 +138,8 @@ pub struct Start {
     pub registry: RegistrySnapshot,
     /// Present for a session in a tree (M3): it runs turn after turn until a `close` job.
     pub agent: Option<AgentSetup>,
+    /// Where the session's model calls go, for its life (M5.2 §1.4). Never persisted.
+    pub source: ModelSource,
 }
 
 /// The default of `--max-live-sessions` (M3 §1.2).
@@ -90,13 +158,26 @@ enum Command {
     Cancel(oneshot::Sender<JobResult>),
     Prompt(String, u64, oneshot::Sender<JobResult>),
     Close(CloseReason, oneshot::Sender<JobResult>),
+    /// `fail_turn`: the running turn ends with this failure; the session stays.
+    FailTurn(LoginFailure, oneshot::Sender<JobResult>),
+    /// `stop_login_sessions`: the session ends failed with this failure.
+    Stop(LoginFailure, oneshot::Sender<JobResult>),
 }
 
 impl Command {
     fn reply(self, r: JobResult) {
-        let (Self::Decide(_, tx) | Self::Cancel(tx) | Self::Prompt(_, _, tx) | Self::Close(_, tx)) = self;
+        let (Self::Decide(_, tx) | Self::Cancel(tx) | Self::Prompt(_, _, tx) | Self::Close(_, tx) | Self::FailTurn(_, tx) | Self::Stop(_, tx)) = self;
         let _ = tx.send(r);
     }
+}
+
+/// How the ACP side of a session ended.
+struct Ended {
+    stop: String,
+    mode: Option<String>,
+    close: Option<CloseReason>,
+    /// The session fails with this login failure.
+    login: Option<LoginFailure>,
 }
 
 /// What a multi-turn session checks at each turn end.
@@ -127,6 +208,13 @@ pub struct Supervisor {
     providers: Mutex<Arc<Providers>>,
     /// Each running session's workspace, for a repo-backed spawner's fork snapshot.
     prepared: Mutex<HashMap<SessionId, (RepoRef, workspace::Prepared)>>,
+    confine: Mutex<Option<Arc<Confine>>>,
+    /// Live sessions whose launch took the profile.
+    sandboxed: Mutex<HashSet<SessionId>>,
+    /// Live sessions on a login, registered under `launch_gate`.
+    login_live: LiveLogins,
+    /// `after_turn_grace_s`: how long a plan token still buys calls after its turn ends.
+    turn_grace_s: std::sync::atomic::AtomicU64,
 }
 
 fn ulid_of(session: &SessionId) -> &str {
@@ -138,7 +226,20 @@ impl Supervisor {
         let git = workspace::git_worktree::GitWorktree(Workspace::new(&cfg.work_root, store.node().clone()));
         let providers = Mutex::new(Arc::new(Providers::new([Arc::new(git) as Arc<dyn WorkspaceProvider>])));
         let hub = cfg.local.hub.clone();
-        let sup = Arc::new(Self { store, cfg, live: Mutex::new(HashMap::new()), max_live: std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS), providers, prepared: Mutex::default() });
+        let max_live = std::sync::atomic::AtomicUsize::new(MAX_LIVE_SESSIONS);
+        let turn_grace_s = std::sync::atomic::AtomicU64::new(crate::gateway::plan::PlanConfig::bundled().after_turn_grace_s);
+        let sup = Arc::new(Self {
+            store,
+            cfg,
+            live: Mutex::default(),
+            max_live,
+            providers,
+            prepared: Mutex::default(),
+            confine: Mutex::default(),
+            sandboxed: Mutex::default(),
+            login_live: LiveLogins::default(),
+            turn_grace_s,
+        });
         let weak = Arc::downgrade(&sup);
         hub.set_fork_hook(Arc::new(move |session: &SessionId, call: &HubCallId| match weak.upgrade() {
             Some(sup) => sup.fork_for(session, call),
@@ -169,12 +270,159 @@ impl Supervisor {
         self.providers.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    pub fn set_turn_grace_s(&self, s: u64) {
+        self.turn_grace_s.store(s, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn turn_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.turn_grace_s.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     pub fn set_max_live(&self, n: usize) {
         self.max_live.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// Fails every live session on `p` with `why`, and answers how many took it. A session still
+    /// launching takes it when its turn starts.
+    pub async fn stop_login_sessions(&self, p: LoginProvider, why: LoginFailure) -> u32 {
+        let sessions = self.login_live.sessions(p);
+        let stops = sessions.iter().map(|s| self.command(s, |tx| Command::Stop(why.clone(), tx)));
+        futures::future::join_all(stops).await.into_iter().filter(|r| *r == JobResult::Ok).count() as u32
+    }
+
+    /// Ends the session's running turn with `why`, once per turn; the session stays open
+    /// (M5.2 §1.5). The harness gets ACP `session/cancel`, and the turn ends at once without
+    /// waiting for its answer, so the turn flag clears after the grace even if it keeps calling.
+    pub async fn fail_turn(&self, session: &SessionId, why: LoginFailure) {
+        let _ = self.command(session, |tx| Command::FailTurn(why, tx)).await;
+    }
+
+    /// Live sessions on `p`.
+    pub fn login_live(&self, p: LoginProvider) -> u32 {
+        self.login_live.count(p)
+    }
+
+    pub fn set_confine(&self, c: Confine) {
+        *self.confine.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(c));
+    }
+
+    /// Live sessions launched without the profile (M5.2 §1.9), counting one not yet decided.
+    pub fn unsandboxed_live(&self) -> u32 {
+        let sandboxed = self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live().keys().filter(|s| !sandboxed.contains(*s)).count() as u32
+    }
+
+    /// Closes every live session launched without the profile, `cancelled` (§4 "Stop them"), and
+    /// answers how many took it. Sandboxed sessions run on.
+    pub async fn stop_unsandboxed(&self) -> u32 {
+        let unsandboxed: Vec<SessionId> = {
+            let sandboxed = self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner);
+            self.live().keys().filter(|s| !sandboxed.contains(*s)).cloned().collect()
+        };
+        let stops = unsandboxed.iter().map(|s| self.command(s, |tx| Command::Close(CloseReason::Cancelled, tx)));
+        futures::future::join_all(stops).await.into_iter().filter(|r| *r == JobResult::Ok).count() as u32
+    }
+
+    /// Under `launch_gate`: reads `any_on`, runs the spawn-time check, and registers the session
+    /// as live on its login and as sandboxed. With the gate released, refuses what the profile
+    /// cannot hold and runs the self-test; a refusal unregisters the session.
+    async fn decide(&self, session: &SessionId, start: &Start) -> Result<Decided, Refused> {
+        let Some(c) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+            return match Resolved::from(&start.source) {
+                Resolved::Gateway => Ok(Decided { source: Resolved::Gateway, models: vec![], confined: None }),
+                Resolved::Login(_) => Err(Refused::login(LoginRefusal::Unavailable)),
+            };
+        };
+        let mut checked = None;
+        let on = c
+            .logins
+            .decide(Box::new(|on| {
+                let models = match start.source {
+                    ModelSource::Login { provider } => c.logins.models(provider),
+                    ModelSource::Gateway => vec![],
+                };
+                let r = c.logins.check(start, &models, &self.login_live);
+                if let Ok(Resolved::Login(p)) = r {
+                    self.login_live.register(session.clone(), p);
+                }
+                if r.is_ok() && on && !c.no_sandbox {
+                    self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).insert(session.clone());
+                }
+                checked = Some(r.map(|source| (source, models)));
+            }))
+            .await;
+        let (source, models) = checked.expect("decide runs register").map_err(|why| {
+            self.unregister(session);
+            Refused::login(why)
+        })?;
+        if !on || c.no_sandbox {
+            return Ok(Decided { source, models, confined: None });
+        }
+        let refuse = |detail: String, login| {
+            self.unregister(session);
+            Err(Refused { location: "sandbox", detail, login })
+        };
+        let workspace = match self.session_workspace(&start.repo) {
+            Ok(w) => w,
+            Err(e) => return refuse(e, None),
+        };
+        let sandbox = match &c.sandbox {
+            Ok(s) => s.clone(),
+            Err(why) => return refuse(format!("sandbox_failed: {why}"), Some(LoginFailure::SandboxFailed)),
+        };
+        if let process::sandbox::SandboxHealth::Failed(why) = sandbox.self_test().await {
+            return refuse(format!("sandbox_failed: {why}"), Some(LoginFailure::SandboxFailed));
+        }
+        Ok(Decided { source, models, confined: Some(Confined { sandbox, session: SessionRef { ulid: ulid_of(session).into(), workspace } }) })
+    }
+
+    /// The session stops counting as live, sandboxed or on a login.
+    fn unregister(&self, session: &SessionId) {
+        self.live().remove(session);
+        self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).remove(session);
+        self.login_live.release(session);
+    }
+
+    /// The worktree kind the profile names; a fork's is its root's, through its live parents.
+    fn session_workspace(&self, repo: &RepoRef) -> Result<SessionWorkspace, String> {
+        let mut repo = repo.clone();
+        loop {
+            repo = match repo {
+                RepoRef::NodeLocal { name, .. } => return Ok(SessionWorkspace::GitWorktree { repo: name }),
+                RepoRef::Remote { .. } => return Ok(SessionWorkspace::Repo),
+                RepoRef::SessionFork { parent, .. } => match self.prepared.lock().unwrap_or_else(PoisonError::into_inner).get(&parent) {
+                    Some((r, _)) => r.clone(),
+                    None => return Err(format!("fork parent {parent} is not running on this node")),
+                },
+                RepoRef::SessionShare { .. } => return Err("share workspace is not sandboxed while a login is on".into()),
+                RepoRef::Container { .. } => return Err("container provider is not sandboxed while a login is on".into()),
+                RepoRef::Dolt { .. } => return Err("dolt provider is not sandboxed while a login is on".into()),
+            }
+        }
+    }
+
+    /// The `--env-capture-leaf` launch: `spec` with `/usr/bin/env -0` as its program.
+    async fn capture_env(&self, ulid: &str, spec: &LaunchSpec, confined: Option<&Confined>) -> Result<(), String> {
+        let Some(dir) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|c| c.env_capture.clone()) else { return Ok(()) };
+        let mut leaf = LaunchSpec { program: "/usr/bin/env".into(), args: vec!["-0".into()], env: spec.env.clone(), cwd: spec.cwd.clone() };
+        if let Some(c) = confined {
+            c.sandbox.wrap(&c.sandbox.session_spec(&c.session, Network::Any)?, &mut leaf)?;
+        }
+        let spawned = process::spawn(&leaf, Stdio::null()).map_err(|e| format!("env capture: {e}"))?;
+        let pgid = spawned.pgid;
+        let out = spawned.child.wait_with_output().await;
+        process::kill_group(pgid);
+        let out = out.map_err(|e| format!("env capture: {e}"))?;
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(format!("{ulid}.env")), out.stdout)).map_err(|e| format!("env capture: {e}"))
+    }
+
+    /// A sandboxed session's hub servers' dirs (§1.9).
+    fn hub_dir(&self, session: &SessionId) -> PathBuf {
+        self.cfg.work_root.join("hub").join(ulid_of(session))
     }
 
     fn live(&self) -> MutexGuard<'_, HashMap<SessionId, mpsc::UnboundedSender<Command>>> {
@@ -189,7 +437,7 @@ impl Supervisor {
     /// background; a decision or cancel is answered by the running session.
     pub async fn handle_job(self: &Arc<Self>, session: SessionId, job: Job) -> JobResult {
         match job {
-            Job::StartSession { prompt, harness, model, effort, repo, registry, agent } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent }) {
+            Job::StartSession { prompt, harness, model, effort, repo, registry, agent, source } => match self.start(session, Start { prompt, harness, model, effort, repo, registry, agent, source: source.unwrap_or_default() }) {
                 Ok(_) => JobResult::Ok,
                 Err(reason) => JobResult::Failed { reason },
             },
@@ -225,7 +473,7 @@ impl Supervisor {
         if self.live().len() >= self.max_live.load(std::sync::atomic::Ordering::SeqCst) {
             let row = SessionRow { session: session.to_string(), harness: start.harness.to_string(), model: start.model.clone(), state: "failed".into(), ..Default::default() };
             self.store.put_session(&row).map_err(|e| e.to_string())?;
-            let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node_busy".into()), turn: None });
+            let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node_busy".into()), turn: None, login: None });
             self.log_one(&session, self.node_actor(), body);
             return Ok(None);
         }
@@ -252,7 +500,7 @@ impl Supervisor {
                 Ok(report) => report,
                 Err(e) => me.after_panic(&session, e).await,
             };
-            me.live().remove(&session);
+            me.unregister(&session);
             report
         })))
     }
@@ -277,6 +525,10 @@ impl Supervisor {
         self.cfg.local.gateway.drain(session, DRAIN_WITHIN).await;
         self.cfg.local.tokens.revoke(session);
         self.cfg.local.hub.close(session).await;
+        let _ = std::fs::remove_dir_all(self.hub_dir(session));
+        if self.sandboxed.lock().unwrap_or_else(PoisonError::into_inner).contains(session) {
+            let _ = std::fs::remove_dir_all(self.cfg.work_root.join("homes").join(ulid_of(session)));
+        }
         if let Some(root) = self.cfg.local.gateway.forget_tree(session) {
             self.cfg.local.gateway.leases().session_ended(&root);
         }
@@ -316,7 +568,7 @@ impl Supervisor {
 
     async fn run(self: &Arc<Self>, session: SessionId, start: Start, mut commands: mpsc::UnboundedReceiver<Command>) -> TurnReport {
         let ulid = ulid_of(&session).to_string();
-        let status = |state, detail: Option<String>| EventBody::Status(StatusChange { state, stop_reason: None, detail, turn: None });
+        let status = |state, detail: Option<String>| EventBody::Status(StatusChange { state, stop_reason: None, detail, turn: None, login: None });
         let agent = start.agent.clone();
         let ws = self.workspace();
         let mut report = TurnReport { worktree: ws.worktree_path(&ulid), ..Default::default() };
@@ -324,6 +576,16 @@ impl Supervisor {
         if agent.is_none() {
             self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
         }
+        let Decided { source: resolved, models, confined } = match self.decide(&session, &start).await {
+            Ok(d) => d,
+            Err(r) => {
+                if agent.is_some() {
+                    self.log_one(&session, self.node_actor(), status(StatusState::Starting, None));
+                }
+                self.error(&session, r.location, r.detail.clone());
+                return self.finish_failed_login(&session, report, &r.detail, r.login);
+            }
+        };
         let providers = self.providers();
         let prepared = match providers.for_ref(&start.repo).and_then(|p| p.prepare(&PrepareReq { repo: start.repo.clone(), ulid: ulid.clone(), spawner: Some(spawner.clone()) })) {
             Ok(p) => p,
@@ -349,14 +611,15 @@ impl Supervisor {
             return self.finish_failed(&session, report, &format!("launch: {e}"));
         }
         let local = self.cfg.local.clone();
-        let token = local.tokens.mint(Grant { session: session.clone(), harness: start.harness.clone(), model: start.model.clone() });
+        let grant = auth::grant(session.clone(), start.harness.clone(), resolved, &start.model, &models);
+        let granted: Vec<PlanModel> = grant.models.iter().filter_map(|g| models.iter().find(|m| m.slug == *g).cloned()).collect();
+        let token = local.tokens.mint(grant);
         let node_env = |k: &str| std::env::var(k).ok();
         let input = LaunchInput {
             harness: &start.harness,
             model: &start.model,
             effort: start.effort,
-            auth: AuthMode::GatewayApiKey,
-            login_provider: None,
+            source: resolved,
             paths: &self.cfg.paths,
             home: &home,
             cwd: &report.worktree,
@@ -366,6 +629,8 @@ impl Supervisor {
             node_env: &node_env,
             floor: agent.as_ref().map_or(ApprovalFloor::None, |a| a.floor),
             context_window: local.gateway.context_window(&start.model),
+            sandboxed: confined.is_some(),
+            plan_models: &granted,
         };
         let launched = launch(&input);
         drop(input);
@@ -400,7 +665,18 @@ impl Supervisor {
                 self.error(&session, "compiler", format!("instructions_not_delivered {}", skipped.path));
             }
         }
-        let opened = local.hub.open(&session, &start.harness, &start.registry, &home, agent.as_ref()).await;
+        let hub_sandbox = match &confined {
+            Some(c) => {
+                let dir = self.hub_dir(&session);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    local.tokens.revoke(&session);
+                    return self.finish_failed(&session, report, &format!("launch: hub dir: {e}"));
+                }
+                Some(crate::hub::HubSandbox { sandbox: c.sandbox.clone(), session: c.session.clone(), dir })
+            }
+            None => None,
+        };
+        let opened = local.hub.open_with(&session, &start.harness, &start.registry, &home, agent.as_ref(), hub_sandbox.as_ref()).await;
         if let Some(a) = &agent {
             local.gateway.set_limits(&session, a.limits);
             local.gateway.set_tree(&session, &a.root);
@@ -443,7 +719,23 @@ impl Supervisor {
         if matches!(start.repo, alethio_protocol::RepoRef::Remote { .. }) {
             spec.env.push((workspace::repo::TOKEN_VAR.into(), token.expose().into()));
         }
-        let Launch { cmd: spec, group } = providers.for_ref(&start.repo).expect("prepared above").launch(&prepared, spec);
+        let Launch { cmd: mut spec, group } = providers.for_ref(&start.repo).expect("prepared above").launch(&prepared, spec);
+        let network = if start.harness.as_str() == "codex" { Network::LoopbackOnly } else { Network::Any };
+        let confined_spec = match &confined {
+            Some(c) => {
+                let unwrapped = spec.clone();
+                c.sandbox.session_spec(&c.session, network).and_then(|s| process::sandbox::make_fixed_dirs(&s).and_then(|()| c.sandbox.wrap(&s, &mut spec))).map(|()| unwrapped)
+            }
+            None => Ok(spec.clone()),
+        };
+        let captured = match confined_spec {
+            Ok(unwrapped) => self.capture_env(&ulid, &unwrapped, confined.as_ref()).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = captured {
+            self.teardown(&session).await;
+            return self.finish_failed(&session, report, &format!("launch: {e}"));
+        }
         let result = self.drive(&session, &start.harness, &start.prompt, spec, &group, &launched.acp, &token, &wire_path, &mut commands, ctx).await;
         self.teardown(&session).await;
         self.prepared.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
@@ -454,7 +746,12 @@ impl Supervisor {
         self.bypass_check(&session);
         let unchanged = self.generated_check(&session, &report.worktree, &generated);
         match result {
-            Ok((stop, mode, close)) => {
+            Ok(Ended { login: Some(why), mode, .. }) => {
+                report.mode = mode;
+                let detail = format!("login {}", serde_json::to_value(&why).ok().and_then(|v| v["kind"].as_str().map(str::to_string)).unwrap_or_default());
+                self.finish_failed_login(&session, report, &detail, Some(why))
+            }
+            Ok(Ended { stop, mode, close, login: None }) => {
                 report.mode = mode;
                 let state = match close {
                     Some(r) if r.is_cancel() => StatusState::Cancelled,
@@ -495,8 +792,12 @@ impl Supervisor {
         unchanged
     }
 
-    fn finish_failed(&self, session: &SessionId, mut report: TurnReport, detail: &str) -> TurnReport {
-        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None });
+    fn finish_failed(&self, session: &SessionId, report: TurnReport, detail: &str) -> TurnReport {
+        self.finish_failed_login(session, report, detail, None)
+    }
+
+    fn finish_failed_login(&self, session: &SessionId, mut report: TurnReport, detail: &str, login: Option<LoginFailure>) -> TurnReport {
+        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None, login });
         self.log_one(session, self.node_actor(), body);
         let _ = self.store.set_session_state(session, "failed");
         report.state = "failed".into();
@@ -560,9 +861,10 @@ impl Supervisor {
         wire_path: &Path,
         commands: &mut mpsc::UnboundedReceiver<Command>,
         ctx: Option<TurnCtx>,
-    ) -> Result<(String, Option<String>, Option<CloseReason>), String> {
+    ) -> Result<Ended, String> {
         let stderr = std::fs::File::create(wire_path.with_extension("stderr")).map_err(|e| e.to_string())?;
-        let mut spawned = process::spawn(&spec, Stdio::from(stderr)).map_err(|e| format!("spawn {}: {e}", spec.program.display()))?;
+        let mut spawned = process::spawn(&spec, Stdio::piped()).map_err(|e| format!("spawn {}: {e}", spec.program.display()))?;
+        process::copy_stderr(&mut spawned.child, stderr);
         let pgid = spawned.pgid;
         if let PeerGroup::Container { name, .. } = group
             && let Err(e) = workspace::container::bind_peer(session, group).await
@@ -653,6 +955,13 @@ impl Supervisor {
     }
 }
 
+impl crate::gateway::TurnSink for Supervisor {
+    fn fail_turn(&self, session: &SessionId, why: LoginFailure) -> futures::future::BoxFuture<'_, ()> {
+        let session = session.clone();
+        Box::pin(async move { Supervisor::fail_turn(self, &session, why).await })
+    }
+}
+
 impl Supervisor {
     /// `session/new` params: the worktree, exactly one MCP entry (the hub) when the profile
     /// takes it over ACP, and the profile's `_meta`.
@@ -738,7 +1047,13 @@ impl Turn {
             drafts.push(Draft { eid, actor: self.agent(), causation_id: None, body: fit(m.body) });
         }
         self.sup.log(&self.session, drafts);
-        let _ = self.wire.write_all(lines.as_bytes());
+        self.wire_log(&lines);
+    }
+
+    /// Appends to the wire log with every secret the redactor knows masked, as in the events.
+    fn wire_log(&mut self, lines: &str) {
+        let (masked, _) = self.sup.store.redactor.text(lines);
+        let _ = self.wire.write_all(masked.as_bytes());
     }
 
     fn on_agent(&mut self, msg: FromAgent) {
@@ -772,7 +1087,7 @@ impl Turn {
                 let line = json!({"ts": crate::outbox::now_rfc3339(), "method": "session/request_permission", "eid": eid, "update": raw});
                 let body = EventBody::ApprovalRequest(ApprovalRequest { request_id: request_id.clone(), tool_call_id, options: options.clone(), raw: truncate(raw) });
                 self.sup.log(&self.session, vec![Draft { eid, actor: self.agent(), causation_id: None, body: fit(body) }]);
-                let _ = writeln!(self.wire, "{line}");
+                self.wire_log(&format!("{line}\n"));
                 self.pending.insert(request_id.clone(), (reply, options));
                 if self.sup.cfg.policy != Policy::AskUser {
                     self.auto_allow(&request_id);
@@ -827,10 +1142,10 @@ impl Turn {
         mut inbound: mpsc::UnboundedReceiver<FromAgent>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
         ctx: Option<TurnCtx>,
-    ) -> Result<(String, Option<String>, Option<CloseReason>), agent_client_protocol::Error> {
+    ) -> Result<Ended, agent_client_protocol::Error> {
         cx.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
         let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/new", "params": redacted(&new_session)});
-        let _ = writeln!(self.wire, "{line}");
+        self.wire_log(&format!("{line}\n"));
         let ns_v = cx.send_request(UntypedMessage::new("session/new", new_session)?).block_task().await?;
         let sid = AcpSessionId::new(ns_v["sessionId"].as_str().unwrap_or_default().to_string());
         let _ = self.sup.store.set_acp_session(&self.session, &sid.0);
@@ -843,7 +1158,7 @@ impl Turn {
             let req = UntypedMessage::new("session/set_config_option", json!({"sessionId": sid.0, "configId": id, "value": value}))?;
             let r = cx.send_request(req).block_task().await?;
             let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/set_config_option", "params": {"configId": id, "value": value}});
-            let _ = writeln!(self.wire, "{line}");
+            self.wire_log(&format!("{line}\n"));
             if id == "mode" {
                 mode = r["configOptions"].as_array().into_iter().flatten().find(|o| o["id"] == "mode").and_then(|o| o["currentValue"].as_str().map(str::to_string));
             }
@@ -856,22 +1171,26 @@ impl Turn {
         }
         let mut turn: u64 = 1;
         let mut text = prompt.to_string();
+        let tokens = self.sup.cfg.local.tokens.clone();
         loop {
             let _ = self.sup.store.set_session_state(&self.session, "running");
-            let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None, turn: ctx.as_ref().map(|_| turn) });
+            let running = EventBody::Status(StatusChange { state: StatusState::Running, stop_reason: None, detail: None, turn: ctx.as_ref().map(|_| turn), login: None });
             self.sup.log_one(&self.session, self.sup.node_actor(), running);
             self.answer.clear();
             self.last_answer.clear();
             self.cancelled = false;
+            tokens.set_turn_active(&self.session, turn, true);
             let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/prompt", "params": {"turn": turn, "text": text}});
-            let _ = writeln!(self.wire, "{line}");
+            self.wire_log(&format!("{line}\n"));
             let blocks = vec![ContentBlock::Text(TextContent::new(text.clone()))];
             let mut prompt_turn = cx.send_request(PromptRequest::new(sid.clone(), blocks)).block_task().boxed();
             let mut close_after: Option<CloseReason> = None;
-            let response = loop {
+            let mut failed: Option<LoginFailure> = None;
+            let mut stopped: Option<LoginFailure> = None;
+            let stop = loop {
                 let deadline = self.mapper.deadline();
                 tokio::select! {
-                    r = &mut prompt_turn => break r?,
+                    r = &mut prompt_turn => break serde_json::to_value(r?.stop_reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into()),
                     Some(msg) = inbound.recv() => self.on_agent(msg),
                     Some(cmd) = commands.recv() => match cmd {
                         Command::Decide(d, reply) => { let _ = reply.send(self.decide(d)); }
@@ -884,6 +1203,18 @@ impl Turn {
                             self.cancel_turn(&cx, &sid)?;
                             let _ = reply.send(JobResult::Ok);
                         }
+                        Command::FailTurn(why, reply) => {
+                            self.cancel_turn(&cx, &sid)?;
+                            let _ = reply.send(JobResult::Ok);
+                            failed = Some(why);
+                            break "cancelled".into();
+                        }
+                        Command::Stop(why, reply) => {
+                            self.cancel_turn(&cx, &sid)?;
+                            let _ = reply.send(JobResult::Ok);
+                            stopped = Some(why);
+                            break "cancelled".into();
+                        }
                         Command::Prompt(_, _, reply) => { let _ = reply.send(JobResult::Failed { reason: "turn_mismatch: a turn is running".into() }); }
                     },
                     _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
@@ -892,23 +1223,31 @@ impl Turn {
                     }
                 }
             };
+            drop(prompt_turn);
             while let Ok(msg) = inbound.try_recv() {
                 self.on_agent(msg);
             }
             let flushed: Vec<Mapped> = self.mapper.flush().into_iter().collect();
             self.log_mapped(flushed);
             self.cancel_pending();
-            let stop = serde_json::to_value(response.stop_reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into());
-            let Some(ctx) = &ctx else { return Ok((stop, mode, None)) };
-            self.end_turn(turn, &stop, ctx);
-            if close_after.is_some() {
-                return Ok((stop, mode, close_after));
+            if stopped.is_some() {
+                return Ok(Ended { stop, mode, close: None, login: stopped });
             }
+            let Some(ctx) = &ctx else { return Ok(Ended { stop, mode, close: None, login: failed }) };
+            self.end_turn(turn, &stop, ctx, failed);
+            if close_after.is_some() {
+                return Ok(Ended { stop, mode, close: close_after, login: None });
+            }
+            let mut clear_at = Some(tokio::time::Instant::now() + self.sup.turn_grace());
             loop {
                 tokio::select! {
                     Some(msg) = inbound.recv() => self.on_agent(msg),
+                    _ = async { tokio::time::sleep_until(clear_at.unwrap()).await }, if clear_at.is_some() => {
+                        tokens.set_turn_active(&self.session, turn, false);
+                        clear_at = None;
+                    }
                     cmd = commands.recv() => match cmd {
-                        None => return Ok((stop, mode, Some(CloseReason::Failed))),
+                        None => return Ok(Ended { stop, mode, close: Some(CloseReason::Failed), login: None }),
                         Some(Command::Prompt(next, n, reply)) if n == turn + 1 => {
                             let _ = reply.send(JobResult::Ok);
                             turn = n;
@@ -922,9 +1261,13 @@ impl Turn {
                         }
                         Some(Command::Close(reason, reply)) => {
                             let _ = reply.send(JobResult::Ok);
-                            return Ok((stop, mode, Some(reason)));
+                            return Ok(Ended { stop, mode, close: Some(reason), login: None });
                         }
-                        Some(Command::Cancel(reply)) => { let _ = reply.send(JobResult::Ok); }
+                        Some(Command::Stop(why, reply)) => {
+                            let _ = reply.send(JobResult::Ok);
+                            return Ok(Ended { stop, mode, close: None, login: Some(why) });
+                        }
+                        Some(Command::Cancel(reply) | Command::FailTurn(_, reply)) => { let _ = reply.send(JobResult::Ok); }
                         Some(Command::Decide(_, reply)) => { let _ = reply.send(JobResult::Failed { reason: "no pending request with that id".into() }); }
                     },
                 }
@@ -936,17 +1279,20 @@ impl Turn {
         if !self.cancelled {
             self.cancelled = true;
             cx.send_notification(CancelNotification::new(sid.clone()))?;
+            let line = json!({"ts": crate::outbox::now_rfc3339(), "direction": "out", "method": "session/cancel", "params": {}});
+            self.wire_log(&format!("{line}\n"));
         }
         self.cancel_pending();
         Ok(())
     }
 
-    /// A turn's end in a tree (M3 §1.12): the result with its file checks, then `status idle`.
-    fn end_turn(&mut self, turn: u64, stop: &str, ctx: &TurnCtx) {
+    /// A turn's end in a tree (M3 §1.12): the result with its file checks, then `status idle`,
+    /// which names the login failure that ended the turn.
+    fn end_turn(&mut self, turn: u64, stop: &str, ctx: &TurnCtx, login: Option<LoginFailure>) {
         let answer = if self.last_answer.trim().is_empty() { &self.answer } else { &self.last_answer };
         let result = TurnResult { turn, text: tail(answer.trim(), RESULT_TEXT_MAX), stop_reason: stop.to_string(), checks: workspace::file_checks(&ctx.worktree, &ctx.checks) };
         let node = self.sup.node_actor();
-        let idle = EventBody::Status(StatusChange { state: StatusState::Idle, stop_reason: Some(stop.to_string()), detail: None, turn: Some(turn) });
+        let idle = EventBody::Status(StatusChange { state: StatusState::Idle, stop_reason: Some(stop.to_string()), detail: None, turn: Some(turn), login });
         let drafts = vec![
             Draft { eid: self.sup.store.mint_eid(), actor: node.clone(), causation_id: None, body: fit(EventBody::Result(result)) },
             Draft { eid: self.sup.store.mint_eid(), actor: node, causation_id: None, body: idle },
@@ -960,6 +1306,7 @@ impl Turn {
 /// session that was mid-turn (resuming a turn is not in M1).
 pub fn recover(store: &Store, work_root: &Path) -> Result<(), String> {
     let ws = Workspace::new(work_root, store.node().clone());
+    let _ = std::fs::remove_dir_all(work_root.join("hub"));
     for row in store.sessions_in_states(&["starting", "running", "idle"]).map_err(|e| e.to_string())? {
         if let (Some(pgid), Some(start)) = (row.adapter_pgid, row.adapter_start_time.as_deref()) {
             process::reap_orphan(pgid as i32, start);
@@ -970,7 +1317,7 @@ pub fn recover(store: &Store, work_root: &Path) -> Result<(), String> {
         if pending.iter().any(|p| p.session == session) {
             continue;
         }
-        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node restarted mid-turn".into()), turn: None });
+        let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some("node restarted mid-turn".into()), turn: None, login: None });
         store
             .append_with(&session, vec![Draft { eid: store.mint_eid(), actor: Actor::Node { node: store.node().clone() }, causation_id: None, body }], |tx| {
                 tx.execute("UPDATE sessions SET state = 'failed' WHERE session = ?", [session.as_str()]).map(|_| ())

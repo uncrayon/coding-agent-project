@@ -43,6 +43,8 @@ Two modes over the same engine and the same event log:
 ### Principles
 
 1. **Harnesses own their auth** unless the provider sanctions sharing (§6.2).
+   **Dated note, 2026-11-11.** M5.2: the ChatGPT plan is held by the node's
+   broker (§6.2).
 2. **Nothing hidden from the human; need-to-know for agents.** The human can
    see every event. Each agent's context gets only what it needs (§8.1).
 3. **Spend as little human attention as possible.** The system asks a person
@@ -233,8 +235,9 @@ A Rust binary: embedded in the Tauri app on desktops, headless on servers.
   user (desktop or phone).
 - **Model gateway**: local Anthropic- and OpenAI-compatible endpoints routing to
   any provider; harnesses are pointed at it. Every model call is logged.
-- **Auth broker**: holds OAuth logins only for providers that sanction
-  third-party use (§6.2) and hands short-lived access tokens to harnesses.
+- **Auth broker**: holds the ChatGPT grant on the node and adds the bearer
+  at the gateway; harnesses never see a token. It holds OAuth logins only for
+  providers that sanction third-party use (§6.2).
 - **MCP hub**: the node is itself an MCP server; each harness has exactly one
   MCP entry, the hub. It proxies the user's real MCP servers, enforces
   permissions, logs every call, and serves our own tools (`agents.*`,
@@ -310,7 +313,7 @@ minimal-attention principle.
 | Provider | Third-party harness use of the subscription | Our behaviour |
 |---|---|---|
 | Anthropic | Forbidden; enforced | Only the official Claude Code binary uses the Claude login. Other harnesses use Claude via API key. |
-| OpenAI (ChatGPT login) | Publicly encouraged by OpenAI staff; Pi and OpenCode support it; terms neither permit nor forbid it explicitly [verify current terms] | One ChatGPT login can serve Codex, Pi and OpenCode through the **auth broker**. |
+| OpenAI (ChatGPT login) | Publicly encouraged by OpenAI staff; Pi and OpenCode support it; terms neither permit nor forbid it explicitly [verify current terms] | Pi has its own Sign in with ChatGPT registration. One ChatGPT sign-in, held by the node's broker, serves Codex, Pi and dsh through the gateway. |
 | API keys (any) | Allowed | Stored on the node, used by the gateway. |
 
 Why a broker rather than copying the token file into each harness: OAuth
@@ -319,6 +322,8 @@ refreshes, the other's copy can stop working. The broker is the single holder
 and refresher. Tokens never leave the node.
 
 **M2 decision.** The policy is a table in the node (`auth.rs`); only `gateway_api_key` launches. Provider keys are node secrets (`provider/<id>`) read only by the gateway; MCP secrets (`mcp/<server>/<VAR>`) only by the hub. Logins and the OAuth broker wait for M3+.
+
+**Dated note, 2026-11-11.** M5.2 builds the broker for the ChatGPT plan only (`docs/M5.2-PLAN.md`). The node holds the grant and the gateway adds the bearer, so a harness never receives a token.
 
 **M5 decision.** The desktop bundle carries neither the Claude Code CLI nor the Claude Agent SDK (both under Anthropic's all-rights-reserved terms); `check-bundle.mjs` refuses their paths, their licence line and any unlisted executable. With the user's own supported `claude`, the shell fetches the pinned SDK tarball from the npm registry once, checks its sha512 and assembles the claude-code tree under app-data; the user's CLI runs through the gateway with a session home.
 
@@ -750,7 +755,10 @@ docs/
   scheme; no secret store means view-only with the reason shown. A per-user
   "approvals only from the phone" setting, on by default, is enforced by the
   control plane (`docs/M5.1-PLAN.md`).
-- **M5.2, light and ARM:** a headless install of the node and workerd as a
+- **M5.2, your own logins:** one ChatGPT sign-in, kept by the node's broker,
+  serves Codex, Pi and dsh through the gateway; Claude Code on the user's
+  Claude login and OpenCode follow in later phases (`docs/M5.2-PLAN.md`).
+- **M5.3, light and ARM:** a headless install of the node and workerd as a
   service (systemd, launchd); linux-arm64 builds; a client-only desktop mode
   that connects to a remote control plane instead of running sidecars;
   memory-based session limits per machine; ARM acceptance under emulation and

@@ -1,5 +1,7 @@
 //! What `hello` advertises (§1.7): each feature with what it needs. Peer binding gates `agents`
 //! and `leases`, and every installed harness, since without it no session token is accepted.
+//! `logins` (M5.2 §1.3) always comes with `capabilities`, so its control plane takes offer
+//! changes as `capabilities` frames.
 
 use alethio_node::peer::PeerSupport;
 use alethio_protocol::{HarnessInfo, HarnessState};
@@ -16,6 +18,7 @@ const FEATURES: &[(&str, Needs)] = &[
     ("capabilities", Needs::Nothing),
     ("endpoints", Needs::Nothing),
     ("leases", Needs::Peer),
+    ("logins", Needs::Nothing),
     ("mirror", Needs::Flag("mirror")),
 ];
 
@@ -57,19 +60,20 @@ mod tests {
             approval_model: ApprovalModel::PerTool,
             auth: AuthMode::GatewayApiKey,
             probe: None,
+            logins: Vec::new(),
         }
     }
 
     #[test]
     fn a_verified_node_advertises_agents_endpoints_and_leases_and_mirror_only_when_asked() {
-        assert_eq!(advertised(&PeerSupport::Verified, &[]), ["agents", "capabilities", "endpoints", "leases"]);
-        assert_eq!(advertised(&PeerSupport::Verified, &["mirror"]), ["agents", "capabilities", "endpoints", "leases", "mirror"]);
+        assert_eq!(advertised(&PeerSupport::Verified, &[]), ["agents", "capabilities", "endpoints", "leases", "logins"]);
+        assert_eq!(advertised(&PeerSupport::Verified, &["mirror"]), ["agents", "capabilities", "endpoints", "leases", "logins", "mirror"]);
     }
 
     #[test]
     fn a_node_whose_self_test_fails_advertises_neither_agents_nor_leases() {
         let failed = PeerSupport::Unavailable("no socket table".into());
-        assert_eq!(advertised(&failed, &["mirror"]), ["capabilities", "endpoints", "mirror"]);
+        assert_eq!(advertised(&failed, &["mirror"]), ["capabilities", "endpoints", "logins", "mirror"]);
     }
 
     #[test]

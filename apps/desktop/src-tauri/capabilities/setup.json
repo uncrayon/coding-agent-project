@@ -3,5 +3,5 @@
   "identifier": "setup",
   "description": "The bundled setup window, and only it, may call the shell (docs/M5-PLAN.md §1.5).",
   "windows": ["setup"],
-  "permissions": ["allow-desktop-status", "allow-set-provider-key", "allow-pair-phone", "allow-reset-pairing", "allow-set-lan", "allow-open-main", "allow-claim-code", "allow-set-view-only", "allow-retry-credential"]
+  "permissions": ["allow-desktop-status", "allow-set-provider-key", "allow-pair-phone", "allow-reset-pairing", "allow-set-lan", "allow-open-main", "allow-claim-code", "allow-set-view-only", "allow-retry-credential", "allow-set-login", "allow-logins-check", "allow-chatgpt-sign-in", "allow-chatgpt-cancel", "allow-chatgpt-sign-out", "allow-stop-unsandboxed", "allow-login-labels", "allow-open-link"]
 }

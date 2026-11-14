@@ -170,8 +170,105 @@ pub enum HarnessState {
 pub enum AuthMode {
     /// The harness's API key is its session token; every call goes through the gateway.
     GatewayApiKey,
-    /// The harness's own login. Not launched in M2.
+    /// Unused since M5.2, and kept so a peer that still sends it parses. `HarnessInfo.auth` is
+    /// frozen at `gateway_api_key`; both go at the next protocol version.
     HarnessLogin,
+}
+
+/// M5.2. Where a session's model calls go. Absent on the wire is `gateway`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ModelSource {
+    /// A provider key on the node, through the gateway, priced by it.
+    #[default]
+    Gateway,
+    /// A plan login for `provider`. OpenAI: the node's broker holds it and the gateway adds it upstream.
+    Login { provider: LoginProvider },
+}
+
+/// Closed set: a new login provider is a terms decision, not data. Phase 2 adds `Anthropic`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum LoginProvider {
+    Openai,
+}
+
+/// Phase 2 adds `Off` and `UnofficialBinary`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum LoginState {
+    SignedIn,
+    SignedOut,
+    /// Was signed in: a terminal refresh code. A 401 after a good refresh is not one.
+    Expired,
+    /// 403 `subscription_sharing_user_not_eligible`, or the plan scope was not granted.
+    NotEligible,
+    /// Signed in, but no model to offer: the broker's `/v1/models` failed, timed out or listed
+    /// none, or the broker cannot use the grant now. Rechecked at the next check and by the
+    /// node's recheck timer.
+    Unavailable,
+    /// No sandbox here (Linux in M5.2).
+    NoSandbox,
+    /// The sandbox self-test failed on this node.
+    SandboxFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[ts(export)]
+pub struct LoginOffer {
+    pub provider: LoginProvider,
+    pub state: LoginState,
+    /// The real slug of each model the broker's `/v1/models` lists with `visibility: "list"`,
+    /// the same for every OpenAI harness. The source, not a prefix, tells a plan model from a
+    /// keyed one. Non-empty exactly when `signed_in`.
+    pub models: Vec<String>,
+}
+
+/// M5.2: why a login session's turn or session failed. On the `status` event as an optional
+/// `login` field: the session's `failed` status and the status that ends a failed turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(remote = "Self")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum LoginFailure {
+    Expired,
+    SignedOut,
+    /// The provider was turned off by `LoginsOff`.
+    Off,
+    SandboxFailed,
+    NotEligible,
+    /// `until` (RFC 3339) only when the upstream sent `Retry-After`; never inferred.
+    RateLimited {
+        #[serde(default, deserialize_with = "crate::ids::rfc3339_opt")]
+        until: Option<String>,
+    },
+    /// 503, a network error, a 401 after a good refresh, or a stream that ended without a
+    /// terminal event.
+    Unavailable,
+    /// A plan call cap was reached. `turn` fails the turn. `hour` fails the turn, and later plan
+    /// calls on the node get the same answer until the sliding hour frees a slot, which `until`
+    /// names; it is a rate window, not the usage-limit pause.
+    CallCap {
+        scope: CapScope,
+        #[serde(default, deserialize_with = "crate::ids::rfc3339_opt")]
+        until: Option<String>,
+    },
+    /// The plan route refused the request. `param` is OpenAI's `error.param` or the gateway's
+    /// own code (a field name or code, never a value).
+    UnsupportedRequest { param: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CapScope {
+    Turn,
+    Hour,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -196,6 +293,46 @@ pub struct HarnessInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub probe: Option<HarnessProbe>,
+    /// M5.2: the logins this harness can run on here. Absent (an M5.1 hello) is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub logins: Vec<LoginOffer>,
+}
+
+impl HarnessInfo {
+    /// The rules a `LoginOffer` list must meet, the same in `parse.ts`: every pair is in the
+    /// login policy, a provider is offered once, and `models` is empty exactly when the state
+    /// is not `signed_in`.
+    fn check_logins(&self) -> Result<(), String> {
+        let policy = crate::login_policy::login_policy();
+        for (i, offer) in self.logins.iter().enumerate() {
+            if !policy.allows(offer.provider, self.id.as_str()) {
+                return Err(format!("logins[{i}]: the login policy has no {:?} on {}", offer.provider, self.id));
+            }
+            if self.logins[..i].iter().any(|o| o.provider == offer.provider) {
+                return Err(format!("logins[{i}]: {:?} is offered twice", offer.provider));
+            }
+            if (offer.state == LoginState::SignedIn) == offer.models.is_empty() {
+                return Err(format!("logins[{i}]: models must be non-empty exactly when the state is signed_in"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for HarnessInfo {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        HarnessInfo::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for HarnessInfo {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let map = serde_json::Map::<String, Value>::deserialize(d)?;
+        let h = HarnessInfo::deserialize(Value::Object(map)).map_err(D::Error::custom)?;
+        h.check_logins().map_err(D::Error::custom)?;
+        Ok(h)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -601,6 +738,10 @@ pub struct StatusChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub turn: Option<u64>,
+    /// M5.2: why a login session's turn or session failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub login: Option<LoginFailure>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -740,6 +881,11 @@ pub struct ModelCall {
     #[ts(type = "number")]
     pub response_bytes: u64,
     pub error: Option<String>,
+    /// M5.2: OpenAI's opaque request id on a failed plan call, for the person to quote to
+    /// OpenAI. Never another header's value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_request_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -944,6 +1090,9 @@ pub struct PlacementNeed {
     /// Recorded for the user; plays no part in eligibility.
     pub model: String,
     pub provider: WorkspaceProviderId,
+    /// M5.2: absent (an M5.1 payload) is `gateway`.
+    #[serde(default)]
+    pub source: ModelSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -1203,5 +1352,6 @@ impl<'de> Deserialize<'de> for NodeEvent {
 
 crate::object_only!(GatewayPrice, GatewayModel, GatewayInfo, TokenCounts, Cost, UsageObject, UsageRaw, ModelCall, McpPolicy, McpCall, CompiledFile, CompiledHomeFile, SkippedFile, UntrustedServer, DroppedTool, CompiledMcp, Compiled);
 crate::object_only!(PromptOrigin, PromptNotices);
+crate::object_only!(ModelSource, LoginOffer, LoginFailure);
 crate::object_only!(WorkspaceInfo, PushedRef, PlacementNeed, PlacementCandidate, PlacementPayload);
-crate::object_only!(Actor, HarnessInfo, HarnessProbe, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);
+crate::object_only!(Actor, HarnessProbe, NodeCapabilities, EpochMarker, PromptPayload, CancelRequestPayload, MessageChunk, ToolCallPatch, ToolResult, HarnessCost, Usage, PermissionOption, ApprovalRequest, ApprovalDecision, Trailers, StatusChange, HarnessUpdate, ErrorPayload, UnknownPayload);

@@ -1,5 +1,5 @@
-//! `node.sqlite` (§1.7): identity, the outbox, jobs seen, local sessions and pending
-//! checkpoints. An event gets its `node_seq` in the same transaction that writes it to the
+//! `node.sqlite` (§1.7): identity, the outbox, jobs seen, local sessions, pending checkpoints
+//! and the node's settings (M5.2 §1.6). An event gets its `node_seq` in the same transaction that writes it to the
 //! outbox, so a crash never leaves a sent event without a row.
 
 use std::fs::OpenOptions;
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS secrets(name TEXT PRIMARY KEY CHECK (name GLOB 'provi
 CREATE TABLE IF NOT EXISTS a2a_secrets(agent TEXT PRIMARY KEY, token TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS mcp_trust(server TEXT, launch_sha256 TEXT, trusted_at TEXT, PRIMARY KEY (server, launch_sha256));
 CREATE TABLE IF NOT EXISTS last_registry(id INTEGER PRIMARY KEY CHECK (id = 1), snapshot TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 ";
 
 pub fn now_rfc3339() -> String {
@@ -94,6 +95,16 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.execute_batch(SCHEMA)?;
     Ok(conn)
+}
+
+/// One row of the `settings` table (M5.2 §1.6), `None` when the key was never set.
+pub fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional()?)
+}
+
+pub fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute("INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+    Ok(())
 }
 
 pub fn read_identity(conn: &Connection) -> Result<Option<Identity>> {
@@ -397,4 +408,47 @@ pub fn put_session(conn: &Connection, row: &SessionRow) -> rusqlite::Result<()> 
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `node.sqlite`'s schema as M5.1 (d03b2be) made it.
+    const M5_1_SCHEMA: &str = "
+CREATE TABLE identity(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE outbox(eid TEXT PRIMARY KEY, session TEXT, node_seq INTEGER, body TEXT,
+  created_at TEXT, acked_seq INTEGER, UNIQUE(session, node_seq));
+CREATE TABLE jobs_seen(eid TEXT PRIMARY KEY, session TEXT, seq INTEGER, done_at TEXT);
+CREATE TABLE sessions(session TEXT PRIMARY KEY, acp_session_id TEXT, worktree TEXT, branch TEXT,
+  harness TEXT, model TEXT, state TEXT, adapter_pgid INTEGER, adapter_start_time TEXT, last_checkpoint TEXT);
+CREATE TABLE pending_checkpoint(session TEXT PRIMARY KEY, status_eid TEXT, stop_reason TEXT, state TEXT);
+CREATE TABLE secrets(name TEXT PRIMARY KEY CHECK (name GLOB 'provider/*' OR name GLOB 'mcp/*/*'), value TEXT, updated_at TEXT);
+CREATE TABLE a2a_secrets(agent TEXT PRIMARY KEY, token TEXT, updated_at TEXT);
+CREATE TABLE mcp_trust(server TEXT, launch_sha256 TEXT, trusted_at TEXT, PRIMARY KEY (server, launch_sha256));
+CREATE TABLE last_registry(id INTEGER PRIMARY KEY CHECK (id = 1), snapshot TEXT);
+INSERT INTO identity VALUES ('node', 'node:01JZ0000000000000000000000'), ('token', 'node-token-for-tests'),
+  ('cp_url', 'http://127.0.0.1:9'), ('name', 'mac'), ('work_root', '/w'), ('node_bin', '/n'),
+  ('harness_dir', '/h'), ('claude_bin', 'none'), ('models', 'deepseek-flash');
+INSERT INTO sessions(session, worktree, branch, harness, model, state) VALUES ('session:S1', '/w/S1', 'b', 'codex', 'deepseek-flash', 'idle');
+";
+
+    #[test]
+    fn an_m5_1_node_sqlite_opens_and_gains_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.sqlite");
+        Connection::open(&path).unwrap().execute_batch(M5_1_SCHEMA).unwrap();
+        let conn = open_db(&path).unwrap();
+        let id = read_identity(&conn).unwrap().unwrap();
+        assert_eq!((id.node.as_str(), id.models.as_str()), ("node:01JZ0000000000000000000000", "deepseek-flash"));
+        let state: String = conn.query_row("SELECT state FROM sessions WHERE session = 'session:S1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "idle");
+        let columns: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info('settings')").unwrap().query_map([], |r| r.get(0)).unwrap().map(|c| c.unwrap()).collect();
+        assert_eq!(columns, ["key", "value"]);
+        conn.execute("INSERT INTO settings(key, value) VALUES ('logins_off', '[\"openai\"]')", []).unwrap();
+        drop(conn);
+        let again = open_db(&path).unwrap();
+        let off: String = again.query_row("SELECT value FROM settings WHERE key = 'logins_off'", [], |r| r.get(0)).unwrap();
+        assert_eq!(off, "[\"openai\"]");
+    }
 }

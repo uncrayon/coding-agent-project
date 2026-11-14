@@ -244,6 +244,37 @@ fn a_sidecar_requested_from_a_thread_that_then_exits_keeps_running() {
     wait_for("gone", Duration::from_secs(3), || !alive(pid));
 }
 
+/// The common fixture's guard is a script that only execs, so this one runs the real guard.
+#[test]
+fn the_real_guard_hands_workerd_the_held_listener_as_fd_3() {
+    let Some(g) = guard_bin() else {
+        eprintln!("no built alethio-node guard: nothing to check");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("w.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sup = Supervisor::start(|_| RestartPolicy::workerd(), Arc::new(Views::default()));
+    let probe = "if [ -S /dev/fd/3 ]; then echo 'fd 3: socket'; else echo 'fd 3: none'; fi; exec /bin/sleep 60";
+    let workerd = SidecarSpec {
+        name: SidecarName::Workerd,
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), probe.into()],
+        env: vec![],
+        log: log.clone(),
+        health: None,
+        pass_fd: Some(std::os::fd::AsRawFd::as_raw_fd(&listener)),
+    };
+    sup.run(alethio_desktop::stack::guarded(&g, std::process::id(), Duration::from_secs(1), workerd));
+    let mut line = String::new();
+    wait_for("the probe's line", Duration::from_secs(10), || {
+        line = std::fs::read_to_string(&log).unwrap_or_default().lines().find(|l| l.starts_with("fd 3: ")).unwrap_or_default().to_string();
+        !line.is_empty()
+    });
+    assert_eq!(line, "fd 3: socket");
+    assert!(sup.quit(Duration::from_secs(10)));
+}
+
 fn socket_inode(link: &Path) -> Option<String> {
     std::fs::read_link(link).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_string)
 }

@@ -1,0 +1,32 @@
+{
+  "home_readable": [
+    "~/.cargo/bin",
+    "~/.cargo/registry",
+    "~/.rustup/toolchains",
+    "~/.nvm/versions/node/*/bin",
+    "~/.nvm/versions/node/*/lib",
+    "~/.bun/bin",
+    "~/.pyenv/shims",
+    "~/.pyenv/versions",
+    "~/go/pkg",
+    "~/.local/share/claude/versions"
+  ],
+  "home_named": ["~/.local/bin/claude", "~/.local/bin/codex"],
+  "redenied_names": ["credentials", "credentials.toml", ".npmrc", "etc/npmrc", "pip.conf", ".netrc", "auth.json"],
+  "writable_system": ["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper", "/dev/fd"],
+  "mach_allow": [
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.notification_center",
+    "com.apple.system.logger",
+    "com.apple.logd",
+    "com.apple.dnssd.service",
+    "com.apple.SystemConfiguration.configd",
+    "com.apple.SystemConfiguration.DNSConfiguration"
+  ],
+  "unix_socket_allow": ["/private/var/run/syslog", "/private/var/run/mDNSResponder"],
+  "env_set": { "PIP_USE_DEPRECATED": "legacy-certs" },
+  "cache_vars": [],
+  "locator_vars": ["PYENV_ROOT", "PYENV_VERSION"],
+  "breaks": [],
+  "provisional_keys": ["mach_allow", "unix_socket_allow"]
+}
