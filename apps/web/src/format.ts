@@ -1,4 +1,11 @@
-import type { SessionState } from "@alethio/protocol";
+import type { SessionState, SessionSummary, SessionView } from "@alethio/protocol";
+
+export function sessionTitle(view: SessionView, summary: SessionSummary | null | undefined): string {
+  if (summary?.tree?.parent) return summary.tree.name;
+  if (summary?.title) return summary.title;
+  const prompt = view.blocks.find((block) => block.kind === "prompt" && block.origin.kind === "human");
+  return prompt?.kind === "prompt" ? prompt.text.split("\n")[0]?.slice(0, 80) || "Session" : "Session";
+}
 
 export function relTime(iso: string, now = Date.now()): string {
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));

@@ -311,7 +311,7 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
                     Err(e) => { eprintln!("connector: dropped frame: {e}"); continue; }
                 };
                 match frame {
-                    CpToNode::Welcome { cp, endpoints, capability_updates, .. } => {
+                    CpToNode::Welcome { cp, endpoints, capability_updates, budget_leases, .. } => {
                         eprintln!("connector: welcomed");
                         updates = capability_updates == Some(true);
                         crate::status::link(alethio_protocol::LinkState::Connected, store.node());
@@ -322,7 +322,7 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
                         in_flight.clear();
                         if let Some(c) = &link.coord {
                             c.attach(coord_tx.clone());
-                            c.attach_leases(coord_tx.clone(), cp.is_some());
+                            c.attach_leases(coord_tx.clone(), budget_leases.unwrap_or(cp.is_some()));
                         }
                     }
                     CpToNode::CoordReply { call, reply } => {

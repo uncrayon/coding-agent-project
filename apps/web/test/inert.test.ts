@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import type { Browser, Page } from "playwright";
-import { ev, REQ1, SESSION_ULID, status } from "../../../packages/protocol/ts/test/events.ts";
+import { ev, opening, REQ1, SESSION_ULID, status } from "../../../packages/protocol/ts/test/events.ts";
 import { me, summary } from "./fixtures.ts";
 import { bundle, launch, open, wireOf, type Bundle } from "./pwa.ts";
 
@@ -57,7 +57,7 @@ test("agent text renders inert", async () => {
   for (const x of await s.page.getByTestId("expand").all()) await x.click();
   const seen = await inspect(s.page);
   assert.equal(seen.imgs, 0, "no element from the text");
-  assert.deepEqual(seen.scripts, ["/reload.js", "/app.js"], "only the app's own scripts");
+  assert.deepEqual(seen.scripts, ["/theme.js", "/reload.js", "/app.js"], "only the app's own scripts");
   assert.ok(seen.hrefs.every((h) => h.startsWith("/")), `links: ${seen.hrefs.join(" ")}`);
   assert.equal(seen.pwned, undefined);
   assert.deepEqual(seen.csp, [], "nothing even reached the CSP");
@@ -68,6 +68,23 @@ test("agent text renders inert", async () => {
   await s.close();
 });
 
+test("a structured helper refusal keeps its explanation without a data placeholder", async () => {
+  const events = wireOf([...opening(), ev(6, "agent_message", { ...agentMessage, message: { ...agentMessage.message, parts: [{ kind: "text", text: "The helper stopped at its $0.50 limit before a provider request." }, { kind: "data", data: { budget_refusal: { reason: "session_budget_reached_nanousd", cap: 500_000_000 } } }] } })]);
+  const s = await open(browser, b, { me: me("device"), sessions: [summary({ last_seq: 6 })], events }, `/s/${SESSION_ULID}`);
+  try {
+    const message = s.page.getByTestId("block-agent-message");
+    await message.waitFor();
+    assert.match(await message.innerText(), /\$0\.50 limit before a provider request/);
+    assert.doesNotMatch(await message.innerText(), /\[data\]/);
+    await s.page.getByTestId("session-events").click();
+    const row = s.page.getByTestId("event-row").filter({ hasText: "agent_message" });
+    await row.locator("summary").click();
+    const raw = JSON.parse(await row.getByTestId("event-envelope").textContent() ?? "{}");
+    assert.equal(raw.payload.message.parts[1].data.budget_refusal.cap, 500_000_000);
+    assert.deepEqual(s.errors, []);
+  } finally { await s.close(); }
+});
+
 test("a work item link gets an href only for https:", async () => {
   const item = (id: string, url: string) => ({ id, source: "gh", event: "issue_comment", repo: "acme/app", number: 7, title: `t ${IMG}`, url, author: "octo", body: `b ${HOSTILE}`, delivery: "72d3162e-cc78-11e3-81ab-4c9367dc0958", created_at: "2026-11-05T08:00:00.123Z", state: "open" });
   const items = [item("wi_01JC0000000000000000000001", "javascript:window.__pwned=1"), item("wi_01JC0000000000000000000002", "cp://localhost/api/me"), item("wi_01JC0000000000000000000003", "https://github.com/acme/app/issues/7")];
@@ -75,7 +92,7 @@ test("a work item link gets an href only for https:", async () => {
   await s.page.getByTestId("work-item").first().waitFor();
   for (const x of await s.page.getByTestId("work-item-open").all()) await x.click();
   const seen = await inspect(s.page);
-  assert.deepEqual(seen.hrefs, ["https://github.com/acme/app/issues/7"]);
+  assert.deepEqual(seen.hrefs.filter((href) => !href.startsWith("/")), ["https://github.com/acme/app/issues/7"]);
   assert.equal(seen.imgs, 0);
   assert.equal(seen.pwned, undefined);
   await s.close();

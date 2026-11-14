@@ -11,10 +11,21 @@ import { Inbox } from "./views/Inbox.tsx";
 import { Machines } from "./views/Machines.tsx";
 import { Replication } from "./views/Replication.tsx";
 import { useReplication } from "./poll.ts";
-import { accessOf, NO_ACCESS, PermissionsContext, type Access } from "./scope.ts";
+import { accessOf, NO_ACCESS, PermissionsContext, useCan, type Access } from "./scope.ts";
 import { transport } from "./transport.ts";
+import { openDesktopSettings } from "./desktop-settings.ts";
+import { DirectoryProvider } from "./directory.tsx";
+import { Shell } from "./Shell.tsx";
+import { applyTheme, initializeTheme, readTheme, themePath } from "./theme.ts";
+import { HighStart, HighSession } from "./views/High.tsx";
+import { EventsScreen } from "./views/Events.tsx";
+import { ApprovalScreen } from "./views/Approval.tsx";
 
 export type Route =
+  | { name: "high" }
+  | { name: "high-session"; ulid: string }
+  | { name: "events"; ulid: string }
+  | { name: "approval"; ulid: string; requestId: string }
   | { name: "sessions" }
   | { name: "new" }
   | { name: "settings" }
@@ -26,6 +37,10 @@ export type Route =
 export type Navigate = (path: string) => void;
 
 const ROUTES: [RegExp, (m: RegExpMatchArray) => Route][] = [
+  [/^\/high$/, () => ({ name: "high" })],
+  [/^\/high\/s\/([0-9A-HJKMNP-TV-Z]{26})$/, (m) => ({ name: "high-session", ulid: m[1]! })],
+  [/^\/s\/([0-9A-HJKMNP-TV-Z]{26})\/events$/, (m) => ({ name: "events", ulid: m[1]! })],
+  [/^\/s\/([0-9A-HJKMNP-TV-Z]{26})\/approval\/(.+)$/, (m) => ({ name: "approval", ulid: m[1]!, requestId: decodeURIComponent(m[2]!) })],
   [/^\/new$/, () => ({ name: "new" })],
   [/^\/settings$/, () => ({ name: "settings" })],
   [/^\/machines$/, () => ({ name: "machines" })],
@@ -37,7 +52,7 @@ const ROUTES: [RegExp, (m: RegExpMatchArray) => Route][] = [
 
 function routeOf(path: string): Route {
   for (const [re, make] of ROUTES) {
-    const m = path.match(re);
+    const m = path.split("?")[0]!.match(re);
     if (m) return make(m);
   }
   return { name: "sessions" };
@@ -70,12 +85,17 @@ function ViewOnlyBanner() {
   );
 }
 
-/** The desktop's main window without a credential: the setup window, not this page, connects it. */
 function DesktopNeedsSetup() {
+  const [error, setError] = useState<string | null>(null);
+  const open = async () => {
+    try { await openDesktopSettings("access"); }
+    catch (error) { setError(error instanceof Error ? error.message : "Could not open Settings."); }
+  };
   return (
     <main class="center" data-testid="desktop-needs-setup">
-      <p>Finish connecting this computer in the setup window.</p>
-      <p class="muted small">Open it from the menu: Setup and pairing.</p>
+      <p>Finish connecting this computer in Settings.</p>
+      <button class="btn secondary" onClick={() => void open()}>Open Settings</button>
+      {error && <p class="form-error" role="alert">{error}</p>}
     </main>
   );
 }
@@ -115,6 +135,7 @@ try {
 const ME_POLL_MS = 3000;
 
 function App() {
+  useEffect(() => { applyTheme(readTheme()); const media = matchMedia("(prefers-color-scheme: light)"); const change = () => { if (readTheme() === "system") applyTheme("system"); }; media.addEventListener("change", change); return () => media.removeEventListener("change", change); }, []);
   const [auth, setAuth] = useState<Auth>("loading");
   const [access, setAccess] = useState<Access>(NO_ACCESS);
   const [route, setRoute] = useState(() => routeOf(location.pathname));
@@ -174,7 +195,8 @@ function App() {
   }, []);
 
   const nav: Navigate = (path) => {
-    if (path !== location.pathname) history.pushState(null, "", path);
+    const target = themePath(path, readTheme());
+    if (target !== `${location.pathname}${location.search}${location.hash}`) history.pushState(null, "", target);
     setRoute(routeOf(path));
   };
 
@@ -195,15 +217,20 @@ function App() {
   return (
     <PermissionsContext.Provider value={{ ...access, refresh }}>
       {access.kind === "viewer" ? <ViewOnlyBanner /> : <ReadOnlyBanner />}
-      <Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} />
+      <DirectoryProvider>{route.name === "settings" ? <Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} /> : <Shell route={route} nav={nav}><Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} /></Shell>}</DirectoryProvider>
     </PermissionsContext.Provider>
   );
 }
 
 function Screen({ route, nav, onUnauthorized }: { route: Route; nav: Navigate; onUnauthorized: () => void }) {
+  const can = useCan();
   switch (route.name) {
+    case "high": return can("act") ? <HighStart nav={nav} /> : <SessionList nav={nav} sheet={false} />;
+    case "high-session": return <HighSession key={route.ulid} ulid={route.ulid} nav={nav} onUnauthorized={onUnauthorized} />;
+    case "events": return <EventsScreen ulid={route.ulid} nav={nav} onUnauthorized={onUnauthorized} />;
+    case "approval": return <ApprovalScreen ulid={route.ulid} requestId={route.requestId} nav={nav} onUnauthorized={onUnauthorized} />;
     case "session":
-      return <SessionScreen ulid={route.ulid} nav={nav} onUnauthorized={onUnauthorized} />;
+      return <SessionScreen key={route.ulid} ulid={route.ulid} nav={nav} onUnauthorized={onUnauthorized} />;
     case "settings":
       return <Settings nav={nav} />;
     case "tree":
@@ -220,4 +247,5 @@ function Screen({ route, nav, onUnauthorized }: { route: Route; nav: Navigate; o
   }
 }
 
+await initializeTheme();
 render(<App />, document.getElementById("app")!);

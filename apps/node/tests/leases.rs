@@ -122,3 +122,88 @@ async fn without_an_m4_control_plane_a_tree_is_not_leased() {
     assert_eq!(g.call().await, 200, "no lease is waited for");
     assert!(rx.try_recv().is_err(), "no budget_lease goes to an M3 control plane");
 }
+
+#[tokio::test]
+async fn a_required_lease_never_fails_open_before_the_first_grant() {
+    let leases = alethio_node::gateway::leases::TreeLeases::default();
+    let root = root();
+    let wait = Duration::from_millis(10);
+    assert_eq!(leases.reserve_required(&root, 100, 100, wait).await, alethio_node::gateway::leases::LeaseCheck::Exhausted);
+    assert_eq!(leases.reserve(&root, 100, 0, wait).await, alethio_node::gateway::leases::LeaseCheck::Fits, "an unsupported API helper does not poison subscription calls");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    leases.attach(tx, true);
+    assert_eq!(leases.reserve_required(&root, 100, 100, wait).await, alethio_node::gateway::leases::LeaseCheck::Refill);
+    assert_eq!(frame(&mut rx).await["want"]["nanousd"], 100);
+    leases.on_grant(&root, &BudgetLease { grant: LeaseAmount { tokens: 100, nanousd: 100 }, total_granted: LeaseAmount { tokens: 100, nanousd: 100 }, lease_id: "first".into() });
+    assert_eq!(leases.reserve_required(&root, 100, 100, wait).await, alethio_node::gateway::leases::LeaseCheck::Fits);
+}
+
+#[tokio::test]
+async fn a_restart_retains_uncertain_inflight_spend_before_accepting_replayed_grants() {
+    use alethio_node::{gateway::leases::{LeaseCheck, TreeLeases}, outbox::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.sqlite");
+    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    let store = Arc::new(Store::open(&path, node.clone()).unwrap());
+    let root = root();
+    let lease = BudgetLease { grant: LeaseAmount { tokens: 1000, nanousd: 1_000_000_000 }, total_granted: LeaseAmount { tokens: 1000, nanousd: 1_000_000_000 }, lease_id: "durable".into() };
+    {
+        let leases = TreeLeases::durable(store);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        leases.attach(tx, true);
+        leases.on_grant(&root, &lease);
+        assert_eq!(leases.reserve_required(&root, 100, 760_800_000, Duration::ZERO).await, LeaseCheck::Fits);
+    }
+    let restarted = TreeLeases::durable(Arc::new(Store::open(&path, node).unwrap()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    restarted.attach(tx, true);
+    restarted.on_grant(&root, &lease);
+    let mut confirmation = lease;
+    confirmation.lease_id = "confirmation".into();
+    confirmation.grant = LeaseAmount::default();
+    restarted.on_grant(&root, &confirmation);
+    assert_eq!(restarted.held(&root).unwrap().spent_nanousd, 760_800_000);
+    assert_eq!(restarted.reserve_required(&root, 100, 760_800_000, Duration::from_millis(10)).await, LeaseCheck::Refill);
+    assert_eq!(restarted.held(&root).unwrap().reserved_nanousd, 0);
+}
+
+#[tokio::test]
+async fn a_returned_lease_cannot_be_reused_by_replaying_its_old_grant() {
+    use alethio_node::{gateway::leases::{LeaseCheck, TreeLeases}, outbox::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    let leases = TreeLeases::durable(Arc::new(Store::open(&dir.path().join("node.sqlite"), node).unwrap()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    leases.attach(tx, true);
+    let root = root();
+    let first = BudgetLease { grant: LeaseAmount { tokens: 1000, nanousd: 1000 }, total_granted: LeaseAmount { tokens: 1000, nanousd: 1000 }, lease_id: "original".into() };
+    leases.session_started(&root, LeaseAmount::default());
+    leases.on_grant(&root, &first);
+    assert_eq!(leases.reserve_required(&root, 100, 100, Duration::ZERO).await, LeaseCheck::Fits);
+    leases.settle(&root, (100, 100), (100, 100));
+    leases.session_ended(&root);
+    leases.session_started(&root, LeaseAmount::default());
+    let second = BudgetLease { grant: LeaseAmount { tokens: 100, nanousd: 100 }, total_granted: LeaseAmount { tokens: 200, nanousd: 200 }, lease_id: "after-return".into() };
+    leases.on_grant(&root, &second);
+    leases.on_grant(&root, &first);
+    assert_eq!(leases.held(&root).unwrap().granted_nanousd, 200);
+    assert_eq!(leases.reserve_required(&root, 101, 101, Duration::from_millis(10)).await, LeaseCheck::Refill);
+}
+
+#[tokio::test]
+async fn a_failed_durable_return_never_releases_credit_to_other_nodes() {
+    use alethio_node::{gateway::leases::{LeaseCheck, TreeLeases}, outbox::{Store, open_db}};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.sqlite");
+    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
+    let leases = TreeLeases::durable(Arc::new(Store::open(&path, node.clone()).unwrap()));
+    let root = root();
+    leases.session_started(&root, LeaseAmount::default());
+    leases.on_grant(&root, &BudgetLease { grant: LeaseAmount { tokens: 1000, nanousd: 1000 }, total_granted: LeaseAmount { tokens: 1000, nanousd: 1000 }, lease_id: "original".into() });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    leases.attach(tx, true);
+    open_db(&path).unwrap().execute("DROP TABLE settings", []).unwrap();
+    leases.session_ended(&root);
+    assert!(rx.try_recv().is_err(), "no return is sent without a durable reduced grant");
+    assert_eq!(leases.reserve_required(&root, 1, 1, Duration::ZERO).await, LeaseCheck::Exhausted);
+}

@@ -27,7 +27,7 @@ export const FAKE_CAPABILITIES: NodeCapabilities = {
   ],
   gateway: {
     models: [
-      { id: "deepseek-flash", provider: "deepseek" as ProviderId, available: true, price: { input_cache_miss_nanousd_per_mtok: 150_000_000, output_nanousd_per_mtok: 600_000_000, tiered: true } },
+      { id: "deepseek-flash", provider: "deepseek" as ProviderId, available: true, display_name: "DeepSeek-V4.1-Flash", upstream_model: "deepseek-flash", required_request_reserve_nanousd: 100_000_000, price: { input_cache_miss_nanousd_per_mtok: 150_000_000, output_nanousd_per_mtok: 600_000_000, tiered: true } },
       { id: "openrouter/qwen3-coder", provider: "openrouter" as ProviderId, available: false, price: null },
     ],
   },

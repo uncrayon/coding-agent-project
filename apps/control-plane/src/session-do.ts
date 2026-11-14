@@ -488,7 +488,7 @@ export class SessionDO extends DurableObject<Env> {
     const agents = features.includes("agents") && info.agent !== undefined;
     const login = loginOf(info.source);
     // A login session never starts on a node that does not name the feature: it would run on the gateway.
-    const blocked = login !== null && !features.includes("logins");
+    const blocked = (login !== null && !features.includes("logins")) || (info.agent?.required_api_lease === true && !["agents", "leases", "mixed_funding_v1"].every((f) => features.includes(f)));
     for (let from = after; ; ) {
       const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, from).toArray()[0];
       if (!r) return null;
@@ -507,7 +507,7 @@ export class SessionDO extends DurableObject<Env> {
                 repo: info.repo,
                 registry: await this.registry(),
                 ...(agents ? { agent: info.agent } : {}),
-                ...(login ? { source: login } : {}),
+                ...(info.source ? { source: info.source } : {}),
               }
             : agents
               ? { kind: "prompt", text: payload.text, turn }
@@ -742,7 +742,7 @@ export class SessionDO extends DurableObject<Env> {
     if (Date.now() < due) return this.armMove(due);
     const again = Date.now() + (info.move_after_ms ?? 60_000);
     if ((await node(this.env, info.node).status()).online) return this.armMove(again);
-    const need: Need = { harness: info.harness, model: info.model, provider: "repo", pinned: null, spawner: null, allowed: info.allowed ?? [info.node], exclude: [info.node], agents: info.conversation !== undefined, ...(info.source ? { source: info.source } : {}) };
+    const need: Need = { harness: info.harness, model: info.model, provider: "repo", pinned: null, spawner: null, allowed: info.allowed ?? [info.node], exclude: [info.node], agents: info.conversation !== undefined, cappedApi: info.agent?.required_api_lease === true, ...(info.source ? { source: info.source } : {}) };
     const placed = place(need, await user(this.env).placementNodes());
     if (!placed.ok || !(await node(this.env, info.node).release(info.session))) return this.armMove(again);
     const moves = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'placement'").one().n;

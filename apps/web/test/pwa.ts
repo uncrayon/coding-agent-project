@@ -6,10 +6,16 @@ import type { Event, MeResponse, NodeView, SessionSummary, UserSettings } from "
 import { build } from "esbuild";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import { chromium, type Browser, type Page, type Route } from "playwright";
 
 const web = join(import.meta.dirname, "..");
+const require = createRequire(import.meta.url);
+const fonts = new Map(["instrument-sans", "ibm-plex-mono"].flatMap((family) => [400, 500, 600].map((weight) => {
+  const name = `${family}-latin-${weight}-normal.woff2`;
+  return [name, join(dirname(require.resolve(`@fontsource/${family}/package.json`)), "files", name)] as const;
+})));
 export const ORIGIN = "http://pwa.test";
 export const CSP = readFileSync(join(web, "csp.txt"), "utf8").trim();
 
@@ -17,6 +23,7 @@ export interface Bundle {
   html: string;
   js: string;
   css: string;
+  fonts?: ReadonlyMap<string, string>;
 }
 
 export async function bundle(): Promise<Bundle> {
@@ -103,9 +110,13 @@ export async function open(browser: Browser, b: Bundle, api: Api, path: string, 
   });
   await page.route(`${ORIGIN}/**`, (route) => {
     const u = new URL(route.request().url());
-    if (u.pathname.startsWith("/api/")) return answer(route, api, seen);
+    if (u.pathname.startsWith("/api/") || u.pathname.startsWith("/desktop/")) return answer(route, api, seen);
+    const font = (b.fonts ?? fonts).get(u.pathname.slice("/fonts/".length));
+    if (u.pathname.startsWith("/fonts/") && font) return route.fulfill({ contentType: "font/woff2", body: readFileSync(font) });
     if (u.pathname === "/app.js") return route.fulfill({ contentType: "text/javascript", body: b.js });
     if (u.pathname === "/app.css") return route.fulfill({ contentType: "text/css", body: b.css });
+    if (u.pathname === "/theme.js" || u.pathname === "/reload.js") return route.fulfill({ contentType: "text/javascript", body: readFileSync(join(web, "public", u.pathname.slice(1))) });
+    if (u.pathname === "/appearance.js") return route.fulfill({ contentType: "text/javascript", body: readFileSync(join(web, "../desktop/ui/appearance.js")) });
     if (/\.\w+$/.test(u.pathname)) return route.fulfill({ status: 404, body: "" });
     return route.fulfill({ contentType: "text/html", headers: { "content-security-policy": CSP }, body: b.html });
   });

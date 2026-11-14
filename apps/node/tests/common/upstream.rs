@@ -87,7 +87,7 @@ pub async fn gateway(delay: Duration, statuses: Vec<u16>) -> Budgeted {
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let profile = GatewayProfile {
         providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: ProviderAuth::Key(KeyHeader::Bearer) }],
-        models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: None, max_output_tokens: None }],
+        models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), display_name: None, price_id: None, context_window: None, max_output_tokens: None }],
         helper_models: vec![],
     };
     let tokens = Arc::new(Tokens::default());

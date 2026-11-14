@@ -1,12 +1,11 @@
-//! The commands the setup page calls. Only `capabilities/setup.json` grants them, to the
-//! `setup` window; each also checks for itself that the caller is that window showing the
-//! bundled page, so a capability mistake alone cannot hand them to the PWA's origin.
+//! Native Settings commands remain restricted to the bundled document, even though Tasks
+//! and Settings now share a physical window.
 
 use std::sync::Arc;
 
 use alethio_desktop::app::App;
 use alethio_desktop::logins::{OpenLinkRequest, SignInReply};
-use alethio_protocol::{ChatgptSignInRequest, ChatgptSignOutRequest, ClaimCodeReply, ClaimCodeRequest, DesktopStatus, ProductInfo, SetLoginOutcome, SetLoginRequest, SetProviderKeyReply, SetProviderKeyRequest};
+use alethio_protocol::{ChatgptSignInRequest, ChatgptSignOutRequest, ClaimCodeReply, ClaimCodeRequest, DeleteProviderKeyReply, DeleteProviderKeyRequest, DesktopStatus, ProductInfo, SetLoginOutcome, SetLoginRequest, SetProviderKeyReply, SetProviderKeyRequest};
 use tauri::{Manager, Runtime, State, WebviewWindow};
 
 /// The bundled page's origin: `tauri://localhost`, or `http(s)://tauri.localhost` where Tauri
@@ -17,7 +16,8 @@ pub fn allows(label: &str, url: &tauri::Url) -> bool {
         "http" | "https" => url.host_str() == Some("tauri.localhost") && url.port().is_none(),
         _ => false,
     };
-    label == "setup" && bundled
+    let appearance = matches!(url.query(), None | Some("theme=dark" | "theme=light" | "theme=system"));
+    label == "main" && bundled && matches!(url.path(), "" | "/" | "/index.html") && appearance && url.username().is_empty() && url.password().is_none()
 }
 
 pub fn guard<R: Runtime>(w: &WebviewWindow<R>) -> Result<(), String> {
@@ -27,15 +27,30 @@ pub fn guard<R: Runtime>(w: &WebviewWindow<R>) -> Result<(), String> {
 
 type Core<'a> = State<'a, Arc<App>>;
 
+#[derive(serde::Serialize)]
+pub struct OnboardingStatus { complete: bool, ready: bool }
+
+#[derive(serde::Serialize)]
+pub struct SettingsStatus {
+    #[serde(flatten)]
+    status: DesktopStatus,
+    onboarding: OnboardingStatus,
+    appearance: alethio_desktop::config::Appearance,
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn desktop_status<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, product: State<'_, ProductInfo>) -> Result<DesktopStatus, String> {
+pub async fn desktop_status<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, product: State<'_, ProductInfo>) -> Result<SettingsStatus, String> {
     guard(&window)?;
     let (core, product) = (core.inner().clone(), product.inner().clone());
-    blocking(move || core.desktop_status(product)).await
+    blocking(move || {
+        let status = core.desktop_status(product);
+        let onboarding = OnboardingStatus { complete: core.onboarding_complete(), ready: core.onboarding_ready(&status) };
+        SettingsStatus { status, onboarding, appearance: core.appearance() }
+    }).await
 }
 
 #[tauri::command]
@@ -43,6 +58,13 @@ pub async fn set_provider_key<R: Runtime>(window: WebviewWindow<R>, core: Core<'
     guard(&window)?;
     let core = core.inner().clone();
     blocking(move || core.set_provider_key(req)).await
+}
+
+#[tauri::command]
+pub async fn delete_provider_key<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, req: DeleteProviderKeyRequest) -> Result<DeleteProviderKeyReply, String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    blocking(move || core.delete_provider_key(req)).await
 }
 
 #[tauri::command]
@@ -70,8 +92,22 @@ pub async fn set_lan<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, on: b
 #[tauri::command]
 pub async fn open_main<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
     guard(&window)?;
-    let main = window.app_handle().get_webview_window("main").ok_or("the main window is not open yet")?;
-    main.show().and_then(|_| main.unminimize()).and_then(|_| main.set_focus()).map_err(|e| e.to_string())
+    let core = window.state::<Arc<App>>();
+    crate::TauriWindows::new(window.app_handle().clone(), &core).open_tasks()
+}
+
+#[tauri::command]
+pub async fn finish_onboarding<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, product: State<'_, ProductInfo>) -> Result<(), String> {
+    guard(&window)?;
+    let (app, product) = (core.inner().clone(), product.inner().clone());
+    blocking(move || app.finish_onboarding(&app.desktop_status(product))).await??;
+    crate::TauriWindows::new(window.app_handle().clone(), &core).open_tasks()
+}
+
+#[tauri::command]
+pub async fn open_app_settings<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, section: crate::AppSettingsSection) -> Result<(), String> {
+    guard(&window)?;
+    crate::TauriWindows::new(window.app_handle().clone(), &core).open_app_settings(section)
 }
 
 /// A `desktop` code from the phone, typed into the setup window (docs/M5.1-PLAN.md §1.4).
@@ -167,10 +203,13 @@ macro_rules! setup_commands {
         tauri::generate_handler![
             $crate::ipc::desktop_status,
             $crate::ipc::set_provider_key,
+            $crate::ipc::delete_provider_key,
             $crate::ipc::pair_phone,
             $crate::ipc::reset_pairing,
             $crate::ipc::set_lan,
             $crate::ipc::open_main,
+            $crate::ipc::finish_onboarding,
+            $crate::ipc::open_app_settings,
             $crate::ipc::claim_code,
             $crate::ipc::set_view_only,
             $crate::ipc::retry_credential,
@@ -187,6 +226,10 @@ macro_rules! setup_commands {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod window_test_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tauri::ipc::{CallbackFn, InvokeBody};
@@ -194,13 +237,16 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    const COMMANDS: [(&str, &str); 17] = [
+    const COMMANDS: [(&str, &str); 20] = [
         ("desktop_status", "{}"),
         ("set_provider_key", r#"{"req":{"provider":"deepseek","key":"sk-test"}}"#),
+        ("delete_provider_key", r#"{"req":{"provider":"deepseek"}}"#),
         ("pair_phone", "{}"),
         ("reset_pairing", "{}"),
         ("set_lan", r#"{"on":true}"#),
         ("open_main", "{}"),
+        ("finish_onboarding", "{}"),
+        ("open_app_settings", r#"{"section":"general"}"#),
         ("claim_code", r#"{"req":{"code":"0421-123456789012"}}"#),
         ("set_view_only", r#"{"on":true}"#),
         ("retry_credential", "{}"),
@@ -215,12 +261,23 @@ mod tests {
     ];
 
     #[test]
-    fn only_the_setup_label_on_the_bundled_origin_is_allowed() {
+    fn only_main_on_the_bundled_settings_document_is_allowed() {
         let u = |s: &str| tauri::Url::parse(s).unwrap();
-        assert!(allows("setup", &u("tauri://localhost/index.html")));
-        assert!(allows("setup", &u("http://tauri.localhost/index.html")));
+        assert!(allows("main", &u("tauri://localhost/index.html#onboarding")));
+        assert!(allows("main", &u("tauri://localhost")));
+        assert!(allows("main", &u("tauri://localhost/#connections")));
+        assert!(allows("main", &u("http://tauri.localhost/index.html#access")));
+        for theme in ["dark", "light", "system"] { assert!(allows("main", &u(&format!("tauri://localhost/index.html?theme={theme}#connections")))); }
         for (label, url) in [
-            ("main", "tauri://localhost/index.html"),
+            ("setup", "tauri://localhost/index.html"),
+            ("main", "cp://localhost/"),
+            ("main", "cp://localhost/index.html"),
+            ("main", "tauri://localhost/other.html"),
+            ("main", "tauri://localhost/index.html?remote=1"),
+            ("main", "tauri://localhost/index.html?theme=sepia"),
+            ("main", "tauri://localhost/index.html?theme=light&remote=1"),
+            ("main", "tauri://localhost/index.html?theme=light&theme=dark"),
+            ("main", "tauri://user@localhost/index.html"),
             ("main", "http://127.0.0.1:4000/"),
             ("setup", "http://127.0.0.1:4000/"),
             ("setup", "http://localhost/"),
@@ -231,6 +288,124 @@ mod tests {
             ("Setup", "tauri://localhost/"),
         ] {
             assert!(!allows(label, &u(url)), "{label} {url}");
+        }
+    }
+
+    #[test]
+    fn bundled_main_can_read_settings_without_a_usable_desktop_credential() {
+        use alethio_desktop::app::Windows;
+        let d = tempfile::tempdir().unwrap();
+        let core = core(d.path());
+        let app = mock_builder()
+            .invoke_handler(crate::setup_commands!())
+            .manage(core.clone())
+            .manage(ProductInfo { name: "Alethio".into(), identifier: "i".into(), version: "0".into() })
+            .build(tauri::generate_context!(test = true)).unwrap();
+        let windows = crate::TauriWindows::new(app.handle().clone(), &core);
+        windows.open(alethio_desktop::scheme::MAIN_URL, true).unwrap();
+        let main = app.get_webview_window("main").unwrap();
+        assert_eq!(main.url().unwrap().fragment(), Some("onboarding"));
+        assert_eq!(app.webview_windows().len(), 1);
+        let status = invoke(&main, "desktop_status", "{}").unwrap();
+        assert_eq!(status["product"]["name"], "Alethio");
+        assert_eq!(status["onboarding"], serde_json::json!({"complete":false,"ready":false}));
+        assert_eq!(status["appearance"], serde_json::json!({"theme":"dark"}));
+        assert!(invoke(&main, "login_labels", "{}").unwrap().get("openai").is_some());
+        assert!(invoke(&main, "finish_onboarding", "{}").unwrap_err().contains("Connect a model"));
+        windows.open_settings(crate::SettingsPage::Computer).unwrap();
+        windows.open_tasks().unwrap();
+        assert_eq!(app.webview_windows().len(), 1);
+        assert!(app.get_webview_window("setup").is_none());
+    }
+
+    #[test]
+    fn only_fixed_settings_navigation_and_appearance_precede_the_desktop_credential_gate() {
+        use alethio_desktop::app::Windows;
+        let d = tempfile::tempdir().unwrap();
+        let core = core(d.path());
+        let app = mock_builder().manage(core.clone()).build(tauri::generate_context!(test = true)).unwrap();
+        crate::TauriWindows::new(app.handle().clone(), &core).open(alethio_desktop::scheme::MAIN_URL, false).unwrap();
+        let request = |method: &str, path: &str, body: &str| tauri::http::Request::builder().method(method).uri(path).body(body.as_bytes().to_vec()).unwrap();
+        let call = |label, req| tauri::async_runtime::block_on(crate::desktop_routes::handle(app.handle(), label, req));
+        assert_eq!(call("main", request("POST", "/desktop/settings", r#"{"page":"access"}"#)).status(), 200);
+        let appearance = call("main", request("GET", "/desktop/appearance", ""));
+        assert_eq!(appearance.status(), 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(appearance.body()).unwrap(), serde_json::json!({"theme":"dark"}));
+        assert_eq!(app.webview_windows().len(), 1);
+        for (method, path, body, status) in [
+            ("GET", "/desktop/settings", "", 400),
+            ("POST", "/desktop/settings", r#"{"page":"https://example.com"}"#, 400),
+            ("POST", "/desktop/settings", r#"{"page":"access","command":"set_lan"}"#, 400),
+            ("PUT", "/desktop/appearance", r#"{"theme":"sepia"}"#, 400),
+            ("PUT", "/desktop/appearance", r#"{"theme":"dark","command":"set_lan"}"#, 400),
+            ("POST", "/desktop/appearance", r#"{"theme":"dark"}"#, 400),
+            ("POST", "/desktop/workspaces/pick", "{}", 403),
+            ("POST", "/desktop/setup", "{}", 403),
+        ] { assert_eq!(call("main", request(method, path, body)).status(), status, "{method} {path} {body}"); }
+        assert_eq!(call("other", request("POST", "/desktop/settings", r#"{"page":"connections"}"#)).status(), 403);
+        assert_eq!(call("other", request("GET", "/desktop/appearance", "")).status(), 403);
+        assert!(serde_json::from_str::<crate::AppSettingsSection>(r#""https://example.com""#).is_err());
+    }
+
+    #[test]
+    fn settings_menu_keeps_the_current_native_category_or_guide_and_reuses_main() {
+        use alethio_desktop::app::Windows;
+        let d = tempfile::tempdir().unwrap();
+        let core = core(d.path());
+        let app = mock_builder().manage(core.clone()).build(tauri::generate_context!(test = true)).unwrap();
+        let windows = crate::TauriWindows::new(app.handle().clone(), &core);
+        windows.open(alethio_desktop::scheme::MAIN_URL, true).unwrap();
+        let main = app.get_webview_window("main").unwrap();
+        for page in ["onboarding", "access", "computer", "connections"] {
+            main.navigate(crate::bundled_url(page, alethio_desktop::config::Theme::Dark)).unwrap();
+            windows.focus_settings().unwrap();
+            assert_eq!(main.url().unwrap(), crate::bundled_url(page, alethio_desktop::config::Theme::Dark));
+            assert_eq!(app.webview_windows().len(), 1);
+        }
+        windows.open_tasks().unwrap();
+        windows.focus_settings().unwrap();
+        assert_eq!(main.url().unwrap(), crate::bundled_url("connections", alethio_desktop::config::Theme::Dark));
+        windows.open_settings(crate::SettingsPage::Access).unwrap();
+        assert_eq!(main.url().unwrap(), crate::bundled_url("access", alethio_desktop::config::Theme::Dark));
+        assert_eq!(app.webview_windows().len(), 1);
+    }
+
+    #[test]
+    fn every_document_navigation_starts_with_the_persisted_appearance() {
+        use alethio_desktop::app::Windows;
+        use alethio_desktop::config::{Appearance, Theme};
+        use super::window_test_fixture::{Fixture, Recorder, quit_and_check};
+        for (theme, expected) in [(Theme::Light, "light"), (Theme::System, "system")] {
+            let fixture = Fixture::new();
+            let core = fixture.app();
+            core.boot(&Recorder::default()).unwrap();
+            core.set_appearance(Appearance { theme }).unwrap();
+            let app = mock_builder().manage(core.clone()).build(tauri::generate_context!(test = true)).unwrap();
+            let windows = crate::TauriWindows::new(app.handle().clone(), &core);
+            windows.open(alethio_desktop::scheme::MAIN_URL, false).unwrap();
+            let main = app.get_webview_window("main").unwrap();
+            assert_eq!(main.url().unwrap().as_str(), format!("cp://localhost/?theme={expected}"));
+            for (section, fragment) in [
+                (crate::AppSettingsSection::Machines, "machines"),
+                (crate::AppSettingsSection::Permissions, "permissions"),
+                (crate::AppSettingsSection::General, "general"),
+            ] {
+                windows.open_app_settings(section).unwrap();
+                assert_eq!(main.url().unwrap().as_str(), format!("cp://localhost/settings?theme={expected}#{fragment}"));
+                windows.navigate_main(alethio_desktop::scheme::MAIN_URL);
+                assert_eq!(main.url().unwrap().as_str(), format!("cp://localhost/?theme={expected}"));
+            }
+            windows.open_settings(crate::SettingsPage::Computer).unwrap();
+            let native = crate::bundled_url("computer", theme);
+            assert_eq!(main.url().unwrap(), native);
+            windows.focus_settings().unwrap();
+            assert_eq!(main.url().unwrap(), native);
+            windows.navigate_main(alethio_desktop::scheme::MAIN_URL);
+            assert_eq!(main.url().unwrap(), native);
+            windows.open_tasks().unwrap();
+            assert_eq!(main.url().unwrap().as_str(), format!("cp://localhost/?theme={expected}"));
+            assert_eq!(app.webview_windows().len(), 1);
+            quit_and_check(&core);
         }
     }
 
@@ -270,11 +445,11 @@ mod tests {
 
     /// A capability that grants the commands to every window and to the PWA's origin: with it
     /// the ACL no longer refuses, so what refuses is the guard.
-    const WIDENED: &str = r#"{"identifier":"widened","windows":["*"],"webviews":["*"],"remote":{"urls":["http://127.0.0.1:*"]},
-        "permissions":["allow-desktop-status","allow-set-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-stop-unsandboxed","allow-login-labels","allow-open-link"]}"#;
+    const WIDENED: &str = r#"{"identifier":"widened","windows":["*"],"webviews":["*"],"remote":{"urls":["http://127.0.0.1:*","cp://localhost/*"]},
+        "permissions":["allow-desktop-status","allow-set-provider-key","allow-delete-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-finish-onboarding","allow-open-app-settings","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-stop-unsandboxed","allow-login-labels","allow-open-link"]}"#;
 
     #[test]
-    fn each_command_from_a_main_window_or_an_off_bundle_setup_window_is_refused() {
+    fn every_native_command_rejects_remote_content_even_with_a_widened_capability() {
         let d = tempfile::tempdir().unwrap();
         let app = mock_builder()
             .invoke_handler(crate::setup_commands!())
@@ -300,5 +475,21 @@ mod tests {
         let setup = WebviewWindowBuilder::new(&app, "setup2", WebviewUrl::App("index.html".into())).build().unwrap();
         let err = invoke(&setup, "desktop_status", "{}").expect_err("a bundled window with another label");
         assert!(err.contains("refused: setup2"), "{err}");
+    }
+
+    #[test]
+    fn task_content_and_other_bundled_paths_cannot_invoke_any_native_settings_command() {
+        for url in ["cp://localhost/", "tauri://localhost/other.html"] {
+            let d = tempfile::tempdir().unwrap();
+            let app = mock_builder().invoke_handler(crate::setup_commands!()).manage(core(d.path()))
+                .manage(ProductInfo { name: "n".into(), identifier: "i".into(), version: "0".into() })
+                .build(tauri::generate_context!(test = true)).unwrap();
+            app.add_capability(WIDENED).unwrap();
+            let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::CustomProtocol(url.parse().unwrap())).build().unwrap();
+            for (cmd, body) in COMMANDS {
+                let err = invoke(&main, cmd, body).expect_err(&format!("{cmd} from {url} succeeded"));
+                assert!(err.contains("refused: main"), "{cmd} from {url}: {err}");
+            }
+        }
     }
 }

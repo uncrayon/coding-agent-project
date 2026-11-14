@@ -222,6 +222,7 @@ const FIXTURES: Record<string, { name: string; calls: Record<string, unknown[]> 
       coord: ["session:00000000000000000000000001", "call-1", "agents.status", {}],
       spawn: [{}, "call-2", {}],
       agentsStatus: [{}],
+      agentsCatalog: [{}],
       agentsWait: [{}, {}],
       agentsInbox: [{}, {}],
       agentsCancel: [{}, {}],

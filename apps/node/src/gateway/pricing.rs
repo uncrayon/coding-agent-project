@@ -101,6 +101,15 @@ impl PriceTable {
         let tier = tier_at(entry, started_at);
         Some(Cost { nanousd: nanousd(tokens, tier), price_id: price_id.into(), tier: tier.tier })
     }
+
+    pub fn upper_bound(&self, price_id: &str, input: u64, output: u64) -> Option<u64> {
+        let entry = self.entry(price_id)?;
+        entry.tiers.iter().map(|tier| {
+            let input_price = tier.input_cache_hit.max(tier.input_cache_miss).max(tier.input_cache_write);
+            let sum = input as u128 * input_price as u128 + output as u128 * tier.output as u128;
+            u64::try_from(sum.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        }).max()
+    }
 }
 
 /// The first tier with a window holding `t`, else the windowless tier.

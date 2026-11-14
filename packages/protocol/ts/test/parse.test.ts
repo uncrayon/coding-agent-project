@@ -5,6 +5,17 @@ import { ids, ParseError, parseCpToNode, parseEvent, parseNodeToCp } from "../sr
 
 const fixture = (path: string) => readFileSync(new URL(`../../fixtures/${path}`, import.meta.url), "utf8");
 
+test("a standalone welcome carries explicit budget support while older welcomes remain valid", () => {
+  const legacy = parseCpToNode(fixture("valid/cp_to_node.welcome/canonical.json"));
+  assert.ok(legacy.ok && legacy.value.t === "welcome");
+  assert.equal(legacy.value.budget_leases, undefined);
+  const negotiated = parseCpToNode(fixture("valid/cp_to_node.welcome/standalone-budget-leases.json"));
+  assert.ok(negotiated.ok && negotiated.value.t === "welcome");
+  assert.equal(negotiated.value.cp, undefined);
+  assert.equal(negotiated.value.budget_leases, true);
+  assert.equal(parseCpToNode(fixture("invalid/cp_to_node.welcome/budget-leases-string@malformed.json")).ok, false);
+});
+
 test("a future event type parses as unknown and keeps its payload", () => {
   const r = parseEvent(fixture("valid/event.unknown/future-type.json"));
   assert.ok(r.ok);

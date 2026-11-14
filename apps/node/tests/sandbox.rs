@@ -96,6 +96,39 @@ mod read {
     }
 
     #[test]
+    fn a_harness_shell_can_use_heredocs_without_writing_outside_its_session() {
+        use alethio_node::auth::Resolved;
+        use alethio_node::launch::{HarnessPaths, LaunchInput, ProxyEnv, launch};
+        use alethio_node::tokens::SessionToken;
+        use alethio_protocol::{ApprovalFloor, HarnessId};
+
+        let t = Tree::new(DataDir::InHome);
+        let home = t.session_home();
+        let worktree = t.worktree();
+        let paths = HarnessPaths { node_bin: "/usr/bin/node".into(), harness_dir: "/h".into(), claude_bin: "/opt/claude".into() };
+        let token = SessionToken::mint();
+        let harness = HarnessId::parse("claude-code").unwrap();
+        let launched = launch(&LaunchInput {
+            harness: &harness, model: "deepseek-flash", effort: None, source: Resolved::Gateway, paths: &paths,
+            home: &home, cwd: &worktree, local: "http://127.0.0.1:4321", token: &token, proxy_env: ProxyEnv::Drop,
+            node_env: &|key| (key == "PATH").then(|| "/usr/bin:/bin".into()), floor: ApprovalFloor::None,
+            context_window: None, sandboxed: true, plan_models: &[],
+        }).unwrap();
+        let spec = t.spec();
+        let run = |script: &str, argument: &str| {
+            sandbox::command(&spec, Path::new("/bin/zsh"), &["-f".into(), "-c".into(), script.into(), "zsh".into(), argument.into()])
+                .env_clear().envs(launched.spec.env.iter().cloned()).current_dir(&worktree).output().unwrap()
+        };
+        let read = run("cat <<'EOF'\nnotebook inspected\nEOF", "");
+        assert!(read.status.success(), "heredoc failed: {}", String::from_utf8_lossy(&read.stderr));
+        assert_eq!(String::from_utf8_lossy(&read.stdout), "notebook inspected\n");
+        let outside = t.node.home.join("outside.txt");
+        let denied = run("printf blocked > \"$1\"", outside.to_str().unwrap());
+        assert!(!denied.status.success(), "outside write must stay denied");
+        assert!(!outside.exists());
+    }
+
+    #[test]
     fn cargo_credentials_under_a_readable_dir_are_denied() {
         let mut t = Tree::new(DataDir::InHome);
         let home = t.node.home.clone();

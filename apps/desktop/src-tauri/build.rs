@@ -2,10 +2,9 @@ use std::path::Path;
 
 use tauri_build::{AppManifest, Attributes};
 
-/// The setup window's commands, declared in an app manifest so that each one needs an
-/// `allow-<command>` permission; only `capabilities/setup.json` grants them, to the bundled setup
-/// window. M5.1 adds `claim_code`, `set_view_only` and `retry_credential`; M5.2 adds the six logins commands, `login_labels` and `open_link`.
-const COMMANDS: &[&str] = &["desktop_status", "set_provider_key", "pair_phone", "reset_pairing", "set_lan", "open_main", "claim_code", "set_view_only", "retry_credential", "set_login", "logins_check", "chatgpt_sign_in", "chatgpt_cancel", "chatgpt_sign_out", "stop_unsandboxed", "login_labels", "open_link"];
+/// The main window hosts both trusted Settings and the task UI. Command permissions belong
+/// only to its bundled document; each command also checks the current origin and path.
+const COMMANDS: &[&str] = &["desktop_status", "set_provider_key", "delete_provider_key", "pair_phone", "reset_pairing", "set_lan", "open_main", "finish_onboarding", "open_app_settings", "claim_code", "set_view_only", "retry_credential", "set_login", "logins_check", "chatgpt_sign_in", "chatgpt_cancel", "chatgpt_sign_out", "stop_unsandboxed", "login_labels", "open_link"];
 
 /// The display name and identifier live only in the repo's `product.json` (docs/M5-PLAN.md §1.1).
 /// They reach the compiled config through `TAURI_CONFIG`, which `generate_context!` merges.

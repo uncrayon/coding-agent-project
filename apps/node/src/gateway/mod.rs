@@ -78,6 +78,8 @@ pub struct ModelRoute {
     pub id: String,
     pub provider: ProviderId,
     pub upstream_model: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub price_id: Option<String>,
     /// From the provider's documentation (`source`, `as_of` in the JSON); carry-over d.
     #[serde(default)]
@@ -278,7 +280,7 @@ fn rfc3339_in(secs: u64) -> String {
 }
 
 fn plan_route(provider: &ProviderId, m: &PlanModel) -> ModelRoute {
-    ModelRoute { id: m.slug.clone(), provider: provider.clone(), upstream_model: m.slug.clone(), price_id: None, context_window: Some(m.context_window), max_output_tokens: Some(m.max_output) }
+    ModelRoute { id: m.slug.clone(), provider: provider.clone(), upstream_model: m.slug.clone(), display_name: None, price_id: None, context_window: Some(m.context_window), max_output_tokens: Some(m.max_output) }
 }
 
 /// Prints a node-log line the first time this process sees it.
@@ -382,6 +384,7 @@ struct Calls {
     count: AtomicU32,
     idle: Notify,
     cut: watch::Sender<bool>,
+    api_slot: Arc<tokio::sync::Semaphore>,
 }
 
 /// What the plan route needs. `Gateway::new` is unchanged; main.rs calls `set_plan` once, after
@@ -417,6 +420,7 @@ pub struct Gateway {
     leases: Arc<leases::TreeLeases>,
     /// The root of each tree session, whose lease its calls also reserve in.
     roots: Mutex<HashMap<SessionId, SessionId>>,
+    required_api_leases: Mutex<HashSet<SessionId>>,
     plan: OnceLock<PlanRoute>,
 }
 
@@ -446,6 +450,52 @@ struct Record {
     reservation: Option<limits::Reservation>,
     /// A failed plan call's OpenAI request id.
     upstream_request_id: Option<String>,
+    key_revision: Option<crate::secrets::ProviderKeyRevision>,
+    provider_health: Option<ProviderKeyHealth>,
+    upstream_uncertain: bool,
+    required_api_lease: bool,
+    api_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+struct UnsentReservation {
+    gateway: Arc<Gateway>,
+    reservation: Option<limits::Reservation>,
+}
+
+impl UnsentReservation {
+    fn take(mut self) -> limits::Reservation {
+        self.reservation.take().expect("an armed reservation")
+    }
+}
+
+impl Drop for UnsentReservation {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            self.gateway.settle(reservation, 0, 0);
+        }
+    }
+}
+
+struct DispatchedCall {
+    gateway: Arc<Gateway>,
+    grant: Grant,
+    record: Option<Record>,
+}
+
+impl DispatchedCall {
+    fn take(mut self) -> Record {
+        self.record.take().expect("an armed dispatched call")
+    }
+}
+
+impl Drop for DispatchedCall {
+    fn drop(&mut self) {
+        if let Some(mut record) = self.record.take() {
+            record.upstream_uncertain = true;
+            record.error = Some("request_cancelled_after_dispatch".into());
+            self.gateway.finish(&self.grant, record, ModelCallOutcome::ClientAborted, true);
+        }
+    }
 }
 
 fn reqwest_client() -> reqwest::Client {
@@ -459,10 +509,25 @@ fn reqwest_client() -> reqwest::Client {
     b.build().expect("reqwest client builds")
 }
 
+fn nontext_input(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(nontext_input),
+        Value::Object(fields) => fields.get("type").and_then(Value::as_str).is_some_and(|kind| matches!(kind, "image" | "image_url" | "input_image" | "input_audio" | "audio" | "video" | "document" | "file" | "input_file")) || fields.values().any(nontext_input),
+        _ => false,
+    }
+}
+
+fn unpriced_variant(request: &Value) -> bool {
+    let tools = request["tools"].as_array().into_iter().flatten();
+    tools.into_iter().any(|tool| tool["type"].as_str().is_some_and(|kind| !matches!(kind, "custom" | "function")))
+        || ["web_search", "web_search_options", "web_fetch", "enable_search", "search", "enable_browsing"].iter().any(|key| request.get(*key).is_some())
+        || request["service_tier"].as_str().is_some_and(|tier| !matches!(tier, "auto" | "default"))
+}
+
 impl Gateway {
     pub fn new(store: Arc<Store>, profile: GatewayProfile, prices: PriceTable, secrets: ProviderSecrets, limits: Option<TestLimits>, tokens: Arc<Tokens>) -> Arc<Self> {
         Arc::new(Self {
-            store,
+            store: store.clone(),
             profile,
             prices,
             secrets,
@@ -471,8 +536,9 @@ impl Gateway {
             client: reqwest_client(),
             calls: Mutex::new(HashMap::new()),
             fences: Mutex::default(),
-            leases: Arc::default(),
+            leases: Arc::new(leases::TreeLeases::durable(store)),
             roots: Mutex::default(),
+            required_api_leases: Mutex::default(),
             plan: OnceLock::new(),
         })
     }
@@ -518,7 +584,24 @@ impl Gateway {
 
     /// Forgets `session`'s tree; returns its root the first time.
     pub fn forget_tree(&self, session: &SessionId) -> Option<SessionId> {
+        lock_recover(&self.required_api_leases).remove(session);
         lock_recover(&self.roots).remove(session)
+    }
+
+    pub fn require_api_lease(&self, session: &SessionId) {
+        lock_recover(&self.required_api_leases).insert(session.clone());
+        self.restore_required_fence(session);
+    }
+
+    pub fn validate_api_helper(&self, harness: &HarnessId, model: &str) -> Result<(), &'static str> {
+        if !crate::launch::harness_ids().contains(harness) { return Err("api_helper_harness_unknown"); }
+        let route = self.profile.models.iter().find(|m| m.id == model).ok_or("api_helper_model_unknown")?;
+        let provider = self.profile.provider(&route.provider).ok_or("api_helper_provider_missing")?;
+        if !matches!(provider.auth, ProviderAuth::Key(_)) { return Err("api_helper_source_mismatch"); }
+        if self.secrets.get(&route.provider).is_none() { return Err("provider_key_missing"); }
+        if route.price_id.as_deref().and_then(|p| self.prices.entry(p)).is_none() { return Err("api_helper_pricing_unavailable"); }
+        if route.max_output_tokens.is_none() || route.context_window.is_none() { return Err("api_helper_token_bounds_unavailable"); }
+        Ok(())
     }
 
     pub fn leases(&self) -> Arc<leases::TreeLeases> {
@@ -570,7 +653,16 @@ impl Gateway {
             error: None,
             reservation: None,
             upstream_request_id: None,
+            key_revision: None,
+            provider_health: None,
+            upstream_uncertain: false,
+            required_api_lease: false,
+            api_slot: None,
         }
+    }
+
+    fn required_request_reserve(&self, route: &ModelRoute, requested_output: u64) -> Option<u64> {
+        self.prices.upper_bound(route.price_id.as_deref()?, route.context_window?, route.max_output_tokens?.max(requested_output))
     }
 
     pub fn models(&self) -> Vec<GatewayModel> {
@@ -583,6 +675,9 @@ impl Gateway {
                     id: m.id.clone(),
                     provider: m.provider.clone(),
                     available: self.secrets.get(&m.provider).is_some(),
+                    display_name: m.display_name.clone(),
+                    upstream_model: Some(m.upstream_model.clone()),
+                    required_request_reserve_nanousd: self.required_request_reserve(m, 0),
                     price: entry.map(|e| {
                         let base = e.tiers.last().expect("load checked");
                         GatewayPrice { input_cache_miss_nanousd_per_mtok: base.input_cache_miss, output_nanousd_per_mtok: base.output, tiered: e.tiers.len() > 1 }
@@ -618,7 +713,7 @@ impl Gateway {
     fn calls(&self, session: &SessionId) -> Arc<Calls> {
         lock_recover(&self.calls)
             .entry(session.clone())
-            .or_insert_with(|| Arc::new(Calls { inflight: AtomicUsize::new(0), count: AtomicU32::new(0), idle: Notify::new(), cut: watch::channel(false).0 }))
+            .or_insert_with(|| Arc::new(Calls { inflight: AtomicUsize::new(0), count: AtomicU32::new(0), idle: Notify::new(), cut: watch::channel(false).0, api_slot: Arc::new(tokio::sync::Semaphore::new(1)) }))
             .clone()
     }
 
@@ -637,7 +732,7 @@ impl Gateway {
             }
             if tokio::time::timeout_at(deadline, idle).await.is_err() {
                 cut = n;
-                let _ = calls.cut.send(true);
+                calls.cut.send_replace(true);
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
                     while calls.inflight.load(Ordering::SeqCst) > 0 {
                         calls.idle.notified().await;
@@ -647,6 +742,7 @@ impl Gateway {
                 break;
             }
         }
+        calls.cut.send_replace(true);
         self.tokens.revoke(session);
         if let Some(plan) = self.plan.get() {
             lock_recover(&plan.sessions).remove(session);
@@ -662,9 +758,12 @@ impl Gateway {
     }
 
     fn finish(&self, grant: &Grant, mut r: Record, outcome: ModelCallOutcome, partial: bool) {
+        if let Some(revision) = &r.key_revision && !(outcome == ModelCallOutcome::Ok && partial) {
+            self.secrets.observe(&r.provider, revision, r.status, outcome, r.provider_health);
+        }
         let mapped = (!r.usage.is_empty()).then(|| (spec(r.wire).map)(&r.usage));
         let mut error = r.error.clone().or_else(|| r.usage_unparsed.then(|| "usage_unparsed".into()));
-        let cost = match (&mapped, &r.price_id, outcome) {
+        let mut cost = match (&mapped, &r.price_id, outcome) {
             (_, _, ModelCallOutcome::RejectedRevoked | ModelCallOutcome::RejectedLimit | ModelCallOutcome::RejectedBudget | ModelCallOutcome::RejectedScope | ModelCallOutcome::RejectedPeer) => None,
             (Some(t), Some(price_id), _) => match invariant(t) {
                 Ok(()) => self.prices.cost(price_id, t, r.started_at),
@@ -676,9 +775,19 @@ impl Gateway {
             _ => None,
         };
         if let Some(reservation) = r.reservation.take() {
+            let required = r.required_api_lease;
+            let uncertain = required && (partial || cost.is_none() || r.usage_unparsed) && matches!(outcome, ModelCallOutcome::Ok | ModelCallOutcome::ClientAborted | ModelCallOutcome::UpstreamError) && (r.status < 400 || r.upstream_uncertain || outcome == ModelCallOutcome::ClientAborted);
+            if uncertain {
+                error = Some("usage_uncertain_full_reservation_retained".into());
+                if let Some(entry) = r.price_id.as_deref().and_then(|id| self.prices.entry(id)) {
+                    cost = Some(Cost { nanousd: reservation.nanousd, price_id: entry.price_id.clone(), tier: pricing::tier_at(entry, r.started_at).tier });
+                }
+            }
             let (tokens, nanousd) = match outcome {
-                ModelCallOutcome::Ok => (mapped.as_ref().map_or(0, |t| t.input_total + t.output), cost.as_ref().map_or(0, |c| c.nanousd)),
+                _ if uncertain => (reservation.tokens, reservation.nanousd),
+                ModelCallOutcome::Ok => (mapped.as_ref().map_or(if required { reservation.tokens } else { 0 }, |t| t.input_total + t.output), cost.as_ref().map_or(if required { reservation.nanousd } else { 0 }, |c| c.nanousd)),
                 ModelCallOutcome::ClientAborted => (reservation.tokens, reservation.nanousd),
+                ModelCallOutcome::UpstreamError if required && r.status < 400 => (reservation.tokens, reservation.nanousd),
                 _ => (0, 0),
             };
             self.settle(reservation, tokens, nanousd);
@@ -775,7 +884,15 @@ impl Gateway {
             },
         };
         let mut r = r;
+        let required = lock_recover(&self.required_api_leases).contains(&grant.session);
+        r.required_api_lease = required;
+        if required && (self.validate_api_helper(&grant.harness, &route.id).is_err() || encoded(headers) || nontext_input(&req) || unpriced_variant(&req)) {
+            return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::RejectedBudget, "api_helper_budget_unverifiable");
+        }
         let calls = self.calls(&grant.session);
+        if *calls.cut.borrow() {
+            return refuse(self, r, StatusCode::UNAUTHORIZED, ModelCallOutcome::RejectedRevoked, "session_closed_before_upstream");
+        }
         let n = calls.count.fetch_add(1, Ordering::SeqCst) + 1;
         let mut out = req.clone();
         let field = spec(w).max_tokens_field;
@@ -797,6 +914,9 @@ impl Gateway {
         }
         let input = limits::reserved_input(body.len());
         let cost = |output: u64| {
+            if required {
+                return self.required_request_reserve(&route, output).unwrap_or(u64::MAX);
+            }
             let estimate = TokenCounts { input_total: input, input_cache_hit: 0, input_cache_miss: input, input_cache_write: 0, output, reasoning: None };
             route.price_id.as_deref().and_then(|p| self.prices.cost(p, &estimate, r.started_at)).map_or(0, |c| c.nanousd)
         };
@@ -820,15 +940,38 @@ impl Gateway {
         }
         let max_tokens = out[field].as_u64().unwrap_or(0);
         let nanousd = cost(max_tokens);
-        let reservation = match self.reserve_call(&grant.session, root, body.len(), max_tokens, nanousd).await {
+        let (done, mut cut) = self.start(&calls);
+        if required {
+            let acquired = tokio::select! {
+                permit = calls.api_slot.clone().acquire_owned() => permit.ok(),
+                _ = cut.wait_for(|c| *c) => None,
+            };
+            let Some(permit) = acquired else {
+                return refuse(self, r, StatusCode::UNAUTHORIZED, ModelCallOutcome::RejectedRevoked, "session_cancelled_before_upstream");
+            };
+            r.api_slot = Some(permit);
+        }
+        let reservation = match self.reserve_call(&grant.session, root, body.len(), max_tokens, nanousd, required).await {
             Ok(res) => res,
-            Err(error) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error),
+            Err(error) => {
+                if required && matches!(error, "session_budget_reached_nanousd" | "tree_budget_reached") {
+                    let remaining = self.room(&grant.session).and_then(|(_, n)| n);
+                    let cap = lock_recover(&self.fences).get(&grant.session).and_then(|f| f.limits.nanousd);
+                    let message = format!("This model needs a conservative API reservation of ${:.4} before each call. Your helper has ${:.4} remaining of its ${:.4} limit. Start a new task with a helper limit and API allowance large enough for that reservation, or use a cheaper supported model.", nanousd as f64 / 1_000_000_000.0, remaining.unwrap_or(0) as f64 / 1_000_000_000.0, cap.unwrap_or(0) as f64 / 1_000_000_000.0);
+                    return self.refused(grant, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error, json!({"type":"error","error":{"type":error,"message":message,"minimum_reservation_nanousd":nanousd,"remaining_helper_nanousd":remaining,"helper_cap_nanousd":cap}}));
+                }
+                return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error);
+            }
         };
         r.reservation = Some(reservation);
+        if *cut.borrow() {
+            return refuse(self, r, StatusCode::UNAUTHORIZED, ModelCallOutcome::RejectedRevoked, "session_cancelled_before_upstream");
+        }
         let upstream_body = if out == req { body.clone() } else { Bytes::from(serde_json::to_vec(&out).expect("json")) };
-        let Some(key) = self.secrets.get(&route.provider) else {
+        let Some(credential) = self.secrets.credential(&route.provider) else {
             return refuse(self, r, StatusCode::SERVICE_UNAVAILABLE, ModelCallOutcome::GatewayError, "provider_key_missing");
         };
+        r.key_revision = Some(credential.revision);
         let url = format!("{}{}{}", base.trim_end_matches('/'), spec(w).upstream_path, limits::allowed_query(query).map(|q| format!("?{q}")).unwrap_or_default());
         let mut up = self.client.post(url).body(upstream_body).header("accept-encoding", "identity");
         for (name, value) in headers {
@@ -838,34 +981,50 @@ impl Gateway {
             }
         }
         up = match key_header {
-            KeyHeader::Bearer => up.bearer_auth(key),
-            KeyHeader::XApiKey => up.header("x-api-key", key),
+            KeyHeader::Bearer => up.bearer_auth(credential.key),
+            KeyHeader::XApiKey => up.header("x-api-key", credential.key),
         };
-        let (done, mut cut) = self.start(&calls);
+        let pending = DispatchedCall { gateway: self.clone(), grant: grant.clone(), record: Some(r) };
         let sent = tokio::select! {
             r = up.send() => Some(r),
             _ = cut.wait_for(|c| *c) => None,
         };
+        let mut r = pending.take();
         match sent {
             Some(Ok(resp)) => self.relay(grant, r, resp, done, cut, |name| !matches!(name, "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie" | "content-encoding"), None),
-            Some(Err(e)) => refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::UpstreamError, &format!("upstream: {e}")),
+            Some(Err(e)) => {
+                r.upstream_uncertain = true;
+                refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::UpstreamError, &format!("upstream: {e}"))
+            }
             None => refuse(self, r, StatusCode::BAD_GATEWAY, ModelCallOutcome::ClientAborted, "drain_ceiling"),
         }
     }
 
     /// Books the call's reservation in its session and, for a tree, in the root's lease.
-    async fn reserve_call(&self, session: &SessionId, root: Option<SessionId>, body_bytes: usize, max_tokens: u64, nanousd: u64) -> Result<limits::Reservation, &'static str> {
-        let mut reservation = self.reserve(session, body_bytes, max_tokens, nanousd).map_err(|limits::Rejected::Budget| "session_budget_reached")?;
+    async fn reserve_call(self: &Arc<Self>, session: &SessionId, root: Option<SessionId>, body_bytes: usize, max_tokens: u64, nanousd: u64, required: bool) -> Result<limits::Reservation, &'static str> {
+        if required && root.is_none() { return Err("api_helper_tree_lease_required"); }
+        if required && !lock_recover(&self.fences).get(session).is_some_and(|f| f.durable && !f.storage_failed && f.limits.nanousd.is_some()) { return Err("api_helper_session_budget_required"); }
+        let reservation = self.reserve_for_call(session, body_bytes, max_tokens, nanousd, required).map_err(|reason| match reason {
+            limits::Rejected::Tokens => "session_budget_reached_tokens",
+            limits::Rejected::Nanousd => "session_budget_reached_nanousd",
+            limits::Rejected::Storage => "session_budget_storage_unavailable",
+        })?;
+        let mut booked = UnsentReservation { gateway: self.clone(), reservation: Some(reservation) };
         if let Some(root) = root {
-            match self.leases.reserve(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await {
-                leases::LeaseCheck::Fits => reservation.root = Some(root),
+            let reservation = booked.reservation.as_ref().expect("an armed reservation");
+            let check = if required {
+                self.leases.reserve_required(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await
+            } else {
+                self.leases.reserve(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await
+            };
+            match check {
+                leases::LeaseCheck::Fits => booked.reservation.as_mut().expect("an armed reservation").root = Some(root),
                 _ => {
-                    self.settle(reservation, 0, 0);
                     return Err("tree_budget_reached");
                 }
             }
         }
-        Ok(reservation)
+        Ok(booked.take())
     }
 
     /// Counts the call in flight until the returned guard drops; the receiver says when a drain
@@ -902,7 +1061,7 @@ impl Gateway {
             return end(self, r, plan::Ending::Busy, None);
         };
         let root = lock_recover(&self.roots).get(&grant.session).cloned();
-        match self.reserve_call(&grant.session, root, body_bytes, 0, 0).await {
+        match self.reserve_call(&grant.session, root, body_bytes, 0, 0, false).await {
             Ok(res) => r.reservation = Some(res),
             Err(error) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error),
         }
@@ -912,10 +1071,12 @@ impl Gateway {
         let call = PlanCall::Responses { body: Bytes::from(serde_json::to_vec(&out).expect("json")), headers: plan_headers(headers, &plan.plan.request_headers) };
         let calls = self.calls(&grant.session);
         let (done, mut cut) = self.start(&calls);
+        let pending = DispatchedCall { gateway: self.clone(), grant: grant.clone(), record: Some(r) };
         let sent = tokio::select! {
             r = plan.broker.send(call, AbortHandle::new_pair().1) => Some(r),
             _ = cut.wait_for(|c| *c) => None,
         };
+        let r = pending.take();
         let resp = match sent {
             Some(Ok(resp)) => resp,
             Some(Err(e)) => {
@@ -933,7 +1094,9 @@ impl Gateway {
         }
         let status = resp.status().as_u16();
         let retry_after = retry_after(resp.headers());
+        let pending = DispatchedCall { gateway: self.clone(), grant: grant.clone(), record: Some(r) };
         let body: Value = serde_json::from_slice(&head(resp, 64 << 10).await).unwrap_or(Value::Null);
+        let mut r = pending.take();
         let mut outcome = plan.plan.upstream(status, &body);
         let mut answer_after = None;
         if let plan::PlanOutcome::UsageLimit { until } = &mut outcome {
@@ -1031,6 +1194,7 @@ impl Gateway {
             if !r.sse && !r.usage_unparsed && let Ok(b) = serde_json::from_slice::<Value>(&buffered) {
                 r.usage = (spec(r.wire).body_usage)(&b);
                 r.served_model = (spec(r.wire).served_body)(&b);
+                r.provider_health = crate::secrets::provider_response_health(r.status, &b);
             }
             let ended = stream.as_ref().and_then(|s| s.ended.clone());
             if outcome != ModelCallOutcome::Ok && r.status < 400 && ended.is_none() {

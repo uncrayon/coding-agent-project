@@ -313,6 +313,17 @@ function modelSource(v: unknown, p: string): P.ModelSource {
   }
 }
 
+function apiHelpers(v: unknown, p: string): P.ApiHelpers {
+  const o = obj(v, p);
+  const kind = str(o.kind, `${p}.kind`);
+  if (kind === "disabled") return { kind };
+  if (kind === "enabled") {
+    const amount = uint(o.max_helper_nanousd, `${p}.max_helper_nanousd`);
+    return { kind, max_helper_nanousd: amount };
+  }
+  return fail(`${p}.kind`, "unknown API helper authorization");
+}
+
 function loginFailure(v: unknown, p: string): P.LoginFailure {
   const o = obj(v, p);
   const kind = str(o.kind, `${p}.kind`);
@@ -402,6 +413,9 @@ function capabilities(v: unknown, path: string): P.NodeCapabilities {
           id: str(x.id, `${p}.id`),
           provider: providerId(x.provider, `${p}.provider`),
           available: bool(x.available, `${p}.available`),
+          ...(x.display_name == null ? {} : { display_name: str(x.display_name, `${p}.display_name`) }),
+          ...(x.upstream_model == null ? {} : { upstream_model: str(x.upstream_model, `${p}.upstream_model`) }),
+          ...(x.required_request_reserve_nanousd == null ? {} : { required_request_reserve_nanousd: uint(x.required_request_reserve_nanousd, `${p}.required_request_reserve_nanousd`) }),
           price: nullable(x.price, `${p}.price`, (q, qp) => {
             const y = obj(q, qp);
             return {
@@ -716,6 +730,7 @@ function toolRule(r: unknown, rp: string): P.ToolRule {
 function agentSetup(v: unknown, p: string): P.AgentSetup {
   const o = obj(v, p);
   return {
+    ...(o.required_api_lease === undefined ? {} : { required_api_lease: bool(o.required_api_lease, `${p}.required_api_lease`) }),
     root: sessionId(o.root, `${p}.root`),
     parent: nullable(o.parent, `${p}.parent`, sessionId),
     name: agentName(o.name, `${p}.name`),
@@ -1295,7 +1310,8 @@ function cpToNode(v: unknown): P.CpToNode {
         cp: nullable(o.cp, "$.cp", cpId),
         endpoints: nullable(o.endpoints, "$.endpoints", (x, p) => arr(x, p, cpEndpoint)),
         capability_updates: nullable(o.capability_updates, "$.capability_updates", bool),
-      }, ["cp", "endpoints", "capability_updates"]);
+        budget_leases: nullable(o.budget_leases, "$.budget_leases", bool),
+      }, ["cp", "endpoints", "capability_updates", "budget_leases"]);
     case "ack":
       return {
         t,
@@ -1756,7 +1772,8 @@ const API = {
       }),
       conversation: nullable(o.conversation, "$.conversation", bool),
       source: nullable(o.source, "$.source", modelSource),
-    }, ["limits", "approval_floor"]);
+      api_helpers: nullable(o.api_helpers, "$.api_helpers", apiHelpers),
+    }, ["limits", "approval_floor", "api_helpers"]);
   },
   create_session_response: (v: unknown): P.CreateSessionResponse => ({ session: sessionId(obj(v, "$").session, "$.session") }),
   events_page: (v: unknown): P.EventsPage => {

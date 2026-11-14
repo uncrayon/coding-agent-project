@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use alethio_protocol::{ProviderId, ProviderKeyView, SetProviderKeyReply, SetProviderKeyRequest};
+use alethio_protocol::{DeleteProviderKeyReply, DeleteProviderKeyRequest, ProviderId, ProviderKeyHealth, ProviderKeyView, SetProviderKeyReply, SetProviderKeyRequest};
 
 use crate::dirs::AppDirs;
 use crate::stack::{self, HostEnv, Paths};
@@ -53,7 +53,26 @@ pub fn set(paths: &Paths, dirs: &AppDirs, host: &HostEnv, req: SetProviderKeyReq
     }
 }
 
-/// One view per provider this build takes keys for: set or not, never the value.
-pub fn views(stored: &[String], providers: &[ProviderId]) -> Vec<ProviderKeyView> {
-    providers.iter().map(|p| ProviderKeyView { provider: p.clone(), set: stored.iter().any(|s| s == p.as_str()) }).collect()
+pub fn delete(paths: &Paths, dirs: &AppDirs, host: &HostEnv, req: DeleteProviderKeyRequest, providers: &[ProviderId]) -> DeleteProviderKeyReply {
+    if !providers.contains(&req.provider) {
+        return DeleteProviderKeyReply::Rejected { reason: format!("{} is not a provider this build takes keys for", req.provider.as_str()) };
+    }
+    let name = format!("provider/{}", req.provider.as_str());
+    let result = Command::new(&paths.alethio_node)
+        .args(["secrets", "delete", &name, "--data"])
+        .arg(&dirs.node)
+        .env_clear()
+        .envs(stack::node_env(host, dirs, paths))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match result {
+        Ok(s) if s.success() => DeleteProviderKeyReply::Deleted { provider: req.provider },
+        _ => DeleteProviderKeyReply::Rejected { reason: "the node did not delete the key".into() },
+    }
+}
+
+pub fn views(stored: &[ProviderKeyView], providers: &[ProviderId]) -> Vec<ProviderKeyView> {
+    providers.iter().map(|p| stored.iter().find(|s| s.provider == *p && s.set).cloned().unwrap_or_else(|| ProviderKeyView { provider: p.clone(), set: false, health: ProviderKeyHealth::Unchecked })).collect()
 }

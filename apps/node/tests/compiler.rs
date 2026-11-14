@@ -107,6 +107,7 @@ fn SkillFile_from(f: &Value) -> SkillFile {
 
 fn agent(brief: Option<&str>, skills: Option<Vec<&str>>) -> AgentSetup {
     AgentSetup {
+        required_api_lease: None,
         root: SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap(),
         parent: None,
         name: AgentName::parse("alpha").unwrap(),

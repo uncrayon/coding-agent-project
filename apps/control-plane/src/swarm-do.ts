@@ -9,11 +9,15 @@ import type {
   Actor,
   AgentName,
   AgentSetup,
+  ApiHelpers,
   AgentStatus,
   ApprovalFloor,
   Budget,
+  BudgetRefusal,
+  GatewayModel,
   BudgetLease,
   LeaseAmount,
+  ModelSource,
   CloseReason,
   CoordReply,
   DeviceId,
@@ -31,6 +35,7 @@ import type {
   RegistrySnapshot,
   SessionId,
   SessionState,
+  SessionLimits,
   ToolRule,
   TreeAgent,
   TreeLimits,
@@ -40,9 +45,10 @@ import type {
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import type { BoardWrite } from "./board-do.ts";
-import { board, node, session, topic, user, type Env } from "./env.ts";
-import { needOf, place, refusal, type Need } from "./placement.ts";
-import { capReached, enforces, exceeds, room, tightestCap, type Capped, type Dim, type Spent } from "./limits.ts";
+import { board, config, node, session, topic, user, type Env } from "./env.ts";
+import { forbiddenByPolicy, loginOf } from "./logins.ts";
+import { apiRefusal, needOf, place, refusal, type Need } from "./placement.ts";
+import { capReached, enforces, exceeds, room, type Capped, type Dim, type Spent } from "./limits.ts";
 import { briefMd, briefBody, digest, firstPrompt, notices, partyName, sendBackPrompt, wakePrompt, BYTES_PER_TOKEN, type DigestMessage, type DigestPing } from "./render.ts";
 import type { CpDraft, InitArgs } from "./session-do.ts";
 import { ArgError, isTool, nativeTools, parseArgs, type ArgsOf, type Criterion, type NativeServer, type ToolName } from "./tools.ts";
@@ -84,6 +90,9 @@ const SCHEMA = [
   ],
   // M5.1: a root that stays open between turns until the person stops it or a limit ends it (docs/M5.1-PLAN.md §1.3).
   ["ALTER TABLE agents ADD COLUMN conversation INTEGER NOT NULL DEFAULT 0"],
+  ["ALTER TABLE agents ADD COLUMN source TEXT"],
+  ["ALTER TABLE agents ADD COLUMN session_limits TEXT"],
+  ["ALTER TABLE agents ADD COLUMN budget_refusal TEXT"],
 ];
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
@@ -96,7 +105,7 @@ const PEER_PING_GAP_MS = 60_000;
 const TTL_DEFAULT_S = 3600;
 const CONTEXT_FALLBACK_TOKENS = 128_000;
 /** Ops whose reply is stored by call id, so a resent frame never acts twice (§1.6). */
-const READS = new Set<ToolName>(["agents__wait", "agents__inbox", "agents__status", "board__list"]);
+const READS = new Set<ToolName>(["agents__catalog", "agents__wait", "agents__inbox", "agents__status", "board__list"]);
 
 export interface TreeInit {
   root: SessionId;
@@ -120,6 +129,8 @@ export interface TreeInit {
   move_after_ms?: number;
   /** M5.1: the root is a conversation; absent before M5.1 (one turn). */
   conversation?: boolean;
+  source?: ModelSource;
+  api_helpers?: ApiHelpers;
 }
 
 type Row = {
@@ -161,6 +172,9 @@ type Row = {
   node: NodeId | null;
   repo: string | null;
   conversation: number;
+  source: string | null;
+  session_limits: string | null;
+  budget_refusal: string | null;
 };
 
 type MsgRow = { id: string; n: number; sender: string; from_party: string; target: string; kind: string; text: string; files: string; data: string | null; label: string | null; created_at: number; expires_at: number | null; read_at: number | null; causation: string | null };
@@ -264,8 +278,35 @@ export class SwarmDO extends DurableObject<Env> {
     return this.subtree(a).filter((x) => x.name !== a.name && this.live(x) && x.verdict === null);
   }
 
+  private source(a: Row): ModelSource {
+    return a.source ? JSON.parse(a.source) as ModelSource : this.init_()?.source ?? { kind: "gateway" };
+  }
+
+  private fundingChain(a: Row): Capped[] {
+    const subscription = this.source(a).kind === "login";
+    return this.chain(a).map((r) => {
+      const c = this.capped(r);
+      return subscription ? { ...c, budget: { ...c.budget, nanousd: null } } : c;
+    });
+  }
+
   private capped(a: Row): Capped {
-    return { budget: JSON.parse(a.budget) as Budget, subtree: { tokens: a.sub_tokens, nanousd: a.sub_nanousd, wall_ms: a.started_at ? Date.now() - a.started_at : 0 } };
+    const reported = a.parent === null ? this.sql.exec<{ nanousd: number }>(
+      `SELECT coalesce(sum(amount), 0) AS nanousd FROM (
+        SELECT node, max(amount) AS amount FROM (
+          SELECT coalesce(node, ?) AS node, sum(nanousd) AS amount FROM agents GROUP BY coalesce(node, ?)
+          UNION ALL SELECT node, spent_nanousd AS amount FROM leases
+        ) GROUP BY node
+      )`, this.init_()!.node, this.init_()!.node,
+    ).one().nanousd : 0;
+    return { budget: JSON.parse(a.budget) as Budget, subtree: { tokens: a.sub_tokens, nanousd: Math.max(a.sub_nanousd, reported), wall_ms: a.started_at ? Date.now() - a.started_at : 0 } };
+  }
+
+  private sessionLimits(a: Row): SessionLimits {
+    if (a.session_limits) return JSON.parse(a.session_limits) as SessionLimits;
+    if (a.parent !== null) return { tokens: null, nanousd: null };
+    const budget = JSON.parse(a.budget) as Budget;
+    return { tokens: budget.tokens, nanousd: loginOf(this.source(a)) ? null : budget.nanousd };
   }
 
   private spent(a: Row): Spent {
@@ -314,7 +355,7 @@ export class SwarmDO extends DurableObject<Env> {
   // ---------- tree creation ----------
 
   /** The setup of every session this tree starts: the native tools of the tree's servers. */
-  static rootSetup(t: Pick<TreeInit, "root" | "limits" | "floor" | "servers">, deny: ToolRule[] = [], role: string | null = null, profile: string | null = null): AgentSetup {
+  static rootSetup(t: Pick<TreeInit, "root" | "limits" | "floor" | "servers" | "source">, deny: ToolRule[] = [], role: string | null = null, profile: string | null = null): AgentSetup {
     return {
       root: t.root,
       parent: null,
@@ -325,7 +366,7 @@ export class SwarmDO extends DurableObject<Env> {
       skills: null,
       brief_md: null,
       checks: [],
-      limits: { tokens: t.limits.budget.tokens, nanousd: t.limits.budget.nanousd },
+      limits: { tokens: t.limits.budget.tokens, nanousd: loginOf(t.source) ? null : t.limits.budget.nanousd },
       floor: t.floor,
       deny,
       tools: nativeTools(t.servers),
@@ -341,8 +382,8 @@ export class SwarmDO extends DurableObject<Env> {
         if (this.init_()) return;
         this.meta.set("tree", JSON.stringify(t));
         this.sql.exec(
-          `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo, conversation)
-           VALUES ('root', ?, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, '[]', '[]', '[]', ?, ?, ?, ?)`,
+          `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo, conversation, session_limits)
+           VALUES ('root', ?, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, '[]', '[]', '[]', ?, ?, ?, ?, ?)`,
           t.root,
           t.harness,
           t.model,
@@ -353,6 +394,7 @@ export class SwarmDO extends DurableObject<Env> {
           t.node,
           t.repo ? JSON.stringify(t.repo) : null,
           t.conversation ? 1 : 0,
+          JSON.stringify(SwarmDO.rootSetup(t).limits),
         );
         this.logOp("tree", { root: t.root, limits: t.limits, floor: t.floor, origin: t.origin, ...(t.conversation ? { conversation: true } : {}) });
       });
@@ -414,6 +456,34 @@ export class SwarmDO extends DurableObject<Env> {
 
   // ---------- spawn ----------
 
+  async agentsCatalog(me: Row): Promise<Reply> {
+    const t = this.init_()!;
+    const rows = (await user(this.env).placementNodes()).filter((n) => (t.nodes ?? [t.node]) === "any" || (t.nodes ?? [t.node]).includes(n.node));
+    const targets: (Partial<Pick<GatewayModel, "provider" | "display_name" | "upstream_model">> & { required_request_reserve_nanousd?: number | null; harness: HarnessId; model: string; funding: "api" | "openai_subscription"; source: ModelSource; node: NodeId; workspace_modes: WorkspaceMode[]; available: boolean; reason: string | null })[] = [];
+    for (const n of rows) for (const h of n.caps?.harnesses ?? []) {
+      if (!enforces(h.id, t.floor)) continue;
+      for (const model of h.models) {
+        const route = n.caps?.gateway.models.find((m) => m.id === model);
+        const reserve = route?.required_request_reserve_nanousd ?? null;
+        const remaining = room(this.chain(me).map((r) => this.capped(r))).nanousd;
+        let reason = apiRefusal(n, h.id, model);
+        if (!reason && !n.online) reason = "machine_offline";
+        if (!reason && loginOf(t.source) && t.api_helpers?.kind !== "enabled") reason = "api_helpers_disabled";
+        if (!reason && loginOf(t.source) && room(this.chain(me).map((r) => this.capped(r))).nanousd === 0) reason = "api_allowance_exhausted";
+        if (!reason && loginOf(t.source) && this.chain(me).some((r) => r.parent !== null && this.source(r).kind === "gateway")) reason = "paid_delegation_not_allowed";
+        if (!reason && loginOf(t.source) && t.api_helpers?.kind === "enabled" && reserve !== null && reserve > t.api_helpers.max_helper_nanousd) reason = "helper_budget_below_reservation";
+        if (!reason && loginOf(t.source) && reserve !== null && remaining !== null && reserve > remaining) reason = "allowance_below_reservation";
+        targets.push({ ...(route ? { provider: route.provider } : {}), display_name: route?.display_name ?? model, upstream_model: route?.upstream_model ?? model, required_request_reserve_nanousd: reserve, harness: h.id, model, funding: "api", source: { kind: "gateway" }, node: n.node, workspace_modes: loginOf(t.source) ? ["fork"] : ["fork", "share"], available: reason === null, reason });
+      }
+      for (const offer of h.logins ?? []) if (offer.provider === "openai") for (const model of offer.models) {
+        const reason = !n.online ? "machine_offline" : forbiddenByPolicy({ kind: "login", provider: offer.provider }, h.id, config(this.env).loginsOff) ? "forbidden_by_policy" : offer.state !== "signed_in" ? offer.state : h.state !== "ready" ? "harness_not_ready" : null;
+        targets.push({ harness: h.id, model, funding: "openai_subscription", source: { kind: "login", provider: "openai" }, node: n.node, workspace_modes: loginOf(t.source) ? ["fork"] : ["fork", "share"], available: reason === null, reason });
+      }
+    }
+    const allowance = t.api_helpers?.kind === "enabled" ? { kind: "enabled", allowance_nanousd: t.limits.budget.nanousd, remaining_nanousd: room(this.chain(me).map((r) => this.capped(r))).nanousd, max_helper_nanousd: t.api_helpers.max_helper_nanousd } : { kind: "disabled" };
+    return ok("Use these exact harness, model and funding values. Provider identifies the key required for that route; key availability on one provider does not describe another provider. required_request_reserve_nanousd is the conservative amount held before a request, not its expected charge. Never launch below that amount or raise the human-set ceiling. In a subscription task, API helpers need an explicit budget.nanousd within the human-set helper ceiling and remaining allowance, and cannot launch further paid helpers. Every helper in a subscription task must use workspace fork, a separate working copy.", { targets, api_helpers: allowance });
+  }
+
   async spawn(me: Row, call: string, a: ArgsOf<"agents__spawn">, fork: ForkRef | null = null): Promise<Reply> {
     const t = this.init_()!;
     const profile = a.profile ? (t.registry.items.find((i) => i.kind === "profile" && i.name === a.profile) as Extract<RegistryItem, { kind: "profile" }> | undefined) : undefined;
@@ -421,6 +491,17 @@ export class SwarmDO extends DurableObject<Env> {
     const harness = (a.harness ?? profile?.harness ?? null) as HarnessId | null;
     const model = a.model ?? profile?.model ?? null;
     if (!harness || !model) return err("invalid", "give harness and model, or a profile that names them");
+    const source: ModelSource = a.funding === "api" ? { kind: "gateway" } : a.funding === "openai_subscription" ? { kind: "login", provider: "openai" } : this.source(me);
+    const mixedApi = loginOf(t.source) !== null && source.kind === "gateway";
+    const login = loginOf(source);
+    if (mixedApi) {
+      if (t.api_helpers?.kind !== "enabled") return err("not_allowed", "API helpers are disabled for this subscription task. Start a new task with an explicit API helper allowance; a saved key is not spending authorization.");
+      if (this.chain(me).some((r) => r.parent !== null && this.source(r).kind === "gateway")) return err("not_allowed", "API helpers cannot delegate further paid helpers. Ask the subscription parent to launch a capped sibling.");
+      if (!a.budget?.nanousd || !Number.isSafeInteger(a.budget.nanousd)) return err("invalid", "An API helper requires an explicit positive budget.nanousd. Call agents__catalog for this task's per-helper ceiling.");
+      if (a.budget.nanousd > t.api_helpers.max_helper_nanousd) return err("limit", `API helper budget.nanousd exceeds the human-set per-helper limit ${t.api_helpers.max_helper_nanousd}`);
+    }
+    if (login && forbiddenByPolicy(login, harness, config(this.env).loginsOff)) return err("not_allowed", `This task's subscription is not enabled for ${harness}. API-key fallback is disabled; choose a supported helper or start a separate API-key task.`);
+    if (loginOf(t.source) && a.workspace === "share") return err("not_allowed", "Use workspace fork. Helpers under subscription tasks require a separate working copy.");
     if (this.agent(a.name)) return err("invalid", `an agent named ${a.name} already exists in this tree`);
     if (a.workspace === "share" && a.brief.acceptance.some((c) => c.check?.kind === "file_exists" || c.check?.kind === "file_contains")) {
       return err("invalid", "file_* criteria need workspace fork: a share child has no worktree of its own");
@@ -429,7 +510,7 @@ export class SwarmDO extends DurableObject<Env> {
       if (c.check && c.check.kind !== "result_contains" && !c.check.path) return err("invalid", `criterion ${c.id}: ${c.check.kind} needs a path`);
       if (c.check && c.check.kind !== "file_exists" && !c.check.text?.trim()) return err("invalid", `criterion ${c.id}: ${c.check.kind} needs a non-blank text`);
     }
-    const where = await this.placeChild(me, a, harness, model, fork);
+    const where = await this.placeChild(me, a, harness, model, source, mixedApi, fork);
     if ("ok" in where) return where;
     const status = await node(this.env, where.node).status();
     if (!status.capabilities?.features?.includes("agents")) return err("unavailable", `${where.name} does not run agent trees`);
@@ -447,9 +528,18 @@ export class SwarmDO extends DurableObject<Env> {
     const nodeCap = status.capabilities?.max_live_sessions ?? 12;
     if (liveOnNode >= nodeCap) return refuse("node_sessions", liveOnNode, nodeCap, "the node runs as many sessions as it allows");
     const want: Budget = a.budget ? { tokens: a.budget.tokens, nanousd: a.budget.nanousd, wall_ms: a.budget.wall_ms } : (profile?.budget ?? { tokens: null, nanousd: null, wall_ms: null });
-    const have = room(this.chain(me).map((x) => this.capped(x)));
+    const have = room(mixedApi ? this.chain(me).map((x) => this.capped(x)) : this.fundingChain(me));
     const over = exceeds(want, have);
     if (over) return refuse(over, want[over]!, have[over]!, `budget.${over} ${want[over]} is over your remaining room ${have[over]}`);
+    if (mixedApi) {
+      const route = status.capabilities?.gateway.models.find((m) => m.id === model);
+      const reserve = route?.required_request_reserve_nanousd;
+      if (!route || reserve === undefined || !Number.isSafeInteger(reserve) || reserve <= 0) return err("unavailable", "The selected machine does not advertise a safe request reserve. Update it before launching an API helper.", { reason: "request_reserve_unavailable", model, provider: route?.provider ?? null });
+      const cap = want.nanousd!;
+      if (cap < reserve) return err("limit", `${route.display_name ?? model} through ${route.provider} requires a $${(reserve / 1e9).toFixed(6)} request reserve, but this helper was assigned $${(cap / 1e9).toFixed(2)}. No helper was created and no API request was sent. Choose a sufficient budget only within the human-set helper ceiling; otherwise ask the user to change that ceiling or use an available subscription helper.`, {
+        reason: "helper_budget_below_reservation", provider: route.provider, model, required_request_reserve_nanousd: reserve, requested_budget_nanousd: cap, max_helper_nanousd: t.api_helpers?.kind === "enabled" ? t.api_helpers.max_helper_nanousd : null, remaining_allowance_nanousd: have.nanousd,
+      });
+    }
     const contracts = a.brief.contracts?.length ? await board(this.env, t.root).contractVersions(a.brief.contracts) : [];
     if (contracts === null) return err("invalid", "a contract named in the brief is not on the board");
 
@@ -478,7 +568,8 @@ export class SwarmDO extends DurableObject<Env> {
       skills: profile?.skills ?? null,
       brief_md,
       checks: a.brief.acceptance.filter((c) => c.check && c.check.kind !== "result_contains").map((c) => ({ criterion: c.id, kind: c.check!.kind as "file_exists" | "file_contains", path: c.check!.path!, text: c.check!.text })),
-      limits: { tokens: limits.tokens, nanousd: limits.nanousd },
+      limits: { tokens: limits.tokens, nanousd: login ? null : limits.nanousd },
+      ...(mixedApi ? { required_api_lease: true } : {}),
       floor: t.floor,
       deny,
       tools: nativeTools(t.servers),
@@ -501,13 +592,14 @@ export class SwarmDO extends DurableObject<Env> {
       prompt_origin: { kind: "brief", parent: me.session },
       placement: where.placement,
       allowed: t.nodes ?? [t.node],
+      source,
       ...(t.on_offline ? { on_offline: t.on_offline } : {}),
       ...(t.move_after_ms ? { move_after_ms: t.move_after_ms } : {}),
     };
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
-        `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo, source, session_limits)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         a.name,
         child,
         me.name,
@@ -525,6 +617,8 @@ export class SwarmDO extends DurableObject<Env> {
         Date.now(),
         where.node,
         JSON.stringify(init.repo),
+        JSON.stringify(source),
+        JSON.stringify(setup.limits),
       );
       const seq = this.logOp("spawn", { call, by: me.name, child, name: a.name });
       this.queue(child, { kind: "create", args: init });
@@ -535,7 +629,7 @@ export class SwarmDO extends DurableObject<Env> {
         },
       ]);
     });
-    return ok(`spawned ${a.name} (${harness}, ${model}, ${a.workspace}) as session ${child}. Wait for it with agents__wait.`, { session: child, name: a.name, budget: want, effective: limits });
+    return ok(`spawned ${a.name} (${harness}, ${model}, ${source.kind === "gateway" ? "API key" : "subscription"}, ${a.workspace}) as session ${child}. Wait for it with agents__wait.`, { session: child, name: a.name, source, budget: want, effective: limits });
   }
 
   /**
@@ -544,7 +638,7 @@ export class SwarmDO extends DurableObject<Env> {
    * across machines from the snapshot its node pushed (`fork` on the coord frame, never the model's
    * arguments), inside the tree's machine allow-list.
    */
-  private async placeChild(me: Row, a: ArgsOf<"agents__spawn">, harness: HarnessId, model: string, fork: ForkRef | null): Promise<Reply | { node: NodeId; name: string; repo: RepoRef | null; placement: PlacementPayload }> {
+  private async placeChild(me: Row, a: ArgsOf<"agents__spawn">, harness: HarnessId, model: string, source: ModelSource, cappedApi: boolean, fork: ForkRef | null): Promise<Reply | { node: NodeId; name: string; repo: RepoRef | null; placement: PlacementPayload }> {
     const t = this.init_()!;
     const mine = (me.node ?? t.node) as NodeId;
     const myRepo = me.repo ? (JSON.parse(me.repo) as RepoRef) : me.name === "root" ? (t.repo ?? null) : null;
@@ -562,12 +656,12 @@ export class SwarmDO extends DurableObject<Env> {
     if (a.workspace === "share" && pinned !== mine && target !== "any") return err("invalid", "workspace share runs on your own machine; use fork to run elsewhere");
     if (!remote && pinned !== mine && target !== "any") return err("not_allowed", "this workspace is not on a shared remote, so its children run on your machine");
     if (!remote || a.workspace === "share") pinned = mine;
-    const need: Need = { harness, model, provider: remote && a.workspace === "fork" ? "repo" : "git-worktree", pinned, spawner: mine, allowed: t.nodes ?? [t.node], exclude: [] };
+    const need: Need = { harness, model, provider: remote && a.workspace === "fork" ? "repo" : "git-worktree", pinned, spawner: mine, allowed: t.nodes ?? [t.node], exclude: [], source, cappedApi };
     const placed = place(need, rows);
     if (!placed.ok) {
       return placed.error === "not_allowed"
         ? err("not_allowed", `that machine is outside this tree's machine allow-list (${refusal(placed)})`)
-        : err("unavailable", `no machine can run ${harness} here: ${refusal(placed)}`);
+        : loginOf(source) ? err("unavailable", `No allowed machine can run ${harness} with ${model} through this task's subscription. API-key fallback is disabled.`) : err("unavailable", `no machine can run ${harness} here: ${refusal(placed)}`);
     }
     let repo: RepoRef | null = null;
     if (remote && a.workspace === "fork") {
@@ -585,6 +679,7 @@ export class SwarmDO extends DurableObject<Env> {
     const sub = this.subtree(a);
     const state = (a.killing && !this.terminal(a) ? a.state : a.state) as SessionState;
     return {
+      ...(a.budget_refusal ? { budget_refusal: JSON.parse(a.budget_refusal) as BudgetRefusal } : {}),
       name: a.name,
       session: a.session,
       harness: a.harness,
@@ -603,6 +698,7 @@ export class SwarmDO extends DurableObject<Env> {
 
   private statusText(s: AgentStatus): string {
     const head = `${s.name} (${s.harness}, ${s.state}${s.killing ? ", stopping" : ""}, turn ${s.turn}, $${(s.subtree_spent.nanousd / 1e9).toFixed(4)})`;
+    if (s.budget_refusal) return `${head}: ${budgetRefusalText(s.budget_refusal)}${s.result?.text ? `\n\n${s.result.text}` : ""}`;
     return s.result ? `${head}: verdict ${s.result.verdict} after ${s.result.rounds} send-back(s); result:\n${s.result.text}` : head;
   }
 
@@ -781,7 +877,7 @@ export class SwarmDO extends DurableObject<Env> {
     }
     const shown = rows.slice(0, 20);
     for (const m of shown) this.sql.exec("UPDATE messages SET read_at = ? WHERE id = ?", Date.now(), m.id);
-    const items = shown.map((m) => ({ id: m.id, from: JSON.parse(m.from_party) as Party, kind: m.kind, text: m.text, files: JSON.parse(m.files) as string[], label: m.label }));
+    const items = shown.map((m) => ({ id: m.id, from: JSON.parse(m.from_party) as Party, kind: m.kind, text: m.text, files: JSON.parse(m.files) as string[], data: m.data ? JSON.parse(m.data) : null, label: m.label }));
     const text = [
       ...items.map((m) => `[${m.id} from ${partyName(m.from)}, kind ${m.kind}]${m.label === "flagged" ? " [flagged by the communication validator]" : ""} ${m.text}`),
       ...finished.map((f) => `${f} has finished`),
@@ -801,7 +897,7 @@ export class SwarmDO extends DurableObject<Env> {
     const bodyKey = from && o.to ? `${from.name}>${o.to.name}:${texts.join("\n")}` : "";
     let budget: string | null = null;
     if (from) {
-      const reached = capReached(this.chain(from).map((x) => this.capped(x)));
+      const reached = capReached(this.fundingChain(from));
       if (reached) budget = `the budget (${reached.dim}) is spent`;
       else if (from.writes_turn === from.turn && from.writes >= WRITES_PER_TURN) budget = `${WRITES_PER_TURN} messages and board writes this turn already`;
     }
@@ -1140,7 +1236,10 @@ export class SwarmDO extends DurableObject<Env> {
       const me = this.bySession(sessionId);
       if (!me) return;
       let turnEnded = false;
-      let refused = false;
+      const refused: Dim[] = [];
+      let sessionRefused = false;
+      let treeRefused = false;
+      let blocked: "session" | "tree" | null = null;
       let ended = false;
       let limit: { at: Row; dim: Dim; spent: number; cap: number } | null = null;
       this.ctx.storage.transactionSync(() => {
@@ -1154,9 +1253,17 @@ export class SwarmDO extends DurableObject<Env> {
           this.sql.exec("UPDATE agents SET last_progress_at = ?, stuck_since = NULL WHERE name = ?", now, a.name);
           switch (it.type) {
             case "model_call": {
-              // The session's own fence refused it; a tree-lease refusal can be a grant still on its way.
-              if (p.outcome === "rejected_budget" && p.error === "session_budget_reached") refused = true;
-              if (p.outcome !== "ok") break;
+              if (p.outcome === "rejected_budget") {
+                if (p.error === "session_budget_reached_tokens") { sessionRefused = true; refused.push("tokens"); }
+                else if (p.error === "session_budget_reached_nanousd") { sessionRefused = true; refused.push("nanousd"); }
+                else if (p.error === "session_budget_reached") sessionRefused = true;
+                else if (p.error === "tree_budget_reached") treeRefused = true;
+                if (p.error === "tree_budget_reached" || p.error === "session_budget_reached" || p.error === "session_budget_reached_tokens" || p.error === "session_budget_reached_nanousd") {
+                  const refusal: BudgetRefusal = { reason: p.error, scope: p.error === "tree_budget_reached" ? "tree" : "session", limit: p.error === "session_budget_reached_tokens" ? "tokens" : p.error === "session_budget_reached_nanousd" ? "nanousd" : null, spent: null, cap: null };
+                  this.sql.exec("UPDATE agents SET budget_refusal = ? WHERE name = ? AND budget_refusal IS NULL", JSON.stringify(refusal), a.name);
+                }
+              }
+              if (p.outcome !== "ok" && p.cost === null) break;
               const tk = p.tokens as { input_total: number; output: number } | null;
               const tokens = tk ? tk.input_total + tk.output : 0;
               const nanousd = (p.cost as { nanousd: number } | null)?.nanousd ?? 0;
@@ -1191,11 +1298,18 @@ export class SwarmDO extends DurableObject<Env> {
         this.sql.exec("UPDATE agents SET charged_seq = ? WHERE name = ?", charged, a.name);
         const fresh = this.bySession(sessionId)!;
         const chain = this.chain(fresh);
-        // The node refused a call for budget: whatever room is left does not fit a call, so the agent is stopped as at its cap.
-        const hit = capReached(chain.map((x) => this.capped(x))) ?? (refused ? tightestCap(chain.map((x) => this.capped(x))) : null);
+        const hit = capReached(this.fundingChain(fresh));
         if (hit && !chain[hit.at]!.killing) limit = { at: chain[hit.at]!, dim: hit.dim, spent: hit.spent, cap: hit.cap };
+        if (!limit && !fresh.killing && sessionRefused) {
+          const fence = this.sessionLimits(fresh);
+          const dim = refused.find((d) => d !== "wall_ms" && fence[d] !== null);
+          if (dim !== undefined && dim !== "wall_ms") limit = { at: fresh, dim, spent: this.spent(fresh)[dim], cap: fence[dim]! };
+          else blocked = "session";
+        }
+        if (!limit && !blocked && !fresh.killing && treeRefused && fresh.parent !== null && this.source(fresh).kind === "gateway" && loginOf(this.init_()!.source)) blocked = "tree";
       });
       if (limit) await this.limitKill(limit);
+      else if (blocked) await this.budgetBlocked(this.bySession(sessionId)!, blocked);
       this.settleWaiters();
       await this.flush();
       if (turnEnded || ended) await this.engine(me.name);
@@ -1205,14 +1319,38 @@ export class SwarmDO extends DurableObject<Env> {
     }
   }
 
+  private async budgetBlocked(a: Row, kind: "session" | "tree"): Promise<void> {
+    const t = this.init_()!;
+    this.ctx.storage.transactionSync(() => {
+      const seq = this.logOp("budget_refused", { agent: a.name, kind });
+      const message = kind === "tree" ? `API helper ${a.name} could not reserve its next request against the shared task allowance and was stopped.` : `${a.name} could not reserve its next request within its session budget and was stopped.`;
+      const error = { type: "error", payload: { where: kind === "tree" ? "api_helper_budget" : "session_budget", message, raw: { session: a.session, reason: kind === "tree" ? "tree_budget_reached" : "session_budget_reached" } } };
+      this.emit(a, `budget-refused/${seq}`, [error]);
+      if (a.session !== t.root) this.emit(t.root, `budget-refused/${seq}`, [error]);
+      this.killInTx(a, "limit", SWARM, `budget-refused/${seq}`);
+    });
+    this.settleWaiters();
+    await this.flush();
+    if (a.parent) await this.engine(a.parent);
+  }
+
   private async limitKill(l: { at: Row; dim: string; spent: number; cap: number }): Promise<void> {
     const t = this.init_()!;
     this.ctx.storage.transactionSync(() => {
       const seq = this.logOp("limit", { agent: l.at.name, dim: l.dim, spent: l.spent, cap: l.cap });
-      const notice = { type: "swarm", payload: { kind: "limit", limit: l.dim, scope: l.at.session, spent: l.spent, cap: l.cap, action: "killed" } };
+      const helperAllowance = l.dim === "nanousd" && l.at.session === t.root && t.api_helpers?.kind === "enabled" && loginOf(t.source);
+      const notice = { type: "swarm", payload: { kind: "limit", limit: l.dim, scope: l.at.session, spent: l.spent, cap: l.cap, action: helperAllowance ? "refused" : "killed" } };
       this.emit(l.at, `limit/${seq}`, [notice]);
       if (l.at.session !== t.root) this.emit(t.root, `limit/${seq}`, [notice]);
-      this.killInTx(l.at, "limit", SWARM, `limit/${seq}`);
+      const victims = helperAllowance ? this.all().filter((a) => a.parent !== null && this.source(a).kind === "gateway" && this.live(a)) : [l.at];
+      for (const a of victims) {
+        if (l.dim === "tokens" || l.dim === "nanousd") {
+          const previous = this.agent(a.name)?.budget_refusal;
+          const refusal: BudgetRefusal = { ...(previous ? JSON.parse(previous) as BudgetRefusal : { reason: "budget_limit_reached", scope: helperAllowance ? "tree" : "session" }), limit: l.dim, spent: l.spent, cap: l.cap };
+          this.sql.exec("UPDATE agents SET budget_refusal = ? WHERE name = ?", JSON.stringify(refusal), a.name);
+        }
+        this.killInTx(a, "limit", SWARM, `limit/${seq}/${a.name}`);
+      }
     });
     this.settleWaiters();
     await this.flush();
@@ -1316,7 +1454,7 @@ export class SwarmDO extends DurableObject<Env> {
       this.sql.exec("UPDATE agents SET verdict = ? WHERE name = ?", verdict, a.name);
       const seq = this.logOp("ended", { agent: a.name, verdict });
       const result = (fresh.result ? JSON.parse(fresh.result) : { text: "" }) as TurnResult;
-      this.deliver({ from: agentParty(fresh), sender: null, to: "parent", receivers: [this.agent(a.parent)!], kind: "result", text: result.text || `${a.name} ended ${fresh.state}`, files: [], data: { verdict, rounds: fresh.send_backs }, label: null, call: null, ttl_s: null, causation: null, tag: `ended/${seq}` });
+      this.deliver({ from: agentParty(fresh), sender: null, to: "parent", receivers: [this.agent(a.parent)!], kind: "result", text: fresh.budget_refusal ? [budgetRefusalText(JSON.parse(fresh.budget_refusal) as BudgetRefusal), result.text].filter(Boolean).join("\n\n") : result.text || `${a.name} ended ${fresh.state}`, files: [], data: { verdict, rounds: fresh.send_backs, ...(fresh.budget_refusal ? { budget_refusal: JSON.parse(fresh.budget_refusal) as BudgetRefusal } : {}) }, label: null, call: null, ttl_s: null, causation: null, tag: `ended/${seq}` });
     });
     this.settleWaiters();
     await this.flush();
@@ -1440,7 +1578,7 @@ export class SwarmDO extends DurableObject<Env> {
         const grant = (dim: "tokens" | "nanousd") => (cap[dim] === null ? want[dim] : Math.max(0, Math.min(want[dim], Math.floor((cap[dim]! - held[dim]) / 2))));
         const g: LeaseAmount = { tokens: grant("tokens"), nanousd: grant("nanousd") };
         this.sql.exec("UPDATE leases SET granted_tokens = granted_tokens + ?, granted_nanousd = granted_nanousd + ? WHERE node = ?", g.tokens, g.nanousd, from);
-        const total = this.sql.exec<{ tokens: number; nanousd: number }>("SELECT granted_tokens AS tokens, granted_nanousd AS nanousd FROM leases WHERE node = ?", from).one();
+        const total = this.sql.exec<{ tokens: number; nanousd: number }>("SELECT granted_tokens - returned_tokens AS tokens, granted_nanousd - returned_nanousd AS nanousd FROM leases WHERE node = ?", from).one();
         this.logOp("lease", { node: from, want, spent, grant: g, lease_id: leaseId });
         return { grant: g, total_granted: { tokens: total.tokens, nanousd: total.nanousd }, lease_id: leaseId };
       });
@@ -1473,7 +1611,8 @@ export class SwarmDO extends DurableObject<Env> {
       root: t.root,
       floor: t.floor,
       limits: t.limits,
-      spent: root ? { tokens: root.sub_tokens, nanousd: root.sub_nanousd, wall_ms: root.started_at ? Date.now() - root.started_at : 0 } : { tokens: 0, nanousd: 0, wall_ms: 0 },
+      ...(t.api_helpers ? { api_helpers: t.api_helpers } : {}),
+      spent: root ? { tokens: root.sub_tokens, nanousd: this.capped(root).subtree.nanousd, wall_ms: root.started_at ? Date.now() - root.started_at : 0 } : { tokens: 0, nanousd: 0, wall_ms: 0 },
       agents: out,
       waits: waits.map((w) => ({ from: w.waiter, to: w.target, kind: w.kind, since: iso(w.since) })),
     };
@@ -1513,6 +1652,7 @@ const board_ = (op: BoardWrite["op"]): Op => async (s, me, call, a: never) => {
 };
 
 const OPS: Record<ToolName, Op> = {
+  agents__catalog: (s, me) => s.agentsCatalog(me),
   agents__spawn: (s, me, call, a, fork) => s.spawn(me, call, a, fork),
   agents__wait: (s, me, call, a) => s.agentsWait(me, call, a),
   agents__status: (s, me, call, a) => s.agentsStatus(me, call, a),
@@ -1532,3 +1672,9 @@ const OPS: Record<ToolName, Op> = {
   a2a__call: (s, me, call, a) => s.a2aCall(me, call, a),
   a2a__reply: (s, me, call, a) => s.a2aReply(me, call, a),
 };
+
+function budgetRefusalText(refusal: BudgetRefusal): string {
+  const scope = refusal.scope === "tree" ? "shared task allowance" : "session budget";
+  const amount = refusal.limit === "nanousd" && refusal.cap !== null && refusal.spent !== null ? ` ($${(refusal.spent / 1e9).toFixed(4)} used of $${(refusal.cap / 1e9).toFixed(2)})` : "";
+  return `Model request stopped because the ${scope}${amount} could not cover the next request reserve. Reason: ${refusal.reason}. This is a budget refusal, not evidence of a missing provider key. Do not raise the human-set limit automatically.`;
+}

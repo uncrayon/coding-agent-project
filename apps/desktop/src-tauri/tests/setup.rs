@@ -5,7 +5,7 @@ use alethio_desktop::app::{NO_NETWORK, PhoneInput, phone_view};
 use alethio_desktop::dirs::AppDirs;
 use alethio_desktop::keys;
 use alethio_desktop::stack::{HostEnv, Paths};
-use alethio_protocol::{PhonePairing, PhoneState, ProviderId, SetProviderKeyReply, SetProviderKeyRequest};
+use alethio_protocol::{DeleteProviderKeyReply, DeleteProviderKeyRequest, PhonePairing, PhoneState, ProviderId, ProviderKeyHealth, ProviderKeyView, SetProviderKeyReply, SetProviderKeyRequest};
 
 const KEY: &str = "sk-test-0123456789abcdef0123456789abcdef";
 
@@ -72,8 +72,35 @@ fn a_refused_key_never_reaches_the_node() {
 
 #[test]
 fn key_views_name_providers_never_values() {
-    let v = keys::views(&["deepseek".into()], &providers());
-    assert_eq!(serde_json::to_string(&v).unwrap(), r#"[{"provider":"deepseek","set":true},{"provider":"openrouter","set":false}]"#);
+    let v = keys::views(&[ProviderKeyView { provider: ProviderId::parse("deepseek").unwrap(), set: true, health: ProviderKeyHealth::Billing }], &providers());
+    assert_eq!(serde_json::to_string(&v).unwrap(), r#"[{"provider":"deepseek","set":true,"health":"billing"},{"provider":"openrouter","set":false,"health":"unchecked"}]"#);
+}
+
+#[test]
+fn delete_provider_key_addresses_only_a_supported_provider() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = fake_node(d.path());
+    let dirs = AppDirs::new(&d.path().join("data"));
+    let id = ProviderId::parse("deepseek").unwrap();
+    let reply = keys::delete(&paths, &dirs, &HostEnv::default(), DeleteProviderKeyRequest { provider: id.clone() }, &providers());
+    assert_eq!(reply, DeleteProviderKeyReply::Deleted { provider: id });
+    let argv = std::fs::read_to_string(d.path().join("rec/argv")).unwrap();
+    assert_eq!(argv.lines().collect::<Vec<_>>(), ["secrets", "delete", "provider/deepseek", "--data", dirs.node.to_str().unwrap()]);
+    assert!(std::fs::read_to_string(d.path().join("rec/stdin")).unwrap().is_empty());
+    std::fs::remove_file(d.path().join("rec/argv")).unwrap();
+    let reply = keys::delete(&paths, &dirs, &HostEnv::default(), DeleteProviderKeyRequest { provider: ProviderId::parse("anthropic").unwrap() }, &providers());
+    assert!(matches!(reply, DeleteProviderKeyReply::Rejected { .. }));
+    assert!(!d.path().join("rec/argv").exists(), "unsupported provider must not start the node");
+}
+
+#[test]
+fn failed_key_deletion_does_not_report_success() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = fake_node(d.path());
+    std::fs::write(&paths.alethio_node, "#!/bin/sh\nexit 1\n").unwrap();
+    let dirs = AppDirs::new(&d.path().join("data"));
+    let reply = keys::delete(&paths, &dirs, &HostEnv::default(), DeleteProviderKeyRequest { provider: ProviderId::parse("deepseek").unwrap() }, &providers());
+    assert_eq!(reply, DeleteProviderKeyReply::Rejected { reason: "the node did not delete the key".into() });
 }
 
 fn input() -> PhoneInput {

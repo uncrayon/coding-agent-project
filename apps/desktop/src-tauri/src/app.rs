@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::{
-    ClaudeCli, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, SdkState, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
+    ClaudeCli, DeleteProviderKeyReply, DeleteProviderKeyRequest, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, ProviderKeyView, SdkState, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
 };
 
 mod cred;
@@ -60,7 +60,7 @@ const HEALTHY_WITHIN: Duration = Duration::from_secs(20);
 
 /// The windows, as `main.rs` opens them.
 pub trait Windows: Send + Sync {
-    fn open(&self, main_url: &str, setup: bool) -> io::Result<()>;
+    fn open(&self, main_url: &str, onboarding: bool) -> io::Result<()>;
     fn navigate_main(&self, url: &str);
 }
 
@@ -73,8 +73,7 @@ pub struct Options {
     pub claude_candidates: Vec<PathBuf>,
     pub login_shell: Option<PathBuf>,
     pub node_name: String,
-    /// `ALETHIO_DESKTOP_SHOW_SETUP=1` (test-only): open the setup window on every launch, as the
-    /// app menu's Setup and pairing does, for a driver that cannot click native menus.
+    /// `ALETHIO_DESKTOP_SHOW_SETUP=1` opens the bundled guide for a test driver.
     pub show_setup: bool,
     /// `secret_store::open` in the app, a `MemoryStore` in tests.
     pub store: StoreOpener,
@@ -88,7 +87,6 @@ struct State {
     config: Option<DesktopConfig>,
     /// The loopback listener workerd serves, held for the shell's whole life (§1.5).
     listener: Option<TcpListener>,
-    first_launch: bool,
     enrolled: Option<String>,
     node_code: Option<Minted>,
     /// A desktop or viewer code whose hash workerd has, to be claimed by the shell at once.
@@ -121,7 +119,7 @@ pub struct App {
     opts: Options,
     supervisor: Supervisor,
     st: Mutex<State>,
-    keys_cache: Mutex<Option<(Instant, Vec<String>)>>,
+    keys_cache: Mutex<Option<(Instant, Vec<ProviderKeyView>)>>,
     cred: Mutex<cred::CredState>,
     /// One credential run at a time: boot, the setup window's commands and the watcher.
     cred_run: Mutex<()>,
@@ -240,7 +238,6 @@ impl App {
             return Ok(());
         }
         let path = self.dirs.config_file();
-        st.first_launch = !path.exists();
         let mut fresh = None;
         let c = DesktopConfig::load_or_create(&path, || {
             let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -409,16 +406,14 @@ impl App {
         if self.st.lock().unwrap().windows {
             return Ok(());
         }
-        let first = self.st.lock().unwrap().first_launch;
-        let setup = self.opts.show_setup || first || !self.keys_set() || self.status.snapshot().phone != PhoneState::Paired;
-        w.open(&self.main_url(), setup)?;
+        let onboarding = self.opts.show_setup || !self.onboarding_complete();
+        w.open(&self.main_url(), onboarding)?;
         self.st.lock().unwrap().windows = true;
         Ok(())
     }
 
-    /// Names of stored provider keys, from `alethio-node secrets list` (names only, never values),
-    /// cached for a few seconds so a polling setup page does not start a process each second.
-    pub fn keys(&self) -> Vec<String> {
+    /// Names and observed health only, cached so Settings polls do not spawn a process each second.
+    pub fn keys(&self) -> Vec<ProviderKeyView> {
         let mut cache = self.keys_cache.lock().unwrap();
         if let Some((at, k)) = &*cache
             && at.elapsed() < Duration::from_secs(5) {
@@ -429,20 +424,47 @@ impl App {
         k
     }
 
-    fn list_keys(&self) -> Vec<String> {
+    fn list_keys(&self) -> Vec<ProviderKeyView> {
         let out = std::process::Command::new(&self.paths.alethio_node)
-            .args(["secrets", "list", "--data"])
+            .args(["secrets", "providers", "--data"])
             .arg(&self.dirs.node)
             .env_clear()
             .envs(stack::node_env(&self.host, &self.dirs, &self.paths))
             .stdin(std::process::Stdio::null())
             .output();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        text.lines().filter_map(|l| l.strip_prefix("SECRET provider/")).map(str::to_string).collect()
+        out.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default()
     }
 
-    fn keys_set(&self) -> bool {
-        !self.keys().is_empty()
+    pub fn onboarding_complete(&self) -> bool {
+        self.st.lock().unwrap().config.as_ref().is_some_and(|c| c.onboarding_complete)
+    }
+
+    pub fn appearance(&self) -> crate::config::Appearance {
+        self.st.lock().unwrap().config.as_ref().map(|c| c.appearance).unwrap_or_default()
+    }
+
+    pub fn set_appearance(&self, appearance: crate::config::Appearance) -> io::Result<()> {
+        self.save_config(|c| c.appearance = appearance)
+    }
+
+    pub fn onboarding_ready(&self, status: &DesktopStatus) -> bool {
+        use alethio_protocol::{CredentialView, HarnessState, LinkState, LoginState, ViewReason};
+        if status.node.state != LinkState::Connected { return false; }
+        if matches!(status.credential, CredentialView::View { reason: ViewReason::Chosen, .. }) { return true; }
+        if !matches!(status.credential, CredentialView::Full { .. }) { return false; }
+        let ready = status.harnesses.iter().filter(|h| h.state == HarnessState::Ready).collect::<Vec<_>>();
+        if status.logins.iter().any(|l| l.state == LoginState::SignedIn && ready.iter().any(|h| l.used_by.contains(&h.id))) { return true; }
+        #[derive(serde::Deserialize)]
+        struct Model { id: String, provider: String }
+        #[derive(serde::Deserialize)]
+        struct Profile { models: Vec<Model> }
+        let profile = std::fs::read(self.opts.resources.join("gateway-profile.json")).ok().and_then(|b| serde_json::from_slice::<Profile>(&b).ok());
+        profile.is_some_and(|p| p.models.iter().any(|m| status.keys.iter().any(|k| k.set && k.provider.as_str() == m.provider) && ready.iter().any(|h| h.models.contains(&m.id))))
+    }
+
+    pub fn finish_onboarding(&self, status: &DesktopStatus) -> Result<(), String> {
+        if !self.onboarding_ready(status) { return Err("Connect a model and wait for this computer to be ready before opening Tasks.".into()); }
+        self.save_config(|c| c.onboarding_complete = true).map_err(|e| e.to_string())
     }
 
     fn publish_lan(&self) {
@@ -457,9 +479,11 @@ impl App {
 
     fn save_config(&self, f: impl FnOnce(&mut DesktopConfig)) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
-        let c = st.config.as_mut().ok_or_else(|| io::Error::other("not booted"))?;
-        f(c);
-        c.save(&self.dirs.config_file())
+        let mut candidate = st.config.clone().ok_or_else(|| io::Error::other("not booted"))?;
+        f(&mut candidate);
+        candidate.save(&self.dirs.config_file())?;
+        st.config = Some(candidate);
+        Ok(())
     }
 
     fn restart_workerd(&self) -> io::Result<Duration> {
@@ -625,6 +649,16 @@ impl App {
         match &reply {
             SetProviderKeyReply::Saved { provider } => self.log(&format!("key saved for {}", provider.as_str())),
             SetProviderKeyReply::Rejected { reason } => self.log(&format!("key refused: {reason}")),
+        }
+        reply
+    }
+
+    pub fn delete_provider_key(&self, req: DeleteProviderKeyRequest) -> DeleteProviderKeyReply {
+        let reply = crate::keys::delete(&self.paths, &self.dirs, &self.host, req, &self.key_providers);
+        *self.keys_cache.lock().unwrap() = None;
+        match &reply {
+            DeleteProviderKeyReply::Deleted { provider } => self.log(&format!("key deleted for {}", provider.as_str())),
+            DeleteProviderKeyReply::Rejected { reason } => self.log(&format!("key deletion refused: {reason}")),
         }
         reply
     }

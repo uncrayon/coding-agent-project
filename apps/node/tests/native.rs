@@ -52,6 +52,7 @@ async fn rig() -> Rig {
     let token = tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("codex").unwrap(), "m".into())).expose().to_string();
     let deny = serde_json::from_value::<ToolRule>(json!({"id": "no-topic", "server": "topic", "tool": "*", "harnesses": null, "verdict": "deny"})).unwrap();
     let setup = AgentSetup {
+        required_api_lease: None,
         root: session.clone(),
         parent: None,
         name: AgentName::parse("root").unwrap(),

@@ -1,22 +1,19 @@
 // Work items from GitHub sources (docs/M4-PLAN.md §4.5): newest first; Start opens New task with
 // the comment as the prompt, Dismiss closes it. A webhook never starts a session by itself.
-import type { WorkItem } from "@alethio/protocol";
 import { useState } from "preact/hooks";
-import { api } from "../api.ts";
+import { useDirectory } from "../directory.tsx";
 import { relTime, safeHref } from "../format.ts";
 import type { Navigate } from "../main.tsx";
-import { usePoll, useReplication } from "../poll.ts";
+import { useReplication } from "../poll.ts";
 import { setDraft } from "./NewTask.tsx";
 import { Tabs } from "./SessionList.tsx";
 import { useCan } from "../scope.ts";
 
 export function Inbox({ nav }: { nav: Navigate }) {
-  const { value: items } = usePoll<WorkItem[]>(() => api.workItems(), []);
+  const { pendingInbox: shown, dismissWorkItem } = useDirectory();
   const { readOnly } = useReplication();
   const acts = useCan()("act");
   const [open, setOpen] = useState<string | null>(null);
-  const [gone, setGone] = useState<Set<string>>(new Set());
-  const shown = items?.filter((i) => i.state === "open" && !gone.has(i.id)) ?? null;
   return (
     <main class="list" data-testid="inbox">
       <header class="topbar">
@@ -70,7 +67,7 @@ export function Inbox({ nav }: { nav: Navigate }) {
                       data-testid="work-item-dismiss"
                       disabled={readOnly}
                       onClick={async () => {
-                        if ((await api.dismiss(w.id)).ok) setGone(new Set([...gone, w.id]));
+                        await dismissWorkItem(w.id);
                       }}
                     >
                       Dismiss

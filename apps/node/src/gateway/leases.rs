@@ -2,9 +2,10 @@
 //! and grants each node a lease out of it; this node reserves a call for a tree only inside
 //! the lease it holds for that tree's root. A root is leased from its first `budget_grant` on;
 //! before that, and on a control plane without leases, only the session caps apply.
+//! Explicit API helpers require a durable granted lease before their first upstream request.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alethio_protocol::{BudgetLease, LeaseAmount, SessionId};
@@ -12,11 +13,12 @@ use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 
 use crate::tokens::lock_recover;
+use crate::outbox::Store;
 
 /// How long a call waits for a refill before it is `rejected_budget`.
 pub const REFILL_WAIT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Held {
     pub granted_tokens: u64,
     pub granted_nanousd: u64,
@@ -51,6 +53,14 @@ struct Tree {
     exhausted: bool,
     /// This node's live sessions of the tree.
     sessions: u32,
+    storage_failed: bool,
+    seen_grants: HashSet<String>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Ledger {
+    held: Held,
+    seen_grants: HashSet<String>,
 }
 
 /// Why a reservation did not fit the tree's lease.
@@ -72,9 +82,45 @@ pub struct TreeLeases {
     granted: Notify,
     /// How long a call waits for a refill; [`REFILL_WAIT`] unless a test shortens it.
     refill_wait: Mutex<Option<Duration>>,
+    store: Option<Arc<Store>>,
 }
 
 impl TreeLeases {
+    pub fn durable(store: Arc<Store>) -> Self {
+        Self { store: Some(store), ..Self::default() }
+    }
+
+    fn restored(&self, root: &SessionId) -> Tree {
+        let Some(store) = &self.store else { return Tree::default() };
+        match store.load_gateway_lease(root) {
+            Ok(Some(text)) => match serde_json::from_str::<Ledger>(&text) {
+                Ok(Ledger { mut held, seen_grants }) => {
+                    // An interrupted upstream request may have been billed before the node stopped.
+                    held.spent_tokens = held.spent_tokens.saturating_add(held.reserved_tokens);
+                    held.spent_nanousd = held.spent_nanousd.saturating_add(held.reserved_nanousd);
+                    held.reserved_tokens = 0;
+                    held.reserved_nanousd = 0;
+                    Tree { held, seen_grants, ..Tree::default() }
+                }
+                Err(_) => Tree { storage_failed: true, ..Tree::default() },
+            },
+            Ok(None) => Tree::default(),
+            Err(_) => Tree { storage_failed: true, ..Tree::default() },
+        }
+    }
+
+    fn persist(&self, root: &SessionId, tree: &mut Tree) -> bool {
+        if tree.storage_failed { return false; }
+        if let Some(store) = &self.store {
+            let text = serde_json::to_string(&Ledger { held: tree.held, seen_grants: tree.seen_grants.clone() }).expect("lease state serializes");
+            if store.save_gateway_lease(root, &text).is_err() {
+                tree.storage_failed = true;
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn refill_wait(&self) -> Duration {
         lock_recover(&self.refill_wait).unwrap_or(REFILL_WAIT)
     }
@@ -116,7 +162,7 @@ impl TreeLeases {
     /// A session of `root`'s tree starts on this node; the first one asks for a lease.
     pub fn session_started(&self, root: &SessionId, want: LeaseAmount) {
         let mut trees = lock_recover(&self.trees);
-        let t = trees.entry(root.clone()).or_default();
+        let t = trees.entry(root.clone()).or_insert_with(|| self.restored(root));
         t.sessions += 1;
         if t.sessions == 1 && !t.leased && t.asking.is_none() && *lock_recover(&self.enabled) {
             t.asking = Some(want);
@@ -143,34 +189,49 @@ impl TreeLeases {
             t.held.granted_tokens = t.held.spent_tokens;
             t.held.granted_nanousd = t.held.spent_nanousd;
             t.asking = None;
+            // A crash must never restore credit already released to another node.
+            if !self.persist(root, t) { return; }
             self.send(root, LeaseAmount::default(), t);
         }
+        self.persist(root, t);
         trees.remove(root);
     }
 
     pub fn on_grant(&self, root: &SessionId, lease: &BudgetLease) {
         let mut trees = lock_recover(&self.trees);
-        let t = trees.entry(root.clone()).or_default();
+        let t = trees.entry(root.clone()).or_insert_with(|| self.restored(root));
+        if !t.seen_grants.insert(lease.lease_id.clone()) { return; }
         t.leased = true;
         t.asking = None;
         t.held.granted_tokens = t.held.granted_tokens.max(lease.total_granted.tokens);
         t.held.granted_nanousd = t.held.granted_nanousd.max(lease.total_granted.nanousd);
         t.exhausted = lease.grant == LeaseAmount::default();
+        self.persist(root, t);
         drop(trees);
         self.granted.notify_waiters();
     }
 
     /// One attempt to reserve inside `root`'s lease. `first` is the call's first attempt: it may
     /// ask for a refill even after an empty grant, since another node may have returned some.
-    fn try_reserve(&self, root: &SessionId, tokens: u64, nanousd: u64, first: bool) -> LeaseCheck {
+    fn try_reserve(&self, root: &SessionId, tokens: u64, nanousd: u64, first: bool, required: bool) -> LeaseCheck {
+        if required && !*lock_recover(&self.enabled) { return LeaseCheck::Exhausted; }
         let mut trees = lock_recover(&self.trees);
+        if required && !trees.contains_key(root) {
+            trees.insert(root.clone(), self.restored(root));
+        }
         let Some(t) = trees.get_mut(root) else { return LeaseCheck::Fits };
-        if !t.leased && t.asking.is_none() {
+        if required && t.storage_failed { return LeaseCheck::Exhausted; }
+        if !required && !t.leased && t.asking.is_none() {
             return LeaseCheck::Fits;
         }
         if t.leased && t.held.fits(tokens, nanousd) {
             t.held.reserved_tokens += tokens;
             t.held.reserved_nanousd += nanousd;
+            if !self.persist(root, t) && required {
+                t.held.reserved_tokens -= tokens;
+                t.held.reserved_nanousd -= nanousd;
+                return LeaseCheck::Exhausted;
+            }
             return LeaseCheck::Fits;
         }
         if t.exhausted && !first {
@@ -189,13 +250,21 @@ impl TreeLeases {
     /// `Fits` once reserved; `Exhausted` when the control plane granted nothing more; `Refill`
     /// when no grant came in time (the link is down: the node spends only what it holds).
     pub async fn reserve(&self, root: &SessionId, tokens: u64, nanousd: u64, within: Duration) -> LeaseCheck {
+        self.reserve_inner(root, tokens, nanousd, within, false).await
+    }
+
+    pub async fn reserve_required(&self, root: &SessionId, tokens: u64, nanousd: u64, within: Duration) -> LeaseCheck {
+        self.reserve_inner(root, tokens, nanousd, within, true).await
+    }
+
+    async fn reserve_inner(&self, root: &SessionId, tokens: u64, nanousd: u64, within: Duration, required: bool) -> LeaseCheck {
         let deadline = tokio::time::Instant::now() + within;
         let mut first = true;
         loop {
             let notified = self.granted.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.try_reserve(root, tokens, nanousd, first) {
+            match self.try_reserve(root, tokens, nanousd, first, required) {
                 LeaseCheck::Refill => {}
                 done => return done,
             }
@@ -214,6 +283,7 @@ impl TreeLeases {
             t.held.reserved_nanousd = t.held.reserved_nanousd.saturating_sub(reserved.1);
             t.held.spent_tokens += actual.0;
             t.held.spent_nanousd += actual.1;
+            self.persist(root, t);
         }
         self.give_back_if_idle(&mut trees, root);
     }

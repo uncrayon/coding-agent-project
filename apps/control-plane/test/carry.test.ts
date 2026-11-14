@@ -152,6 +152,42 @@ describe("carry-overs on workerd", () => {
     return (await grant).lease;
   }
 
+  test("an explicit unlimited dollar cap survives creation, helper inheritance and leases while token limits still apply", async () => {
+    const r = await root({ cap: { tokens: 500, nanousd: null } });
+    const start = n1.frames.find((frame) => frame.t === "job" && frame.session === r && frame.body.kind === "start_session");
+    assert.ok(start?.t === "job" && start.body.kind === "start_session");
+    assert.deepEqual(start.body.agent?.limits, { tokens: 500, nanousd: null });
+    const tree = await s.api(`/api/trees/${r.slice(r.indexOf(":") + 1)}`, { cookie: p.cookie });
+    assert.deepEqual(tree.body.limits.budget, { tokens: 500, nanousd: null, wall_ms: 3_600_000 });
+    const granted = await lease(n1, r, { tokens: 100, nanousd: 5_000_000_000 });
+    assert.deepEqual(granted.grant, { tokens: 100, nanousd: 5_000_000_000 });
+
+    const child = await spawn(r, "uncapped-helper");
+    const childStart = n1.frames.find((frame) => frame.t === "job" && frame.session === child && frame.body.kind === "start_session");
+    assert.ok(childStart?.t === "job" && childStart.body.kind === "start_session");
+    assert.deepEqual(childStart.body.agent?.limits, { tokens: 500, nanousd: null });
+    await n1.emit(r, [modelCall(200_000_000)]);
+    await n1.emit(child, [modelCall(200_000_000)]);
+    const charged = await until("uncapped tree usage is still counted", async () => {
+      const view = await s.api(`/api/trees/${r.slice(r.indexOf(":") + 1)}`, { cookie: p.cookie });
+      return view.body.spent.nanousd === 400_000_000 ? view.body : null;
+    });
+    assert.equal(charged.spent.tokens, 220);
+    assert.equal((await n1.coord(r, "agents__status", {})).ok, true);
+
+    await n1.emit(r, [modelCall(200_000_000), modelCall(200_000_000), modelCall(200_000_000)]);
+    const close = await n1.job(r);
+    n1.ack(close);
+    assert.deepEqual(close.body, { kind: "close", reason: "limit" });
+    const notice = await until("the uncapped tree's token limit", async () => {
+      const log = await s.api(`/api/sessions/${r.slice(r.indexOf(":") + 1)}/events`, { cookie: p.cookie });
+      return log.body.events.find((event: { type: string; payload: { kind?: string; limit?: string } }) => event.type === "swarm" && event.payload.kind === "limit");
+    });
+    assert.equal(notice.payload.limit, "tokens");
+    assert.equal(notice.payload.spent, 550);
+    assert.equal(notice.payload.cap, 500);
+  });
+
   before(async () => {
     s = await stack();
     p = await paired(s);
@@ -252,6 +288,18 @@ describe("carry-overs on workerd", () => {
     assert.equal(c.grant.nanousd, Math.floor((1_000_000 - 250_000 - 100_000) / 2), "the 400 000 n2 returned is leasable again");
     assert.equal(c.total_granted.nanousd, 250_000 + c.grant.nanousd);
     assert.equal(c.grant.tokens, 1, "a dimension with no cap grants what is asked");
+  });
+
+  test("lease: rejoining after a return receives only net credit including prior spend", async () => {
+    const lead = await root({ cap: { tokens: null, nanousd: 1_000_000 } });
+    await spawn(lead, "returning", { node: "n2", on: n2 });
+    const first = await lease(n2, lead, { tokens: 0, nanousd: 1_000_000 });
+    assert.equal(first.total_granted.nanousd, 500_000);
+    const returned = await lease(n2, lead, { tokens: 0, nanousd: 0 }, { tokens: 0, nanousd: 100_000 });
+    assert.equal(returned.total_granted.nanousd, 100_000);
+    const rejoined = await lease(n2, lead, { tokens: 0, nanousd: 1_000_000 }, { tokens: 0, nanousd: 100_000 });
+    assert.equal(rejoined.grant.nanousd, 450_000);
+    assert.equal(rejoined.total_granted.nanousd, 550_000, "the returned 400000 is not included twice");
   });
 
   test("lease: a return that under-reports spend gives back only what the gateway's charges leave", async () => {

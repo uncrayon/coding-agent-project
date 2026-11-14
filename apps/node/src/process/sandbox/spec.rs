@@ -286,6 +286,7 @@ fn harness_link_roots(harness_dir: &Path) -> Vec<PathBuf> {
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     let mut roots = Paths::default();
     for harness in entries(harness_dir) {
+        if is_link(&harness) { roots.add(real_path(&harness)); }
         for entry in entries(&harness.join("node_modules")) {
             let links = if is_link(&entry) { vec![entry] } else { entries(&entry).into_iter().filter(|p| is_link(p)).collect() };
             for link in links {
@@ -485,6 +486,22 @@ mod tests {
         let after = spec(&data, &node, &gw("S1"), Network::LoopbackOnly).unwrap();
         assert_eq!(after, before);
         assert_eq!(after.carve_outs[3], real_path(&node.work_root).join("repos/scratch/.git/worktrees/S1"));
+    }
+
+    #[test]
+    fn desktop_harness_symlinks_allow_the_bundled_adapter_without_exposing_siblings() {
+        let (_temp, mut node) = tree();
+        let bundle = node.home.join("development-app/resources/harness/codex");
+        std::fs::create_dir_all(bundle.join("node_modules/adapter/dist")).unwrap();
+        std::fs::write(bundle.join("node_modules/adapter/dist/index.js"), "adapter").unwrap();
+        std::fs::create_dir_all(&node.harness_dir).unwrap();
+        let link = node.harness_dir.join("codex");
+        std::os::unix::fs::symlink(&bundle, &link).unwrap();
+        node.harness_dir = real_path(&node.harness_dir);
+        let access = spec(&SandboxData::bundled(), &node, &gw("S1"), Network::LoopbackOnly).unwrap();
+        assert!(access.home_readable.contains(&real_path(&bundle)));
+        assert!(!access.home_readable.contains(&node.home.join("development-app")));
+        assert!(!access.home_readable.contains(&node.home));
     }
 
     #[test]

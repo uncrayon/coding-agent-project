@@ -1075,6 +1075,7 @@ mod stops {
 
     fn setup(root: &SessionId) -> AgentSetup {
         AgentSetup {
+            required_api_lease: None,
             root: root.clone(),
             depth: 0,
             parent: None,

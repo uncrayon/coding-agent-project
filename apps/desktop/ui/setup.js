@@ -1,5 +1,4 @@
-// The setup window: polls desktop_status once a second while visible and renders it. The key
-// field's value goes to set_provider_key and nowhere else; it is cleared after each save.
+// The bundled Settings page. Key values go only to set_provider_key and are cleared on save.
 "use strict";
 
 const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
@@ -25,10 +24,21 @@ function put(el, key, build) {
 }
 
 let status = null;
+let theme = document.documentElement.dataset.appearance ?? "dark";
+const systemTheme = matchMedia("(prefers-color-scheme: light)");
+function applyTheme(preference) {
+  theme = preference;
+  document.documentElement.dataset.appearance = theme;
+  document.documentElement.dataset.theme = theme === "system" ? systemTheme.matches ? "light" : "dark" : theme;
+}
+systemTheme.addEventListener("change", () => applyTheme(theme));
 let confirming = false;
 let confirmingViewOnly = false;
 let claimError = "";
 let busy = false;
+const nativeViews = ["connections", "computer", "access", "onboarding"];
+const viewFromHash = () => nativeViews.includes(location.hash.slice(1)) ? location.hash.slice(1) : "connections";
+const ui = { view: viewFromHash(), keyAlternative: false, keyFailed: false, keyEditor: null, keyDeletion: null, loginAction: { kind: "idle" }, finish: { kind: "idle" }, navigation: { kind: "idle" } };
 
 /** `1234-567890123456` grouped 4-6-6. */
 const grouped = (code) => code.replace("-", "").replace(/^(\d{4})(\d{6})(\d{6})$/, "$1 $2 $3");
@@ -48,7 +58,8 @@ async function act(cmd, args) {
   try {
     await invoke(cmd, args);
   } catch (e) {
-    $("key-result").textContent = `${cmd}: ${e}`;
+    ui.navigation = { kind: "failed", message: `${cmd}: ${e}` };
+    renderNavigation();
   } finally {
     busy = false;
     await poll();
@@ -179,7 +190,7 @@ function phoneBlock(s) {
   const newCode = () => h("button", { "data-testid": "new-code", on: { click: () => act("pair_phone") } }, "New code");
   switch (p.t) {
     case "not_started":
-      return [h("button", { "data-testid": "pair-phone", class: "primary", on: { click: () => act("pair_phone") } }, "Pair a phone"), h("p", { class: "note" }, `This opens ${name} to your local network.`)];
+      return [h("button", { "data-testid": "pair-phone", on: { click: () => act("pair_phone") } }, "Pair a phone"), h("p", { class: "note" }, `This opens ${name} to your local network.`)];
     case "pairing": {
       const addressForm = s.lan.address ? `http://${s.lan.address}:${new URL(p.url).port}/#pair=${p.code}` : null;
       const qr = h("div", { class: "qr", "data-testid": "phone-qr" });
@@ -251,6 +262,7 @@ const lui = (p) => (loginUi[p] ??= { consent: false, signingIn: false, confirmOu
 
 const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (m, k) => vars[k] ?? m);
 const list = (xs) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
+const harnessNames = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", dsh: "DeepSeek Harness", opencode: "OpenCode" };
 const errorText = (e) => String(e).replace(/^Error: /, "");
 
 /** The variant a row shows: `data-state` is the node's LoginState, `data-view` is what to say about it. */
@@ -262,13 +274,19 @@ function loginViewName(l) {
 }
 
 async function loginAct(cmd, args) {
+  if (ui.loginAction.kind === "running") return;
+  ui.loginAction = { kind: "running" };
   $("login-error").textContent = "";
+  render();
   try {
     await invoke(cmd, args);
   } catch (e) {
-    $("login-error").textContent = errorText(e);
+    ui.loginAction = { kind: "failed", message: errorText(e) };
+    $("login-error").textContent = ui.loginAction.message;
+  } finally {
+    if (ui.loginAction.kind === "running") ui.loginAction = { kind: "idle" };
+    await poll();
   }
-  await poll();
 }
 
 async function startSignIn(l) {
@@ -291,19 +309,32 @@ async function startSignIn(l) {
 }
 
 async function signOut(l, opts) {
+  if (ui.loginAction.kind === "running") return;
+  ui.loginAction = { kind: "running" };
   const u = lui(l.provider);
   u.confirmOut = null;
   u.failure = null;
   $("login-error").textContent = "";
+  render();
   try {
     const r = await invoke("chatgpt_sign_out", { req: opts });
-    if (r.kind === "ok") u.failure = r.revoke_failed ? { why: "revoke_failed" } : null;
+    if (r.kind === "ok") {
+      u.failure = r.revoke_failed ? { why: "revoke_failed" } : null;
+      if (r.revoke_failed) ui.loginAction = { kind: "failed", message: loginLabels[l.provider].revoke_failed };
+    }
     else if (r.why === "locked") u.confirmOut = { forget: opts.forget_registration, locked: true };
-    else u.failure = { why: `sign_out_${r.why}` };
+    else {
+      u.failure = { why: `sign_out_${r.why}` };
+      ui.loginAction = { kind: "failed", message: `Could not sign out (${r.why}).` };
+      $("login-error").textContent = ui.loginAction.message;
+    }
   } catch (e) {
-    $("login-error").textContent = errorText(e);
+    ui.loginAction = { kind: "failed", message: errorText(e) };
+    $("login-error").textContent = ui.loginAction.message;
+  } finally {
+    if (ui.loginAction.kind === "running") ui.loginAction = { kind: "idle" };
+    await poll();
   }
-  await poll();
   render();
 }
 
@@ -385,13 +416,13 @@ function loginRow(l) {
   const u = lui(l.provider);
   const view = loginViewName(l);
   const t = (id) => `login-${l.provider}-${id}`;
-  const btn = (id, label, fn, cls) => h("button", { "data-testid": t(id), class: cls ?? "small", on: { click: fn } }, label);
+  const btn = (id, label, fn, cls) => h("button", { "data-testid": t(id), class: cls ?? "small", disabled: ui.loginAction.kind === "running", on: { click: fn } }, label);
   const manage = () => btn("manage", L.manage, () => loginAct("open_link", { req: { link: "manage" } }), "link");
   const check = () => btn("check", "Check", () => loginAct("logins_check"));
-  const used = list(l.used_by);
+  const used = list(l.used_by.map((id) => harnessNames[id] ?? id));
   const signInForm = () => {
-    const button = h("button", { "data-testid": t("sign-in"), class: "primary", disabled: !u.consent || l.unsandboxed_live > 0, on: { click: () => startSignIn(l) } }, L.button);
-    const box = h("input", { type: "checkbox", "data-testid": t("consent"), checked: u.consent });
+    const button = h("button", { "data-testid": t("sign-in"), class: "primary", disabled: !u.consent || l.unsandboxed_live > 0 || ui.loginAction.kind === "running", on: { click: () => startSignIn(l) } }, L.button);
+    const box = h("input", { type: "checkbox", "data-testid": t("consent"), checked: u.consent, disabled: ui.loginAction.kind === "running" });
     box.addEventListener("change", () => {
       u.consent = box.checked;
       button.disabled = !u.consent || l.unsandboxed_live > 0;
@@ -453,13 +484,14 @@ function loginRow(l) {
     if (!u.confirmOut) body.push(h("div", { class: "actions" }, btn("sign-out", "Sign out", () => ((u.confirmOut = { forget: false }), render()))));
   }
   if (u.confirmOut && view !== "signing_in") body.push(signOutPanel(l, view));
-  return h("div", { class: "login", "data-testid": `login-${l.provider}`, "data-state": l.state, "data-view": view }, h("h3", {}, h("span", { class: "dot" }), L.title), body);
+  const title = l.provider === "openai" && view === "signed_in" ? "ChatGPT subscription" : L.title;
+  return h("div", { class: "login", "data-testid": `login-${l.provider}`, "data-state": l.state, "data-view": view }, h("h3", {}, h("span", { class: "dot" }), title), body);
 }
 
 function loginsKey(logins) {
-  const ui = Object.fromEntries(Object.entries(loginUi).map(([p, u]) => [p, { ...u, consent: undefined }]));
+  const rows = Object.fromEntries(Object.entries(loginUi).map(([p, u]) => [p, { ...u, consent: undefined }]));
   // The sign-in address is the shell's; the window needs only to know that one is waiting.
-  return JSON.stringify([logins.map((l) => ({ ...l, sign_in: l.sign_in?.t })), ui, loginLabels !== null]);
+  return JSON.stringify([logins.map((l) => ({ ...l, sign_in: l.sign_in?.t })), rows, loginLabels !== null, ui.loginAction.kind]);
 }
 
 function loginsBlock(s) {
@@ -468,28 +500,187 @@ function loginsBlock(s) {
   put($("logins"), loginsKey(logins), () => logins.map(loginRow));
 }
 
+const signInActive = () => Object.values(loginUi).some((u) => u.signingIn || u.confirmOut || u.confirmStop) || (status?.logins ?? []).some((l) => l.sign_in?.t === "browser");
+const formActive = () => busy || ui.loginAction.kind !== "idle" || signInActive() || Object.values(loginUi).some((u) => u.consent) || ui.keyEditor !== null || ui.keyDeletion !== null || confirming || confirmingViewOnly;
+
+function move(id, target) {
+  const el = $(id);
+  if (el.parentElement !== $(target)) $(target).append(el);
+}
+
+function renderLayout() {
+  const onboarding = ui.view === "onboarding";
+  const viewOnly = status?.credential.t === "view" && status.credential.reason.t === "chosen";
+  put($("guide-title"), String(viewOnly), () => viewOnly ? "View your tasks." : ["Connect a model.", h("br"), "Start your first task."]);
+  $("guide-intro").textContent = viewOnly ? "This computer has view-only access. Your task list opens here; you can change access later in Settings." : "Choose one way to use models on this computer. Add other providers and pair a phone later in Settings.";
+  document.querySelector("[data-testid=setup]").dataset.view = ui.view;
+  $("settings-navigation").hidden = onboarding;
+  $("settings-header").hidden = onboarding;
+  $("guide-heading").hidden = !onboarding;
+  $("guide-footer").hidden = !onboarding;
+  for (const page of document.querySelectorAll("[data-page]")) page.hidden = page.dataset.page !== ui.view;
+  for (const button of document.querySelectorAll("[data-view]")) {
+    if (button.tagName !== "BUTTON") continue;
+    if (button.dataset.view === ui.view) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  move("logins-section", onboarding ? "guide-models" : "connections-sections");
+  move("keys-section", onboarding ? "guide-models" : "connections-sections");
+  move("credential-section", onboarding ? "guide-access" : "access-sections");
+  $("credential-section").hidden = onboarding && (!status || status.credential.t === "full");
+  const offersSubscription = (status?.logins ?? []).some((l) => l.state !== "no_sandbox");
+  $("keys-section").hidden = onboarding && (!status || (offersSubscription && !ui.keyAlternative && !$("key").value));
+  $("guide-use-key").hidden = ui.keyAlternative || !offersSubscription;
+  $("h-key").textContent = onboarding ? "Use an API key" : "API providers";
+  const headings = { connections: "Connections", computer: "This computer", access: "Phone & access", onboarding: "Welcome" };
+  $("title").textContent = headings[ui.view];
+  document.title = `${status?.product.name ?? "Alethio"} · ${onboarding ? "Welcome" : "Settings"}`;
+  if (!status) $("onboarding-state").textContent = "Checking connections on this computer…";
+}
+
+async function finishOnboarding() {
+  if (ui.view !== "onboarding" || !status?.onboarding?.ready || ui.finish.kind !== "idle" || ui.keyFailed || formActive()) return;
+  ui.finish = { kind: "opening" };
+  renderOnboarding();
+  try {
+    await invoke("finish_onboarding");
+  } catch (error) {
+    ui.finish = { kind: "failed", message: errorText(error) };
+    renderOnboarding();
+  }
+}
+
+function renderOnboarding() {
+  const ready = status?.onboarding?.ready === true;
+  $("onboarding-state").textContent = ui.finish.kind === "failed" ? ui.finish.message : ui.finish.kind === "opening" ? "Ready. Opening your tasks…" : ready ? "Your connection is ready. Finish or clear the form to open tasks." : "Waiting for a model connection and this computer to be ready.";
+  const failedAction = ui.keyFailed || ui.loginAction.kind === "failed";
+  $("onboarding-retry").hidden = ui.finish.kind !== "failed" && !(ready && failedAction);
+  $("onboarding-retry").disabled = busy || ui.loginAction.kind === "running" || signInActive();
+  $("onboarding-retry").textContent = failedAction ? "Use connected model and open tasks" : "Try opening tasks again";
+}
+
+function renderNavigation() {
+  put($("navigation-message"), JSON.stringify(ui.navigation), () => {
+    const target = ui.navigation;
+    if (target.kind === "idle") return [];
+    if (target.kind === "failed") return h("p", { class: "warn", role: "alert" }, target.message);
+    return h("div", { class: "confirm" }, h("p", {}, "Discard the unsaved API key and leave Settings?"), h("div", { class: "row" },
+      h("button", { "data-testid": "settings-discard-key", on: { click: () => { $("key").value = ""; void navigate(target.cmd, target.args); } } }, "Discard key and leave"),
+      h("button", { "data-testid": "settings-keep-editing", on: { click: () => { ui.navigation = { kind: "idle" }; renderNavigation(); $("key").focus(); } } }, "Keep editing")));
+  });
+}
+
+const providerName = (provider) => ({ deepseek: "DeepSeek", openrouter: "OpenRouter" })[provider] ?? provider;
+const keyHealth = {
+  unchecked: ["Key saved", "The key has not been checked by an API request yet."],
+  ready: ["Key active", "This key has been used successfully."],
+  authentication: ["Key needs attention", "The provider rejected authentication. Update the key to try again."],
+  billing: ["Billing needs attention", "The provider reported a billing or credit problem. Check your provider account."],
+  rate_limited: ["Rate limited", "The provider asked to slow down. Try again later or check your provider limits."],
+  unavailable: ["Provider unavailable", "The last API request could not reach a working provider. Try again later."],
+};
+
+function editKey(provider) {
+  if (busy) return;
+  if (ui.keyEditor !== provider && $("key").value) {
+    $("key-result").textContent = "Save or cancel the current key update before choosing another provider.";
+    $("key").focus();
+    return;
+  }
+  ui.keyEditor = provider;
+  ui.keyDeletion = null;
+  $("provider").value = provider;
+  $("key-editor-label").textContent = `New ${providerName(provider)} API key`;
+  $("key-form").hidden = false;
+  $("key-result").textContent = "";
+  renderKeys();
+  $("key").focus();
+}
+
+function renderKeys() {
+  if (!status) return;
+  put($("keys"), JSON.stringify([status.keys, ui.keyDeletion, busy]), () => status.keys.map((key) => {
+    const name = providerName(key.provider);
+    const health = key.set ? keyHealth[key.health ?? "unchecked"] ?? keyHealth.unchecked : ["No key saved", "Add a key to use this provider's API models."];
+    const problem = key.set && !["unchecked", "ready"].includes(key.health ?? "unchecked");
+    return h("article", { class: "provider-card", "data-provider": key.provider, "data-testid": "provider-card" },
+      h("div", { class: "provider-card-heading" }, h("h3", {}, name), h("span", { class: `provider-status${problem ? " warn" : ""}`, "data-testid": key.set ? "key-saved" : "key-missing", role: problem ? "status" : undefined }, health[0])),
+      h("p", { class: "note" }, health[1]),
+      ui.keyDeletion === key.provider
+        ? h("div", { class: "confirm", role: "group", "aria-label": `Delete ${name} key` },
+          h("p", {}, `Delete the saved ${name} key? Future API requests to this provider will be unavailable. Requests already sent may finish.`),
+          h("div", { class: "row" }, h("button", { disabled: busy, class: "danger", "data-testid": "key-delete-confirm", on: { click: () => void deleteKey(key.provider) } }, "Delete key"),
+            h("button", { disabled: busy, on: { click: () => { ui.keyDeletion = null; renderKeys(); } } }, "Cancel")))
+        : h("div", { class: "row" }, h("button", { disabled: busy, "data-testid": "key-edit", on: { click: () => editKey(key.provider) } }, key.set ? "Update key" : "Add key"),
+          key.set && h("button", { disabled: busy, "data-testid": "key-delete", on: { click: () => { ui.keyDeletion = key.provider; renderKeys(); } } }, "Delete key")));
+  }));
+}
+
+async function deleteKey(provider) {
+  if (busy) return;
+  busy = true;
+  renderKeys();
+  try {
+    const reply = await invoke("delete_provider_key", { req: { provider } });
+    $("key-result").textContent = reply.t === "deleted" ? `${providerName(provider)} key deleted.` : reply.reason;
+    if (reply.t === "deleted") {
+      ui.keyDeletion = null;
+      if (ui.keyEditor === provider) cancelKey();
+    }
+  } catch {
+    $("key-result").textContent = "Could not confirm deletion. Check the key status before trying again.";
+  } finally {
+    busy = false;
+    await poll();
+  }
+}
+
+function cancelKey() {
+  $("key").value = "";
+  ui.keyEditor = null;
+  $("key-form").hidden = true;
+}
+
+async function navigate(cmd, args) {
+  if (busy || ui.loginAction.kind === "running" || signInActive()) {
+    ui.navigation = { kind: "failed", message: "Finish or cancel the current action before leaving Settings." };
+  } else if ($("key").value) {
+    ui.navigation = { kind: "confirm", cmd, args };
+  } else {
+    ui.navigation = { kind: "idle" };
+    try { await invoke(cmd, args); }
+    catch (error) { ui.navigation = { kind: "failed", message: errorText(error) }; }
+  }
+  renderNavigation();
+}
+
 function render() {
   const s = status;
   if (!s) return;
   put($("credential"), JSON.stringify([s.credential, s.phone.t, confirming, claimError]), () => credentialBlock(s));
   put($("view-only"), JSON.stringify([s.credential, s.phone.t, confirmingViewOnly]), () => viewOnlyBlock(s));
-  document.title = `${s.product.name} setup`;
-  $("title").textContent = `${s.product.name} setup`;
-  $("open-main").textContent = `Open ${s.product.name}`;
+  for (const el of document.querySelectorAll("[data-product]")) el.textContent = s.product.name;
+  $("header-status").textContent = s.onboarding?.ready ? "Ready to work" : s.node.state === "connected" ? "This computer is connected" : "Connecting this computer…";
+  $("computer-status").textContent = s.node.state === "connected" ? "This computer · connected" : "This computer · connecting";
   put($("phone"), JSON.stringify([s.phone, s.lan.address, confirming, s.credential.t === "needs_code"]), () => phoneBlock(s));
   $("lan").checked = s.lan.enabled;
-  put($("provider"), JSON.stringify(s.keys.map((k) => k.provider)), () => s.keys.map((k) => h("option", { value: k.provider }, k.provider)));
-  put($("keys"), JSON.stringify(s.keys), () => s.keys.filter((k) => k.set).map((k) => h("p", { "data-testid": "key-saved", "data-provider": k.provider }, `Key saved for ${k.provider}`)));
+  renderKeys();
   $("key-where").textContent = `Keys are stored in ${s.data_dir}, which any program you run as this user, agents included, can read.`;
   loginsBlock(s);
+  $("login-action-status").textContent = ui.loginAction.kind === "running" ? "Updating connection…" : "";
   put($("claude"), JSON.stringify(s.claude), () => claudeBlock(s));
   put($("stack"), JSON.stringify([s.sidecars, s.node]), () => stackBlock(s));
   put($("harnesses"), JSON.stringify(s.harnesses), () => harnessChips(s));
+  renderLayout();
+  renderOnboarding();
+  renderNavigation();
+  void finishOnboarding();
 }
 
 async function poll() {
   try {
     status = await invoke("desktop_status");
+    applyTheme(status.appearance?.theme ?? "dark");
     render();
   } catch (e) {
     $("key-result").textContent = `${e}`;
@@ -499,19 +690,38 @@ async function poll() {
 $("key-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const input = $("key");
+  if (busy) return;
+  busy = true;
+  ui.keyFailed = false;
+  $("key-save").disabled = true;
   const req = { provider: $("provider").value, key: input.value };
   input.value = "";
   try {
     const r = await invoke("set_provider_key", { req });
+    ui.keyFailed = r.t !== "saved";
     $("key-result").textContent = r.t === "saved" ? `Key saved for ${r.provider}.` : r.reason;
+    if (r.t === "saved") cancelKey();
   } catch (err) {
+    ui.keyFailed = true;
     $("key-result").textContent = `${err}`;
   }
+  busy = false;
+  $("key-save").disabled = false;
   await poll();
 });
+$("key-cancel").addEventListener("click", cancelKey);
 $("lan").addEventListener("change", (e) => act("set_lan", { on: e.target.checked }));
-$("open-main").addEventListener("click", () => act("open_main"));
+$("open-main").addEventListener("click", () => void navigate("open_main"));
+for (const button of document.querySelectorAll("button[data-view]")) button.addEventListener("click", () => { location.hash = button.dataset.view; });
+for (const button of document.querySelectorAll("button[data-app-section]")) button.addEventListener("click", () => void navigate("open_app_settings", { section: button.dataset.appSection }));
+addEventListener("hashchange", () => { ui.view = viewFromHash(); ui.navigation = { kind: "idle" }; $("settings-scroll").scrollTop = 0; renderLayout(); render(); });
+$("guide-use-key").addEventListener("click", () => { ui.keyAlternative = true; renderLayout(); const key = status?.keys.find((item) => !item.set) ?? status?.keys[0]; if (key) editKey(key.provider); });
+$("onboarding-retry").addEventListener("click", () => {
+  if (busy || ui.loginAction.kind === "running" || signInActive()) return;
+  ui.finish = { kind: "idle" }; ui.keyFailed = false; ui.loginAction = { kind: "idle" }; $("login-error").textContent = ""; void finishOnboarding();
+});
 
+renderLayout();
 invoke("login_labels").then(
   (l) => {
     loginLabels = l;

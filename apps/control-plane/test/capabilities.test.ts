@@ -84,9 +84,20 @@ describe("capabilities", () => {
       const welcome = await fake.hello("fake", FAKE_CAPABILITIES);
       assert.equal(welcome.t, "welcome");
       assert.ok(!("capability_updates" in welcome), JSON.stringify(welcome));
+      assert.ok(!("budget_leases" in welcome), "nodes without leases receive no lease capability");
     } finally {
       fake.close();
     }
+  });
+
+  test("capabilities: standalone welcome explicitly negotiates budget leases without a deployment id", async () => {
+    const fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
+    try {
+      const welcome = await fake.hello("standalone-leases", { ...FAKE_CAPABILITIES, features: ["leases", "capabilities"] });
+      assert.equal(welcome.t, "welcome");
+      assert.equal("cp" in welcome, false, "the desktop control plane has no replication deployment id");
+      assert.equal("budget_leases" in welcome && welcome.budget_leases, true, "lease support is independent of replication identity");
+    } finally { fake.close(); }
   });
 
   test("capabilities: a capabilities frame before hello closes the link", async () => {

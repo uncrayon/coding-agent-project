@@ -427,6 +427,6 @@ describe("bootstrap", () => {
     assert.equal((await s.api("/api/me", { cookie: phone.cookie })).status, 401, "the phone is revoked");
     const again = await claimAs(s, "desktop", revived.code);
     assert.equal(again.res.status, 200, "a fresh desktop bootstrap works after the reset");
-    assert.deepEqual((await s.api("/api/me", { cookie: again.cookie })).body.permissions, HOLDS.desktop_phone_only);
+    assert.deepEqual((await s.api("/api/me", { cookie: again.cookie })).body.permissions, HOLDS.desktop, "a reset leaves no phone, so the fresh desktop can approve");
   });
 });

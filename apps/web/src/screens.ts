@@ -5,7 +5,7 @@
 import type { Permission } from "@alethio/protocol";
 
 /** A data condition an action needs on the page, which a seeded run provides and the walker reports when it does not. */
-export type When = "pending approval" | "conversation" | "live agent" | "replicated" | "peer replica" | "sync replica" | "claims paused" | "work item" | "unavailable login";
+export type When = "pending approval" | "conversation" | "live agent" | "replicated" | "peer replica" | "sync replica" | "claims paused" | "work item" | "unavailable login" | "native desktop" | "workspace review" | "recorded checkpoint";
 
 export interface Action {
   testid: string;
@@ -31,6 +31,10 @@ export interface Screen {
 }
 
 export const SCREENS: Screen[] = [
+  { id: "events", path: "/s/:session/events", root: "events", actions: [{ testid: "events-export", needs: "read" }] },
+  { id: "approval", path: "/s/:session/approval/pending", root: "approval", actions: [{ testid: "approval-option", needs: "approve", when: "pending approval" }, { testid: "approve-on-phone", needs: "approve", without: true, when: "pending approval" }] },
+  { id: "high", path: "/high", root: "high-start", needs: "act", actions: [{ testid: "start", needs: "act" }, { testid: "choose-project", needs: "act", when: "native desktop" }] },
+  { id: "high-session", path: "/high/s/:session", root: "high-session", actions: [{ testid: "high-approval-option", needs: "approve", when: "pending approval" }, { testid: "high-stop", needs: "act" }, { testid: "high-send", needs: "act", when: "conversation" }, { testid: "high-accept", needs: "act", when: "workspace review" }, { testid: "high-drop", needs: "act", when: "workspace review" }, { testid: "high-finish-review", needs: "act", when: "workspace review" }, { testid: "high-another-attempt", needs: "act", when: "recorded checkpoint" }] },
   {
     id: "sessions",
     path: "/",
@@ -54,7 +58,7 @@ export const SCREENS: Screen[] = [
       { testid: "raw-toggle", needs: "read" },
     ],
   },
-  { id: "new", path: "/new", root: "new-task-sheet", needs: "act", actions: [{ testid: "start", needs: "act" }] },
+  { id: "new", path: "/new", root: "new-task-sheet", needs: "act", actions: [{ testid: "start", needs: "act" }, { testid: "choose-project", needs: "act", when: "native desktop" }] },
   { id: "tree", path: "/trees/:tree", root: "tree", actions: [{ testid: "kill-agent", needs: "act", when: "live agent" }] },
   {
     id: "machines",
@@ -103,16 +107,32 @@ export const SCREENS: Screen[] = [
 
 /** PWA screens the desktop's main window never shows. */
 export const NOT_IN_DESKTOP_APP: Record<string, string> = {
-  pair: "the shell holds the desktop's credential; the setup window claims codes",
+  pair: "the shell holds the desktop's credential; native Settings claims codes",
 };
 
 /** Screens only the desktop app has, outside the PWA. */
 export const DESKTOP_ONLY: Record<string, string> = {
-  setup: "this computer's sidecars, harness health, keys, LAN and credential: nothing on a phone to configure",
+  setup: "bundled first-run guide and Settings in the main window; native keys, logins, recovery and computer health",
 };
 
 /** Buttons and links in views/ that are no action: navigation, a disclosure, or the confirming tap of a listed action. `*` matches a template part. */
 export const IGNORED_TESTIDS: Record<string, string> = {
+  "session-jump-latest": "return to the latest conversation messages",
+  "approval-retry": "retry a disconnected session",
+  "approval-events": "open the recorded session events",
+  "events-type": "filter the visible event types",
+  "events-retry": "retry a disconnected session",
+  "high-recipe": "choose editable task guidance",
+  "high-attempt-choice": "inspect another recorded attempt",
+  "high-drop-confirm": "confirm dropping the selected attempt",
+  "high-helper": "open the helper session",
+  "open-machine-pairing": "navigate to machine enrollment",
+  "inspector-agent": "open an agent session",
+  "review-approval": "open an approval detail screen",
+  "session-events": "open the recorded session events",
+  "pending-banner": "open the session waiting for approval",
+  "settings-nav": "navigate settings sections",
+  "settings-add-machine": "navigate to machine enrollment",
   "tab-*": "navigation between Sessions, Machines and Inbox",
   "tab-agents": "the tree's tab switch",
   "tab-board": "the tree's tab switch",

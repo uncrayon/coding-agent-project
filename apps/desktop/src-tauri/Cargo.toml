@@ -35,6 +35,9 @@ nix = { workspace = true, features = ["process", "signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSURL"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow", "NSApplication"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service.workspace = true

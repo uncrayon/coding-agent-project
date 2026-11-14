@@ -12,7 +12,6 @@ export const isKind = (k: unknown): k is Kind => (KINDS as readonly unknown[]).i
 /** M5 clients read `scope`: `view` exactly for a viewer. */
 export const scopeOf = (kind: Kind): DeviceScope => (kind === "viewer" ? "view" : "full");
 
-/** `approvals_from_phone_only` is on while its row is absent. */
 export const DEFAULT_SETTINGS: UserSettings = { approvals_from_phone_only: true };
 
 /** What each kind holds, sorted by name. `settings` is the phone's alone, so a stolen desktop credential cannot lift the setting. */

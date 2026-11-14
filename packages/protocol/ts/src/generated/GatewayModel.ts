@@ -6,4 +6,8 @@ export type GatewayModel = { id: string, provider: ProviderId,
 /**
  * The provider's key is in the node's secrets.
  */
-available: boolean, price: GatewayPrice | null, };
+available: boolean, price: GatewayPrice | null, display_name?: string, upstream_model?: string, 
+/**
+ * Conservative dollars held before each required-lease request, not its expected charge.
+ */
+required_request_reserve_nanousd?: number, };

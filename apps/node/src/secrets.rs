@@ -3,10 +3,25 @@
 
 use std::path::{Path, PathBuf};
 
-use alethio_protocol::{A2aName, EnvName, McpServerName, ProviderId};
-use rusqlite::OptionalExtension;
+use alethio_protocol::{A2aName, EnvName, McpServerName, ModelCallOutcome, ProviderId, ProviderKeyHealth, ProviderKeyView};
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::outbox::{now_rfc3339, open_db};
+
+#[path = "provider_health.rs"]
+mod provider_health;
+
+#[derive(Clone)]
+pub struct ProviderKeyRevision(String);
+
+pub struct ProviderCredential {
+    pub key: String,
+    pub revision: ProviderKeyRevision,
+}
+
+pub fn provider_response_health(status: u64, body: &serde_json::Value) -> Option<ProviderKeyHealth> {
+    provider_health::response(status, body)
+}
 
 #[derive(Debug)]
 pub struct SecretsError(pub String);
@@ -32,6 +47,34 @@ pub struct ProviderSecrets {
 impl ProviderSecrets {
     pub fn get(&self, provider: &ProviderId) -> Option<String> {
         read(&self.db, &format!("provider/{provider}"))
+    }
+
+    pub fn credential(&self, provider: &ProviderId) -> Option<ProviderCredential> {
+        let mut conn = open_db(&self.db).ok()?;
+        provider_health::init(&conn).ok()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).ok()?;
+        let key: String = tx.query_row("SELECT value FROM secrets WHERE name = ?", [format!("provider/{provider}")], |r| r.get(0)).optional().ok()??;
+        let revision = provider_health::revision(&tx, provider).ok()?;
+        tx.commit().ok()?;
+        Some(ProviderCredential { key, revision: ProviderKeyRevision(revision) })
+    }
+
+    pub fn observe(&self, provider: &ProviderId, revision: &ProviderKeyRevision, status: u64, outcome: ModelCallOutcome, response_health: Option<ProviderKeyHealth>) {
+        let health = if outcome == ModelCallOutcome::UpstreamError { response_health.or_else(|| provider_health::classify(status, outcome)) } else { provider_health::classify(status, outcome) };
+        let Some(health) = health else { return };
+        self.record_health(provider, revision, health);
+    }
+
+    fn record_health(&self, provider: &ProviderId, revision: &ProviderKeyRevision, health: ProviderKeyHealth) {
+        let result = (|| {
+            let conn = open_db(&self.db)?;
+            provider_health::init(&conn)?;
+            provider_health::observe(&conn, provider, &revision.0, health)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })();
+        if result.is_err() {
+            eprintln!("provider health could not be recorded for {provider}");
+        }
     }
 }
 
@@ -86,7 +129,7 @@ pub fn set(db: &Path, name: &str, value: &str) -> Result<(), SecretsError> {
     if !valid_name(name) {
         return Err(SecretsError(format!("secret name must be provider/<id>, mcp/<server>/<VAR> a2a/<agent>/token or github/token, got {name:?}")));
     }
-    let conn = open_db(db).map_err(|e| SecretsError(e.to_string()))?;
+    let mut conn = open_db(db).map_err(|e| SecretsError(e.to_string()))?;
     if let ["a2a", agent, "token"] = name.split('/').collect::<Vec<_>>().as_slice() {
         conn.execute(
             "INSERT INTO a2a_secrets(agent, token, updated_at) VALUES (?, ?, ?) ON CONFLICT(agent) DO UPDATE SET token = excluded.token, updated_at = excluded.updated_at",
@@ -95,12 +138,41 @@ pub fn set(db: &Path, name: &str, value: &str) -> Result<(), SecretsError> {
         .map_err(|e| SecretsError(e.to_string()))?;
         return Ok(());
     }
-    conn.execute(
+    provider_health::init(&conn).map_err(|e| SecretsError(e.to_string()))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| SecretsError(e.to_string()))?;
+    tx.execute(
         "INSERT INTO secrets(name, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         [name, value, &now_rfc3339()],
     )
     .map_err(|e| SecretsError(e.to_string()))?;
+    if let Some(provider) = name.strip_prefix("provider/") {
+        provider_health::reset(&tx, &ProviderId::parse(provider).expect("validated provider name")).map_err(|e| SecretsError(e.to_string()))?;
+    }
+    tx.commit().map_err(|e| SecretsError(e.to_string()))?;
     Ok(())
+}
+
+pub fn delete_provider(db: &Path, provider: &ProviderId) -> Result<(), SecretsError> {
+    let mut conn = open_db(db).map_err(|e| SecretsError(e.to_string()))?;
+    provider_health::init(&conn).map_err(|e| SecretsError(e.to_string()))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| SecretsError(e.to_string()))?;
+    tx.execute("DELETE FROM secrets WHERE name = ?", [format!("provider/{provider}")]).map_err(|e| SecretsError(e.to_string()))?;
+    tx.execute("DELETE FROM provider_key_health WHERE provider = ?", [provider.as_str()]).map_err(|e| SecretsError(e.to_string()))?;
+    tx.commit().map_err(|e| SecretsError(e.to_string()))?;
+    Ok(())
+}
+
+pub fn providers(db: &Path) -> Result<Vec<ProviderKeyView>, SecretsError> {
+    let conn = open_db(db).map_err(|e| SecretsError(e.to_string()))?;
+    provider_health::init(&conn).map_err(|e| SecretsError(e.to_string()))?;
+    let mut stmt = conn.prepare("SELECT substr(name, 10), health FROM secrets LEFT JOIN provider_key_health ON provider = substr(name, 10) WHERE name GLOB 'provider/*' ORDER BY name").map_err(|e| SecretsError(e.to_string()))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).map_err(|e| SecretsError(e.to_string()))?;
+    rows.map(|row| {
+        let (id, health) = row.map_err(|e| SecretsError(e.to_string()))?;
+        let provider = ProviderId::parse(id).map_err(|e| SecretsError(e.to_string()))?;
+        let health = health.and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()).unwrap_or(ProviderKeyHealth::Unchecked);
+        Ok(ProviderKeyView { provider, set: true, health })
+    }).collect()
 }
 
 #[cfg(test)]
@@ -140,6 +212,85 @@ mod tests {
         let db = dir.path().join("node.sqlite");
         open(&db).unwrap();
         assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn provider_key_status_tracks_only_the_current_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("node.sqlite");
+        let id = ProviderId::parse("deepseek").unwrap();
+        set(&db, "provider/deepseek", "old-secret").unwrap();
+        let (provider, _) = open(&db).unwrap();
+        let old = provider.credential(&id).unwrap();
+        let health = || providers(&db).unwrap().into_iter().find(|p| p.provider == id).unwrap().health;
+        assert_eq!(health(), ProviderKeyHealth::Unchecked);
+        provider.observe(&id, &old.revision, 402, ModelCallOutcome::UpstreamError, None);
+        assert_eq!(health(), ProviderKeyHealth::Billing);
+        set(&db, "provider/deepseek", "replacement-secret").unwrap();
+        assert_eq!(health(), ProviderKeyHealth::Unchecked);
+        provider.observe(&id, &old.revision, 401, ModelCallOutcome::UpstreamError, None);
+        assert_eq!(health(), ProviderKeyHealth::Unchecked, "an old request must not flag the replacement key");
+        let current = provider.credential(&id).unwrap();
+        assert_eq!(current.key, "replacement-secret");
+        for (status, expected) in [(401, ProviderKeyHealth::Authentication), (429, ProviderKeyHealth::RateLimited), (503, ProviderKeyHealth::Unavailable)] {
+            provider.observe(&id, &current.revision, status, ModelCallOutcome::UpstreamError, None);
+            assert_eq!(health(), expected);
+        }
+        provider.observe(&id, &current.revision, 200, ModelCallOutcome::Ok, None);
+        assert_eq!(health(), ProviderKeyHealth::Ready);
+        provider.observe(&id, &current.revision, 403, ModelCallOutcome::UpstreamError, provider_response_health(403, &serde_json::json!({"error":{"message":"do not store this provider message", "metadata":{"limit_source":"openrouter_key_limit"}}})));
+        assert_eq!(health(), ProviderKeyHealth::Billing);
+        provider.observe(&id, &current.revision, 403, ModelCallOutcome::UpstreamError, None);
+        assert_eq!(health(), ProviderKeyHealth::Billing, "a generic finish does not replace a specific provider budget flag");
+        provider.observe(&id, &current.revision, 200, ModelCallOutcome::Ok, None);
+        provider.observe(&id, &current.revision, 403, ModelCallOutcome::UpstreamError, provider_response_health(403, &serde_json::json!({"error":{"message":"budget limit exceeded", "metadata":{"limit_source":"invented"}}})));
+        assert_eq!(health(), ProviderKeyHealth::Ready, "human messages and unknown metadata do not classify billing");
+        for outcome in [ModelCallOutcome::RejectedBudget, ModelCallOutcome::RejectedLimit, ModelCallOutcome::RejectedScope, ModelCallOutcome::RejectedRevoked, ModelCallOutcome::RejectedPeer, ModelCallOutcome::GatewayError] {
+            provider.observe(&id, &current.revision, 429, outcome, None);
+            assert_eq!(health(), ProviderKeyHealth::Ready, "local refusal must not flag a provider");
+        }
+        let view = serde_json::to_string(&providers(&db).unwrap()).unwrap();
+        assert_eq!(view, r#"[{"provider":"deepseek","set":true,"health":"ready"}]"#);
+        assert!(!view.contains("secret"));
+        delete_provider(&db, &id).unwrap();
+        assert!(provider.credential(&id).is_none());
+        provider.observe(&id, &current.revision, 402, ModelCallOutcome::UpstreamError, None);
+        assert!(providers(&db).unwrap().is_empty(), "an in-flight result must not restore a deleted key");
+        set(&db, "provider/deepseek", "replacement-secret").unwrap();
+        provider.observe(&id, &current.revision, 401, ModelCallOutcome::UpstreamError, None);
+        assert_eq!(health(), ProviderKeyHealth::Unchecked, "reusing a value still creates a new credential revision");
+    }
+
+    #[test]
+    fn provider_key_delete_is_idempotent_and_preserves_other_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("node.sqlite");
+        set(&db, "provider/deepseek", "deepseek-secret").unwrap();
+        set(&db, "provider/openrouter", "openrouter-secret").unwrap();
+        set(&db, "mcp/tickets/TICKET_SECRET", "ticket-secret").unwrap();
+        let id = ProviderId::parse("deepseek").unwrap();
+        delete_provider(&db, &id).unwrap();
+        delete_provider(&db, &id).unwrap();
+        assert_eq!(names(&db), ["mcp/tickets/TICKET_SECRET", "provider/openrouter"]);
+        let (provider, mcp) = open(&db).unwrap();
+        assert_eq!(provider.get(&ProviderId::parse("openrouter").unwrap()).as_deref(), Some("openrouter-secret"));
+        assert_eq!(mcp.get(&McpServerName::parse("tickets").unwrap(), &EnvName::parse("TICKET_SECRET").unwrap()).as_deref(), Some("ticket-secret"));
+    }
+
+    #[test]
+    fn legacy_saved_keys_start_unchecked_without_being_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("node.sqlite");
+        let conn = open_db(&db).unwrap();
+        conn.execute("INSERT INTO secrets(name,value,updated_at) VALUES ('provider/deepseek','legacy-secret','before-health')", []).unwrap();
+        let id = ProviderId::parse("deepseek").unwrap();
+        assert_eq!(providers(&db).unwrap()[0].health, ProviderKeyHealth::Unchecked);
+        let (provider, _) = open(&db).unwrap();
+        let credential = provider.credential(&id).unwrap();
+        assert_eq!(credential.key, "legacy-secret");
+        provider.observe(&id, &credential.revision, 402, ModelCallOutcome::UpstreamError, None);
+        assert_eq!(providers(&db).unwrap()[0].health, ProviderKeyHealth::Billing);
+        assert_eq!(conn.query_row("SELECT updated_at FROM secrets WHERE name='provider/deepseek'", [], |r| r.get::<_, String>(0)).unwrap(), "before-health");
     }
 
     #[test]

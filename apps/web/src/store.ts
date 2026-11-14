@@ -30,6 +30,8 @@ export interface RawRow {
   type: string;
   unknown: boolean;
   actor: string;
+  ts: string;
+  event: Event;
 }
 
 export interface StreamState {
@@ -74,7 +76,7 @@ const actorLabel = (a: Actor) => (ACTOR[a.kind] as (a: Actor) => string)(a);
 
 function row(e: Event): RawRow {
   const unknown = e.type === "unknown";
-  return { seq: e.seq, eid: e.eid, type: unknown ? e.payload.original_type : e.type, unknown, actor: actorLabel(e.actor) };
+  return { seq: e.seq, eid: e.eid, type: unknown ? e.payload.original_type : e.type, unknown, actor: actorLabel(e.actor), ts: e.ts, event: e };
 }
 
 /** Applies one stream frame. Pure, so the browser and the tests share it. */

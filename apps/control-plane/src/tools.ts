@@ -144,6 +144,7 @@ export const SPAWN = obj({
   harness: opt(str({ pattern: /^[a-z][a-z0-9-]{0,63}$/ })),
   model: opt(str({ min: 1, max: 128 })),
   effort: opt(enm(["low", "medium", "high", "max"] as const)),
+  funding: opt(enm(["inherit", "api", "openai_subscription"] as const, "inherit your immediate parent source, or explicitly choose an authorized source; API helpers require budget.nanousd")),
   workspace: req(enm(["fork", "share"] as const, "fork: its own copy of your files; share: your worktree")),
   brief: req(brief),
   budget: opt(budget),
@@ -155,6 +156,7 @@ export type Criterion = SpawnArgs["brief"]["acceptance"][number];
 export type BriefArgs = SpawnArgs["brief"];
 
 const ARGS = {
+  agents__catalog: obj({}),
   agents__spawn: SPAWN,
   agents__wait: obj({ agents: req(list(agentName, { min: 1, max: 32 })), timeout_ms: opt(waitMs) }),
   agents__status: obj({ agents: opt(list(agentName, { max: 32 })) }),
@@ -193,6 +195,7 @@ export type ToolName = keyof typeof ARGS;
 export type ArgsOf<T extends ToolName> = ReturnType<(typeof ARGS)[T]["parse"]>;
 
 const DESCRIPTIONS: Record<Exclude<ToolName, "a2a__reply">, string> = {
+  agents__catalog: "List exact harness/model/funding combinations on allowed machines, their availability and the authorized API helper allowance. Call this before spawning; use these names exactly.",
   agents__spawn: "Start a child agent on any harness with a brief. The brief needs a goal, acceptance criteria and a report format; its result is checked against the criteria.",
   agents__wait: "Wait until the named children finish, for at most timeout_ms. Returns each finished child's result and verdict, and the names still pending; call again until none are.",
   agents__status: "The state, spend and result of the named agents, or of your children.",

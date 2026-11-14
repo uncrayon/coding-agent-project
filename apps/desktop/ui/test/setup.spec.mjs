@@ -35,9 +35,9 @@ test("login views reach desktop_status", async (ctx) => {
   assert.equal(await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]), "signed_in");
   assert.equal(await page.locator("#logins-section").isVisible(), true);
   assert.equal(await row(page).getAttribute("data-state"), "signed_in");
-  assert.equal(await page.locator("#h-logins").textContent(), "Your logins");
-  assert.equal(await row(page).locator("h3").innerText(), ctx.labels.openai.title);
-  assert.equal(await row(page).locator("p").first().innerText(), "Signed in. Used by codex, pi and dsh.");
+  assert.equal(await page.locator("#h-logins").textContent(), "Subscriptions");
+  assert.equal(await row(page).locator("h3").innerText(), "ChatGPT subscription");
+  assert.equal(await row(page).locator("p").first().innerText(), "Signed in. Used by Codex, Pi and DeepSeek Harness.");
   await ctx.shot(page, "signed_in");
 });
 
@@ -45,7 +45,7 @@ test("signed out shows the intro, the sandbox note and a sign-in button that is 
   const page = await ctx.page();
   assert.equal(await show(ctx, page, [login()]), "signed_out");
   const L = ctx.labels.openai;
-  assert.equal(await row(page).locator("p").first().innerText(), L.intro.replace("{used_by}", "codex, pi and dsh"));
+  assert.equal(await row(page).locator("p").first().innerText(), L.intro.replace("{used_by}", "Codex, Pi and DeepSeek Harness"));
   const note = await text(page, "login-openai-sandbox-note");
   assert.ok(note.startsWith("While you are signed in, every session on this computer runs in a sandbox. Agents cannot read your SSH keys, npm token or gh login, so git push over SSH and private package installs fail inside a session."), note);
   assert.ok(note.endsWith("If agents ran here before without it, restart this computer first."), note);
@@ -237,7 +237,7 @@ test("manage opens manage_url through the opener and the window never leaves its
   assert.equal(page.url(), before);
   assert.equal(await page.locator("a").count(), 0, "no anchor can navigate the window");
   assert.equal((await page.content()).includes(ctx.labels.openai.manage_url), false, "the address is the shell's, not the page's");
-  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[href],[src],[action]")].map((e) => e.getAttribute("href") ?? e.getAttribute("src") ?? e.getAttribute("action"))), ["setup.css", "setup.js"]);
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[href],[src],[action]")].map((e) => e.getAttribute("href") ?? e.getAttribute("src") ?? e.getAttribute("action"))), ["appearance.js", "setup.css", "setup.js"]);
 });
 
 test("sandbox_failed offers Check", async (ctx) => {
@@ -272,4 +272,306 @@ test("unsandboxed sessions disable the sign-in and offer Stop them", async (ctx)
   await show(ctx, page, [login({ unsandboxed_live: 0 })]);
   assert.equal(await page.locator(id("login-openai-sign-in")).isDisabled(), false, "the box stays ticked and the button comes back when none are left");
   ctx.facts.unsandboxed_stop = true;
+});
+
+test("Settings shows one category and preserves the API key draft and focus across polls", async (ctx) => {
+  const page = await ctx.page();
+  await page.locator('[data-provider="deepseek"]').getByRole("button", { name: "Add key", exact: true }).click();
+  await page.locator(id("key-input")).fill("draft-not-a-real-key");
+  await page.evaluate(() => poll());
+  assert.equal(await page.locator(id("key-input")).inputValue(), "draft-not-a-real-key");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "key");
+  assert.equal(await page.locator("#connections-page").isVisible(), true);
+  assert.equal(await page.locator("#computer-page").isVisible(), false);
+  await page.getByRole("button", { name: "This computer", exact: true }).click();
+  await page.locator("#computer-page").waitFor();
+  assert.equal(await page.locator("#computer-page").isVisible(), true);
+  assert.equal(await page.locator("#connections-page").isVisible(), false);
+  assert.equal(await page.locator("#title").innerText(), "This computer");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await page.locator("#connections-page").waitFor();
+  assert.equal(await page.locator(id("key-input")).inputValue(), "draft-not-a-real-key");
+  await ctx.shot(page, "settings-connections");
+});
+
+test("Settings opens fixed app sections and Back to tasks without another window", async (ctx) => {
+  const page = await ctx.page();
+  for (const [name, section] of [["Machines", "machines"], ["Permissions", "permissions"], ["Appearance", "general"]]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    assert.deepEqual((await callsOf(page, "open_app_settings")).at(-1).args, { section });
+  }
+  await page.locator(id("open-main")).click();
+  assert.equal((await callsOf(page, "open_main")).length, 1);
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+});
+
+test("leaving with an unsaved API key offers keep or explicit discard", async (ctx) => {
+  const page = await ctx.page();
+  await page.locator('[data-provider="deepseek"]').getByRole("button", { name: "Add key", exact: true }).click();
+  await page.locator(id("key-input")).fill("draft-not-a-real-key");
+  await page.locator(id("open-main")).click();
+  assert.equal((await callsOf(page, "open_main")).length, 0);
+  await page.locator(id("settings-keep-editing")).click();
+  assert.equal(await page.locator(id("key-input")).inputValue(), "draft-not-a-real-key");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "key");
+  await page.locator(id("open-main")).click();
+  await page.locator(id("settings-discard-key")).click();
+  assert.equal(await page.locator(id("key-input")).inputValue(), "");
+  assert.equal((await callsOf(page, "open_main")).length, 1);
+});
+
+test("subscription readiness completes first run once without phone pairing or an API key", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]);
+  assert.equal(await page.locator("#settings-navigation").isVisible(), false);
+  assert.equal(await page.locator(id("lan-toggle")).isVisible(), false);
+  assert.equal(await page.locator("#keys-section").isVisible(), false);
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+  await page.evaluate(() => { window.__mock.status.onboarding = { complete: false, ready: true }; });
+  await page.evaluate(() => poll());
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+  assert.equal((await callsOf(page, "pair_phone")).length, 0);
+  assert.equal((await callsOf(page, "set_provider_key")).length, 0);
+  assert.equal(await text(page, "onboarding-state"), "Ready. Opening your tasks…");
+  await ctx.shot(page, "first-run-ready");
+});
+
+test("a ready first-run guide waits for an API key draft to be cleared", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]);
+  await page.getByRole("button", { name: "Use an API key instead ›", exact: true }).click();
+  await page.locator(id("key-input")).fill("draft-not-a-real-key");
+  await page.evaluate(() => { window.__mock.status.onboarding.ready = true; });
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+  await page.locator("#key-cancel").click();
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+});
+
+test("first run does not navigate away during an active consent or sign-in", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await show(ctx, page, [login()]);
+  await page.locator(id("login-openai-consent")).check();
+  await page.evaluate(() => { window.__mock.status.onboarding.ready = true; });
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+  await page.evaluate(() => { window.__mock.holds.chatgpt_sign_in = true; });
+  await page.locator(id("login-openai-sign-in")).click();
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+  await page.evaluate(() => window.__release("chatgpt_sign_in", { t: "done" }));
+  await page.locator(id("onboarding-state")).filter({ hasText: "Opening your tasks" }).waitFor();
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+});
+
+test("everyday Settings stays open when a subscription is ready", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]);
+  await page.evaluate(() => { window.__mock.status.onboarding.ready = true; });
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+  assert.equal(await page.locator("#title").innerText(), "Connections");
+});
+
+test("first-run opening failure is visible and retries only when requested", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await page.evaluate(() => {
+    window.__mock.replies.finish_onboarding = { __throw: "Computer is still connecting." };
+    window.__mock.status.onboarding.ready = true;
+  });
+  await page.evaluate(() => poll());
+  await page.locator("#onboarding-retry").waitFor();
+  assert.equal(await text(page, "onboarding-state"), "Computer is still connecting.");
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+  await page.evaluate(() => { window.__mock.replies.finish_onboarding = null; });
+  await page.locator("#onboarding-retry").click();
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 2);
+});
+
+test("chosen view-only access opens the task list without requesting a model connection", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await page.evaluate(() => {
+    window.__mock.status.credential = { t: "view", reason: { t: "chosen" } };
+    window.__mock.status.onboarding.ready = true;
+  });
+  await page.evaluate(() => poll());
+  assert.equal(await page.locator("#guide-title").innerText(), "View your tasks.");
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+  assert.equal((await callsOf(page, "set_provider_key")).length, 0);
+});
+
+test("Settings categories and back control remain reachable in a 640 by 480 window", async (ctx) => {
+  const page = await ctx.page();
+  await page.setViewportSize({ width: 640, height: 480 });
+  for (const name of ["Connections", "This computer", "Phone & access"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    await page.waitForFunction((heading) => document.getElementById("title").textContent === heading, name);
+    assert.equal(await page.locator("#title").innerText(), name);
+  }
+  const back = await page.locator(id("open-main")).boundingBox();
+  assert.ok(back && back.y >= 0 && back.y + back.height <= 480, JSON.stringify(back));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await ctx.shot(page, "settings-small");
+});
+
+test("saving an API key sends only the named native request and clears the field", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => { window.__mock.replies.set_provider_key = { t: "saved", provider: "deepseek" }; });
+  await page.locator('[data-provider="deepseek"]').getByRole("button", { name: "Add key", exact: true }).click();
+  await page.locator(id("key-input")).fill("not-a-real-provider-key");
+  await page.locator(id("key-save")).click();
+  await page.locator("#key-result").filter({ hasText: "Key saved for deepseek." }).waitFor();
+  assert.deepEqual((await callsOf(page, "set_provider_key")).map((c) => c.args), [{ req: { provider: "deepseek", key: "not-a-real-provider-key" } }]);
+  assert.equal(await page.locator(id("key-input")).inputValue(), "");
+  assert.equal((await page.locator("body").innerText()).includes("not-a-real-provider-key"), false);
+  assert.equal(await page.locator("#key-result").innerText(), "Key saved for deepseek.");
+});
+
+test("saved provider cards expose health and write-only replacement with confirmed deletion", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => { window.__mock.status.keys = [{ provider: "deepseek", set: true, health: "billing" }, { provider: "openrouter", set: false, health: "unchecked" }]; });
+  await page.evaluate(() => poll());
+  const deepseek = page.locator('[data-testid="provider-card"][data-provider="deepseek"]');
+  const openrouter = page.locator('[data-testid="provider-card"][data-provider="openrouter"]');
+  assert.equal(await deepseek.getByText("Billing needs attention", { exact: true }).count(), 1);
+  assert.equal(await openrouter.getByText("No key saved", { exact: true }).count(), 1);
+  assert.equal(await page.locator(id("key-input")).isVisible(), false);
+  await deepseek.getByRole("button", { name: "Update key", exact: true }).click();
+  assert.equal(await page.locator(id("key-input")).inputValue(), "");
+  assert.equal(await page.locator(id("key-input")).getAttribute("type"), "password");
+  assert.equal(await page.getByRole("button", { name: /reveal|copy key|show key/i }).count(), 0);
+  await page.locator("#key-cancel").click();
+  await deepseek.getByRole("button", { name: "Delete key", exact: true }).click();
+  assert.equal((await callsOf(page, "delete_provider_key")).length, 0);
+  await deepseek.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal((await callsOf(page, "delete_provider_key")).length, 0);
+  await deepseek.getByRole("button", { name: "Delete key", exact: true }).click();
+  await page.evaluate(() => { window.__mock.replies.delete_provider_key = { t: "deleted", provider: "deepseek" }; window.__mock.status.keys[0] = { provider: "deepseek", set: false, health: "unchecked" }; });
+  await deepseek.getByTestId("key-delete-confirm").click();
+  await page.getByText("DeepSeek key deleted.", { exact: true }).waitFor();
+  assert.deepEqual((await callsOf(page, "delete_provider_key")).map((call) => call.args), [{ req: { provider: "deepseek" } }]);
+  await deepseek.getByRole("button", { name: "Add key", exact: true }).waitFor();
+  await ctx.shot(page, "provider-keys");
+});
+
+test("provider deletion failure keeps controls available and does not invent missing state", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => { window.__mock.status.keys = [{ provider: "deepseek", set: true, health: "ready" }]; window.__mock.replies.delete_provider_key = { t: "rejected", reason: "Could not delete provider key." }; });
+  await page.evaluate(() => poll());
+  await page.getByRole("button", { name: "Delete key", exact: true }).click();
+  await page.getByTestId("key-delete-confirm").click();
+  await page.getByText("Could not delete provider key.", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Key active", { exact: true }).count(), 1);
+  assert.equal(await page.getByTestId("key-delete-confirm").isEnabled(), true);
+});
+
+test("first-run credential recovery stays visible and preserves the entered code during polling", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await page.evaluate(() => {
+    window.__mock.status.credential = { t: "needs_code", reason: "Connect this computer with a code." };
+    window.__mock.status.onboarding.ready = false;
+  });
+  await page.evaluate(() => poll());
+  await page.locator(id("claim-code-input")).fill("1234 567");
+  await page.evaluate(() => poll());
+  assert.equal(await page.locator("#credential-section").isVisible(), true);
+  assert.equal(await page.locator(id("claim-code-input")).inputValue(), "1234 567");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "claim-code");
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+});
+
+test("pending sign-out blocks Back and app Settings navigation and preserves a failure", async (ctx) => {
+  const page = await ctx.page();
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]);
+  await page.evaluate(() => { window.__mock.holds.chatgpt_sign_out = true; });
+  await page.locator(id("login-openai-sign-out")).click();
+  await page.locator(id("login-openai-sign-out-confirm")).click();
+  await page.locator(id("open-main")).click();
+  await page.getByRole("button", { name: "Appearance", exact: true }).click();
+  assert.equal((await callsOf(page, "open_main")).length, 0);
+  assert.equal((await callsOf(page, "open_app_settings")).length, 0);
+  await page.evaluate(() => window.__reject("chatgpt_sign_out", "Sign-out could not reach this computer."));
+  await page.locator(id("login-error")).filter({ hasText: "Sign-out could not reach this computer." }).waitFor();
+  assert.equal(await page.locator("#connections-page").isVisible(), true);
+  await page.locator(id("open-main")).click();
+  assert.equal((await callsOf(page, "open_main")).length, 1);
+});
+
+test("first run cannot auto-finish during sign-out or hide its error", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]);
+  await page.evaluate(() => { window.__mock.holds.chatgpt_sign_out = true; });
+  await page.locator(id("login-openai-sign-out")).click();
+  await page.locator(id("login-openai-sign-out-confirm")).click();
+  await page.evaluate(() => { window.__mock.status.onboarding.ready = true; });
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+  await page.evaluate(() => window.__reject("chatgpt_sign_out", "Sign-out failed; try again."));
+  await page.locator(id("login-error")).filter({ hasText: "Sign-out failed; try again." }).waitFor();
+  await page.evaluate(() => poll());
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+  await page.locator("#onboarding-retry").click();
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+});
+
+test("the first-run frame is neutral until native connection status is available", async (ctx) => {
+  const page = await ctx.page("#onboarding", true);
+  assert.equal(await page.locator("#settings-navigation").isVisible(), false);
+  assert.equal(await page.locator("#keys-section").isVisible(), false);
+  assert.equal(await page.locator("#credential-section").isVisible(), false);
+  assert.equal(await text(page, "onboarding-state"), "Checking connections on this computer…");
+  await page.evaluate((offer) => {
+    window.__mock.status.logins = [offer];
+    window.__mock.holds.desktop_status = false;
+    window.__release("desktop_status", JSON.parse(JSON.stringify(window.__mock.status)));
+  }, login({ state: "signed_in", sign_out_offered: true }));
+  await row(page).waitFor();
+  assert.equal(await page.locator("#keys-section").isVisible(), false);
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 0);
+});
+
+test("an existing first-run retry cannot clear a pending sign-out action", async (ctx) => {
+  const page = await ctx.page("#onboarding");
+  await show(ctx, page, [login({ state: "signed_in", sign_out_offered: true })]);
+  await page.evaluate(() => {
+    window.__mock.replies.finish_onboarding = { __throw: "Computer is still connecting." };
+    window.__mock.status.onboarding.ready = true;
+  });
+  await page.evaluate(() => poll());
+  await page.locator("#onboarding-retry").waitFor();
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+  await page.evaluate(() => { window.__mock.holds.chatgpt_sign_out = true; });
+  await page.locator(id("login-openai-sign-out")).click();
+  await page.locator(id("login-openai-sign-out-confirm")).click();
+  await page.locator("#onboarding-retry").evaluate((button) => button.dispatchEvent(new Event("click", { bubbles: true })));
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+  assert.equal(await page.locator("#onboarding-retry").isDisabled(), true);
+  await page.evaluate(() => window.__reject("chatgpt_sign_out", "Sign-out is still unavailable."));
+  await page.locator(id("login-error")).filter({ hasText: "Sign-out is still unavailable." }).waitFor();
+  assert.equal(await page.locator("#onboarding-retry").isEnabled(), true);
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 1);
+  await page.evaluate(() => { window.__mock.replies.finish_onboarding = null; });
+  await page.locator("#onboarding-retry").click();
+  assert.equal((await callsOf(page, "finish_onboarding")).length, 2);
+});
+
+test("saved light appearance is applied before desktop status resolves", async (ctx) => {
+  const page = await ctx.page("?theme=light#connections", true);
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(241, 245, 246)");
+  await page.evaluate(() => { window.__mock.status.appearance.theme = "light"; window.__release("desktop_status", window.__mock.status); });
+  await page.locator("#header-status").filter({ hasText: "This computer is connected" }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+});
+
+test("system appearance follows OS changes while native status is still pending", async (ctx) => {
+  const page = await ctx.page("?theme=system#connections", true);
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  assert.equal((await calls(page)).length, 0);
 });

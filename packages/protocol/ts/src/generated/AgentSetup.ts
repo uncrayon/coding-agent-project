@@ -28,4 +28,4 @@ brief_md: string | null, checks: Array<FileCheck>, limits: SessionLimits, floor:
 /**
  * Profile deny rules of this session and every ancestor, nearest first.
  */
-deny: Array<ToolRule>, tools: Array<NativeTool>, };
+deny: Array<ToolRule>, tools: Array<NativeTool>, required_api_lease?: boolean, };

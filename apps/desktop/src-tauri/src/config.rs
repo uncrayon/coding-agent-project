@@ -5,6 +5,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme { #[default] Dark, Light, System }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Appearance { pub theme: Theme }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopConfig {
     /// Chosen free at first launch, then kept, so the webview's origin and cookie stay valid.
@@ -21,7 +29,13 @@ pub struct DesktopConfig {
     /// 32 random hex characters, written once: names the desktop credential's store item.
     #[serde(default)]
     pub install_id: String,
+    #[serde(default = "completed_before_onboarding")]
+    pub onboarding_complete: bool,
+    #[serde(default)]
+    pub appearance: Appearance,
 }
+
+fn completed_before_onboarding() -> bool { true }
 
 impl DesktopConfig {
     /// Reads the file, or creates it with a port from `pick_port` when it is absent. A file that
@@ -30,7 +44,7 @@ impl DesktopConfig {
     pub fn load_or_create(path: &Path, pick_port: impl FnOnce() -> io::Result<u16>) -> io::Result<Self> {
         let mut c = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => DesktopConfig { port: pick_port()?, lan: false, pairing_epoch: 0, view_only: false, install_id: String::new() },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => DesktopConfig { port: pick_port()?, lan: false, pairing_epoch: 0, view_only: false, install_id: String::new(), onboarding_complete: false, appearance: Appearance::default() },
             Err(e) => return Err(e),
         };
         if c.install_id.is_empty() || !path.exists() {
@@ -63,6 +77,7 @@ mod tests {
         let p = d.path().join("desktop.json");
         let a = DesktopConfig::load_or_create(&p, || Ok(41234)).unwrap();
         assert_eq!((a.port, a.lan, a.pairing_epoch, a.view_only), (41234, false, 0, false));
+        assert!(!a.onboarding_complete);
         assert!(a.install_id.len() == 32 && a.install_id.bytes().all(|b| b.is_ascii_hexdigit()), "{}", a.install_id);
         let b = DesktopConfig::load_or_create(&p, || panic!("port picked twice")).unwrap();
         assert_eq!(a, b);
@@ -75,6 +90,7 @@ mod tests {
         std::fs::write(&p, r#"{"port":4000,"lan":true,"pairing_epoch":2}"#).unwrap();
         let a = DesktopConfig::load_or_create(&p, || panic!("no port pick")).unwrap();
         assert_eq!((a.port, a.lan, a.pairing_epoch, a.view_only), (4000, true, 2, false));
+        assert!(a.onboarding_complete, "existing installations do not repeat first run");
         assert_eq!(a.install_id.len(), 32);
         assert_eq!(DesktopConfig::load_or_create(&p, || panic!()).unwrap().install_id, a.install_id);
     }
@@ -85,5 +101,22 @@ mod tests {
         let p = d.path().join("desktop.json");
         std::fs::write(&p, "{not json").unwrap();
         assert!(DesktopConfig::load_or_create(&p, || Ok(1)).is_err());
+    }
+
+    #[test]
+    fn appearance_defaults_to_dark_and_round_trips_only_supported_preferences() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("desktop.json");
+        std::fs::write(&p, r#"{"port":4000,"install_id":"existing"}"#).unwrap();
+        let mut config = DesktopConfig::load_or_create(&p, || panic!()).unwrap();
+        assert_eq!(config.appearance, Appearance { theme: Theme::Dark });
+        for theme in [Theme::Light, Theme::System, Theme::Dark] {
+            config.appearance = Appearance { theme };
+            config.save(&p).unwrap();
+            assert_eq!(DesktopConfig::load_or_create(&p, || panic!()).unwrap().appearance, Appearance { theme });
+        }
+        for invalid in [r#"{"theme":"sepia"}"#, r#"{"theme":"dark","command":"set_lan"}"#, r#"{}"#] {
+            assert!(serde_json::from_str::<Appearance>(invalid).is_err(), "{invalid}");
+        }
     }
 }

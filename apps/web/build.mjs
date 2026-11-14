@@ -29,6 +29,8 @@ const FONTS = [
   ["@fontsource/instrument-sans", "instrument-sans-latin-500-normal.woff2"],
   ["@fontsource/instrument-sans", "instrument-sans-latin-600-normal.woff2"],
   ["@fontsource/ibm-plex-mono", "ibm-plex-mono-latin-400-normal.woff2"],
+  ["@fontsource/ibm-plex-mono", "ibm-plex-mono-latin-500-normal.woff2"],
+  ["@fontsource/ibm-plex-mono", "ibm-plex-mono-latin-600-normal.woff2"],
 ];
 
 rmSync(dist, { recursive: true, force: true });

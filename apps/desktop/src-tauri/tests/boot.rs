@@ -12,6 +12,113 @@ use alethio_desktop::sidecar::RestartPolicy;
 use alethio_desktop::supervisor::{SidecarSpec, Sink, Supervisor};
 use alethio_protocol::{LinkState, RunState, SidecarName, SidecarView};
 use common::*;
+
+fn ready_harness(models: &[&str]) -> alethio_protocol::HarnessInfo {
+    serde_json::from_value(serde_json::json!({
+        "id":"codex", "version":"1", "adapter_version":"1", "models":models,
+        "efforts":[], "state":"ready", "detail":null,
+        "approval_model":"escalation_only", "auth":"gateway_api_key"
+    })).unwrap()
+}
+
+fn product() -> alethio_protocol::ProductInfo {
+    alethio_protocol::ProductInfo { name: "Alethio".into(), identifier: "dev.alethio.test".into(), version: "0".into() }
+}
+
+#[test]
+fn appearance_is_shared_by_settings_and_persists_across_relaunch() {
+    use alethio_desktop::config::{Appearance, Theme};
+    let f = Fixture::new();
+    let app = f.app();
+    app.boot(&Recorder::default()).unwrap();
+    assert_eq!(app.appearance(), Appearance { theme: Theme::Dark });
+    app.set_appearance(Appearance { theme: Theme::Light }).unwrap();
+    assert_eq!(app.appearance(), Appearance { theme: Theme::Light });
+    quit_and_check(&app);
+    drop(app);
+    let again = f.app();
+    again.boot(&Recorder::default()).unwrap();
+    assert_eq!(again.appearance(), Appearance { theme: Theme::Light });
+    quit_and_check(&again);
+}
+
+#[test]
+fn a_refused_appearance_save_keeps_the_current_theme_in_memory() {
+    use alethio_desktop::config::{Appearance, Theme};
+    let f = Fixture::new();
+    let app = f.app();
+    app.boot(&Recorder::default()).unwrap();
+    let path = app.dirs.config_file();
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(app.set_appearance(Appearance { theme: Theme::Light }).is_err());
+    assert_eq!(app.appearance(), Appearance { theme: Theme::Dark });
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, saved).unwrap();
+    quit_and_check(&app);
+}
+
+#[test]
+fn a_subscription_without_api_keys_or_phone_completes_first_run_and_relaunches_to_tasks() {
+    let f = Fixture::new();
+    std::fs::write(f.fake("logins-status"), r#"{"storage":"keychain","any_on":true,"logins":[{"provider":"openai","state":"signed_in","off":false,"sign_out_offered":true,"unsandboxed_live":0}]}"#).unwrap();
+    let app = f.app();
+    let w = Recorder::default();
+    app.boot(&w).unwrap();
+    assert!(w.opened.lock().unwrap()[0].1);
+    assert!(!app.onboarding_complete());
+    let not_ready = app.desktop_status(product());
+    assert!(app.finish_onboarding(&not_ready).is_err());
+    assert!(!app.onboarding_complete());
+    wait_for("node link", Duration::from_secs(5), || state(&app).node.state == LinkState::Connected);
+    app.status.update(|s| s.harnesses = vec![ready_harness(&[])]);
+    wait_for("subscription supports the ready harness", Duration::from_secs(10), || app.desktop_status(product()).logins.iter().any(|l| !l.used_by.is_empty()));
+    let status = app.desktop_status(product());
+    assert!(status.keys.iter().all(|key| !key.set));
+    assert!(app.onboarding_ready(&status));
+    app.finish_onboarding(&status).unwrap();
+    assert!(app.onboarding_complete());
+    quit_and_check(&app);
+    drop(app);
+
+    let again = f.app();
+    let w = Recorder::default();
+    again.boot(&w).unwrap();
+    assert!(!w.opened.lock().unwrap()[0].1, "completed setup goes to Tasks without a phone or API key");
+    quit_and_check(&again);
+}
+
+#[test]
+fn an_interrupted_first_run_remains_incomplete_and_an_api_key_needs_a_matching_ready_model() {
+    let f = Fixture::new();
+    std::fs::write(f.res.join("gateway-profile.json"), r#"{"models":[{"id":"deepseek-flash","provider":"deepseek"}]}"#).unwrap();
+    std::fs::write(f.fake("keys"), r#"[{"provider":"deepseek","set":true,"health":"unchecked"}]"#).unwrap();
+    let app = f.app();
+    app.boot(&Recorder::default()).unwrap();
+    wait_for("node link", Duration::from_secs(5), || state(&app).node.state == LinkState::Connected);
+    app.status.update(|s| s.harnesses = vec![ready_harness(&["deepseek-flash"])]);
+    let mut status = app.desktop_status(product());
+    assert!(app.onboarding_ready(&status));
+    status.harnesses[0].models = vec!["another-model".into()];
+    assert!(!app.onboarding_ready(&status));
+    status.harnesses[0].models = vec!["deepseek-flash".into()];
+    status.keys.iter_mut().for_each(|key| key.set = key.provider.as_str() == "openrouter");
+    assert!(!app.onboarding_ready(&status));
+    let alethio_protocol::CredentialView::Full { device, .. } = status.credential else { panic!("fixture has full access") };
+    status.credential = alethio_protocol::CredentialView::View { device: device.clone(), reason: alethio_protocol::ViewReason::Chosen };
+    assert!(app.onboarding_ready(&status), "an explicitly chosen viewer can browse Tasks without a model");
+    status.credential = alethio_protocol::CredentialView::View { device, reason: alethio_protocol::ViewReason::NoSecretStore { detail: "locked".into() } };
+    assert!(!app.onboarding_ready(&status), "credential recovery is not silently marked complete");
+    quit_and_check(&app);
+    drop(app);
+
+    let again = f.app();
+    let w = Recorder::default();
+    again.boot(&w).unwrap();
+    assert!(w.opened.lock().unwrap()[0].1, "interrupted setup remains in the guide");
+    quit_and_check(&again);
+}
 #[test]
 fn boot_starts_both_sidecars_enrolls_once_and_opens_the_windows() {
     let f = Fixture::new();
@@ -24,7 +131,7 @@ fn boot_starts_both_sidecars_enrolls_once_and_opens_the_windows() {
     let opened = w.opened.lock().unwrap().clone();
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].0, "cp://localhost/", "the main window loads the shell's scheme, with no code in its URL");
-    assert!(opened[0].1, "first launch opens the setup window");
+    assert!(opened[0].1, "first launch opens the guide in main");
     assert!(std::fs::read_link(app.dirs.harness.join("codex")).is_ok_and(|t| t == f.res.join("harness/codex")));
     assert!(app.dirs.work.join("repos/scratch/.git").is_dir());
     for d in app.dirs.all() {

@@ -27,7 +27,6 @@ export interface NodeRow {
 
 export interface Need {
   harness: HarnessId;
-  /** Recorded for the user; plays no part in eligibility (§1.6). */
   model: string;
   provider: WorkspaceProviderId;
   /** A node the request or the workspace names; it is chosen when capable and allowed, online or not. */
@@ -40,6 +39,7 @@ export interface Need {
   agents?: boolean;
   /** M5.2: absent is the gateway. A login source is placed only where the harness offers it signed in. */
   source?: ModelSource;
+  cappedApi?: boolean;
 }
 
 export type Placed =
@@ -53,6 +53,20 @@ const LOGIN_ROW = (n: NodeRow, need: Need) => {
   const login = loginOf(need.source);
   return login !== null && offerRefusal(n, need.harness, login, need.model) !== null;
 };
+export function apiRefusal(n: NodeRow, harness: string, model: string): string | null {
+  const caps = n.caps;
+  if (!caps || !["agents", "leases", "mixed_funding_v1"].every((f) => caps.features?.includes(f))) return "node_upgrade_required";
+  const h = caps.harnesses.find((h) => h.id === harness);
+  if (!h || h.state !== "ready") return "harness_not_ready";
+  if (!h.models.includes(model)) return "model_not_supported_by_harness";
+  const route = caps.gateway.models.find((m) => m.id === model);
+  if (!route) return "model_not_configured";
+  if (!route.available) return "provider_key_missing";
+  if (!route.price) return "model_price_missing";
+  if (route.required_request_reserve_nanousd === undefined || !Number.isSafeInteger(route.required_request_reserve_nanousd) || route.required_request_reserve_nanousd <= 0) return "request_reserve_unavailable";
+  return null;
+}
+
 const harnessOf = (n: NodeRow, need: Need) => n.caps?.harnesses.find((h) => h.id === need.harness);
 const workspaceOf = (n: NodeRow, need: Need) => (n.caps ? (n.caps.workspaces ?? IMPLIED).find((w) => w.provider === need.provider) : undefined);
 
@@ -69,6 +83,7 @@ const CHECKS: readonly [IneligibleWhy, (n: NodeRow, need: Need) => boolean][] = 
   ["harness_not_ready", (n, need) => harnessOf(n, need) !== undefined && harnessOf(n, need)!.state !== "ready"],
   // IneligibleWhy has no value for a login; the refusal in words is firstRefusal's (logins.ts).
   ["harness_not_ready", LOGIN_ROW],
+  ["harness_not_ready", (n, need) => need.cappedApi === true && apiRefusal(n, need.harness, need.model) !== null],
   ["workspace_missing", (n, need) => n.caps !== null && !workspaceOf(n, need)],
   ["workspace_not_ready", (n, need) => workspaceOf(n, need) !== undefined && !workspaceOf(n, need)!.ready],
   ["offline", (n) => !n.online],

@@ -57,6 +57,15 @@ fn env(l: &Launch, k: &str) -> Option<String> {
 }
 
 #[test]
+fn claude_shell_scratch_uses_the_session_temp_directory() {
+    let wt = tempfile::tempdir().unwrap();
+    let l = run("claude-code", None, wt.path(), ProxyEnv::Keep).0.unwrap();
+    assert_eq!(env(&l, "CLAUDE_CODE_TMPDIR").as_deref(), Some("/home/s/tmp"));
+    assert_eq!(env(&l, "CLAUDE_CODE_TMPDIR"), env(&l, "TMPDIR"));
+    assert_eq!(env(&l, "TMPPREFIX").as_deref(), Some("/home/s/tmp/zsh"));
+}
+
+#[test]
 fn each_profile_env_is_allowlist_plus_profile_only_and_token_only_where_allowed() {
     let wt = tempfile::tempdir().unwrap();
     for h in ["claude-code", "codex", "dsh", "pi"] {
@@ -183,6 +192,12 @@ fn launch_config_per_floor_matches_the_p0_table() {
     let per_tool = with_floor("claude-code", ApprovalFloor::PerTool, None).unwrap();
     let settings = per_tool.home_files.iter().find(|f| f.path == ".claude/settings.json").expect("per_tool writes ask rules");
     assert!(settings.content.contains(r#""ask":["Bash","Edit","Write","WebFetch"]"#), "{}", settings.content);
+    let workspace = with_floor("claude-code", ApprovalFloor::None, None).unwrap();
+    let reads = workspace.home_files.iter().find(|f| f.path == ".claude/settings.json").expect("workspace launch writes narrow read rules");
+    let policy: serde_json::Value = serde_json::from_str(&reads.content).unwrap();
+    assert_eq!(policy, serde_json::from_str::<serde_json::Value>(include_str!("../data/claude-read-permissions.json")).unwrap());
+    assert!(policy["permissions"]["allow"].as_array().unwrap().iter().all(|rule| !rule.as_str().unwrap().contains('*')));
+    assert_eq!(workspace.acp.config, vec![("mode".into(), serde_json::json!("default"))]);
     assert!(with_floor("claude-code", ApprovalFloor::Escalation, None).unwrap().home_files.is_empty());
     assert!(with_floor("codex", ApprovalFloor::Escalation, None).is_ok());
     for (h, f) in [("codex", ApprovalFloor::PerTool), ("dsh", ApprovalFloor::Escalation), ("pi", ApprovalFloor::Escalation)] {
@@ -281,6 +296,7 @@ mod lifecycle {
 
     fn setup(root: &SessionId, parent: Option<SessionId>) -> AgentSetup {
         AgentSetup {
+            required_api_lease: None,
             root: root.clone(),
             depth: u64::from(parent.is_some()),
             parent,
@@ -1010,7 +1026,7 @@ mod codex_sandbox {
             let deepseek = ProviderId::parse("deepseek").unwrap();
             let profile = GatewayProfile {
                 providers: vec![ProviderRoute { id: deepseek.clone(), base: BTreeMap::from([(Wire::OpenaiResponses, up)]), auth: ProviderAuth::Key(KeyHeader::Bearer) }],
-                models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
+                models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), display_name: None, price_id: None, context_window: Some(1_000_000), max_output_tokens: None }],
                 helper_models: vec![],
             };
             let tokens = Arc::new(Tokens::default());
@@ -1192,7 +1208,7 @@ mod plan {
 
     #[test]
     fn each_sources_env_is_the_allowlist_plus_its_profile_only() {
-        let base = ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "TMPDIR", "https_proxy", "no_proxy"];
+        let base = ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "TMPDIR", "TMPPREFIX", "https_proxy", "no_proxy"];
         let expected: [(&str, &str, Resolved, &[&str]); 7] = [
             ("codex", "gpt-5.5", Resolved::Gateway, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),
             ("codex", "gpt-5.5", OPENAI, &["ALETHIO_GATEWAY_TOKEN", "CODEX_HOME", "INITIAL_AGENT_MODE", "NO_BROWSER"]),

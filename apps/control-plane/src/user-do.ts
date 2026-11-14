@@ -390,10 +390,10 @@ export class UserDO extends DurableObject<Env> {
     }
   }
 
-  /** `GET /api/me/settings`: the effective settings, an absent row being its default. */
   settings(): UserSettings {
     const v = this.one("SELECT value FROM settings WHERE key = 'approvals_from_phone_only'")?.value;
-    return { approvals_from_phone_only: v === undefined ? DEFAULT_SETTINGS.approvals_from_phone_only : v === "true" };
+    const hasPhone = !!this.one("SELECT 1 FROM devices WHERE kind = 'device' AND revoked_at IS NULL");
+    return { approvals_from_phone_only: v === undefined ? DEFAULT_SETTINGS.approvals_from_phone_only && hasPhone : v === "true" };
   }
 
   /** `PUT /api/me/settings`. Idempotent. */
@@ -705,12 +705,16 @@ export class UserDO extends DurableObject<Env> {
     if (pinned !== null && !this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", pinned)) return fail(400, { error: "bad_request" });
     const conversation = req.conversation === true;
     // A person paces a conversation's turns, so it may take the ceiling; its wall time still bounds a forgotten one.
-    const limits = req.limits ?? (conversation ? { ...DEFAULT_LIMITS, max_turns: LIMITS_MAX.max_turns } : DEFAULT_LIMITS);
-    const problem = limitsProblem(limits);
+    const requestedLimits = req.limits ?? (conversation ? { ...DEFAULT_LIMITS, max_turns: LIMITS_MAX.max_turns } : DEFAULT_LIMITS);
+    const problem = limitsProblem(requestedLimits);
     if (problem) return fail(400, { error: "bad_limits", message: problem });
     const floor = req.approval_floor ?? "escalation";
     if (!enforces(req.harness, floor)) return fail(409, { error: "floor_unenforceable" });
     const login = loginOf(req.source);
+    const apiHelpers = req.api_helpers?.kind === "enabled" ? req.api_helpers : null;
+    if (apiHelpers && (!login || o.origin === "a2a")) return fail(400, { error: "bad_limits", message: "API helper authorization belongs to a human subscription task" });
+    if (apiHelpers && (requestedLimits.budget.nanousd === null || !Number.isSafeInteger(apiHelpers.max_helper_nanousd) || apiHelpers.max_helper_nanousd < 1 || apiHelpers.max_helper_nanousd > requestedLimits.budget.nanousd)) return fail(400, { error: "bad_limits", message: "Set a finite positive API allowance and a helper limit within it" });
+    const limits = login && !apiHelpers ? { ...requestedLimits, budget: { ...requestedLimits.budget, nanousd: null } } : requestedLimits;
     if (login && forbiddenByPolicy(login, req.harness, config(this.env).loginsOff)) return fail(409, { error: "login_unavailable", provider: login.provider, why: "forbidden_by_policy" });
     const need: Need = { harness: req.harness, model: req.model, provider: PROVIDER_OF[req.repo.provider], pinned, spawner: null, allowed: req.nodes ?? "any", exclude: [], agents: conversation, ...(req.source ? { source: req.source } : {}) };
     const nodes = await this.placementNodes();
@@ -741,6 +745,8 @@ export class UserDO extends DurableObject<Env> {
       on_offline: req.on_offline ?? "wait",
       move_after_ms: req.move_after_ms ?? DEFAULT_MOVE_AFTER_MS,
       conversation,
+      ...(req.source ? { source: req.source } : {}),
+      ...(apiHelpers ? { api_helpers: apiHelpers } : {}),
     };
     const args: InitArgs = {
       session: id,

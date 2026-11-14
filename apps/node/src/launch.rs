@@ -250,6 +250,7 @@ pub fn enforces(harness: &HarnessId, floor: ApprovalFloor) -> bool {
 
 /// Claude Code asks before these tools once its session settings list them (M3 P0).
 const CLAUDE_PER_TOOL_ASK: [&str; 4] = ["Bash", "Edit", "Write", "WebFetch"];
+const CLAUDE_READ_PERMISSIONS: &str = include_str!("../data/claude-read-permissions.json");
 const CODEX_BASE_INSTRUCTIONS: &str = include_str!("../data/codex-base-instructions.md");
 
 /// Program, args, the profile's own env, home files and the ACP setup.
@@ -321,6 +322,7 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
         args: vec![s(&nm(i.paths, "claude-code", "@agentclientprotocol/claude-agent-acp").join("dist/index.js"))],
         env: vec![
             ("CLAUDE_CONFIG_DIR", h(".claude")),
+            ("CLAUDE_CODE_TMPDIR", h(SESSION_TMP)),
             ("CLAUDE_CODE_EXECUTABLE", s(&i.paths.claude_bin)),
             ("ANTHROPIC_BASE_URL", format!("{}/anthropic", i.local)),
             ("ANTHROPIC_AUTH_TOKEN", i.token.expose().into()),
@@ -336,6 +338,9 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
         ],
         home_files: if i.floor == ApprovalFloor::PerTool {
             vec![HomeFile { path: ".claude/settings.json".into(), content: format!("{}\n", json!({ "permissions": { "ask": CLAUDE_PER_TOOL_ASK } })) }]
+        } else if i.floor == ApprovalFloor::None {
+            // Exact inspection forms; the SDK still checks shell composition and safety rules.
+            vec![HomeFile { path: ".claude/settings.json".into(), content: CLAUDE_READ_PERMISSIONS.into() }]
         } else {
             vec![]
         },
@@ -707,6 +712,7 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     env.push(("HOME".into(), s(i.home)));
     // Harness temp files stay in the session's own home, never the system temp dir (M5 e2e Q).
     env.push(("TMPDIR".into(), s(&i.home.join(SESSION_TMP))));
+    env.push(("TMPPREFIX".into(), s(&i.home.join(SESSION_TMP).join("zsh"))));
     env.extend(b.env.into_iter().map(|(k, v)| (k.to_string(), v)));
     Ok(Launch { spec: LaunchSpec { program: b.program, args: b.args, env, cwd: i.cwd.to_path_buf() }, home_files: b.home_files, acp: b.acp })
 }

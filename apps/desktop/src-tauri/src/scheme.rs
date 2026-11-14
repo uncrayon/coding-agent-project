@@ -126,10 +126,20 @@ pub fn navigation_allowed(url: &url::Url) -> bool {
     url.scheme() == SCHEME && url.host_str() == Some("localhost") && url.port().is_none() && url.username().is_empty() && url.password().is_none()
 }
 
+pub fn external_allowed(url: &url::Url) -> bool {
+    matches!(url.scheme(), "https" | "http") && url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::secret_store::Credential;
+
+    #[test]
+    fn external_links_open_only_web_urls_without_credentials() {
+        for value in ["https://example.com/docs", "http://localhost:8080/"] { assert!(external_allowed(&url::Url::parse(value).unwrap())); }
+        for value in ["file:///etc/passwd", "javascript:alert(1)", "cp://localhost/", "https://user:secret@example.com/"] { assert!(!external_allowed(&url::Url::parse(value).unwrap())); }
+    }
 
     fn target() -> Target {
         Target::loopback("127.0.0.1:41234".parse().unwrap())

@@ -83,6 +83,101 @@ fn last_status(store: &Store, s: &SessionId) -> StatusChange {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn selected_project_instructions_distinguish_original_branch_from_working_copy() {
+    let r = rig("sup-project-branches").await;
+    let selected = r.dir.join("work/selected-projects");
+    std::fs::create_dir_all(&selected).unwrap();
+    std::fs::write(selected.join("scratch.json"), serde_json::to_vec(&serde_json::json!({
+        "source": "/projects/name-that-llm",
+        "status": "## main...origin/main\n M README.md\n?? notes.txt",
+        "source_head": "original-source-commit",
+        "source_branch": "main",
+        "source_root": "/projects"
+    })).unwrap()).unwrap();
+    let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+    let repo = RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() };
+    let mut input = start("noperm check project status", "claude-code", repo);
+    input.agent = Some(AgentSetup {
+        required_api_lease: None,
+        root: session.clone(), parent: None, name: AgentName::parse("root").unwrap(), depth: 0,
+        profile: None, role: None, skills: None, brief_md: None, checks: vec![],
+        limits: SessionLimits::default(), floor: ApprovalFloor::Escalation, deny: vec![], tools: vec![],
+    });
+    let task = r.sup.start(session.clone(), input).unwrap().unwrap();
+    r.wait_for(&session, "result").await;
+    assert_eq!(r.sup.handle_job(session.clone(), Job::Close { reason: CloseReason::Done }).await, JobResult::Ok);
+    task.await.unwrap();
+    assert_eq!(last_status(&r.store, &session).state, StatusState::Done);
+    let instructions = std::fs::read_to_string(r.worktree(&session).join("CLAUDE.md")).unwrap();
+    for expected in [
+        "\"source_branch\": \"main\"",
+        " M README.md",
+        "Project branch",
+        "Alethio working copy branch",
+        "did not move, switch, commit or push",
+        "I made no additional commits",
+    ] {
+        assert!(instructions.contains(expected), "missing {expected:?} in compiled instructions: {instructions}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn selected_project_facts_follow_cross_harness_forks_after_parents_end() {
+    let r = rig("sup-project-fork-context").await;
+    let codex = r.dir.join("harness/codex/node_modules/@agentclientprotocol/codex-acp");
+    std::fs::create_dir_all(codex.join("dist")).unwrap();
+    let fake = include_str!("fixtures/fake-agent.mjs").replace("if (text.includes('noperm'))", "if (text.startsWith('/rename ') || text.includes('noperm'))");
+    std::fs::write(codex.join("dist/index.js"), fake).unwrap();
+    std::fs::write(codex.join("package.json"), r#"{"version":"0.0.0-fake","type":"module"}"#).unwrap();
+    let selected = r.dir.join("work/selected-projects");
+    std::fs::create_dir_all(&selected).unwrap();
+    let source = serde_json::json!({
+        "source": "/unavailable-original/name-that-llm",
+        "status": "## main...origin/main [ahead 2]\n M README.md\n?? notes.txt",
+        "source_head": "original-source-commit",
+        "source_branch": "main",
+        "source_root": "/unavailable-original"
+    });
+    std::fs::write(selected.join("scratch.json"), serde_json::to_vec(&source).unwrap()).unwrap();
+    std::fs::write(selected.join("unrelated.json"), serde_json::to_vec(&serde_json::json!({
+        "source": "/other-project", "status": "## unrelated", "source_branch": "unrelated"
+    })).unwrap()).unwrap();
+    let root = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+    let mut parent: Option<SessionId> = None;
+    for (depth, (harness, instructions)) in [("codex", "AGENTS.md"), ("claude-code", "CLAUDE.md"), ("codex", "AGENTS.md")].into_iter().enumerate() {
+        let session = if depth == 0 { root.clone() } else { SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap() };
+        let repo = match &parent {
+            None => RepoRef::NodeLocal { node: r.node.clone(), name: "scratch".into() },
+            Some(parent) => RepoRef::SessionFork { node: r.node.clone(), parent: parent.clone() },
+        };
+        let mut input = start("noperm check project status", harness, repo);
+        input.agent = Some(AgentSetup {
+            required_api_lease: None,
+            root: root.clone(), parent: parent.clone(), name: AgentName::parse(format!("agent-{depth}")).unwrap(), depth: depth as u64,
+            profile: None, role: None, skills: None, brief_md: None, checks: vec![],
+            limits: SessionLimits::default(), floor: ApprovalFloor::Escalation, deny: vec![], tools: vec![],
+        });
+        let task = r.sup.start(session.clone(), input).unwrap().unwrap();
+        r.wait_for(&session, "result").await;
+        assert_eq!(r.sup.handle_job(session.clone(), Job::Close { reason: CloseReason::Done }).await, JobResult::Ok);
+        task.await.unwrap();
+        assert_eq!(last_status(&r.store, &session).state, StatusState::Done);
+        let text = std::fs::read_to_string(r.worktree(&session).join(instructions)).unwrap();
+        let recorded = text.split_once("```json\n").expect("source facts in this harness's own instructions").1.split_once("\n```").unwrap().0;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(recorded).unwrap(), source);
+        assert!(text.contains("Do not search application data, other sessions, or the original source folder"));
+        assert!(text.contains("Alethio working copy branch"));
+        assert!(text.contains("no pending push at capture time; this is not verification of the current remote"));
+        assert!(text.contains("If the recorded status or tracking information is missing, pending-push status is unknown"));
+        assert!(text.contains("Do not fetch unless the user asks"));
+        if depth == 1 {
+            assert!(!r.worktree(&session).join("AGENTS.md").exists(), "the child receives fresh instructions, not its parent's generated file");
+        }
+        parent = Some(session);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn approval_gates_the_write_and_checkpoint_follows() {
     let r = rig("sup-allow").await;
     let (s, h) = r.start();
