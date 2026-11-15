@@ -184,7 +184,7 @@ async function screens(browser) {
     });
     await page.getByTestId("new-task").click();
     await page.getByTestId("prompt").fill("create hello.txt containing hi");
-    await page.locator("[data-testid=chip-node] .dot.on").waitFor();
+    await page.getByRole("radiogroup", { name: "Machine", exact: true }).getByRole("radio", { name: "laptop", exact: true }).waitFor();
     const chip = (group, value) => page.locator(`[data-testid=${group}] [data-value="${value}"]`);
     await chip("pick-harness", "claude-code").waitFor();
     await chip("pick-harness", "pi").click({ force: true, timeout: 2000 }).catch(() => {});
@@ -244,7 +244,7 @@ async function screens(browser) {
     expect("create_bodies_agree", createBodies.every((b) => JSON.stringify(b) === JSON.stringify(body)));
     expect("esbuild_imports", setups.length === 1 && setups[0] === "apps/control-plane/build.mjs", setups.join(","));
 
-    expect("body_bg", bodyBg === "rgb(9, 16, 16)", bodyBg);
+    expect("body_bg", bodyBg === "rgb(255, 243, 217)", bodyBg);
     expect("fonts_loaded", fonts.includes("Instrument Sans") && fonts.includes("IBM Plex Mono"), fonts.join(","));
     expect("horizontal_overflow", worst <= 0, JSON.stringify(overflows));
     expect("third_party_requests", seen.thirdParty.length === 0, seen.thirdParty.join(" "));
@@ -268,11 +268,10 @@ async function settings(browser) {
     await page.getByTestId("open-settings").click();
     await page.waitForURL(/\/settings$/);
     await page.locator("[data-testid=harness-row]").nth(3).waitFor();
-    await page.locator("[data-testid=model-row]").nth(1).waitFor();
     const rows = await page.locator("[data-testid=harness-row]").evaluateAll((els) => els.map((e) => `${e.dataset.harness}=${e.dataset.state}`));
-    const models = await page.locator("[data-testid=model-row]").evaluateAll((els) => els.map((e) => `${e.dataset.model}=${e.dataset.available}`));
+    const models = [...new Set(await page.locator(".settings-models .mono").allTextContents())];
     const piDetail = await page.locator("[data-testid=harness-row][data-harness=pi] .detail").textContent();
-    const prices = await page.locator("[data-testid=model-row]").evaluateAll((els) => els.map((e) => e.textContent));
+    const keys = await page.locator(".settings-keys").innerText();
     await page.screenshot({ path: join(shots, "08-settings.png"), fullPage: true });
     const over = await overflow(page);
 
@@ -280,9 +279,9 @@ async function settings(browser) {
     observe("model_rows", models.join(" "));
     observe("settings_overflow", over > 0 ? `${over}px` : "none");
     expect("harness_rows", rows.join(" ") === "claude-code=ready codex=ready dsh=ready pi=not_installed", rows.join(" "));
-    expect("model_rows", models.join(" ") === "deepseek-flash=true openrouter/qwen3-coder=false", models.join(" "));
+    expect("model_rows", models.join(" ") === "deepseek-flash openrouter/qwen3-coder", models.join(" "));
     expect("pi_detail", Boolean(piDetail?.includes("not installed")), piDetail ?? "");
-    expect("prices", prices[0].includes("$0.15 in, $0.6 out per 1M, peak/off-peak") && prices[1].includes("no price"), prices.join(" | "));
+    expect("provider_key_availability", keys.includes("deepseek · configured on laptop") && keys.includes("openrouter · not set"), keys);
     expect("settings_overflow", over <= 0, `${over}px`);
     fake.close();
     await context.close();

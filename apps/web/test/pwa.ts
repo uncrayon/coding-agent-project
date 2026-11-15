@@ -24,6 +24,7 @@ export interface Bundle {
   js: string;
   css: string;
   fonts?: ReadonlyMap<string, string>;
+  native?: boolean;
 }
 
 export async function bundle(): Promise<Bundle> {
@@ -115,8 +116,8 @@ export async function open(browser: Browser, b: Bundle, api: Api, path: string, 
     if (u.pathname.startsWith("/fonts/") && font) return route.fulfill({ contentType: "font/woff2", body: readFileSync(font) });
     if (u.pathname === "/app.js") return route.fulfill({ contentType: "text/javascript", body: b.js });
     if (u.pathname === "/app.css") return route.fulfill({ contentType: "text/css", body: b.css });
-    if (u.pathname === "/theme.js" || u.pathname === "/reload.js") return route.fulfill({ contentType: "text/javascript", body: readFileSync(join(web, "public", u.pathname.slice(1))) });
-    if (u.pathname === "/appearance.js") return route.fulfill({ contentType: "text/javascript", body: readFileSync(join(web, "../desktop/ui/appearance.js")) });
+    if (u.pathname === "/reload.js") return route.fulfill({ contentType: "text/javascript", body: readFileSync(join(web, "public", u.pathname.slice(1))) });
+    if (u.pathname === "/appearance.js") return route.fulfill({ contentType: "text/javascript", body: readFileSync(join(web, "../desktop/ui/appearance.js"), "utf8").replace('location.protocol === "cp:"', b.native ? "true" : 'location.protocol === "cp:"') });
     if (/\.\w+$/.test(u.pathname)) return route.fulfill({ status: 404, body: "" });
     return route.fulfill({ contentType: "text/html", headers: { "content-security-policy": CSP }, body: b.html });
   });

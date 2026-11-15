@@ -27,18 +27,19 @@ fn product() -> alethio_protocol::ProductInfo {
 
 #[test]
 fn appearance_is_shared_by_settings_and_persists_across_relaunch() {
-    use alethio_desktop::config::{Appearance, Theme};
+    use alethio_desktop::config::{Appearance, AppearanceStyle, TextSize, Spacing};
     let f = Fixture::new();
     let app = f.app();
     app.boot(&Recorder::default()).unwrap();
-    assert_eq!(app.appearance(), Appearance { theme: Theme::Dark });
-    app.set_appearance(Appearance { theme: Theme::Light }).unwrap();
-    assert_eq!(app.appearance(), Appearance { theme: Theme::Light });
+    assert_eq!(app.appearance(), Appearance::default());
+    let saved = Appearance { style: AppearanceStyle::Quiet, text_size: TextSize::Largest, spacing: Spacing::Compact };
+    app.set_appearance(saved).unwrap();
+    assert_eq!(app.appearance(), saved);
     quit_and_check(&app);
     drop(app);
     let again = f.app();
     again.boot(&Recorder::default()).unwrap();
-    assert_eq!(again.appearance(), Appearance { theme: Theme::Light });
+    assert_eq!(again.appearance(), saved);
     quit_and_check(&again);
 }
 
@@ -52,8 +53,8 @@ fn a_refused_appearance_save_keeps_the_current_theme_in_memory() {
     let saved = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    assert!(app.set_appearance(Appearance { theme: Theme::Light }).is_err());
-    assert_eq!(app.appearance(), Appearance { theme: Theme::Dark });
+    assert!(app.set_appearance(Appearance::classic(Theme::Light)).is_err());
+    assert_eq!(app.appearance(), Appearance::default());
     std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, saved).unwrap();
     quit_and_check(&app);

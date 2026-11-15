@@ -51,7 +51,7 @@ test("footer icons count open Inbox rows and preserve machine status and navigat
     assert.equal(await actions.locator(".sidebar-inbox-count").getAttribute("aria-hidden"), "true");
     assert.equal((await s.page.locator(".sidebar-machines>a").textContent())?.replace(/\s+/g, " "), "laptoponline");
     await inbox(s.page).focus();
-    assert.deepEqual(await inbox(s.page).evaluate((link) => ({ width: getComputedStyle(link).outlineWidth, style: getComputedStyle(link).outlineStyle })), { width: "2px", style: "solid" });
+    assert.deepEqual(await inbox(s.page).evaluate((link) => ({ width: getComputedStyle(link).outlineWidth, style: getComputedStyle(link).outlineStyle })), { width: "3px", style: "solid" });
     await inbox(s.page).click();
     await s.page.getByTestId("work-item").first().waitFor();
     assert.equal(new URL(s.page.url()).pathname, "/inbox");

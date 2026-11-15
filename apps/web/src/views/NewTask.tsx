@@ -111,6 +111,7 @@ function Picker({ testid, label, options, value, onPick }: { testid: string; lab
             key={o.value}
             type="button"
             role="radio"
+            aria-label={o.label}
             class="chip pick mono"
             aria-checked={o.value === value}
             data-value={o.value}

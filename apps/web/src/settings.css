@@ -24,7 +24,7 @@
   padding: 6px 8px;
   border-radius: var(--radius-sm);
   color: var(--ink-muted);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 .settings-navigation > a:hover,
 .settings-navigation > a[aria-current="page"] {
@@ -39,14 +39,14 @@
   border: 0;
   background: transparent;
   color: var(--accent);
-  font: 500 12px/16px var(--font-mono);
+  font: 500 0.75rem/1rem var(--font-mono);
   text-align: left;
   cursor: pointer;
 }
 .settings-eyebrow {
   padding: 0 8px 8px;
   color: var(--ink-muted);
-  font: 600 11px/14px var(--font-sans);
+  font: 600 0.6875rem/0.875rem var(--font-sans);
   letter-spacing: .06em;
   text-transform: uppercase;
 }
@@ -70,23 +70,23 @@
 .settings-section[hidden] { display: none; }
 .settings-shell .settings-panels > .settings-section { max-width: none; }
 .settings-shell .settings-card .settings-node { border: 0; padding: 0; }
-.settings-shell .settings-card .settings-sub { padding: 0; margin: 0 0 16px; color: var(--ink); text-transform: none; letter-spacing: 0; font: 600 18px/27px var(--font-sans); }
+.settings-shell .settings-card .settings-sub { padding: 0; margin: 0 0 16px; color: var(--ink); text-transform: none; letter-spacing: 0; font: 600 1.125rem/1.6875rem var(--font-sans); }
 .settings-shell .settings-card .setting-row { padding: 0; border: 0; }
 .settings-shell .settings-card .setting-head { justify-content: flex-start; }
-.settings-shell .settings-card .small { font-size: 12px; line-height: 18px; }
+.settings-shell .settings-card .small { font-size: 0.75rem; line-height: 1.125rem; }
 .settings-shell #general .setting-row { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
 .settings-shell #general select { width: 240px; max-width: 100%; }
 .settings-shell .machine-card { padding: 24px; border-radius: var(--radius-md); background: var(--raised); }
 .settings-shell .machine-card .machine-head { padding: 0; border: 0; min-height: 0; }
 .settings-shell .machine-card .machine-head:hover { background: transparent; }
-.settings-shell .machine-card .chip { min-height: 24px; padding: 2px 6px; border-radius: var(--radius-xs); font-size: 11px; }
+.settings-shell .machine-card .chip { min-height: 24px; padding: 2px 6px; border-radius: var(--radius-xs); font-size: 0.6875rem; }
 .settings-heading { display: flex; flex-direction: column; gap: 4px; }
-.settings-heading h1 { font: 600 28px/34px var(--font-sans); letter-spacing: -.01em; }
-.settings-heading h2 { font: 600 20px/26px var(--font-sans); }
-.settings-heading p { max-width: 680px; font-size: 14px; line-height: 21px; }
+.settings-heading h1 { font: 600 1.75rem/2.125rem var(--font-sans); letter-spacing: -.01em; }
+.settings-heading h2 { font: 600 1.25rem/1.625rem var(--font-sans); }
+.settings-heading p { max-width: 680px; font-size: 0.875rem; line-height: 1.3125rem; }
 .harness-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-md); }
-.harness-table { width: 100%; min-width: 790px; border-collapse: collapse; table-layout: fixed; font-size: 13px; line-height: 19px; }
-.harness-table thead { color: var(--ink-muted); background: var(--sunken); font: 600 11px/14px var(--font-sans); text-transform: uppercase; letter-spacing: .06em; }
+.harness-table { width: 100%; min-width: 790px; border-collapse: collapse; table-layout: fixed; font-size: 0.8125rem; line-height: 1.1875rem; }
+.harness-table thead { color: var(--ink-muted); background: var(--sunken); font: 600 0.6875rem/0.875rem var(--font-sans); text-transform: uppercase; letter-spacing: .06em; }
 .harness-table th { text-align: left; font-weight: 400; }
 .harness-table thead th { font-weight: 600; padding: 8px 16px; }
 .harness-table th:nth-child(1) { width: 22%; }
@@ -98,18 +98,18 @@
 .harness-table tbody th > span,
 .harness-table td > span { display: flex; margin-bottom: 6px; }
 .harness-table td > .pill { display: inline-flex; }
-.harness-table .small { font-size: 12.5px; line-height: 18px; }
-.harness-identity { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 500; }
-.harness-plate { display: inline-grid; place-items: center; min-width: 21px; height: 20px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--ink-muted); font: 600 11px/1 var(--font-mono); }
+.harness-table .small { font-size: 0.78125rem; line-height: 1.125rem; }
+.harness-identity { display: inline-flex; align-items: center; gap: 7px; font-size: 0.84375rem; font-weight: 500; }
+.harness-plate { display: inline-grid; place-items: center; min-width: 21px; height: 20px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--ink-muted); font: 600 0.6875rem/1 var(--font-mono); }
 .settings-models { display: flex; flex-wrap: wrap; gap: 4px 8px; }
-.settings-models .mono { font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.settings-models .mono { font-size: 0.75rem; line-height: 1.125rem; overflow-wrap: anywhere; }
 .settings-installation { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .settings-installation a:hover { text-decoration: underline; }
 .settings-installation .dot { width: 6px; height: 6px; flex-shrink: 0; }
-.settings-keys { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 16px; border-top: 1px solid var(--line); font-size: 12.5px; }
+.settings-keys { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 16px; border-top: 1px solid var(--line); font-size: 0.78125rem; }
 .settings-keys .settings-eyebrow { padding: 0; }
 .settings-setup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.settings-inline-link { align-self: flex-start; color: var(--accent); font: 500 12px/18px var(--font-mono); }
+.settings-inline-link { align-self: flex-start; color: var(--accent); font: 500 0.75rem/1.125rem var(--font-mono); }
 .settings-content .settings-node { border-bottom: 0; padding: 0; }
 .settings-content .settings-sub { padding: 0 0 10px; margin: 0; }
 .settings-content .setting-row { padding: 12px 0; }
@@ -120,16 +120,16 @@
 .machine-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); align-items: start; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .machine-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); scroll-margin-top: 24px; }
 .machine-card .machine-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; width: 100%; padding: 0; border: 0; background: transparent; color: var(--ink); text-align: left; cursor: pointer; }
-.machine-card .machine-name { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-.machine-card .machine-head .pill { margin-left: auto; font-size: 11px; }
-.machine-card .machine-head .push { flex-basis: 100%; margin-left: 0; font: 400 12px/18px var(--font-mono); }
-.machine-card .small { font-size: 12.5px; line-height: 18px; }
+.machine-card .machine-name { font-size: 0.9375rem; font-weight: 600; overflow-wrap: anywhere; }
+.machine-card .machine-head .pill { margin-left: auto; font-size: 0.6875rem; }
+.machine-card .machine-head .push { flex-basis: 100%; margin-left: 0; font: 400 0.75rem/1.125rem var(--font-mono); }
+.machine-card .small { font-size: 0.78125rem; line-height: 1.125rem; }
 .machine-card .chips { gap: 4px; }
-.machine-card .chip { min-height: 22px; height: auto; padding: 2px 6px; border-radius: 4px; font-size: 11px; line-height: 16px; }
-.machine-card .chip-note { font: 400 11px/16px var(--font-sans); }
+.machine-card .chip { min-height: 22px; height: auto; padding: 2px 6px; border-radius: 4px; font-size: 0.6875rem; line-height: 1rem; }
+.machine-card .chip-note { font: 400 0.6875rem/1rem var(--font-sans); }
 .machine-card .machine-login { padding-top: 10px; border-top: 1px solid var(--line); }
 .machine-card .machine-login > .setting-head { align-items: flex-start; gap: 8px; }
-.machine-card .machine-login .setting-head > .pill { margin-left: auto; font-size: 11px; }
+.machine-card .machine-login .setting-head > .pill { margin-left: auto; font-size: 0.6875rem; }
 .machine-card .row { padding: 8px 0; }
 .machine-card .row:last-child { border-bottom: 0; }
 .machines-body { padding: 24px; display: flex; flex-direction: column; gap: 16px; }
@@ -138,19 +138,19 @@
   .settings-navigation { position: relative; padding: 12px 16px; display: flex; flex-direction: row; flex-wrap: wrap; gap: 4px; max-height: none; border-bottom: 1px solid var(--line); }
   .settings-back { flex-basis: 100%; margin-bottom: 4px; padding-left: 0; }
   .settings-navigation > .settings-eyebrow { display: none; }
-  .settings-navigation > a { font-size: 12.5px; padding: 8px; }
+  .settings-navigation > a { font-size: 0.78125rem; padding: 8px; }
   .settings-content { padding: 24px 16px 96px; border-left: 0; gap: 32px; }
-  .settings-heading h1 { font-size: 24px; line-height: 30px; }
+  .settings-heading h1 { font-size: 1.5rem; line-height: 1.875rem; }
   .harness-table { min-width: 0; table-layout: auto; }
   .harness-table thead { display: none; }
   .harness-table tbody { display: block; }
   .harness-table tr { display: grid; grid-template-columns: 1fr; padding: 16px; border-top: 1px solid var(--line); gap: 12px; }
   .harness-table tr:first-child { border-top: 0; }
   .harness-table tbody th, .harness-table td { display: block; width: auto; padding: 0; border: 0; }
-  .harness-table td:nth-child(3)::before, .harness-table td:nth-child(4)::before { display: block; margin-bottom: 4px; color: var(--ink-muted); font: 600 10px/14px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; }
+  .harness-table td:nth-child(3)::before, .harness-table td:nth-child(4)::before { display: block; margin-bottom: 4px; color: var(--ink-muted); font: 600 0.625rem/0.875rem var(--font-sans); letter-spacing: .06em; text-transform: uppercase; }
   .harness-table td:nth-child(3)::before { content: "Models"; }
   .harness-table td:nth-child(4)::before { content: "On machines"; }
-  .harness-table tbody th > .harness-identity { font-size: 15px; }
+  .harness-table tbody th > .harness-identity { font-size: 0.9375rem; }
   .harness-table td > span { margin-bottom: 4px; }
   .settings-keys { padding: 16px; align-items: flex-start; }
   .settings-keys > .small { flex-basis: 100%; }

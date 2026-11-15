@@ -51,6 +51,7 @@ export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
   const pendingSession = sessions?.find((s) => s.pending_approvals > 0);
   return (
     <main class="list phone-sessions" data-testid="sessions">
+      <div class="phone-sessions-scroll">
       <header class="topbar">
         <h1>Sessions</h1>
         <button class="btn secondary push settings-entry" aria-label="Settings" title="Settings" data-testid="open-settings" onClick={() => nav("/settings")}>
@@ -101,6 +102,7 @@ export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
           ))}
         </ul>
       )}
+      </div>
       <nav class="phone-bottom-nav" aria-label="Main"><button aria-current="page" onClick={() => nav("/")}>Sessions</button><button onClick={() => setFilter("waiting")}>Approvals {rows.reduce((n, r) => n + r.approvals, 0) || ""}</button><button onClick={() => nav("/machines")}>Machines</button></nav>
     </main>
   );

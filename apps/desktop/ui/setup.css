@@ -1,39 +1,40 @@
 @import "./design-system.css";
 @import "./settings-shell.css";
+@import "./rotulo.css";
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 var(--font-sans); }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 0.875rem/1.5 var(--font-sans); }
 h1, h2, h3, p { margin: 0; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.note { color: var(--ink-muted); font-size: 12px; margin-top: 8px; }
-.warn { color: var(--status-waiting); font-size: 12px; margin-top: 8px; }
-.mono, code { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
+.note { color: var(--ink-muted); font-size: 0.75rem; margin-top: 8px; }
+.warn { color: var(--status-waiting); font-size: 0.75rem; margin-top: 8px; }
+.mono, code { font-family: var(--font-mono); font-size: 0.75rem; overflow-wrap: anywhere; }
 input[type=password] { flex: 1; min-width: 100px; }
 .key-controls { margin-top: 8px; }
-#key-form label { color: var(--ink-muted); font-size: 12px; }
+#key-form label { color: var(--ink-muted); font-size: 0.75rem; }
 .provider-cards { margin: 20px 0; display: grid; gap: 16px; }
 .provider-card { border: 1px solid var(--line); border-radius: var(--radius-md); padding: 16px; background: var(--surface); }
 .provider-card-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
-.provider-status { font: 12px/18px var(--font-sans); color: var(--ink-muted); }
+.provider-status { font: 0.75rem/1.125rem var(--font-sans); color: var(--ink-muted); }
 .provider-status.warn { color: var(--status-waiting); margin: 0; }
 #key-form { padding: 20px 0 0; border-top: 1px solid var(--line); }
 .provider-card .confirm { margin-top: 12px; }
-.storage-details { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 20px; color: var(--ink-muted); font-size: 12px; }
+.storage-details { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 20px; color: var(--ink-muted); font-size: 0.75rem; }
 summary { cursor: pointer; }
-.code { font: 600 24px/1.2 var(--font-mono); letter-spacing: .06em; }
+.code { font: 600 1.5rem/1.2 var(--font-mono); letter-spacing: .06em; }
 .qr svg { width: 200px; height: 200px; display: block; background: #fff; padding: 4px; border-radius: var(--radius-sm); }
 .chips { display: flex; gap: 8px; flex-wrap: wrap; }
-.chip { font-family: var(--font-mono); border-color: var(--line); padding: 6px 10px; font-size: 12px; background: var(--surface); }
+.chip { font-family: var(--font-mono); border-color: var(--line); padding: 6px 10px; font-size: 0.75rem; background: var(--surface); }
 .chip[data-view=ready], [data-state=healthy] .dot, [data-state=connected] .dot { --c: var(--status-done); }
 .chip[data-view=starting], .chip[data-view=retrying] { --c: var(--status-running); }
 .chip[data-view=broken] { --c: var(--status-failed); }
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--c, var(--line-strong)); margin-right: 8px; vertical-align: middle; }
 [data-state=failed] .dot, [data-state=backoff] .dot { --c: var(--status-failed); }
-.switch { display: flex; gap: 10px; align-items: flex-start; margin-top: 16px; font-size: 13px; }
+.switch { display: flex; gap: 10px; align-items: flex-start; margin-top: 16px; font-size: 0.8125rem; }
 .switch input { margin-top: 3px; }
 .confirm { margin-top: 12px; padding: 14px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
 .confirm .row { margin-top: 12px; }
-.detail { font-size: 12px; color: var(--ink-muted); margin-top: 6px; }
+.detail { font-size: 0.75rem; color: var(--ink-muted); margin-top: 6px; }
 .login { display: grid; gap: 12px; }
 .login + .login { margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--line); }
 .login .actions { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -46,9 +47,9 @@ summary { cursor: pointer; }
 .settings-shell[data-view=onboarding] { grid-template-columns: minmax(0, 1fr); }
 .settings-shell[data-view=onboarding] .settings-scroll { padding-top: 48px; }
 .guide-heading, #guide-access, #guide-models, #guide-footer { width: 100%; max-width: 720px; margin: 0 auto; }
-.guide-heading h1 { font-size: 34px; line-height: 1.2; margin-top: 14px; }
+.guide-heading h1 { font-size: 2.125rem; line-height: 1.2; margin-top: 14px; }
 .guide-intro { color: var(--ink-muted); margin-top: 16px; max-width: 600px; }
-.guide-steps { display: flex; gap: 32px; color: var(--ink-muted); padding-left: 20px; margin: 24px 0; font: 12px/20px var(--font-mono); }
+.guide-steps { display: flex; gap: 32px; color: var(--ink-muted); padding-left: 20px; margin: 24px 0; font: 0.75rem/1.25rem var(--font-mono); }
 #guide-footer > .note { margin: 16px 0; }
 
 @media (max-width: 760px) {
@@ -57,5 +58,5 @@ summary { cursor: pointer; }
   .key-controls button { flex: none; }
 }
 @media (max-width: 560px) {
-  .guide-heading h1 { font-size: 30px; }
+  .guide-heading h1 { font-size: 1.875rem; }
 }

@@ -24,7 +24,7 @@ before(async () => {
       build.onLoad({ filter: /\/transport\.ts$/ }, ({ path }) => ({ contents: readFileSync(path, "utf8").replace('loc.protocol === "cp:"', "true"), loader: "ts" }));
     } }],
   });
-  nativeBundle = { ...b, js: native.outputFiles[0]?.text ?? "" };
+  nativeBundle = { ...b, native: true, js: native.outputFiles[0]?.text ?? "" };
 });
 after(() => browser.close());
 
@@ -63,7 +63,7 @@ test("native Settings handoff names only a fixed page and surfaces a refused nav
 test("native-return appearance hash selects the matching Settings category", async () => {
   const screen = await open(browser, b, { me: me("desktop"), nodes }, "/settings#general", { width: 1440, height: 900 });
   try {
-    await screen.page.getByLabel("Appearance", { exact: true }).waitFor();
+    await screen.page.getByLabel("Classic appearance", { exact: true }).waitFor();
     assert.equal(await screen.page.getByTestId("settings-nav").filter({ hasText: "General" }).getAttribute("aria-current"), "page");
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
@@ -75,7 +75,7 @@ test("native Settings displays the requested panel instead of only highlighting 
     await screen.page.getByRole("heading", { name: "Appearance", exact: true }).waitFor();
     assert.equal(await screen.page.locator("#harnesses").isVisible(), false);
     assert.equal(await screen.page.locator("#machines").isVisible(), false);
-    const appearance = await screen.page.getByLabel("Appearance", { exact: true }).boundingBox();
+    const appearance = await screen.page.getByLabel("Classic appearance", { exact: true }).boundingBox();
     assert.ok(appearance && appearance.y >= 0 && appearance.y + appearance.height <= 900, JSON.stringify(appearance));
     await screen.page.getByTestId("settings-nav").filter({ hasText: /^Machines$/ }).click();
     await screen.page.locator("#machines").waitFor();
@@ -140,4 +140,41 @@ test("read-only settings displays policy without offering a native setup or perm
   assert.equal(await s.page.getByTestId("settings-open-setup").count(), 0);
   assert.match((await s.page.getByTestId("approvals-phone-only-state").textContent()) ?? "", /phone/);
   await s.close();
+});
+
+
+test("view-only notice leaves native settings and sidebar footer unobscured", async () => {
+ for (const textSize of ["normal", "largest"]) {
+  const screen = await open(browser, nativeBundle, {me:me("viewer"), nodes, reply:{
+   "GET /desktop/appearance": {status:200, body:{style:"original", textSize, spacing:"comfortable"}}
+  }}, "/settings#general", {width:1440,height:900});
+  try {
+   await screen.page.getByRole("heading", {name:"Appearance", exact:true}).waitFor();
+   const banner = await screen.page.getByTestId("view-only-banner").boundingBox();
+   const footer = await screen.page.locator(".settings-footer").boundingBox();
+   const note = await screen.page.locator(".navigation-note").boundingBox();
+   assert.ok(banner && footer && note);
+   assert.ok(footer.y + footer.height <= banner.y + 1, "settings footer clears the notice");
+   assert.ok(note.y + note.height <= banner.y + 1, "sidebar note clears the notice");
+   assert.ok(banner.y + banner.height <= 901);
+   assert.deepEqual(screen.errors, []);
+  } finally {await screen.close();}
+ }
+});
+
+
+test("a failed native appearance read keeps the viewer notice and footer in the viewport", async () => {
+ const screen = await open(browser, nativeBundle, {me:me("viewer"), nodes, reply:{
+  "GET /desktop/appearance": {status:503, body:{error:"unavailable"}}
+ }}, "/settings?theme=light#general", {width:1440,height:900});
+ try {
+  await screen.page.locator(".appearance-notice").waitFor();
+  await screen.page.getByRole("heading", {name:"Appearance", exact:true}).waitFor();
+  const banner = await screen.page.getByTestId("view-only-banner").boundingBox();
+  const footer = await screen.page.locator(".settings-footer").boundingBox();
+  assert.ok(banner && footer);
+  assert.ok(footer.y + footer.height <= banner.y + 1);
+  assert.ok(banner.y + banner.height <= 901, "recovery notice consumes viewport space");
+  assert.deepEqual(screen.errors, []);
+ } finally {await screen.close();}
 });

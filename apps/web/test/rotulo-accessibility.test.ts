@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { REQ1, SESSION_ULID } from "../../../packages/protocol/ts/test/events.ts";
+import { fixture } from "./design-fixtures.ts";
+import { bundle, launch, open, type Bundle } from "./pwa.ts";
+import type { Browser, Page } from "playwright";
+let browser: Browser;
+let built: Bundle;
+before(async () => { [browser,built] = await Promise.all([launch(),bundle()]); });
+after(() => browser?.close());
+const presets = ["Original","Quiet","Low-light"] as const;
+async function choose(page: Page, preset: typeof presets[number], largest=false) {
+  await page.goto("/settings#general");
+  await page.getByRole("radio",{name:new RegExp(`^${preset}`)}).check();
+  if(largest) await page.getByLabel("Text size",{exact:true}).selectOption("largest");
+  await page.waitForFunction(({style,largest})=>document.documentElement.dataset.preset===style && (!largest || document.documentElement.dataset.textSize==="largest"),{style:preset.toLowerCase(),largest});
+}
+async function fits(page: Page) {
+  const width=await page.evaluate(()=>({viewport:innerWidth,page:document.documentElement.scrollWidth}));
+  assert.ok(width.page<=width.viewport+1,JSON.stringify(width));
+}
+for(const preset of presets) {
+  test(`${preset} keeps task content and recorded approval choices usable on desktop and phone`,async()=>{
+    for(const viewport of [{width:1440,height:900},{width:390,height:844},{width:320,height:844}]) {
+      const data=fixture();
+      const choices=[{option_id:"one-off-47",kind:"allow_once",name:"Allow this command once"},{option_id:"no-93",kind:"reject_once",name:"Reject this request"}];
+      data.events=(data.events??[]).map(event=>event.type==="approval_request"?{...event,payload:{request_id:REQ1,tool_call_id:"toolu_design",options:choices,raw:{}}}:event);
+      data.reply={...data.reply,[`POST /api/sessions/${SESSION_ULID}/approvals`]:{status:200,body:{seq:12}}};
+      const view=await open(browser,built,data,"/settings#general",viewport);
+      try {
+        await choose(view.page,preset,viewport.width===320);
+        await view.page.goto(`/s/${SESSION_ULID}`);
+        await view.page.getByTestId("approval-option").first().waitFor();
+        assert.equal(await view.page.locator("html").getAttribute("data-preset"),preset.toLowerCase());
+        await fits(view.page);
+        if(viewport.width<900) {
+          await view.page.locator(".conversation-bottom").waitFor();
+          const timeline=await view.page.locator(".timeline").boundingBox();
+          const composer=await view.page.locator(".conversation-bottom").boundingBox();
+          assert.ok(timeline&&composer);
+          assert.ok(composer.y>=timeline.y+timeline.height-1,"conversation controls follow the complete enlarged thread without overlap");
+        }
+        assert.match(await view.page.locator(".approval-command").innerText(),/pnpm vitest run packages\/payments --reporter=dot/);
+        await view.page.goto(`/s/${SESSION_ULID}/approval/${REQ1}`);
+        const allow=view.page.getByRole("button",{name:"Allow this command once",exact:true});
+        await allow.scrollIntoViewIfNeeded();
+        const bounds=await allow.boundingBox();
+        assert.ok(bounds && bounds.y>=0 && bounds.y+bounds.height<=viewport.height+1,JSON.stringify(bounds));
+        if(viewport.width<900) assert.ok(bounds.height>=44);
+        await fits(view.page);
+        await allow.click();
+        assert.deepEqual(view.seen.filter(r=>r.method==="POST" && r.path.endsWith("/approvals")).map(r=>r.body),[{request_id:REQ1,option_id:"one-off-47"}]);
+        assert.deepEqual(view.errors,[]);
+      } finally {await view.close();}
+    }
+  });
+}
+test("a closed phone drawer stays out of keyboard navigation and restores focus when closed",async()=>{
+ const view=await open(browser,built,fixture(),"/",{width:390,height:844});
+ try {
+  const drawer=view.page.locator("#sessions-drawer");
+  assert.equal(await drawer.evaluate(element=>element.hasAttribute("inert")),true);
+  const menu=view.page.getByRole("button",{name:"Open navigation",exact:true});
+  await menu.click();
+  assert.equal(await drawer.evaluate(element=>element.hasAttribute("inert")),false);
+  await view.page.keyboard.press("Shift+Tab");
+  assert.equal(await drawer.getByRole("link",{name:"Settings",exact:true}).evaluate(element=>element===document.activeElement),true);
+  await view.page.keyboard.press("Tab");
+  assert.equal(await drawer.getByRole("button",{name:"Close navigation",exact:true}).evaluate(element=>element===document.activeElement),true);
+  await view.page.keyboard.press("Escape");
+  assert.equal(await drawer.evaluate(element=>element.hasAttribute("inert")),true);
+  assert.equal(await menu.evaluate(element=>element===document.activeElement),true);
+  assert.deepEqual(view.errors,[]);
+ } finally {await view.close();}
+});
+test("phone bottom navigation consumes its real height at 200 percent text",async()=>{
+ const view=await open(browser,built,fixture(),"/settings#general",{width:320,height:844});
+ try {
+  await choose(view.page,"Original",true);
+  await view.page.goto("/");
+  await view.page.getByTestId("pending-banner").waitFor();
+  const scroll=await view.page.locator(".phone-sessions-scroll").boundingBox();
+  const nav=await view.page.getByRole("navigation",{name:"Main",exact:true}).boundingBox();
+  assert.ok(scroll&&nav);
+  assert.ok(scroll.y+scroll.height<=nav.y+1,"session list never scrolls behind the navigation");
+  assert.ok(nav.y+nav.height<=845);
+  await fits(view.page);
+  assert.deepEqual(view.errors,[]);
+ } finally {await view.close();}
+});
+
+test("picker names stay stable when the visible selection marker changes",async()=>{
+ const view=await open(browser,built,fixture(),"/new",{width:390,height:844});
+ try {
+  const machines=view.page.getByRole("radiogroup",{name:"Machine",exact:true});
+  const laptop=machines.getByRole("radio",{name:"laptop",exact:true});
+  await laptop.click();
+  assert.equal(await laptop.isChecked(),true);
+  const any=machines.getByRole("radio",{name:"Any capable machine",exact:true});
+  await any.click();
+  assert.equal(await any.isChecked(),true);
+  assert.equal(await laptop.isChecked(),false);
+  assert.deepEqual(view.errors,[]);
+ } finally {await view.close();}
+});

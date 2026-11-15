@@ -57,8 +57,8 @@ test("agent text renders inert", async () => {
   for (const x of await s.page.getByTestId("expand").all()) await x.click();
   const seen = await inspect(s.page);
   assert.equal(seen.imgs, 0, "no element from the text");
-  assert.deepEqual(seen.scripts, ["/theme.js", "/reload.js", "/app.js"], "only the app's own scripts");
-  assert.ok(seen.hrefs.every((h) => h.startsWith("/")), `links: ${seen.hrefs.join(" ")}`);
+  assert.deepEqual(seen.scripts, ["/appearance.js", "/reload.js", "/app.js"], "only the app's own scripts");
+  assert.ok(seen.hrefs.every((h) => h.startsWith("/") || h === "#main-content"), `links: ${seen.hrefs.join(" ")}`);
   assert.equal(seen.pwned, undefined);
   assert.deepEqual(seen.csp, [], "nothing even reached the CSP");
   for (const where of ["prompt", "answer", "thought", "content", "title", "message", "error", "result", "criterion", "Allow"]) assert.ok(seen.text.includes(where), `${where} is on the page`);
@@ -92,7 +92,7 @@ test("a work item link gets an href only for https:", async () => {
   await s.page.getByTestId("work-item").first().waitFor();
   for (const x of await s.page.getByTestId("work-item-open").all()) await x.click();
   const seen = await inspect(s.page);
-  assert.deepEqual(seen.hrefs.filter((href) => !href.startsWith("/")), ["https://github.com/acme/app/issues/7"]);
+  assert.deepEqual(seen.hrefs.filter((href) => !href.startsWith("/") && href !== "#main-content"), ["https://github.com/acme/app/issues/7"]);
   assert.equal(seen.imgs, 0);
   assert.equal(seen.pwned, undefined);
   await s.close();

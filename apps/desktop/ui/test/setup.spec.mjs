@@ -562,7 +562,7 @@ test("saved light appearance is applied before desktop status resolves", async (
   const page = await ctx.page("?theme=light#connections", true);
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
   assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(241, 245, 246)");
-  await page.evaluate(() => { window.__mock.status.appearance.theme = "light"; window.__release("desktop_status", window.__mock.status); });
+  await page.evaluate(() => { window.__mock.status.appearance.style = "light"; window.__release("desktop_status", window.__mock.status); });
   await page.locator("#header-status").filter({ hasText: "This computer is connected" }).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
 });
@@ -574,4 +574,32 @@ test("system appearance follows OS changes while native status is still pending"
   await page.emulateMedia({ colorScheme: "dark" });
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
   assert.equal((await calls(page)).length, 0);
+});
+
+test("bundled Settings applies the complete canonical appearance before revealing", async (ctx) => {
+  const page = await ctx.page("?theme=light#connections", true);
+  assert.equal(await page.evaluate(() => document.documentElement.hidden), true);
+  await page.evaluate(() => {
+    window.__mock.status.appearance = { style: "quiet", textSize: "largest", spacing: "compact" };
+    window.__release("desktop_status", window.__mock.status);
+  });
+  await page.evaluate(() => AlethioAppearance.ready);
+  assert.deepEqual(await page.evaluate(() => ({ hidden: document.documentElement.hidden, preset: document.documentElement.dataset.preset, textSize: document.documentElement.dataset.textSize, spacing: document.documentElement.dataset.spacing })), { hidden: false, preset: "quiet", textSize: "largest", spacing: "compact" });
+  assert.equal(await page.locator("#appearance-status").isHidden(), true);
+});
+
+test("bundled Settings reveals a basic theme after timeout and recovers from the next canonical status", async (ctx) => {
+  const page = await ctx.page("?theme=dark#connections", true);
+  await page.evaluate(() => AlethioAppearance.ready);
+  assert.equal(await page.evaluate(() => document.documentElement.hidden), false);
+  assert.match(await page.locator("#appearance-status").textContent(), /Showing the basic theme/);
+  await page.evaluate(() => {
+    window.__mock.status.appearance = { style: "quiet", textSize: "largest", spacing: "compact" };
+    window.__mock.holds.desktop_status = false;
+    window.__release("desktop_status", window.__mock.status);
+  });
+  await page.evaluate(() => poll());
+  assert.deepEqual(await page.evaluate(() => AlethioAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
+  assert.equal(await page.locator("#appearance-status").isHidden(), true);
+  assert.equal(await page.locator("#settings-navigation").isVisible(), true);
 });

@@ -102,16 +102,16 @@
   --font-sans: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
-.display { font-family: var(--font-sans); font-size: 28px; line-height: 34px; font-weight: 600; letter-spacing: -0.01em; }
-.title { font-family: var(--font-sans); font-size: 18px; line-height: 24px; font-weight: 600; }
-.heading { font-family: var(--font-sans); font-size: 14px; line-height: 20px; font-weight: 600; }
-.body { font-family: var(--font-sans); font-size: 14px; line-height: 21px; font-weight: 400; }
-.small { font-family: var(--font-sans); font-size: 12.5px; line-height: 18px; font-weight: 400; }
-.label { font-family: var(--font-sans); font-size: 11px; line-height: 14px; font-weight: 600; letter-spacing: 0.06em; }
-.mono { font-family: var(--font-mono); font-size: 13px; line-height: 20px; font-weight: 400; }
-.mono-log { font-family: var(--font-mono); font-size: 12px; line-height: 18px; font-weight: 400; }
-.mono-figure { font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-weight: 500; }
-.mono-plate { font-family: var(--font-mono); font-size: 10.5px; line-height: 12px; font-weight: 600; letter-spacing: 0.04em; }
+.display { font-family: var(--font-sans); font-size: 1.75rem; line-height: 2.125rem; font-weight: 600; letter-spacing: -0.01em; }
+.title { font-family: var(--font-sans); font-size: 1.125rem; line-height: 1.5rem; font-weight: 600; }
+.heading { font-family: var(--font-sans); font-size: 0.875rem; line-height: 1.25rem; font-weight: 600; }
+.body { font-family: var(--font-sans); font-size: 0.875rem; line-height: 1.3125rem; font-weight: 400; }
+.small { font-family: var(--font-sans); font-size: 0.78125rem; line-height: 1.125rem; font-weight: 400; }
+.label { font-family: var(--font-sans); font-size: 0.6875rem; line-height: 0.875rem; font-weight: 600; letter-spacing: 0.06em; }
+.mono { font-family: var(--font-mono); font-size: 0.8125rem; line-height: 1.25rem; font-weight: 400; }
+.mono-log { font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.125rem; font-weight: 400; }
+.mono-figure { font-family: var(--font-mono); font-size: 0.75rem; line-height: 1rem; font-weight: 500; }
+.mono-plate { font-family: var(--font-mono); font-size: 0.65625rem; line-height: 0.75rem; font-weight: 600; letter-spacing: 0.04em; }
 
 :root { --raised: var(--surface-raised); --sunken: var(--surface-sunken); --radius-lg: 6px; color-scheme: dark; }
 [data-theme="light"] { color-scheme: light; }
