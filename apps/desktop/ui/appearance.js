@@ -98,12 +98,12 @@ var AlethioAppearance = (() => {
     catch { issue = "Saved appearance could not be loaded. Showing the basic theme for this visit."; }
     pending = false;
     clearTimeout(timer);
-    root.hidden = false;
+    delete root.dataset.appearancePending;
     resolveReady(current);
     publishIssue();
   }
   if (native) {
-    root.hidden = true;
+    root.dataset.appearancePending = "";
     timer = setTimeout(() => receiveNative(null), 2000);
     if (!bundled) {
       fetch("/desktop/appearance").then(async (response) => {

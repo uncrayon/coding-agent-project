@@ -117,12 +117,14 @@ test("a successful native read applies all canonical fields before revealing the
     await screen.page.route("**/desktop/appearance", async (route) => { await held; await route.fulfill({ contentType: "application/json", body: JSON.stringify(saved) }); });
     await screen.page.evaluate(() => localStorage.setItem("alethio.appearance", JSON.stringify({ style: "dark", textSize: "normal", spacing: "comfortable" })));
     await screen.page.reload();
-    assert.equal(await screen.page.evaluate(() => document.documentElement.hidden), true);
+    assert.equal(await screen.page.evaluate(() => document.documentElement.hidden), false);
+    assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "hidden");
     assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
     release();
     await screen.page.evaluate(() => AlethioAppearance.ready);
     assert.deepEqual(await screen.page.evaluate(() => ({ hidden: document.documentElement.hidden, preset: document.documentElement.dataset.preset, textSize: document.documentElement.dataset.textSize, spacing: document.documentElement.dataset.spacing })), { hidden: false, preset: "quiet", textSize: "largest", spacing: "compact" });
     assert.equal(await screen.page.evaluate(() => AlethioAppearance.issue()), null);
+    assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.deepEqual(screen.errors, []);
   } finally { release(); await screen.close(); }
 });
@@ -142,7 +144,7 @@ test("native timeout reveals a bounded fallback and ignores late reads and polls
     });
     await screen.page.reload();
     await screen.page.evaluate(() => AlethioAppearance.ready);
-    assert.equal(await screen.page.evaluate(() => document.documentElement.hidden), false);
+    assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.match(await screen.page.evaluate(() => AlethioAppearance.issue()) ?? "", /Showing the basic theme/);
     assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
     await screen.page.evaluate(() => AlethioAppearance.change({ kind: "reset" }));
@@ -150,7 +152,7 @@ test("native timeout reveals a bounded fallback and ignores late reads and polls
     await late;
     await screen.page.evaluate(() => AlethioAppearance.receiveNative({ style: "low-light", textSize: "largest", spacing: "compact" }));
     assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
-    assert.equal(await screen.page.evaluate(() => document.documentElement.hidden), false);
+    assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.deepEqual(screen.errors, []);
   } finally { release(); await screen.close(); }
 });
@@ -224,7 +226,7 @@ test("malformed native startup reveals only the query projection and reports the
   try {
     await screen.page.getByLabel("Classic appearance", { exact: true }).waitFor();
     assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
-    assert.equal(await screen.page.evaluate(() => document.documentElement.hidden), false);
+    assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.match(await screen.page.locator(".appearance-notice").textContent() ?? "", /Showing the basic theme/);
     await screen.page.getByRole("button", { name: "Reset appearance", exact: true }).click();
     await screen.page.locator(".appearance-notice").waitFor({ state: "detached" });
@@ -309,10 +311,10 @@ test("pending native task document paints its dark canvas before the saved prefe
     await screen.page.reload();
     const pixel = await screen.page.screenshot({ clip: { x: 10, y: 10, width: 1, height: 1 } });
     assert.deepEqual(pixel, expected, "pending tasks must paint the dark canvas, never white");
-    assert.equal(await screen.page.locator("body").isVisible(), false);
+    assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "hidden");
     release();
     await screen.page.evaluate(() => AlethioAppearance.ready);
-    assert.equal(await screen.page.locator("body").isVisible(), true);
+    assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.equal(await screen.page.evaluate(() => AlethioAppearance.current().style), "low-light");
     assert.deepEqual(screen.errors, []);
   } finally { release(); await reference.close(); await screen.close(); }

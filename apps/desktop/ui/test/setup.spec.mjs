@@ -523,7 +523,8 @@ test("the first-run frame is neutral until native connection status is available
   assert.equal(await page.locator("#settings-navigation").isVisible(), false);
   assert.equal(await page.locator("#keys-section").isVisible(), false);
   assert.equal(await page.locator("#credential-section").isVisible(), false);
-  assert.equal(await text(page, "onboarding-state"), "Checking connections on this computer…");
+  assert.equal(await page.locator("#onboarding-state").isVisible(), false);
+  assert.equal(await page.locator("#onboarding-state").textContent(), "Checking connections on this computer…");
   await page.evaluate((offer) => {
     window.__mock.status.logins = [offer];
     window.__mock.holds.desktop_status = false;
@@ -579,7 +580,8 @@ test("system appearance follows OS changes while native status is still pending"
 
 test("bundled Settings applies the complete canonical appearance before revealing", async (ctx) => {
   const page = await ctx.page("?theme=light#connections", true);
-  assert.equal(await page.evaluate(() => document.documentElement.hidden), true);
+  assert.equal(await page.evaluate(() => document.documentElement.hidden), false);
+  assert.equal(await page.locator("body").isVisible(), false);
   await page.evaluate(() => {
     window.__mock.status.appearance = { style: "quiet", textSize: "largest", spacing: "compact" };
     window.__release("desktop_status", window.__mock.status);
@@ -587,12 +589,13 @@ test("bundled Settings applies the complete canonical appearance before revealin
   await page.evaluate(() => AlethioAppearance.ready);
   assert.deepEqual(await page.evaluate(() => ({ hidden: document.documentElement.hidden, preset: document.documentElement.dataset.preset, textSize: document.documentElement.dataset.textSize, spacing: document.documentElement.dataset.spacing })), { hidden: false, preset: "quiet", textSize: "largest", spacing: "compact" });
   assert.equal(await page.locator("#appearance-status").isHidden(), true);
+  assert.equal(await page.locator("body").isVisible(), true);
 });
 
 test("bundled Settings reveals a basic theme after timeout and recovers from the next canonical status", async (ctx) => {
   const page = await ctx.page("?theme=dark#connections", true);
   await page.evaluate(() => AlethioAppearance.ready);
-  assert.equal(await page.evaluate(() => document.documentElement.hidden), false);
+  assert.equal(await page.locator("body").isVisible(), true);
   assert.match(await page.locator("#appearance-status").textContent(), /Showing the basic theme/);
   await page.evaluate(() => {
     window.__mock.status.appearance = { style: "quiet", textSize: "largest", spacing: "compact" };
