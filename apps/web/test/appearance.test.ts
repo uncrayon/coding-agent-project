@@ -292,3 +292,28 @@ test("a lost native save reply is re-read before the next independent change", a
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
 });
+
+
+test("pending native task document paints its dark canvas before the saved preference arrives", async () => {
+  const screen = await open(browser, { ...assets, native: true, js: "" }, { me: null, reply: { "GET /desktop/appearance": { status: 200, body: { style: "low-light", textSize: "normal", spacing: "comfortable" } } } }, "/?theme=dark");
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const reference = await browser.newPage();
+  try {
+    await reference.setContent('<style>html { background: #091010; }</style>');
+    const expected = await reference.screenshot({ clip: { x: 10, y: 10, width: 1, height: 1 } });
+    await screen.page.route("**/desktop/appearance", async (route) => {
+      await held;
+      await route.fulfill({ contentType: "application/json", body: JSON.stringify({ style: "low-light", textSize: "normal", spacing: "comfortable" }) });
+    });
+    await screen.page.reload();
+    const pixel = await screen.page.screenshot({ clip: { x: 10, y: 10, width: 1, height: 1 } });
+    assert.deepEqual(pixel, expected, "pending tasks must paint the dark canvas, never white");
+    assert.equal(await screen.page.locator("body").isVisible(), false);
+    release();
+    await screen.page.evaluate(() => AlethioAppearance.ready);
+    assert.equal(await screen.page.locator("body").isVisible(), true);
+    assert.equal(await screen.page.evaluate(() => AlethioAppearance.current().style), "low-light");
+    assert.deepEqual(screen.errors, []);
+  } finally { release(); await reference.close(); await screen.close(); }
+});

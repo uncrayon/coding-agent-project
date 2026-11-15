@@ -1,5 +1,6 @@
 // The setup window's "Your logins" block (docs/M5.2-PLAN.md §4) against a mocked IPC.
 import assert from "node:assert/strict";
+import { PNG } from "pngjs";
 
 export const VIEWS = ["signed_out", "signing_in", "signed_in", "expired", "not_eligible", "unavailable", "locked", "key_gone", "refresh_stopped", "backoff", "revoke_failed", "sandbox_failed", "no_sandbox"];
 export const tests = [];
@@ -602,4 +603,19 @@ test("bundled Settings reveals a basic theme after timeout and recovers from the
   assert.deepEqual(await page.evaluate(() => AlethioAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
   assert.equal(await page.locator("#appearance-status").isHidden(), true);
   assert.equal(await page.locator("#settings-navigation").isVisible(), true);
+});
+
+
+test("pending native Settings paints its dark canvas while keeping content unavailable", async (ctx) => {
+  const page = await ctx.page("?theme=dark#connections", true);
+  const pixel = PNG.sync.read(await page.screenshot({ clip: { x: 10, y: 10, width: 1, height: 1 } }));
+  assert.deepEqual([...pixel.data], [9, 16, 16, 255], "pending Settings must paint the dark canvas, never white");
+  assert.equal(await page.locator("body").isVisible(), false);
+  assert.equal(await page.getByRole("button", { name: "Appearance", exact: true }).count(), 0);
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  await page.evaluate(() => window.__release("desktop_status", window.__mock.status));
+  await page.evaluate(() => AlethioAppearance.ready);
+  assert.equal(await page.locator("body").isVisible(), true);
+  assert.equal(await page.getByRole("button", { name: "Appearance", exact: true }).count(), 1);
 });
