@@ -41,6 +41,7 @@ run pnpm-test pnpm -r --if-present test
 [ -f scripts/e2e/view.mjs ] && run web-view node scripts/e2e/view.mjs --screens --settings --session --tree --machines --replication --inbox
 [ -f scripts/e2e/view.mjs ] && run web-parity node scripts/e2e/view.mjs --parity
 run web-html node scripts/check-web-html.mjs
+run site-worker node site/test/worker.mjs
 [ -f scripts/e2e/view.mjs ] && run web-view-desktop node scripts/e2e/view.mjs --screens --settings --session --tree --machines --desktop --design
 run workflow node scripts/check-workflow.mjs .github/workflows/desktop.yml
 run workflow-self-test node scripts/check-workflow.mjs --self-test
