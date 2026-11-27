@@ -14,7 +14,7 @@
 .settings-shell input[type=password], .settings-shell input:not([type]), .settings-shell select { background-color: var(--sunken); border: 1px solid var(--line-strong); padding: 8px 12px; }
 .settings-shell select { appearance: none; padding-right: 36px; background-image: linear-gradient(45deg, transparent 50%, var(--ink-muted) 50%), linear-gradient(135deg, var(--ink-muted) 50%, transparent 50%); background-position: right 18px center, right 12px center; background-size: 6px 6px; background-repeat: no-repeat; }
 .settings-shell input[type=checkbox], .settings-shell input[type=radio] { accent-color: var(--accent); min-height: 0; width: 16px; height: 16px; flex: none; }
-.settings-shell input:is([type=checkbox],[type=radio]):disabled { opacity: .5; cursor: not-allowed; }
+.settings-shell input:is([type=checkbox],[type=radio]):disabled { cursor: not-allowed; }
 .settings-shell label:has(> input:disabled) { color: var(--ink-muted); }
 .settings-shell .settings-navigation { position: static; align-self: stretch; display: flex; flex-direction: column; gap: 6px; padding: 24px 16px; max-height: none; overflow-y: auto; border-right: 1px solid var(--line); background: var(--bg); }
 .settings-shell .wordmark { font-size: 1.25rem; line-height: 1.875rem; font-weight: 600; margin-bottom: 22px; padding: 0 12px; }

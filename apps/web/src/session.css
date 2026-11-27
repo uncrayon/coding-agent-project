@@ -120,7 +120,7 @@ a.inspector-agent:hover { background: var(--surface-hover, var(--raised)); }
 .events-explainer { color: var(--ink-muted); font-size: 0.75rem; line-height: 1.125rem; margin-bottom: 10px; }
 .event-table { border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
 .event-columns { display: grid; grid-template-columns: 12px 5ch 12ch 18ch 17ch minmax(180px, 1fr); gap: 10px; align-items: center; min-width: 900px; padding: 6px 12px 6px 8px; font: 400 0.6875rem/1.0625rem var(--font-mono); }
-.event-table-head { background: var(--surface-sunken, var(--sunken)); border-bottom: 1px solid var(--line-strong); color: var(--ink-faint, var(--ink-muted)); font-weight: 600; font-size: 0.625rem; letter-spacing: .04em; }
+.event-table-head { background: var(--surface-sunken, var(--sunken)); border-bottom: 1px solid var(--line-strong); color: var(--ink-faint, var(--ink-muted)); font-weight: 600; letter-spacing: .04em; }
 .event-columns > :nth-child(2) { text-align: right; }
 .event-detail { min-width: 900px; border-bottom: 1px solid var(--line); }
 .event-detail:last-child { border-bottom: 0; }

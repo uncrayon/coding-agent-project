@@ -307,3 +307,64 @@ test("on a phone, a decision with two choices gives each a full-width button",as
     assert.deepEqual(view.errors,[]);
   } finally {await view.close();}
 });
+
+test("High level shows each helper's and step's own state glyph",async()=>{
+  const data=fixture();
+  const tree=data.reply![`GET /api/trees/${SESSION_ULID}`]!.body as { agents: { pending_approvals: number }[] };
+  tree.agents[0]!.pending_approvals=1;
+  const view=await open(browser,built,data,"/settings#general",{width:1440,height:900});
+  try {
+    await choose(view.page,"Original");
+    await view.page.goto(`/high/s/${SESSION_ULID}`);
+    await view.page.getByTestId("high-plan-step").first().waitFor();
+    const waiting=view.page.locator(".high-helper .high-step-glyph",{hasText:"◆"}).first();
+    assert.notEqual(await waiting.evaluate(g=>getComputedStyle(g).webkitTextFillColor),"rgba(0, 0, 0, 0)","a helper waiting on a decision shows ◆, not the running ring");
+    const blocked=view.page.locator("[data-testid=high-plan-step][data-status=blocked] .high-step-glyph");
+    assert.equal(await blocked.innerText(),"○");
+    assert.equal(await blocked.evaluate(g=>getComputedStyle(g).color),"rgb(134, 58, 14)");
+  } finally {await view.close();}
+});
+
+test("on a phone, the High level Stop button is a full touch target",async()=>{
+  const view=await open(browser,built,fixture(),"/settings#general",{width:390,height:844});
+  try {
+    await choose(view.page,"Original");
+    await view.page.goto(`/high/s/${SESSION_ULID}`);
+    const stop=view.page.locator(".high-header .btn",{hasText:"Stop"}).first();
+    await stop.waitFor();
+    assert.ok(((await stop.boundingBox())?.height??0)>=44);
+  } finally {await view.close();}
+});
+
+test("between 761 and 899px the Settings rail does not push the content a screen down",async()=>{
+  const view=await open(browser,built,fixture(),"/settings#general",{width:820,height:1000});
+  try {
+    await choose(view.page,"Original");
+    await view.page.evaluate(()=>scrollTo(0,0));
+    const rail=await view.page.locator(".settings-navigation").boundingBox();
+    assert.ok(rail&&rail.height<500,JSON.stringify(rail));
+  } finally {await view.close();}
+});
+
+for(const preset of presets) test(`${preset} meters keep 2px corners`,async()=>{
+  const view=await open(browser,built,fixture(),"/settings#general",{width:1440,height:900});
+  try {
+    await choose(view.page,preset);
+    const round: string[]=[];
+    for(const [path,selector] of [[`/high/s/${SESSION_ULID}`,".high-task progress"],[`/s/${SESSION_ULID}`,".session-budget-track"],[`/trees/${SESSION_ULID}`,".budget-track"]] as const) {
+      await view.page.goto(path);
+      await view.page.locator(selector).first().waitFor();
+      for(const r of await view.page.locator(selector).evaluateAll(els=>els.map(e=>parseFloat(getComputedStyle(e).borderTopLeftRadius)))) if(r>2) round.push(`${selector} ${r}px`);
+    }
+    assert.deepEqual(round,[]);
+  } finally {await view.close();}
+});
+
+test("raw event column headings sit over their columns",async()=>{
+  const view=await open(browser,built,fixture(),`/s/${SESSION_ULID}/events`,{width:1440,height:900});
+  try {
+    await view.page.getByTestId("event-row").first().waitFor();
+    const lefts=await view.page.evaluate(()=>[".event-table-head",".event-columns:not(.event-table-head)"].map(s=>[...document.querySelector(s)!.children].map(c=>Math.round(c.getBoundingClientRect().left))));
+    assert.deepEqual(lefts[0],lefts[1]);
+  } finally {await view.close();}
+});

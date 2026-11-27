@@ -628,9 +628,8 @@ test("a disabled switch looks unavailable next to an enabled one", async (ctx) =
   await page.getByRole("button", { name: "Phone & access", exact: true }).click();
   const viewOnly = page.locator("label.switch", { hasText: "View only on this computer" });
   await viewOnly.waitFor();
-  const look = (label) => label.evaluate((l) => { const box = l.querySelector("input"); return { disabled: box.disabled, opacity: getComputedStyle(box).opacity, color: getComputedStyle(l).color }; });
+  const look = (label) => label.evaluate((l) => ({ disabled: l.querySelector("input").disabled, color: getComputedStyle(l).color }));
   const [off, on] = [await look(viewOnly), await look(page.locator("label.switch", { hasText: "Listen on the local network" }))];
   assert.deepEqual([off.disabled, on.disabled], [true, false]);
-  assert.equal(off.opacity, "0.5");
   assert.notEqual(off.color, on.color, "the disabled switch's label is muted");
 });
