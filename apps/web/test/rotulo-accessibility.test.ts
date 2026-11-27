@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { REQ1, SESSION_ULID } from "../../../packages/protocol/ts/test/events.ts";
+import { installWcag } from "./contrast.ts";
 import { fixture } from "./design-fixtures.ts";
 import { node, signedIn } from "./login-fixtures.ts";
 import { bundle, launch, open, type Bundle } from "./pwa.ts";
@@ -111,16 +112,12 @@ for(const preset of presets) {
     try {
       await choose(view.page,preset);
       await view.page.locator(".settings-navigation [aria-current=page]").waitFor();
+      await installWcag(view.page);
       const labels=await view.page.locator(".settings-navigation").evaluate(nav=>{
-        const rgb=(value:string)=>value.match(/[\d.]+/g)!.map(Number);
-        const background=(element:Element|null):number[]=>{
-          for(;element;element=element.parentElement){const fill=rgb(getComputedStyle(element).backgroundColor);if((fill[3]??1)>0)return fill.slice(0,3);}
-          return [255,255,255];
-        };
-        const luminance=(fill:number[])=>{const [r,g,b]=fill.map(channel=>{const c=channel/255;return c<=.03928?c/12.92:((c+.055)/1.055)**2.4;});return .2126*r!+.7152*g!+.0722*b!;};
+        const { parse, over, backdrop, ratio } = window.wcag;
         return [...nav.children].filter(element=>element instanceof HTMLElement&&element.innerText.trim()&&element.getClientRects().length).map(element=>{
-          const [a,b]=[luminance(rgb(getComputedStyle(element).color).slice(0,3)),luminance(background(element))];
-          return {label:(element as HTMLElement).innerText.trim(),current:element.getAttribute("aria-current")==="page",ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)};
+          const behind=backdrop(element)!;
+          return {label:(element as HTMLElement).innerText.trim(),current:element.getAttribute("aria-current")==="page",ratio:ratio(over(parse(getComputedStyle(element).color),behind),behind)};
         });
       });
       assert.ok(labels.some(label=>label.current),JSON.stringify(labels));
@@ -130,18 +127,14 @@ for(const preset of presets) {
   });
 }
 
-/** Contrast of each visible match's `property` colour against the first opaque background behind it. */
+/** Contrast of each visible match's `property` colour against what is painted behind the match. */
 async function contrasts(page: Page, selector: string, property: "color" | "backgroundColor" | "borderTopColor") {
+  await installWcag(page);
   return page.locator(selector).evaluateAll((elements, property) => {
-    const rgb = (value: string) => value.match(/[\d.]+/g)!.map(Number);
-    const behind = (element: Element | null): number[] => {
-      for (; element; element = element.parentElement) { const fill = rgb(getComputedStyle(element).backgroundColor); if ((fill[3] ?? 1) > 0) return fill.slice(0, 3); }
-      return [255, 255, 255];
-    };
-    const luminance = (fill: number[]) => { const [r, g, b] = fill.map((channel) => { const c = channel / 255; return c <= .03928 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; }); return .2126 * r! + .7152 * g! + .0722 * b!; };
+    const { parse, over, backdrop, ratio } = window.wcag;
     return elements.filter((element) => element.getClientRects().length).map((element) => {
-      const [a, b] = [luminance(rgb(getComputedStyle(element)[property]).slice(0, 3)), luminance(behind(element.parentElement))];
-      return { label: element.closest("a")?.textContent?.trim().slice(0, 40) ?? "", ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) };
+      const behind = backdrop(element.parentElement)!;
+      return { label: element.closest("a")?.textContent?.trim().slice(0, 40) ?? "", ratio: ratio(over(parse(getComputedStyle(element)[property]), behind), behind) };
     });
   }, property);
 }
@@ -240,6 +233,7 @@ for(const preset of presets) {
 /** The strongest contrast any rendered pixel of the element reaches against its corner pixel. */
 async function inkContrast(page: Page, selector: string) {
   const shots = await Promise.all((await page.locator(selector).all()).map((glyph) => glyph.screenshot({ animations: "disabled" })));
+  await installWcag(page);
   return page.evaluate(async (images) => Promise.all(images.map(async (b64) => {
     const image = new Image();
     image.src = `data:image/png;base64,${b64}`;
@@ -248,10 +242,9 @@ async function inkContrast(page: Page, selector: string) {
     const context = canvas.getContext("2d")!;
     context.drawImage(image, 0, 0);
     const { data } = context.getImageData(0, 0, image.width, image.height);
-    const luminance = (i: number) => { const [r, g, b] = [data[i]!, data[i + 1]!, data[i + 2]!].map((v) => { const c = v / 255; return c <= .03928 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; }); return .2126 * r! + .7152 * g! + .0722 * b!; };
-    const ground = luminance(0);
+    const pixel = (i: number): [number, number, number, number] => [data[i]!, data[i + 1]!, data[i + 2]!, 1];
     let best = 1;
-    for (let i = 0; i < data.length; i += 4) { const ink = luminance(i); best = Math.max(best, (Math.max(ink, ground) + .05) / (Math.min(ink, ground) + .05)); }
+    for (let i = 0; i < data.length; i += 4) best = Math.max(best, window.wcag.ratio(pixel(i), pixel(0)));
     return best;
   })), shots.map((shot) => shot.toString("base64")));
 }

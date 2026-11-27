@@ -40,7 +40,7 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
 import { AGENT_CAPABILITIES, FAKE_CAPABILITIES, FakeNode, loginOffer, withLogins } from "../../control-plane/dev/fake-node.ts";
-import { add, CSP_COUNTER, emptyTotal, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
+import { add, CSP_COUNTER, emptyTotal, openModelPicker, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
 import { SCREENS } from "../src/screens.ts";
 import { stack } from "./stack.mjs";
 
@@ -927,9 +927,7 @@ async function picker(browser) {
     const readNewTask = async (size) => {
       await page.setViewportSize(size);
       await page.goto("/new");
-      const trigger = page.locator("[data-testid=pick-model] .picker-trigger");
-      await trigger.waitFor();
-      if (await trigger.evaluate((t) => getComputedStyle(t).pointerEvents !== "none" && t.getAttribute("aria-expanded") === "false")) await trigger.click();
+      await openModelPicker(page);
       await page.locator("[data-testid=model-group][data-source=openai]").waitFor();
       return page.evaluate(() => ({
         groups: [...document.querySelectorAll("[data-testid=model-group]")].map((g) => g.dataset.source),

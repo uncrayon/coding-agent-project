@@ -5,6 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { searchTrees } from "./canaries.mjs";
+import { openModelPicker } from "./parity.mjs";
 import { PLAN_FULL, PLAN_RUN, descendants, eventsOf, loginFailures, walk } from "./m52-observe.mjs";
 import { api, nodeCapabilities, restartCp, restartNode, startSecondNode } from "./m52-stack.mjs";
 import { randomBytes } from "node:crypto";
@@ -231,9 +232,7 @@ const P = {
           await page.context().addCookies([{ name: "alethio_device", value: cookie.split("=")[1], url: stack.cp.url }]);
           await page.goto(stack.cp.url);
           await page.getByTestId("new-task").click();
-          const trigger = page.locator("[data-testid=pick-model] .picker-trigger");
-          await trigger.waitFor();
-          if (await trigger.evaluate((t) => getComputedStyle(t).pointerEvents !== "none" && t.getAttribute("aria-expanded") === "false")) await trigger.click();
+          await openModelPicker(page);
           report.expect(`the picker at ${w}x${h} names the ChatGPT plan group`, await page.getByText(words.group).first().isVisible());
           await page.close();
         }

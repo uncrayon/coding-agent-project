@@ -127,3 +127,10 @@ export function playwrightDriver(page) {
 }
 
 export { DESKTOP_ONLY, NOT_IN_DESKTOP_APP };
+
+/** Shows New task's model groups: a popover on desktop widths, inline (and not clickable) on phones. */
+export async function openModelPicker(page) {
+  const trigger = page.locator("[data-testid=pick-model] .picker-trigger");
+  await trigger.waitFor();
+  if (await trigger.evaluate((t) => getComputedStyle(t).pointerEvents !== "none" && t.getAttribute("aria-expanded") === "false")) await trigger.click();
+}
