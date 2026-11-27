@@ -33,7 +33,7 @@
   --status-blocked: #863a0e; --status-failed: #942645; --status-cancelled: #53504a;
   --chip-bg: #fff3d9; --chip-line: #776b57; --chip-ink: #22252a;
   --rail: #143cb0; --rail-ink: #ffffff;
-  --paint: #bc155f; --on-paint: #ffffff; --tile: #f28c18;
+  --paint: #bc155f; --paint-line: var(--paint); --on-paint: #ffffff; --tile: #f28c18;
   --selection: #fff3d9; --selection-ink: #22252a;
   --brand-shadow: 2px 2px 0 #f28c18, 4px 4px 0 #bc155f;
   --shadow-pop: 4px 4px 0 #bc155f;
@@ -49,7 +49,7 @@
     --status-blocked: #efbd91; --status-failed: #ffb6c4; --status-cancelled: #c6bdaf;
     --chip-bg: #181f2a; --chip-line: #a99d88; --chip-ink: #f2e6ce;
     --rail: #182d60; --rail-ink: #f8ecd4;
-    --paint: #663650; --on-paint: #fff2e6; --tile: #b78c54;
+    --paint: #663650; --paint-line: #c4769c; --on-paint: #fff2e6; --tile: #b78c54;
     --selection: #303c52; --selection-ink: #f2e6ce;
     --brand-shadow: none;
     --shadow-pop: 0 8px 24px #0006;
@@ -65,7 +65,7 @@
   --status-blocked: #efbd91; --status-failed: #ffb6c4; --status-cancelled: #c6bdaf;
   --chip-bg: #181f2a; --chip-line: #a99d88; --chip-ink: #f2e6ce;
   --rail: #182d60; --rail-ink: #f8ecd4;
-  --paint: #663650; --on-paint: #fff2e6; --tile: #b78c54;
+  --paint: #663650; --paint-line: #c4769c; --on-paint: #fff2e6; --tile: #b78c54;
   --selection: #303c52; --selection-ink: #f2e6ce;
   --brand-shadow: none;
   --shadow-pop: 0 8px 24px #0006;
@@ -95,7 +95,7 @@ p { text-wrap: pretty; }
 .btn.primary[disabled] { opacity: .6; cursor: progress; }
 
 /* Top bar: the page's navigation edge */
-.top { background: var(--rail); color: var(--rail-ink); border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint); }
+.top { background: var(--rail); color: var(--rail-ink); border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint-line); }
 .top .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 76px; padding-block: 12px; }
 .word { padding-right: 6px; font: italic 900 2.25rem/1.15 var(--font-brand); letter-spacing: -.03em; color: var(--rail-ink); text-decoration: none; text-shadow: var(--brand-shadow); }
 .top-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
@@ -120,7 +120,7 @@ p { text-wrap: pretty; }
 
 /* Product panel (the hero illustration) */
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 2px; box-shadow: var(--shadow-pop); overflow: hidden; min-width: 0; }
-.panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 12px 16px; border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint); }
+.panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 12px 16px; border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint-line); }
 .panel-head strong { font: 600 .9375rem/1.35 var(--font-sans); }
 .panel-head .fig { margin-left: auto; color: var(--ink-muted); }
 .panel-body { padding: 12px 12px 16px; display: flex; flex-direction: column; gap: 12px; }
@@ -137,7 +137,7 @@ p { text-wrap: pretty; }
 @media (max-width: 460px) { .node .kind { display: none; } .node .meta { flex-basis: 100%; padding-left: calc(1.1em + 8px); } }
 
 /* Approval card: a decision, so a painted header */
-.approval { border: 2px solid var(--paint); border-radius: 2px; background: var(--surface-raised); }
+.approval { border: 2px solid var(--paint-line); border-radius: 2px; background: var(--surface-raised); }
 .approval-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 10px 12px; background: var(--paint); color: var(--on-paint); font: 600 .875rem/1.35 var(--font-sans); }
 .approval-head .who { font-weight: 400; }
 .approval-head .fig { margin-left: auto; }
@@ -234,7 +234,7 @@ section { border-top: 1px solid var(--line); padding: 72px 0; }
 /* Two modes */
 .modes { display: grid; gap: 16px; }
 @media (min-width: 900px) { .modes { grid-template-columns: 1fr 1fr; } }
-.mode { background: var(--surface); border: 1px solid var(--line); border-top: 4px solid var(--paint); border-radius: 2px; padding: 24px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.mode { background: var(--surface); border: 1px solid var(--line); border-top: 4px solid var(--paint-line); border-radius: 2px; padding: 24px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .mode .for { font: 500 .75rem/1 var(--font-mono); color: var(--ink-muted); }
 .mode p { margin: 0; color: var(--ink-muted); line-height: 1.55; }
 .intent { border: 1px solid var(--line-strong); border-radius: 2px; background: var(--surface-raised); margin-top: auto; }
@@ -263,7 +263,7 @@ section { border-top: 1px solid var(--line); padding: 72px 0; }
 .platforms span { padding: 6px 12px; border: 1px solid var(--line); border-radius: 2px; background: var(--surface); }
 
 /* Alpha: the page's decision, so a painted header */
-.alpha { border: 2px solid var(--paint); border-radius: 2px; background: var(--surface); padding: 0 24px 32px; }
+.alpha { border: 2px solid var(--paint-line); border-radius: 2px; background: var(--surface); padding: 0 24px 32px; }
 .alpha > .lbl { margin: 0 -24px 32px; padding: 10px 24px; background: var(--paint); color: var(--on-paint); }
 @media (min-width: 900px) { .alpha { padding: 0 48px 48px; } .alpha > .lbl { margin: 0 -48px 40px; padding: 12px 48px; } }
 .alpha h2 { font-size: clamp(1.75rem, 4vw, 2.5rem); font-style: italic; letter-spacing: -.03em; }
@@ -298,7 +298,7 @@ section { border-top: 1px solid var(--line); padding: 72px 0; }
 @media (max-width: 899.98px) { .opt span { min-height: 44px; } }
 
 /* Footer: the page's bottom edge */
-footer { background: var(--rail); color: var(--rail-ink); border-top: 3px solid var(--paint); border-bottom: 5px solid var(--tile); padding: 32px 0 48px; font-size: .8125rem; }
+footer { background: var(--rail); color: var(--rail-ink); border-top: 3px solid var(--paint-line); border-bottom: 5px solid var(--tile); padding: 32px 0 48px; font-size: .8125rem; }
 footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 32px; justify-content: space-between; }
 footer a { color: var(--rail-ink); }
 .privacy { flex-basis: 100%; max-width: 760px; margin: 0; line-height: 1.5; }
