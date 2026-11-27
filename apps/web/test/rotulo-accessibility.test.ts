@@ -128,3 +128,54 @@ for(const preset of presets) {
     } finally {await view.close();}
   });
 }
+
+/** Contrast of each visible match's `property` colour against the first opaque background behind it. */
+async function contrasts(page: Page, selector: string, property: "color" | "backgroundColor" | "borderTopColor") {
+  return page.locator(selector).evaluateAll((elements, property) => {
+    const rgb = (value: string) => value.match(/[\d.]+/g)!.map(Number);
+    const behind = (element: Element | null): number[] => {
+      for (; element; element = element.parentElement) { const fill = rgb(getComputedStyle(element).backgroundColor); if ((fill[3] ?? 1) > 0) return fill.slice(0, 3); }
+      return [255, 255, 255];
+    };
+    const luminance = (fill: number[]) => { const [r, g, b] = fill.map((channel) => { const c = channel / 255; return c <= .03928 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; }); return .2126 * r! + .7152 * g! + .0722 * b!; };
+    return elements.filter((element) => element.getClientRects().length).map((element) => {
+      const [a, b] = [luminance(rgb(getComputedStyle(element)[property]).slice(0, 3)), luminance(behind(element.parentElement))];
+      return { label: element.closest("a")?.textContent?.trim().slice(0, 40) ?? "", ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) };
+    });
+  }, property);
+}
+
+for(const preset of presets) {
+  test(`${preset} sidebar status glyphs and machine dots stand out from the rail`,async()=>{
+    const data=fixture();
+    data.nodes=data.nodes!.map((node,index)=>index===1?{...node,online:false}:node);
+    const view=await open(browser,built,data,"/settings#general",{width:1440,height:900});
+    try {
+      await choose(view.page,preset);
+      await view.page.goto("/");
+      await view.page.locator(".sidebar-machines .dot").first().waitFor();
+      const glyphs=await contrasts(view.page,".app-sidebar .sidebar-session:not([aria-current=page]) .status-glyph","color");
+      const online=await contrasts(view.page,".sidebar-machines .dot.on","backgroundColor");
+      const offline=await contrasts(view.page,".sidebar-machines .dot:not(.on)","borderTopColor");
+      assert.ok(glyphs.length>=4&&online.length===1&&offline.length===1,JSON.stringify({glyphs,online,offline}));
+      const weak=[...glyphs.map(g=>({...g,kind:"glyph"})),...online.map(d=>({...d,kind:"online dot"})),...offline.map(d=>({...d,kind:"offline dot outline"}))].filter(item=>item.ratio<3);
+      assert.deepEqual(weak.map(item=>`${item.kind} ${item.label}: ${item.ratio.toFixed(2)}:1`),[]);
+      const shape=await view.page.locator(".sidebar-machines .dot:not(.on)").evaluate(dot=>({fill:getComputedStyle(dot).backgroundColor,border:parseFloat(getComputedStyle(dot).borderTopWidth)}));
+      assert.ok(/rgba\(.*, 0\)$/.test(shape.fill)&&shape.border>=1,`offline dot is a visible hollow ring, not only another colour: ${JSON.stringify(shape)}`);
+      assert.deepEqual(view.errors,[]);
+    } finally {await view.close();}
+  });
+  test(`${preset} settings rail fills the window height while the page scrolls`,async()=>{
+    const view=await open(browser,built,fixture(),"/settings#general",{width:1440,height:900});
+    try {
+      await choose(view.page,preset);
+      for(const scroll of ["top","bottom"] as const) {
+        await view.page.evaluate(where=>scrollTo(0,where==="top"?0:document.documentElement.scrollHeight),scroll);
+        await view.page.waitForTimeout(50);
+        const rail=await view.page.locator(".settings-navigation").boundingBox();
+        assert.ok(rail&&rail.y<=1&&rail.y+rail.height>=899,`${scroll}: ${JSON.stringify(rail)}`);
+      }
+      assert.deepEqual(view.errors,[]);
+    } finally {await view.close();}
+  });
+}
