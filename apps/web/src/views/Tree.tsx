@@ -117,7 +117,7 @@ function Board({ ulid }: { ulid: string }) {
               <span class="mono">{t.id}</span> {t.title}
             </span>
             <span class="row-meta">
-              <span class="pill" data-state={t.status === "done" ? "done" : t.status === "blocked" ? "failed" : "running"}>
+              <span class="pill" data-state={t.status === "done" ? "done" : t.status === "blocked" ? "blocked" : "running"}>
                 {t.status.replace("_", " ")}
               </span>
               <span class="mono muted">{t.claimed_by ?? "unclaimed"}</span>

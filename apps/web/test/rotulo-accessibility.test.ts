@@ -236,3 +236,74 @@ for(const preset of presets) {
     } finally {await view.close();}
   });
 }
+
+/** The strongest contrast any rendered pixel of the element reaches against its corner pixel. */
+async function inkContrast(page: Page, selector: string) {
+  const shots = await Promise.all((await page.locator(selector).all()).map((glyph) => glyph.screenshot({ animations: "disabled" })));
+  return page.evaluate(async (images) => Promise.all(images.map(async (b64) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${b64}`;
+    await image.decode();
+    const canvas = Object.assign(document.createElement("canvas"), { width: image.width, height: image.height });
+    const context = canvas.getContext("2d")!;
+    context.drawImage(image, 0, 0);
+    const { data } = context.getImageData(0, 0, image.width, image.height);
+    const luminance = (i: number) => { const [r, g, b] = [data[i]!, data[i + 1]!, data[i + 2]!].map((v) => { const c = v / 255; return c <= .03928 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; }); return .2126 * r! + .7152 * g! + .0722 * b!; };
+    const ground = luminance(0);
+    let best = 1;
+    for (let i = 0; i < data.length; i += 4) { const ink = luminance(i); best = Math.max(best, (Math.max(ink, ground) + .05) / (Math.min(ink, ground) + .05)); }
+    return best;
+  })), shots.map((shot) => shot.toString("base64")));
+}
+
+for(const preset of presets) {
+  test(`${preset} running and not-started glyphs render at 3:1`,async()=>{
+    const view=await open(browser,built,fixture(),"/settings#general",{width:1440,height:900});
+    try {
+      await choose(view.page,preset);
+      const weak: string[] = [];
+      for(const [path,selector] of [["/",".status-glyph[data-state=running]"],[`/high/s/${SESSION_ULID}`,".high-step-glyph"]] as const) {
+        await view.page.goto(path);
+        await view.page.locator(selector).first().waitFor();
+        for(const [i,value] of (await inkContrast(view.page,selector)).entries()) if(value<3) weak.push(`${path} ${selector}#${i} ${value.toFixed(2)}:1`);
+      }
+      assert.deepEqual(weak,[]);
+    } finally {await view.close();}
+  });
+}
+
+test("a blocked board task wears the blocked colour, not the failed one",async()=>{
+  const view=await open(browser,built,fixture(),"/settings#general",{width:1440,height:900});
+  try {
+    await choose(view.page,"Original");
+    await view.page.goto(`/trees/${SESSION_ULID}`);
+    await view.page.getByTestId("tab-board").click();
+    const pill=view.page.locator("[data-testid=board-task][data-status=blocked] .pill");
+    assert.equal((await pill.innerText()).trim(),"blocked");
+    assert.equal(await pill.evaluate(p=>getComputedStyle(p).color),"rgb(134, 58, 14)");
+    assert.deepEqual(view.errors,[]);
+  } finally {await view.close();}
+});
+
+test("reading preferences line up side by side with no stray rules",async()=>{
+  const view=await open(browser,built,fixture(),"/settings#general",{width:1440,height:900});
+  try {
+    await view.page.getByLabel("Spacing",{exact:true}).waitFor();
+    const [size,spacing]=await Promise.all(["Text size","Spacing"].map(name=>view.page.getByLabel(name,{exact:true}).boundingBox()));
+    assert.ok(size&&spacing);
+    assert.equal(Math.round(size.y),Math.round(spacing.y));
+    const rules=await view.page.locator(".appearance-classic, .appearance-reading>label").evaluateAll(rows=>rows.map(row=>getComputedStyle(row).borderBottomWidth));
+    assert.deepEqual(rules,["0px","0px","0px"]);
+  } finally {await view.close();}
+});
+
+test("on a phone, a decision with two choices gives each a full-width button",async()=>{
+  const view=await open(browser,built,fixture(),`/s/${SESSION_ULID}/approval/${REQ1}`,{width:390,height:844});
+  try {
+    await view.page.getByTestId("approval-option").first().waitFor();
+    const widths=await view.page.getByTestId("approval-option").evaluateAll(buttons=>buttons.map(b=>Math.round(b.getBoundingClientRect().width)));
+    assert.equal(widths.length,2);
+    assert.equal(widths[0],widths[1],JSON.stringify(widths));
+    assert.deepEqual(view.errors,[]);
+  } finally {await view.close();}
+});

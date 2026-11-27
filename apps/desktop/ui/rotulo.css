@@ -71,6 +71,9 @@ html[data-text-size="largest"] { --reading-scale: 2; }
 [data-preset] .sidebar-session:is(:hover,[aria-current=page]) :is(time,.sidebar-session-meta,.status-glyph) { color: var(--selection-muted); }
 [data-preset] .sidebar-session .approval-count { color: inherit; background: transparent; border-color: currentColor; }
 [data-preset] .sidebar-machines { border-color: var(--rail-line); padding: 12px 4px 0; }
+[data-preset] :is(.status-glyph, .high-step-glyph) { -webkit-text-stroke: .06em currentColor; paint-order: stroke fill; }
+[data-preset] :is(.status-glyph:is([data-state=running],[data-state=starting]), .high-step-glyph:is(.in_progress,.running)) { position: relative; -webkit-text-fill-color: transparent; -webkit-text-stroke: 0; }
+[data-preset] :is(.status-glyph:is([data-state=running],[data-state=starting]), .high-step-glyph:is(.in_progress,.running))::before { content: ""; position: absolute; left: 0; top: 50%; width: .85em; height: .85em; transform: translateY(-50%); border: .15em dotted currentColor; border-radius: 50%; box-sizing: border-box; }
 [data-preset] .sidebar-machines .dot { box-sizing: border-box; background: transparent; border: 1.5px solid var(--rail-ink); }
 [data-preset] .sidebar-machines .dot.on { background: var(--rail-ink); }
 [data-preset] .sidebar-action:is(:hover,[aria-current=page]) { color: var(--selection-ink); background: var(--selection); }
@@ -102,6 +105,8 @@ html[data-text-size="largest"] { --reading-scale: 2; }
 .appearance-preset.is-selected::after { content: "✓ Selected"; font-size: .8rem; font-weight: 600; }
 .appearance-reading { display: flex; flex-wrap: wrap; gap: 16px; }
 .appearance-reading>label { flex: 1 1 180px; }
+.settings-content :is(.appearance-classic, .appearance-reading>label) { border-bottom: 0; padding-bottom: 0; }
+.appearance-reading>label { padding-top: 0; }
 .appearance-controls { min-width: 0; }
 .appearance-controls :is(select,button) { max-width: 100%; }
 .appearance-controls select { width: 100%; }
@@ -144,6 +149,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   .session-statusbar { overflow-wrap: anywhere; }
   .approval-screen-scroll { overflow: visible; padding-bottom: 24px; }
   .approval-screen .approval-actions { position: static; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); margin: 4px 0 0; padding: 16px 0 calc(16px + env(safe-area-inset-bottom)); }
+  .approval-screen .approval-actions .btn:last-child:nth-child(even) { grid-column: 1 / -1; }
   .approval-screen .approval-actions .btn { width: 100%; min-width: 0; padding: 10px; white-space: normal; }
   .high-task.has-decision { padding-bottom: 0; }
   .high-task.has-decision .high-decision-actions { position: static; padding: 12px 0 0; }

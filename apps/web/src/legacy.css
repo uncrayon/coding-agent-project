@@ -89,6 +89,7 @@ select:disabled { opacity: 0.5; }
 .pill[data-state="awaiting_approval"] { --c: var(--status-waiting); }
 .pill[data-state="done"] { --c: var(--status-done); }
 .pill[data-state="failed"] { --c: var(--status-failed); }
+.pill[data-state="blocked"] { --c: var(--status-blocked); }
 .pill[data-state="ready"] { --c: var(--status-done); }
 .pill[data-state="broken"] { --c: var(--status-failed); }
 
