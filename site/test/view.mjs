@@ -99,6 +99,9 @@ async function audit(page, where) {
   if (width.page > width.viewport) fail(where, `scrolls sideways: ${JSON.stringify(width)}`);
 }
 
+/** The page background in each scheme: Original paper and Low-light navy. */
+const BG = { light: "rgb(255, 243, 217)", dark: "rgb(24, 31, 42)" };
+
 async function run(viewport, colorScheme) {
   const where = `${viewport.width}x${viewport.height} ${colorScheme}`;
   const context = await browser.newContext({ viewport, colorScheme, reducedMotion: "reduce" });
@@ -131,8 +134,7 @@ async function run(viewport, colorScheme) {
   if (shots) await page.screenshot({ path: join(shots, `${label}-${viewport.width}-${colorScheme}.png`), fullPage: true });
   await audit(page, where);
   const scheme = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-  const expectedScheme = colorScheme === "light" ? "rgb(255, 243, 217)" : "rgb(24, 31, 42)";
-  if (scheme !== expectedScheme) fail(where, `the ${colorScheme} scheme gives background ${scheme}, not ${expectedScheme}`);
+  if (scheme !== BG[colorScheme]) fail(where, `the ${colorScheme} scheme gives background ${scheme}, not ${BG[colorScheme]}`);
 
   const hero = page.locator(".hero form.join");
   await hero.getByLabel("Email").fill("person@example.com");
@@ -140,6 +142,7 @@ async function run(viewport, colorScheme) {
   await hero.locator(".join-ok").waitFor();
   const ok = await hero.locator(".join-ok").innerText();
   if (!ok.includes("You're on the list. We'll email you when the alpha opens.")) fail(where, `success message: ${ok}`);
+  const update = page.waitForRequest((request) => request.url().endsWith("/api/signup") && JSON.stringify(request.postDataJSON()).includes("claude-code"));
   await hero.getByRole("radio", { name: "Software engineer" }).check();
   await hero.locator("input[value=claude-code]").check();
   await hero.locator(".saved", { hasText: "Saved" }).waitFor();
@@ -147,7 +150,7 @@ async function run(viewport, colorScheme) {
     { email: "person@example.com", source: "hero", company: "" },
     { email: "person@example.com", source: "hero", role: "software-engineer", harnesses: ["claude-code"] },
   ];
-  for (let i = 0; i < 30 && JSON.stringify(posted.at(-1)) !== JSON.stringify(expected[1]); i++) await page.waitForTimeout(100);
+  await update;
   if (JSON.stringify([posted[0], posted.at(-1)]) !== JSON.stringify(expected)) fail(where, `posted ${JSON.stringify(posted)}`);
   const option = hero.locator("input[value=claude-code]");
   await option.focus();
@@ -168,10 +171,10 @@ async function run(viewport, colorScheme) {
     await alpha.screenshot({ path: join(shots, `${label}-${viewport.width}-${colorScheme}-error.png`) });
   }
 
-  const flipped = colorScheme === "light" ? ["dark", "rgb(24, 31, 42)"] : ["light", "rgb(255, 243, 217)"];
-  const bg = await page.evaluate((theme) => ((document.documentElement.dataset.theme = theme), getComputedStyle(document.body).backgroundColor), flipped[0]);
-  if (bg !== flipped[1]) fail(where, `data-theme="${flipped[0]}" gives background ${bg}, not ${flipped[1]}`);
-  await audit(page, `${where} with data-theme="${flipped[0]}"`);
+  const flipped = colorScheme === "light" ? "dark" : "light";
+  const bg = await page.evaluate((theme) => ((document.documentElement.dataset.theme = theme), getComputedStyle(document.body).backgroundColor), flipped);
+  if (bg !== BG[flipped]) fail(where, `data-theme="${flipped}" gives background ${bg}, not ${BG[flipped]}`);
+  await audit(page, `${where} with data-theme="${flipped}"`);
   await page.evaluate(() => delete document.documentElement.dataset.theme);
 
   await page.addStyleTag({ content: "html { font-size: 200% }" });
