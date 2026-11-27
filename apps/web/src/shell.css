@@ -118,7 +118,7 @@ kbd { font:500 0.6875rem/1 var(--font-mono); padding:3px 4px; border:1px solid c
   .task-picker .picker-options { position:static; border:0; padding:4px; box-shadow:none; display:flex; flex-wrap:wrap; max-height:220px; overflow-y:auto; }
   .task-picker .picker-options .chip { width:auto; border:1px solid var(--line); min-height:30px; padding:4px 8px; }
   .task-picker .picker-trigger { pointer-events:none; }
-  .model-picker .picker-options { display:block; }
+  .model-picker .picker-options { display:block; max-height:none; overflow:visible; }
   .recipe-grid { grid-template-columns:1fr; }
   .composer-run { min-height:40px; }
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { REQ1, SESSION_ULID } from "../../../packages/protocol/ts/test/events.ts";
 import { fixture } from "./design-fixtures.ts";
+import { node, signedIn } from "./login-fixtures.ts";
 import { bundle, launch, open, type Bundle } from "./pwa.ts";
 import type { Browser, Page } from "playwright";
 let browser: Browser;
@@ -179,3 +180,19 @@ for(const preset of presets) {
     } finally {await view.close();}
   });
 }
+
+test("on a phone, every model group in New task shows in full without a hidden inner scroll",async()=>{
+  for(const width of [320,390]) {
+    const data=fixture();
+    data.nodes=[node({name:"laptop",gateway:{"deepseek-flash":true,"openrouter/qwen3-coder":false},logins:signedIn()})];
+    const view=await open(browser,built,data,"/new",{width,height:844});
+    try {
+      await view.page.locator("[data-testid=pick-harness] [data-value=codex]").click();
+      await view.page.locator("[data-testid=model-group][data-source=openai]").waitFor();
+      const box=await view.page.locator("[data-testid=pick-model] .picker-options").evaluate(list=>({groups:list.querySelectorAll("[data-testid=model-group]").length,scroll:list.scrollHeight,client:list.clientHeight}));
+      assert.ok(box.groups>=2,JSON.stringify(box));
+      assert.ok(box.scroll<=box.client+1,`${width}px: ${JSON.stringify(box)}`);
+      assert.deepEqual(view.errors,[]);
+    } finally {await view.close();}
+  }
+});
