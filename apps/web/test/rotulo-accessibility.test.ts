@@ -103,3 +103,28 @@ test("picker names stay stable when the visible selection marker changes",async(
   assert.deepEqual(view.errors,[]);
  } finally {await view.close();}
 });
+
+for(const preset of presets) {
+  test(`${preset} settings navigation keeps every label, including the current section, readable on the rail`,async()=>{
+    const view=await open(browser,built,fixture(),"/settings#general",{width:1440,height:900});
+    try {
+      await choose(view.page,preset);
+      await view.page.locator(".settings-navigation [aria-current=page]").waitFor();
+      const labels=await view.page.locator(".settings-navigation").evaluate(nav=>{
+        const rgb=(value:string)=>value.match(/[\d.]+/g)!.map(Number);
+        const background=(element:Element|null):number[]=>{
+          for(;element;element=element.parentElement){const fill=rgb(getComputedStyle(element).backgroundColor);if((fill[3]??1)>0)return fill.slice(0,3);}
+          return [255,255,255];
+        };
+        const luminance=(fill:number[])=>{const [r,g,b]=fill.map(channel=>{const c=channel/255;return c<=.03928?c/12.92:((c+.055)/1.055)**2.4;});return .2126*r!+.7152*g!+.0722*b!;};
+        return [...nav.children].filter(element=>element instanceof HTMLElement&&element.innerText.trim()&&element.getClientRects().length).map(element=>{
+          const [a,b]=[luminance(rgb(getComputedStyle(element).color).slice(0,3)),luminance(background(element))];
+          return {label:(element as HTMLElement).innerText.trim(),current:element.getAttribute("aria-current")==="page",ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)};
+        });
+      });
+      assert.ok(labels.some(label=>label.current),JSON.stringify(labels));
+      assert.deepEqual(labels.filter(label=>label.ratio<4.5).map(label=>`${label.label}: ${label.ratio.toFixed(2)}:1`),[]);
+      assert.deepEqual(view.errors,[]);
+    } finally {await view.close();}
+  });
+}
