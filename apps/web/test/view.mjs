@@ -1151,14 +1151,18 @@ async function design(browser) {
 
     await page.goto(`/s/${work.ulid}`);
     await page.getByTestId("approval-card").waitFor();
-    await page.getByTestId("expand").first().waitFor();
+    const whole = await page.locator("[data-testid=approval-card] .approval-command pre").evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.textContent.includes("line 40 of the notes"));
+    observe("approval_shows_whole_input", whole);
+    expect("approval_shows_whole_input", whole);
+    await page.locator("[data-testid=tool-card] > summary").first().click();
+    const clip = page.locator("[data-testid=tool-card] .clip").filter({ has: page.locator("[data-testid=expand]") }).first();
+    await clip.getByTestId("expand").waitFor();
     const cut = await cutBlocks(page);
     const without = cut.filter((c) => !c.toggle).length;
     observe("cut_blocks_without_toggle", without);
     expect("cut_blocks_without_toggle", cut.length > 0 && without === 0, JSON.stringify(cut));
-    const pre = page.locator("[data-testid=approval-card] .clip pre");
-    await page.locator("[data-testid=approval-card] [data-testid=expand]").click();
-    const fully = await pre.evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.textContent.includes("line 40 of the notes"));
+    await clip.getByTestId("expand").click();
+    const fully = await clip.locator("pre").evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.textContent.includes("line 40 of the notes"));
     observe("expanded_fully_visible", fully);
     expect("expanded_fully_visible", fully);
     await page.screenshot({ path: join(shots, "design-expanded.png") });
@@ -1184,10 +1188,16 @@ async function design(browser) {
       return out;
     });
     observe("native_controls", `accent=${native.accent} color_scheme=${native.scheme} select_min_px=${native.selectPx}`);
-    expect("native_controls", native.accent === "--accent" && native.scheme === "light dark" && native.selectPx >= 44 && native.selectAppearance === "none", JSON.stringify(native));
+    expect("native_controls", native.accent === "--accent" && native.scheme === "light" && native.selectPx >= 44 && native.selectAppearance === "none", JSON.stringify(native));
+    await page.goto("/settings#general");
+    await page.getByLabel("Classic appearance", { exact: true }).selectOption("system");
+    await page.waitForFunction(() => !document.documentElement.dataset.preset && document.documentElement.dataset.theme);
+    await page.goto("/new");
+    await box.waitFor();
     const themes = {};
     for (const scheme of ["dark", "light"]) {
       await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, scheme);
       themes[scheme] = await page.evaluate(() => {
         const sel = document.createElement("select");
         document.body.append(sel);
@@ -1206,7 +1216,7 @@ async function design(browser) {
     const screensToCheck = [
       ["sessions", "/", "[data-testid=session-row]"],
       ["new", "/new", "[data-testid=new-task-sheet]"],
-      ["session", `/s/${work.ulid}`, "[data-testid=approval-tray]"],
+      ["session", `/s/${work.ulid}`, "[data-testid=approval-card]"],
       ["tree", `/trees/${work.ulid}`, "[data-testid=tree-agent]"],
       ["machines", "/machines", "[data-testid=machine]"],
       ["settings", "/settings", "[data-testid=harness-row]"],
@@ -1219,7 +1229,7 @@ async function design(browser) {
       for (const b of await barPadding(page)) bars.push({ screen: name, ...b, ok: b.pad >= (b.edge === "top" ? 47 : 34) });
     }
     await page.goto(`/s/${work.ulid}`);
-    await page.getByTestId("approval-tray").waitFor();
+    await page.getByTestId("approval-card").waitFor();
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
     const padded = bars.filter((b) => b.ok).length;
     observe("safe_area_bars", `${padded} of ${bars.length} padded`);
