@@ -927,6 +927,9 @@ async function picker(browser) {
     const readNewTask = async (size) => {
       await page.setViewportSize(size);
       await page.goto("/new");
+      const trigger = page.locator("[data-testid=pick-model] .picker-trigger");
+      await trigger.waitFor();
+      if (await trigger.evaluate((t) => getComputedStyle(t).pointerEvents !== "none" && t.getAttribute("aria-expanded") === "false")) await trigger.click();
       await page.locator("[data-testid=model-group][data-source=openai]").waitFor();
       return page.evaluate(() => ({
         groups: [...document.querySelectorAll("[data-testid=model-group]")].map((g) => g.dataset.source),
