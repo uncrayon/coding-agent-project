@@ -231,6 +231,9 @@ const P = {
           await page.context().addCookies([{ name: "alethio_device", value: cookie.split("=")[1], url: stack.cp.url }]);
           await page.goto(stack.cp.url);
           await page.getByTestId("new-task").click();
+          const trigger = page.locator("[data-testid=pick-model] .picker-trigger");
+          await trigger.waitFor();
+          if (await trigger.evaluate((t) => getComputedStyle(t).pointerEvents !== "none" && t.getAttribute("aria-expanded") === "false")) await trigger.click();
           report.expect(`the picker at ${w}x${h} names the ChatGPT plan group`, await page.getByText(words.group).first().isVisible());
           await page.close();
         }
