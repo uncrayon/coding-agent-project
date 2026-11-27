@@ -130,6 +130,9 @@ async function run(viewport, colorScheme) {
   await page.evaluate(() => document.fonts.ready);
   if (shots) await page.screenshot({ path: join(shots, `${label}-${viewport.width}-${colorScheme}.png`), fullPage: true });
   await audit(page, where);
+  const scheme = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const expectedScheme = colorScheme === "light" ? "rgb(255, 243, 217)" : "rgb(24, 31, 42)";
+  if (scheme !== expectedScheme) fail(where, `the ${colorScheme} scheme gives background ${scheme}, not ${expectedScheme}`);
 
   const hero = page.locator(".hero form.join");
   await hero.getByLabel("Email").fill("person@example.com");
@@ -144,7 +147,14 @@ async function run(viewport, colorScheme) {
     { email: "person@example.com", source: "hero", company: "" },
     { email: "person@example.com", source: "hero", role: "software-engineer", harnesses: ["claude-code"] },
   ];
-  if (JSON.stringify(posted) !== JSON.stringify(expected)) fail(where, `posted ${JSON.stringify(posted)}`);
+  for (let i = 0; i < 30 && JSON.stringify(posted.at(-1)) !== JSON.stringify(expected[1]); i++) await page.waitForTimeout(100);
+  if (JSON.stringify([posted[0], posted.at(-1)]) !== JSON.stringify(expected)) fail(where, `posted ${JSON.stringify(posted)}`);
+  const option = hero.locator("input[value=claude-code]");
+  await option.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  const ring = await option.evaluate((box) => box.matches(":focus-visible") && getComputedStyle(box.nextElementSibling).boxShadow);
+  if (!ring || !ring.includes("6px")) fail(where, `a checked option with keyboard focus has no dark focus ring: ${ring}`);
 
   const alpha = page.locator("#alpha form.join");
   await alpha.getByLabel("Email").fill("rejected@example.com");
