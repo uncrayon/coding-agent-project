@@ -17,8 +17,6 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&display=swap">
 <style>
-/* Rótulo tokens: the Original preset, and Low-light for dark colour schemes. Values must equal
-   apps/desktop/ui/rotulo.css (scripts/check-site-tokens.mjs checks). To rename the product, replace the text "Alethio" in this file. */
 :root {
   --font-sans: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -94,7 +92,6 @@ p { text-wrap: pretty; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; }
 .btn.primary[disabled] { opacity: .6; cursor: progress; }
 
-/* Top bar: the page's navigation edge */
 .top { background: var(--rail); color: var(--rail-ink); border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint-line); }
 .top .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 76px; padding-block: 12px; }
 .word { padding-right: 6px; font: italic 900 2.25rem/1.15 var(--font-brand); letter-spacing: -.03em; color: var(--rail-ink); text-decoration: none; text-shadow: var(--brand-shadow); }
@@ -111,7 +108,6 @@ p { text-wrap: pretty; }
 .hero .lede b { color: var(--ink); font-weight: 600; }
 .harnesses { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 32px; padding: 0; list-style: none; }
 
-/* Harness plate */
 .chip { display: inline-flex; align-items: center; gap: 6px; color: var(--chip-ink); font: 500 .8125rem/1.3 var(--font-sans); white-space: nowrap; }
 .chip b, .opt span b { display: inline-grid; place-items: center; min-width: 2.1em; padding: 1px 3px; background: var(--chip-bg); border: 1px solid var(--chip-line);
   color: var(--chip-ink); font: 600 .6875rem/1.3 var(--font-mono); letter-spacing: .02em; }
@@ -136,7 +132,6 @@ p { text-wrap: pretty; }
 .s-running { color: var(--status-running); } .s-waiting { color: var(--status-waiting); } .s-done { color: var(--status-done); } .s-blocked { color: var(--status-blocked); }
 @media (max-width: 460px) { .node .kind { display: none; } .node .meta { flex-basis: 100%; padding-left: calc(1.1em + 8px); } }
 
-/* Approval card: a decision, so a painted header */
 .approval { border: 2px solid var(--paint-line); border-radius: 2px; background: var(--surface-raised); }
 .approval-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 10px 12px; background: var(--paint); color: var(--on-paint); font: 600 .875rem/1.35 var(--font-sans); }
 .approval-head .who { font-weight: 400; }
@@ -262,7 +257,6 @@ section { border-top: 1px solid var(--line); padding: 72px 0; }
 .platforms { margin-top: 24px; display: flex; flex-wrap: wrap; gap: 8px; font: 500 .78125rem/1.3 var(--font-mono); color: var(--ink-muted); }
 .platforms span { padding: 6px 12px; border: 1px solid var(--line); border-radius: 2px; background: var(--surface); }
 
-/* Alpha: the page's decision, so a painted header */
 .alpha { border: 2px solid var(--paint-line); border-radius: 2px; background: var(--surface); padding: 0 24px 32px; }
 .alpha > .lbl { margin: 0 -24px 32px; padding: 10px 24px; background: var(--paint); color: var(--on-paint); }
 @media (min-width: 900px) { .alpha { padding: 0 48px 48px; } .alpha > .lbl { margin: 0 -48px 40px; padding: 12px 48px; } }
@@ -298,7 +292,6 @@ section { border-top: 1px solid var(--line); padding: 72px 0; }
 .or-x { margin-top: 16px; font-size: .875rem; color: var(--ink-muted); }
 @media (max-width: 899.98px) { .opt span { min-height: 44px; } }
 
-/* Footer: the page's bottom edge */
 footer { background: var(--rail); color: var(--rail-ink); border-top: 3px solid var(--paint-line); border-bottom: 5px solid var(--tile); padding: 32px 0 48px; font-size: .8125rem; }
 footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 32px; justify-content: space-between; }
 footer a { color: var(--rail-ink); }

@@ -1,7 +1,3 @@
-// The deployed shape of the site: scripts/deploy-site.sh joins site/index.html and site/worker.js into one
-// _worker.js. This builds that file with the deploy script's own snippet and calls its fetch handler.
-//
-//   node site/test/worker.mjs [--site <dir>]   checks GET / and POST /api/signup against a fake D1 binding
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -11,7 +7,6 @@ import { pathToFileURL } from "node:url";
 
 const repo = join(import.meta.dirname, "../..");
 
-/** The `fetch` handler of the _worker.js that scripts/deploy-site.sh would upload for `siteDir`. */
 export async function deployedWorker(siteDir = join(repo, "site")) {
   const deploy = readFileSync(join(repo, "scripts/deploy-site.sh"), "utf8");
   const snippet = deploy.match(/<<'JS'\n([\s\S]*?)\nJS\n/)?.[1];
@@ -26,10 +21,9 @@ export async function deployedWorker(siteDir = join(repo, "site")) {
   }
 }
 
-/** A D1 stand-in that records every bound statement and reports `recent` rate rows. */
-export function fakeDb(recent = 0) {
+export function fakeDb(recentSignups = 0) {
   const batches = [];
-  const statement = (sql) => ({ sql, args: [], bind(...args) { return { ...this, args }; }, async first() { return { n: recent }; } });
+  const statement = (sql) => ({ sql, args: [], bind(...args) { return { ...this, args }; }, async first() { return { n: recentSignups }; } });
   return { batches, prepare: statement, async batch(list) { batches.push(list.map(({ sql, args }) => ({ sql: sql.replace(/\s+/g, " ").trim(), args }))); } };
 }
 

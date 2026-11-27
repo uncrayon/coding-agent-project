@@ -1,22 +1,15 @@
-// The landing page inlines Rótulo colour tokens; this keeps them equal to apps/desktop/ui/rotulo.css.
-// Each preset block on the page must declare every Rótulo token the page uses, with the app's exact value.
-//
-//   node scripts/check-site-tokens.mjs [site.html] [rotulo.css]
-// Prints OK or FAIL lines; exits non-zero on any FAIL.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const repo = join(import.meta.dirname, "..");
 const [sitePath = join(repo, "site/index.html"), rotuloPath = join(repo, "apps/desktop/ui/rotulo.css")] = process.argv.slice(2);
 
-/** The page's preset blocks, by selector, and the Rótulo preset each must copy. */
-const SITE_BLOCKS = [
+const PRESET_OF_SITE_SELECTOR = [
   [":root", "original"],
   [':root:not([data-theme="light"])', "low-light"],
   [':root[data-theme="dark"]', "low-light"],
 ];
 
-/** Custom properties of every rule whose selector is exactly `selector`, merged in source order. */
 function declarations(css, selector) {
   const props = new Map();
   let found = false;
@@ -41,7 +34,7 @@ const fail = (line) => {
   console.log(`FAIL ${line}`);
 };
 for (const [preset, tokens] of presets) if (!tokens) fail(`${rotuloPath} has no [data-preset="${preset}"] block`);
-for (const [selector, preset] of SITE_BLOCKS) {
+for (const [selector, preset] of PRESET_OF_SITE_SELECTOR) {
   const block = declarations(css, selector);
   const tokens = presets.get(preset);
   if (!block) {

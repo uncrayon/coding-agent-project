@@ -1,9 +1,3 @@
-// The landing page in Chromium, served by the deployed worker (so its CSP applies), with Google Fonts answered
-// from the repo's @fontsource files and /api/signup mocked. At desktop and phone sizes, in light and dark:
-// text contrast (also under the opposite data-theme override), no sideways scroll (also at 200% text),
-// 44px touch targets on the phone, the signup flow, and no console errors.
-//
-//   node site/test/view.mjs [--site <dir>] [--shots <dir>] [--label <name>]
 import { mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -20,7 +14,6 @@ const ORIGIN = "https://alethio.test";
 const fontFiles = createRequire(join(repo, "apps/web/package.json"));
 const fontFile = (family, weight) =>
   join(dirname(fontFiles.resolve(`@fontsource/${family}/package.json`)), "files", `${family}-latin-${weight}-normal.woff2`);
-/** The stylesheet Google Fonts would return for a css2 URL, pointing at local files. */
 function fontsCss(url) {
   return new URL(url).searchParams.getAll("family").flatMap((spec) => {
     const [name, axes = "wght@400"] = spec.split(":");
@@ -36,7 +29,6 @@ const browser = await chromium.launch();
 const failures = [];
 const fail = (where, what) => failures.push(`${where}: ${what}`);
 
-/** Every visible piece of text with its contrast against the colours composited behind it. */
 const contrastAudit = () => {
   const parse = (value) => {
     const m = value.match(/rgba?\(([^)]+)\)/);
@@ -99,7 +91,6 @@ async function audit(page, where) {
   if (width.page > width.viewport) fail(where, `scrolls sideways: ${JSON.stringify(width)}`);
 }
 
-/** The page background in each scheme: Original paper and Low-light navy. */
 const BG = { light: "rgb(255, 243, 217)", dark: "rgb(24, 31, 42)" };
 
 async function run(viewport, colorScheme) {
