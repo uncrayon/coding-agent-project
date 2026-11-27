@@ -16,7 +16,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   --status-blocked: #863a0e; --status-failed: #942645; --status-cancelled: #53504a;
   --chip-bg: #fff3d9; --chip-line: #776b57; --chip-ink: #22252a;
   --rail: #143cb0; --rail-ink: #ffffff; --rail-line: #a4b8ee;
-  --paint: #bc155f; --on-paint: #ffffff; --tile: #f28c18;
+  --paint: #bc155f; --paint-line: var(--paint); --on-paint: #ffffff; --tile: #f28c18;
   --selection: #fff3d9; --selection-ink: #22252a; --selection-muted: #53504a;
   --brand-shadow: 2px 2px 0 #f28c18, 4px 4px 0 #bc155f;
   --shadow-pop: 4px 4px 0 #bc155f;
@@ -32,7 +32,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   --status-blocked: #804512; --status-failed: #8b2f4c; --status-cancelled: #535563;
   --chip-bg: #f7f1e5; --chip-line: #716b62; --chip-ink: #252a32;
   --rail: #dfe7f6; --rail-ink: #203b76; --rail-line: #637397;
-  --paint: #884260; --on-paint: #ffffff; --tile: #d49a48;
+  --paint: #884260; --paint-line: var(--paint); --on-paint: #ffffff; --tile: #d49a48;
   --selection: #fffdf8; --selection-ink: #252a32; --selection-muted: #535563;
   --brand-shadow: none; --shadow-pop: 0 8px 24px #252a3226;
 }
@@ -47,7 +47,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   --status-blocked: #efbd91; --status-failed: #ffb6c4; --status-cancelled: #c6bdaf;
   --chip-bg: #181f2a; --chip-line: #a99d88; --chip-ink: #f2e6ce;
   --rail: #182d60; --rail-ink: #f8ecd4; --rail-line: #a8b1c9;
-  --paint: #663650; --on-paint: #fff2e6; --tile: #b78c54;
+  --paint: #663650; --paint-line: #c4769c; --on-paint: #fff2e6; --tile: #b78c54;
   --selection: #303c52; --selection-ink: #f2e6ce; --selection-muted: #c6bdaf;
   --brand-shadow: none; --shadow-pop: 0 8px 24px #0006;
 }
@@ -66,7 +66,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
 [data-preset] :is(.group-label, .sidebar-session time, .sidebar-session-meta, .sidebar-machines, .sidebar-machines .mono, .sidebar-action, .app-sidebar .muted, .app-sidebar .status-glyph) { color: var(--rail-ink); }
 [data-preset] .sidebar-session { border: 1px solid var(--rail-line); border-radius: 0; padding: var(--work-gap) 10px; margin: 0 0 10px; }
 [data-preset] .sidebar-session:hover { background: var(--selection); color: var(--selection-ink); }
-[data-preset] .sidebar-session[aria-current=page] { background: var(--selection); color: var(--selection-ink); border: 2px solid var(--selection-ink); box-shadow: 3px 3px 0 var(--paint); }
+[data-preset] .sidebar-session[aria-current=page] { background: var(--selection); color: var(--selection-ink); border: 2px solid var(--selection-ink); box-shadow: 3px 3px 0 var(--paint-line); }
 [data-preset] .sidebar-session[aria-current=page]::after { content: "✓ Selected"; grid-column: 2 / -1; font-size: .75rem; font-weight: 600; }
 [data-preset] .sidebar-session:is(:hover,[aria-current=page]) :is(time,.sidebar-session-meta,.status-glyph) { color: var(--selection-muted); }
 [data-preset] .sidebar-session .approval-count { color: inherit; background: transparent; border-color: currentColor; }
@@ -74,11 +74,15 @@ html[data-text-size="largest"] { --reading-scale: 2; }
 [data-preset] .sidebar-machines .dot { box-sizing: border-box; background: transparent; border: 1.5px solid var(--rail-ink); }
 [data-preset] .sidebar-machines .dot.on { background: var(--rail-ink); }
 [data-preset] .sidebar-action:is(:hover,[aria-current=page]) { color: var(--selection-ink); background: var(--selection); }
-[data-preset] :is(.page-header, .session-head, .high-header, .events-header, .topbar, .settings-header) { border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint); }
+[data-preset] .sidebar-action[aria-current=page] { box-shadow: inset 0 -3px 0 currentColor; }
+[data-preset] :is(.tab.on, [role=tab][aria-selected=true], .event-filter[aria-pressed=true], .session-filters button[aria-pressed=true], .chip.pick[aria-checked=true]) { color: var(--selection-ink); background: var(--selection); text-decoration: underline 2px; text-underline-offset: 4px; }
+[data-preset] :is(.page-header, .session-head, .high-header, .events-header, .topbar, .settings-header) { border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint-line); }
 [data-preset] :is(.new-task-column>h1, .high-mobile-heading h1, .approval-screen h1) { font-style: italic; letter-spacing: -.03em; }
 [data-preset] :is(.task-composer, .recipe-card, .high-recipe, .high-side-card, .inspector-card, .provider-card, .settings-card, .high-attempt-card) { border-radius: 2px; }
-[data-preset] .recipe-card, [data-preset] .high-recipe { border-top: 4px solid var(--paint); padding: var(--work-gap); }
-[data-preset] :is(.designed-session .approval, .high-decision) { border: 2px solid var(--paint); border-radius: 2px; background: var(--surface-raised); }
+[data-preset] :is(kbd, code, .mode-switch button, .harness-plate, .approval-count, .chip, .approval-command, .pending-banner, .recipe-selection-label, .approval-trail, input:not([type=checkbox]):not([type=radio]), textarea, select, .composer, .event-table, .tool-card, .picker-trigger, .event-filter, .inspector-agent) { border-radius: var(--radius-sm); }
+[data-preset] .budget-track { border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
+[data-preset] .recipe-card, [data-preset] .high-recipe { border-top: 4px solid var(--paint-line); padding: var(--work-gap); }
+[data-preset] :is(.designed-session .approval, .high-decision) { border: 2px solid var(--paint-line); border-radius: 2px; background: var(--surface-raised); }
 [data-preset] :is(.approval>.card-head, .high-decision>.high-eyebrow) { background: var(--paint); color: var(--on-paint); padding: 10px 12px; }
 [data-preset] .approval-seq { color: inherit; }
 [data-preset] .approval-screen-state.is-waiting { padding: 5px 8px; border: 1px solid currentColor; }
@@ -194,6 +198,6 @@ html[data-text-size="largest"] { --reading-scale: 2; }
 
 [data-preset] .approval>.card-head .tag { color: inherit; border-color: currentColor; }
 
-[data-preset] .approval-screen-header { background: var(--rail); color: var(--rail-ink); border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint); }
+[data-preset] .approval-screen-header { background: var(--rail); color: var(--rail-ink); border-top: 5px solid var(--tile); border-bottom: 3px solid var(--paint-line); }
 [data-preset] .approval-screen .approval-screen-header :is(a,.muted) { color: var(--rail-ink); }
 .appearance-notice { margin: 0; padding: 12px 16px; background: var(--accent-wash); color: var(--ink); border-bottom: 1px solid var(--line-strong); font-size: .875rem; line-height: 1.5; }

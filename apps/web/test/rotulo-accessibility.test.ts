@@ -196,3 +196,43 @@ test("on a phone, every model group in New task shows in full without a hidden i
     } finally {await view.close();}
   }
 });
+
+/** True when the chosen control differs from an unchosen one by more than colour: an underline, a ✓ or a thicker edge. */
+async function markedBeyondColour(page: Page, chosen: string, other: string) {
+  return page.evaluate(([chosen, other]) => {
+    const cue = (selector: string) => {
+      const element = document.querySelector(selector);
+      if (!element) throw new Error(`missing ${selector}`);
+      const style = getComputedStyle(element);
+      const marks = ["::before", "::after"].map((pseudo) => getComputedStyle(element, pseudo).content).join("") + element.textContent;
+      return { underline: style.textDecorationLine.includes("underline"), check: marks.includes("✓"), edge: Math.max(...["Top", "Right", "Bottom", "Left"].map((side) => parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`)))), inset: style.boxShadow.includes("inset") };
+    };
+    const [a, b] = [cue(chosen!), cue(other!)];
+    return (a.underline && !b.underline) || (a.check && !b.check) || a.edge >= b.edge + 1 || (a.inset && !b.inset);
+  }, [chosen, other]);
+}
+
+for(const preset of presets) {
+  test(`${preset} shows the current tab, filter and choice with more than colour`,async()=>{
+    const cases: [string, string, string, string?][] = [
+      ["/machines", ".tabs .tab.on", ".tabs .tab:not(.on)"],
+      [`/trees/${SESSION_ULID}`, "[role=tab][aria-selected=true]", "[role=tab][aria-selected=false]"],
+      [`/s/${SESSION_ULID}/events`, ".event-filter[aria-pressed=true]", ".event-filter[aria-pressed=false]"],
+      ["/", ".session-filters button[aria-pressed=true]", ".session-filters button[aria-pressed=false]"],
+      ["/settings#pairing", "[data-testid=pair-kind] [aria-checked=true]", "[data-testid=pair-kind] [aria-checked=false]"],
+      ["/inbox", ".sidebar-action[aria-current=page]", ".sidebar-action:not([aria-current])"],
+    ];
+    const view=await open(browser,built,fixture(),"/settings#general",{width:1440,height:900});
+    try {
+      await choose(view.page,preset);
+      const plain: string[] = [];
+      for(const [path,chosen,other] of cases) {
+        await view.page.goto(path);
+        await view.page.locator(chosen).first().waitFor();
+        if(!(await markedBeyondColour(view.page,chosen,other))) plain.push(`${path} ${chosen}`);
+      }
+      assert.deepEqual(plain,[]);
+      assert.deepEqual(view.errors,[]);
+    } finally {await view.close();}
+  });
+}

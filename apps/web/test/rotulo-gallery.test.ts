@@ -87,6 +87,77 @@ function lowContrast(page: Page) {
   });
 }
 
+/**
+ * The design system's non-text rules: 2px corners except pills and circles, frames of 2px or more and
+ * meter tracks at 3:1 against what surrounds them (WCAG 1.4.11). A frame around a fill that already
+ * stands out at 3:1 is not the boundary, and header rules are page decoration, so neither is measured.
+ */
+function nonTextFindings(page: Page) {
+  return page.evaluate(() => {
+    type RGBA = [number, number, number, number];
+    const parse = (value: string): RGBA => {
+      const [r = 0, g = 0, b = 0, a = 1] = (value.match(/[\d.]+/g) ?? []).map(Number);
+      return [r, g, b, value.startsWith("rgba") || value.includes("/") ? a : 1];
+    };
+    const over = (top: RGBA, under: RGBA): RGBA => {
+      const a = top[3] + under[3] * (1 - top[3]);
+      return [0, 1, 2].map((i) => a ? (top[i]! * top[3] + under[i]! * under[3] * (1 - top[3])) / a : 0).concat(a) as RGBA;
+    };
+    const backdrop = (element: Element | null): RGBA => {
+      const layers: RGBA[] = [];
+      for (; element; element = element.parentElement) {
+        const fill = parse(getComputedStyle(element).backgroundColor);
+        if (fill[3] > 0) layers.push(fill);
+        if (fill[3] >= 1) break;
+      }
+      return layers.reduceRight<RGBA>((under, top) => over(top, under), [255, 255, 255, 1]);
+    };
+    const luminance = ([r, g, b]: RGBA) => {
+      const [R, G, B] = [r, g, b].map((channel) => { const c = channel / 255; return c <= .03928 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4; });
+      return .2126 * R! + .7152 * G! + .0722 * B!;
+    };
+    const ratio = (a: RGBA, b: RGBA) => { const [x, y] = [luminance(a), luminance(b)]; return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+    const name = (element: Element) => `${element.tagName.toLowerCase()}${[...element.classList].slice(0, 2).map((c) => `.${c}`).join("")}`;
+    const found = new Set<string>();
+    for (const element of document.body.querySelectorAll("*")) {
+      const box = element.getBoundingClientRect();
+      if (!box.width || !box.height || element.closest("svg") || element.matches("input[type=checkbox],input[type=radio],img,svg")) continue;
+      const style = getComputedStyle(element);
+      if (style.visibility !== "visible") continue;
+      const outside = backdrop(element.parentElement);
+      const fill = parse(style.backgroundColor);
+      const bordered = ["Top", "Right", "Bottom", "Left"].some((side) => parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`)) >= 1);
+      const radius = parseFloat(style.borderTopLeftRadius);
+      if ((bordered || (fill[3] > 0 && ratio(over(fill, outside), outside) > 1.02)) && radius > 2.5 && radius < Math.min(box.width, box.height) / 2 - 1)
+        found.add(`shape ${name(element)} radius ${radius}px`);
+      const filled = fill[3] > 0 && ratio(over(fill, outside), outside) >= 3;
+      for (const side of element.matches("header") || filled ? [] : ["top", "right", "bottom", "left"]) {
+        if (parseFloat(style.getPropertyValue(`border-${side}-width`)) < 2 || style.getPropertyValue(`border-${side}-style`) === "none") continue;
+        const line = parse(style.getPropertyValue(`border-${side}-color`));
+        const value = ratio(over(line, outside), outside);
+        if (value < 3) found.add(`rule ${name(element)} ${side} ${value.toFixed(2)}:1`);
+      }
+      if (element.matches(".budget-track,[role=progressbar],meter,progress")) {
+        const value = ratio(over(fill, outside), outside);
+        const edge = parseFloat(style.borderTopWidth) >= 1 ? ratio(over(parse(style.borderTopColor), outside), outside) : 0;
+        if (Math.max(value, edge) < 3) found.add(`track ${name(element)} ${Math.max(value, edge).toFixed(2)}:1`);
+      }
+    }
+    return [...found];
+  });
+}
+
+for (const preset of PRESETS) {
+  test(`${preset}: every gallery screen keeps the design system's shape and non-text contrast`, async () => {
+    const report: string[] = [];
+    for (const screen of SCREENS) {
+      const view = await openScreen(browser, built, screen, preset);
+      try { report.push(...(await nonTextFindings(view.page)).map((finding) => `${screen.key} · ${finding}`)); } finally { await view.close(); }
+    }
+    assert.deepEqual(report, []);
+  });
+}
+
 for (const preset of PRESETS) {
   test(`${preset}: every gallery screen keeps its text readable and fits its window`, async () => {
     const report: string[] = [];
