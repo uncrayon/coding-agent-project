@@ -127,7 +127,6 @@ for(const preset of presets) {
   });
 }
 
-/** Contrast of each visible match's `property` colour against what is painted behind the match. */
 async function contrasts(page: Page, selector: string, property: "color" | "backgroundColor" | "borderTopColor") {
   await installWcag(page);
   return page.locator(selector).evaluateAll((elements, property) => {
@@ -190,7 +189,6 @@ test("on a phone, every model group in New task shows in full without a hidden i
   }
 });
 
-/** True when the chosen control differs from an unchosen one by more than colour: an underline, a ✓ or a thicker edge. */
 async function markedBeyondColour(page: Page, chosen: string, other: string) {
   return page.evaluate(([chosen, other]) => {
     const cue = (selector: string) => {
@@ -230,7 +228,6 @@ for(const preset of presets) {
   });
 }
 
-/** The strongest contrast any rendered pixel of the element reaches against its corner pixel. */
 async function inkContrast(page: Page, selector: string) {
   const shots = await Promise.all((await page.locator(selector).all()).map((glyph) => glyph.screenshot({ animations: "disabled" })));
   await installWcag(page);
@@ -243,8 +240,9 @@ async function inkContrast(page: Page, selector: string) {
     context.drawImage(image, 0, 0);
     const { data } = context.getImageData(0, 0, image.width, image.height);
     const pixel = (i: number): [number, number, number, number] => [data[i]!, data[i + 1]!, data[i + 2]!, 1];
+    const corner = pixel(0);
     let best = 1;
-    for (let i = 0; i < data.length; i += 4) best = Math.max(best, window.wcag.ratio(pixel(i), pixel(0)));
+    for (let i = 0; i < data.length; i += 4) best = Math.max(best, window.wcag.ratio(pixel(i), corner));
     return best;
   })), shots.map((shot) => shot.toString("base64")));
 }

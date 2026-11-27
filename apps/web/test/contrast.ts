@@ -4,14 +4,10 @@ export type RGBA = [number, number, number, number];
 
 export interface Wcag {
   parse(value: string): RGBA;
-  /** `top` composited over `under`. */
   over(top: RGBA, under: RGBA): RGBA;
-  /** The colour painted behind `element`, compositing translucent fills; null under a gradient when `strict`. */
-  backdrop(element: Element | null, strict?: boolean): RGBA | null;
-  /** The product of the element's and its ancestors' opacity. */
-  opacity(element: Element | null): number;
+  backdrop(element: Element | null, nullUnderGradient?: boolean): RGBA | null;
+  effectiveOpacity(element: Element | null): number;
   ratio(a: RGBA, b: RGBA): number;
-  /** WCAG large text: 24px, or 18.66px at weight 700. */
   large(style: CSSStyleDeclaration): boolean;
 }
 
@@ -19,7 +15,6 @@ declare global {
   interface Window { wcag: Wcag }
 }
 
-/** Installs `window.wcag` in the page; call it again after each navigation. */
 export function installWcag(page: Page) {
   return page.evaluate(() => {
     const parse = (value: string): RGBA => {
@@ -37,18 +32,18 @@ export function installWcag(page: Page) {
     window.wcag = {
       parse,
       over,
-      backdrop(element, strict = false) {
+      backdrop(element, nullUnderGradient = false) {
         const layers: RGBA[] = [];
         for (; element; element = element.parentElement) {
           const style = getComputedStyle(element);
-          if (strict && style.backgroundImage !== "none" && !style.backgroundImage.startsWith("url(")) return null;
+          if (nullUnderGradient && style.backgroundImage !== "none" && !style.backgroundImage.startsWith("url(")) return null;
           const fill = parse(style.backgroundColor);
           if (fill[3] > 0) layers.push(fill);
           if (fill[3] >= 1) break;
         }
         return layers.reduceRight<RGBA>((under, top) => over(top, under), [255, 255, 255, 1]);
       },
-      opacity(element) {
+      effectiveOpacity(element) {
         let value = 1;
         for (; element; element = element.parentElement) value *= Number(getComputedStyle(element).opacity);
         return value;

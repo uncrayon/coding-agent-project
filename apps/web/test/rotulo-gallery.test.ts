@@ -10,16 +10,12 @@ let built: Bundle;
 before(async () => { [browser, built] = await Promise.all([launch(), bundle()]); });
 after(() => browser?.close());
 
-/**
- * Every visible run of text on the page, including form values, placeholders and ::before/::after
- * content, measured against the colours actually painted behind it, plus sideways scroll. Disabled
- * controls are exempt, as WCAG 1.4.3 exempts inactive components.
- */
-async function lowContrast(page: Page) {
+async function textFindings(page: Page) {
   await installWcag(page);
   return page.evaluate(() => {
-    const { parse, over, backdrop, opacity, ratio, large } = window.wcag;
-    const shown = (element: Element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility === "visible" && opacity(element) > 0 && !element.closest(":disabled,[aria-disabled=true]");
+    const { parse, over, backdrop, effectiveOpacity, ratio, large } = window.wcag;
+    const inactive = (element: Element) => element.closest(":disabled,[aria-disabled=true]") !== null;
+    const shown = (element: Element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility === "visible" && effectiveOpacity(element) > 0 && !inactive(element);
     const label = (element: Element, text: string) => `${element.tagName.toLowerCase()}${[...element.classList].slice(0, 2).map((name) => `.${name}`).join("")} "${text.trim().slice(0, 32)}"`;
     const failures = new Set<string>();
     const check = (element: Element, text: string, style: CSSStyleDeclaration) => {
@@ -27,7 +23,7 @@ async function lowContrast(page: Page) {
       const behind = backdrop(element, true);
       if (!behind) return;
       const ink = parse(style.color);
-      const value = ratio(over([ink[0], ink[1], ink[2], ink[3] * opacity(element)], behind), behind);
+      const value = ratio(over([ink[0], ink[1], ink[2], ink[3] * effectiveOpacity(element)], behind), behind);
       const needed = large(style) ? 3 : 4.5;
       if (value < needed - .005) failures.add(`${label(element, text)} ${value.toFixed(2)}:1 < ${needed}:1`);
     };
@@ -50,11 +46,6 @@ async function lowContrast(page: Page) {
   });
 }
 
-/**
- * The design system's non-text rules: 2px corners except pills and circles, frames of 2px or more and
- * meter tracks at 3:1 against what surrounds them (WCAG 1.4.11). A frame around a fill that already
- * stands out at 3:1 is not the boundary, and header rules are page decoration, so neither is measured.
- */
 async function nonTextFindings(page: Page) {
   await installWcag(page);
   return page.evaluate(() => {
@@ -72,7 +63,9 @@ async function nonTextFindings(page: Page) {
       const bordered = ["top", "right", "bottom", "left"].some((side) => parseFloat(style.getPropertyValue(`border-${side}-width`)) >= 1);
       const radius = parseFloat(style.borderTopLeftRadius);
       if ((bordered || standsOut > 1.02) && radius > 2.5 && radius < Math.min(box.width, box.height) / 2 - 1) found.add(`shape ${name(element)} radius ${radius}px`);
-      for (const side of element.matches("header") || standsOut >= 3 ? [] : ["top", "right", "bottom", "left"]) {
+      const decorativeRule = element.matches("header");
+      const fillIsTheBoundary = standsOut >= 3;
+      for (const side of decorativeRule || fillIsTheBoundary ? [] : ["top", "right", "bottom", "left"]) {
         if (parseFloat(style.getPropertyValue(`border-${side}-width`)) < 2 || style.getPropertyValue(`border-${side}-style`) === "none") continue;
         const value = ratio(over(parse(style.getPropertyValue(`border-${side}-color`)), outside), outside);
         if (value < 3) found.add(`rule ${name(element)} ${side} ${value.toFixed(2)}:1`);
@@ -93,7 +86,7 @@ for (const preset of PRESETS) {
       const view = await openScreen(browser, built, screen, preset);
       try {
         assert.equal(await view.page.locator("html").getAttribute("data-preset"), preset);
-        for (const finding of [...await lowContrast(view.page), ...await nonTextFindings(view.page)]) report.push(`${screen.key} · ${finding}`);
+        for (const finding of [...await textFindings(view.page), ...await nonTextFindings(view.page)]) report.push(`${screen.key} · ${finding}`);
         assert.deepEqual(view.errors, [], screen.key);
       } finally { await view.close(); }
     }
