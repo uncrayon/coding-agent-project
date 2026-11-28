@@ -1,0 +1,13 @@
+{
+  "name": "@alethio/harness-opencode",
+  "private": true,
+  "dependencies": {
+    "opencode-ai": "catalog:"
+  },
+  "optionalDependencies": {
+    "opencode-darwin-arm64": "catalog:",
+    "opencode-darwin-x64": "catalog:",
+    "opencode-linux-arm64": "catalog:",
+    "opencode-linux-x64": "catalog:"
+  }
+}

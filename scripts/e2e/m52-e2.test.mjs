@@ -96,12 +96,12 @@ test("the setup window's OK line is parsed into flags and states", () => {
   assert.ok(specViews(root).includes("signed_in"));
 });
 
-test("the dry run lists all eleven scenarios, the live steps and V5, from the code", async () => {
+test("the dry run lists all twelve scenarios, the live steps and V5, from the code", async () => {
   const { byLetter, dupes } = stepIds();
   assert.deepEqual(dupes, []);
-  assert.deepEqual(Object.keys(byLetter).sort(), ["a", "b", "h", "l", "o", "p", "q", "r", "s", "w", "x"]);
+  assert.deepEqual(Object.keys(byLetter).sort(), ["a", "b", "g", "h", "l", "o", "p", "q", "r", "s", "w", "x"]);
   const plan = await dryRun();
-  assert.equal(plan.line, "OK e2e-plan scenarios=l,p,b,h,q,r,s,a,x,o,w live=v0,v3,v4,xl app=v5");
+  assert.equal(plan.line, "OK e2e-plan scenarios=l,p,b,h,q,r,s,a,g,x,o,w live=v0,v3,v4,xl app=v5");
 });
 
 test("a reply with holdMs sends its stream's headers and first events, then holds the rest", async () => {

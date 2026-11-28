@@ -26,14 +26,14 @@ set -euo pipefail
 echo "hdiutil \$*" >>"$calls"
 case "\$1" in
   create)
-    src=\$(printf '%s\n' "\$@" | sed -n '/^-srcfolder$/{n;p}')
+    src=\$(printf '%s\n' "\$@" | sed -n '/^-srcfolder$/{n;p;}')
     [ -d "\$src/$name.app/Contents/MacOS" ] || { echo "stub hdiutil: no $name.app in \$src" >&2; exit 1; }
     [ -L "\$src/Applications" ] || { echo "stub hdiutil: no Applications link in \$src" >&2; exit 1; }
     printf '%s\n' "\$@" | grep -qx ULFO || { echo "stub hdiutil: not ULFO" >&2; exit 1; }
     tar -C "\$src" -cf "\${@: -1}" . ;;
   verify) [ -s "\${@: -1}" ] ;;
   attach)
-    mnt=\$(printf '%s\n' "\$@" | sed -n '/^-mountpoint$/{n;p}')
+    mnt=\$(printf '%s\n' "\$@" | sed -n '/^-mountpoint$/{n;p;}')
     mkdir -p "\$mnt" && tar -C "\$mnt" -xf "\$2" ;;
   detach) rm -rf "\${@: -1}" ;;
   *) echo "stub hdiutil: unexpected \$1" >&2; exit 1 ;;

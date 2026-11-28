@@ -4,6 +4,7 @@ import type { Navigate } from "../main.tsx";
 import { usePoll } from "../poll.ts";
 import { useSessionStream } from "../session-stream.ts";
 import { ApprovalCard } from "./Session.tsx";
+import { HARNESS_NAMES, HarnessPlate } from "../Shell.tsx";
 import { toolPresentation } from "../tool-presentation.ts";
 
 export function ApprovalScreen({ ulid, requestId, nav, onUnauthorized }: { ulid: string; requestId?: string; nav: Navigate; onUnauthorized: () => void }) {
@@ -15,7 +16,7 @@ export function ApprovalScreen({ ulid, requestId, nav, onUnauthorized }: { ulid:
   const approval = requestId && requestId !== "pending" ? Object.values(state.view.approvals).find((a) => a.request.request_id === requestId) : pending[0];
   const tool = approval ? state.view.tool_calls[approval.request.tool_call_id] : undefined;
   const machine = nodes?.find((n) => n.node === (state.view.node ?? summary?.node))?.name ?? "machine";
-  const harness = summary?.harness === "codex" ? "Codex" : summary?.harness === "claude-code" ? "Claude Code" : summary?.harness === "pi" ? "Pi" : summary?.harness === "dsh" ? "DeepSeek Harness" : "The agent";
+  const harness = summary ? (HARNESS_NAMES[summary.harness] ?? summary.harness) : "The agent";
   const awaiting = approval?.decision === null && approval.closed === null;
   const title = tool?.kind === "execute" ? `${harness} wants to run a command` : tool ? toolPresentation(tool).title : `${harness} requests permission`;
   const row = state.raw.find((r) => r.seq === approval?.seq);
@@ -27,7 +28,7 @@ export function ApprovalScreen({ ulid, requestId, nav, onUnauthorized }: { ulid:
         {!approval ? <section class="approval-empty"><h1>{state.view.last_seq === 0 && !ended ? "Loading request…" : "No pending approval"}</h1><p class="muted">{ended === "not_found" ? "This session could not be found." : ended === "forbidden" ? "You cannot read this session." : ended === "unreachable" ? "The control plane could not be reached." : "This request may already have been answered on another device."}</p>{ended === "unreachable" && <button class="btn secondary" data-testid="approval-retry" onClick={retry}>Retry</button>}</section> : <>
           <span class={`pill approval-screen-state ${awaiting ? "is-waiting" : ""}`}>{awaiting ? "Waiting for you" : approval.decision ? "Answered" : "Session ended"}</span>
           <h1>{title}</h1>
-          <p class="approval-agent"><span class="harness-plate">{harness === "Codex" ? "CX" : harness === "Claude Code" ? "CC" : harness === "Pi" ? "PI" : "DS"}</span>{harness} <span class="mono muted">{summary?.model}</span></p>
+          <p class="approval-agent">{summary && <HarnessPlate harness={summary.harness} />}{harness} <span class="mono muted">{summary?.model}</span></p>
           <p class="muted small">{summary?.tree?.name ?? "main"}, on {machine}</p>
           <p class="muted small">In <a href={`/s/${ulid}`} onClick={(e) => { e.preventDefault(); nav(`/s/${ulid}`); }}>{summary?.title || state.view.title || "this session"}</a>.</p>
           <ApprovalCard ulid={ulid} a={approval} tool={tool} machine={machine} />

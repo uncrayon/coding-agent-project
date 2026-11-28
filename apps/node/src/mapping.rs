@@ -84,7 +84,7 @@ pub struct Mapper {
 
 /// How each harness surfaces its own sub-agent over ACP (M3 P0): a field of the tool call and
 /// the value it has. A harness with no row has none.
-const NATIVE_SUBAGENT: &[(&str, &str, &str)] = &[("claude-code", "/_meta/claudeCode/toolName", "Agent"), ("codex", "/title", "spawnAgent"), ("dsh", "/title", "subagent")];
+const NATIVE_SUBAGENT: &[(&str, &str, &str)] = &[("claude-code", "/_meta/claudeCode/toolName", "Agent"), ("codex", "/title", "spawnAgent"), ("dsh", "/title", "subagent"), ("opencode", "/title", "task")];
 
 pub fn is_native_subagent(harness: &str, update: &Value) -> bool {
     NATIVE_SUBAGENT.iter().any(|(h, ptr, v)| *h == harness && update.pointer(ptr).and_then(Value::as_str) == Some(v))
@@ -368,6 +368,7 @@ mod native_subagent {
             .collect();
         assert_eq!(flags, vec![Some(true), None]);
         assert!(is_native_subagent("codex", &json!({"title": "spawnAgent"})));
+        assert!(is_native_subagent("opencode", &json!({"title": "task"})));
         assert!(!is_native_subagent("pi", &json!({"title": "subagent"})));
     }
 }

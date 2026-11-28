@@ -18,6 +18,7 @@ import { useConversationFollow, usePresentedAnswer } from "../conversation-motio
 import { SessionBudget } from "../TaskBudget.tsx";
 import { useSessionProjectContext, type ProjectContextState } from "../projects.ts";
 import { toolPresentation } from "../tool-presentation.ts";
+import { HarnessPlate } from "../Shell.tsx";
 import { capDollars } from "../task-budget.ts";
 
 type Obj = { [k: string]: JsonValue };
@@ -604,7 +605,7 @@ export function SessionScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav
             <section class="timeline" ref={timeline} aria-live="polite">
               {v.last_seq === 0 && <p class="muted">Connecting to this session…</p>}
               {v.blocks.map((b, i) => <div class={`timeline-block timeline-${b.kind}`} key={`${b.kind}-${"seq" in b ? b.seq : "first_seq" in b ? b.first_seq : b.seqs[0]}`}>
-                {b.kind === "message" && b.channel === "answer" && <div class="message-heading">{summary ? <><strong>{summary.tree?.name ?? "Agent"}</strong><span class="harness-plate">{summary.harness === "claude-code" ? "CC" : summary.harness === "codex" ? "CX" : summary.harness === "pi" ? "PI" : "DS"}</span><span>{summary.harness}</span><span class="mono muted">{v.usage?.served_model ?? summary.model}</span></> : <span class="muted">Loading agent details…</span>}</div>}
+                {b.kind === "message" && b.channel === "answer" && <div class="message-heading">{summary ? <><strong>{summary.tree?.name ?? "Agent"}</strong><HarnessPlate harness={summary.harness} /><span>{summary.harness}</span><span class="mono muted">{v.usage?.served_model ?? summary.model}</span></> : <span class="muted">Loading agent details…</span>}</div>}
                 <BlockView b={b} v={v} ulid={ulid} warnings={s.warnings} nav={nav} names={names} historyEnd={history.current.end ?? 0} streamed={b.kind === "result" && hasStreamedAnswer(v.blocks, i)} />
                 {b.kind === "prompt" && b.origin.kind === "human" && <div class="prompt-caption mono">you · #{b.seq}</div>}
               </div>)}

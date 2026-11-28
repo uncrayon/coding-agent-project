@@ -6,7 +6,9 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { createInterface } from 'node:readline';
 
 const here = (f) => new URL(f, import.meta.url);
-appendFileSync(here('spawns.log'), `${Date.now()}\n`);
+// A wrapper that logs the spawn itself (the OpenCode stand-in) passes --spawn-logged, so a start killed
+// before node runs still counts.
+if (!process.argv.includes('--spawn-logged')) appendFileSync(here('spawns.log'), `${Date.now()}\n`);
 const mode = readFileSync(here('mode'), 'utf8').trim();
 if (mode === 'exit1') process.exit(1);
 let delay = 0;

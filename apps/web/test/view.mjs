@@ -202,6 +202,16 @@ async function screens(browser) {
       await chip("pick-effort", "low").click();
       return list;
     })();
+    const opencodePick = await (async () => {
+      await chip("pick-harness", "opencode").click();
+      const efforts = await page.locator("[data-testid=pick-effort] [data-value]").evaluateAll((els) => els.map((e) => e.dataset.value));
+      const floors = await page.locator("[data-testid=pick-floor] [data-value]").evaluateAll((els) => els.filter((e) => !e.disabled).map((e) => e.dataset.value));
+      const models = await page.locator("[data-testid=pick-model] [data-value]").evaluateAll((els) => els.map((e) => e.dataset.value));
+      const groups = await page.locator("[data-testid=pick-model]").innerText();
+      await chip("pick-harness", "codex").click();
+      await chip("pick-effort", "low").click();
+      return { efforts: efforts.join(","), floors: floors.join(","), models: models.join(","), plan: /ChatGPT|Claude/.test(groups) };
+    })();
     await shot("04-new-task");
     await page.evaluate(() => {
       const form = document.querySelector("[data-testid=new-task-sheet]");
@@ -234,17 +244,19 @@ async function screens(browser) {
     observe("disabled_harness_not_pickable", notPickable);
     observe("unavailable_model_disabled", unavailableModelDisabled);
     observe("effort_choices_dsh", dshEfforts.join(","));
+    observe("opencode_pick", JSON.stringify(opencodePick));
     observe("create_body", `harness=${body.harness} model=${body.model} effort=${body.effort} conversation=${body.conversation}`);
     observe("esbuild_imports", `${setups.length} (${setups.join(", ")})`);
     observe("screens", `${Object.keys(overflows).length} PNGs in ${shots}`);
     expect("disabled_harness_not_pickable", notPickable);
     expect("unavailable_model_disabled", unavailableModelDisabled);
     expect("effort_choices_dsh", dshEfforts.join(",") === "default,low,high,max", dshEfforts.join(","));
+    expect("opencode_pick", opencodePick.efforts === "default,low,medium,high,max" && opencodePick.floors === "per_tool,escalation,none" && opencodePick.models === "deepseek-flash" && !opencodePick.plan, JSON.stringify(opencodePick));
     expect("create_body", body.harness === "codex" && body.model === "deepseek-flash" && body.effort === "low" && body.conversation === true, JSON.stringify(body));
     expect("create_bodies_agree", createBodies.every((b) => JSON.stringify(b) === JSON.stringify(body)));
     expect("esbuild_imports", setups.length === 1 && setups[0] === "apps/control-plane/build.mjs", setups.join(","));
 
-    expect("body_bg", bodyBg === "rgb(255, 243, 217)", bodyBg);
+    expect("body_bg", bodyBg === "rgb(251, 239, 214)", bodyBg);
     expect("fonts_loaded", fonts.includes("Instrument Sans") && fonts.includes("IBM Plex Mono"), fonts.join(","));
     expect("horizontal_overflow", worst <= 0, JSON.stringify(overflows));
     expect("third_party_requests", seen.thirdParty.length === 0, seen.thirdParty.join(" "));
@@ -267,7 +279,7 @@ async function settings(browser) {
     await pair(page, s.codes.device);
     await page.getByTestId("open-settings").click();
     await page.waitForURL(/\/settings$/);
-    await page.locator("[data-testid=harness-row]").nth(3).waitFor();
+    await page.locator("[data-testid=harness-row]").nth(4).waitFor();
     const rows = await page.locator("[data-testid=harness-row]").evaluateAll((els) => els.map((e) => `${e.dataset.harness}=${e.dataset.state}`));
     const models = [...new Set(await page.locator(".settings-models .mono").allTextContents())];
     const piDetail = await page.locator("[data-testid=harness-row][data-harness=pi] .detail").textContent();
@@ -278,7 +290,7 @@ async function settings(browser) {
     observe("harness_rows", rows.join(" "));
     observe("model_rows", models.join(" "));
     observe("settings_overflow", over > 0 ? `${over}px` : "none");
-    expect("harness_rows", rows.join(" ") === "claude-code=ready codex=ready dsh=ready pi=not_installed", rows.join(" "));
+    expect("harness_rows", rows.join(" ") === "claude-code=ready codex=ready dsh=ready opencode=ready pi=not_installed", rows.join(" "));
     expect("model_rows", models.join(" ") === "deepseek-flash openrouter/qwen3-coder", models.join(" "));
     expect("pi_detail", Boolean(piDetail?.includes("not installed")), piDetail ?? "");
     expect("provider_key_availability", keys.includes("deepseek · configured on laptop") && keys.includes("openrouter · not set"), keys);
@@ -600,7 +612,7 @@ async function machines(browser) {
     const cookie = await cookieHeader(context);
     const { node: n1, token } = await s.claimNode("n1");
     const one = await FakeNode.connect(s.url, token, n1);
-    await one.hello("n1", agentCaps(["claude-code", "codex", "dsh"]));
+    await one.hello("n1", agentCaps(["claude-code", "codex", "dsh", "opencode"]));
     const two = await secondNode(s, cookie, "n2", agentCaps(["codex"]));
     two.fake.close();
     await two.fake.closed;
@@ -621,7 +633,7 @@ async function machines(browser) {
     observe("machine_capabilities", `n1 harnesses=${by.n1?.harnesses} workspaces=${by.n1?.workspaces}`);
     observe("machine_agent", agent === created.body.session);
     expect("machines", by.n1?.online === "true" && by.n2?.online === "false", JSON.stringify(rows));
-    expect("machine_capabilities", by.n1?.harnesses === "claude-code,codex,dsh" && by.n1?.workspaces === "git-worktree,repo", JSON.stringify(by.n1));
+    expect("machine_capabilities", by.n1?.harnesses === "claude-code,codex,dsh,opencode" && by.n1?.workspaces === "git-worktree,repo", JSON.stringify(by.n1));
     expect("machine_agent", agent === created.body.session);
     expect("machine_workspace_detail", Boolean(detail?.includes("no image")), detail ?? "");
     expect("machines_overflow", (await overflow(page)) <= 0);

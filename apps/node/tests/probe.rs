@@ -12,7 +12,7 @@ use alethio_protocol::{HarnessInfo, HarnessState};
 use common::{FakeCp, fake_claude, probe_entry_dir, probe_tree, temp_dir};
 use serde_json::Value;
 
-const ALL: [&str; 4] = ["claude-code", "codex", "dsh", "pi"];
+const ALL: [&str; 5] = ["claude-code", "codex", "dsh", "opencode", "pi"];
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
 fn sched(timeouts: &[u64], backoff: &[u64], max_attempts: u32, hold: u64) -> ProbeSchedule {
@@ -64,7 +64,7 @@ async fn until(p: &Prober, what: &str, limit: Duration, f: impl Fn(&[HarnessInfo
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn warm_four_fast_harnesses_are_all_ready_when_the_hold_ends() {
+async fn warm_fast_harnesses_are_all_ready_when_the_hold_ends() {
     let r = rig("probe-warm", &ALL.map(|h| (h, "ok")), "2.1.318");
     let p = r.start(ProbeSchedule::default());
     let t = Instant::now();
@@ -110,12 +110,12 @@ async fn the_hold_waits_at_most_hello_hold_for_a_hanging_harness() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn four_slow_first_harnesses_at_once_all_become_ready() {
+async fn every_slow_first_harness_at_once_becomes_ready() {
     let r = rig("probe-four", &ALL.map(|h| (h, "slow-first:1500")), "2.1.318");
     let p = r.start(sched(&[400, 5000], &[200], 8, 15_000));
     p.hold(Duration::from_secs(15)).await;
     assert!(p.infos().iter().all(|h| h.state == HarnessState::Broken), "every first attempt timed out");
-    until(&p, "all four ready", Duration::from_secs(15), |hs| hs.iter().all(|h| h.state == HarnessState::Ready)).await;
+    until(&p, "all ready", Duration::from_secs(15), |hs| hs.iter().all(|h| h.state == HarnessState::Ready)).await;
     for h in ALL {
         assert_eq!(r.spawns(h).len(), 2, "{h}");
     }

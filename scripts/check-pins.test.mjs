@@ -28,7 +28,7 @@ function edit(dir, file, from, to) {
 }
 
 test('the repo itself passes', () => {
-  assert.match(execFileSync(process.execPath, [script, repo], { encoding: 'utf8' }), /^OK pins: \d+ npm exact, \d+ cargo "=", 0 ranges, 0 overrides, 5 harness packages with sha512, 0 harness build scripts, 0 new build scripts, resolved @openai\/codex 0\.165\.\d+ in \^0\.165\.0, packageManager pnpm@10\.28\.0/);
+  assert.match(execFileSync(process.execPath, [script, repo], { encoding: 'utf8' }), /^OK pins: \d+ npm exact, \d+ cargo "=", 0 ranges, 0 overrides, 10 harness packages with sha512, 0 harness build scripts, 0 new build scripts, resolved @openai\/codex 0\.165\.\d+ in \^0\.165\.0, packageManager pnpm@10\.28\.0/);
 });
 
 for (const [name, file, from, to, expected] of [

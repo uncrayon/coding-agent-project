@@ -240,6 +240,9 @@ const FLOORS: &[(&str, &[ApprovalFloor])] = &[
     ("claude-code", &[ApprovalFloor::PerTool, ApprovalFloor::Escalation, ApprovalFloor::None]),
     ("codex", &[ApprovalFloor::Escalation, ApprovalFloor::None]),
     ("dsh", &[ApprovalFloor::None]),
+    // `escalation` asks before every shell call, edit and fetch, as `per_tool` does: a floor is a
+    // minimum, and OpenCode has no narrower "outside the sandbox" ask.
+    ("opencode", &[ApprovalFloor::PerTool, ApprovalFloor::Escalation, ApprovalFloor::None]),
     ("pi", &[ApprovalFloor::None]),
     ("test-panic", &[ApprovalFloor::PerTool, ApprovalFloor::Escalation, ApprovalFloor::None]),
 ];
@@ -630,6 +633,108 @@ fn pi_with(i: &LaunchInput, effort: Option<&str>, models: Vec<Value>) -> Built {
     }
 }
 
+/// OpenCode's native binary for this platform, relative to the harness dir. The `opencode-ai`
+/// wrapper only installs it from a postinstall script, which no harness runs, so the node starts
+/// the platform package's binary itself.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const OPENCODE_ENTRY: &str = "opencode/node_modules/opencode-darwin-arm64/bin/opencode";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const OPENCODE_ENTRY: &str = "opencode/node_modules/opencode-darwin-x64/bin/opencode";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const OPENCODE_ENTRY: &str = "opencode/node_modules/opencode-linux-arm64/bin/opencode";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const OPENCODE_ENTRY: &str = "opencode/node_modules/opencode-linux-x64/bin/opencode";
+#[cfg(not(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
+const OPENCODE_ENTRY: &str = "opencode/node_modules/opencode-unsupported-platform/bin/opencode";
+
+/// The config file OpenCode's launch writes, under the session home.
+const OPENCODE_CONFIG: &str = ".config/opencode/opencode.json";
+
+/// What OpenCode writes into its config dir at start. The node writes it first, so the dir can stay
+/// read-only under the sandbox profile.
+const OPENCODE_CONFIG_GITIGNORE: &str = "node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore";
+
+/// OpenCode installs `@opencode-ai/plugin` from the npm registry into every writable config dir in
+/// the background, unless `node_modules` exists and the lock names what `package.json` does. These
+/// files satisfy that check, so no session fetches from the registry (`--pure` loads no plugin).
+const OPENCODE_PLUGIN_SEED: [(&str, &str); 3] = [
+    (".config/opencode/package.json", "{\"dependencies\":{\"@opencode-ai/plugin\":\"*\"}}\n"),
+    (".config/opencode/package-lock.json", "{\"packages\":{\"\":{\"dependencies\":{\"@opencode-ai/plugin\":\"*\"}}}}\n"),
+    (".config/opencode/node_modules/.alethio", ""),
+];
+
+/// OpenCode's switches, all on: they turn off the worktree's own `opencode.json` and `.opencode/`
+/// (which could set permissions, providers or MCP servers), the models.dev fetch, self-update,
+/// LSP downloads, default plugins, Claude Code's files, skills outside the paths the config lists,
+/// and the embedded web UI.
+const OPENCODE_OFF: [&str; 8] = [
+    "OPENCODE_DISABLE_PROJECT_CONFIG",
+    "OPENCODE_DISABLE_MODELS_FETCH",
+    "OPENCODE_DISABLE_AUTOUPDATE",
+    "OPENCODE_DISABLE_LSP_DOWNLOAD",
+    "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+    "OPENCODE_DISABLE_CLAUDE_CODE",
+    "OPENCODE_DISABLE_EXTERNAL_SKILLS",
+    "OPENCODE_DISABLE_EMBEDDED_WEB_UI",
+];
+
+/// The tools OpenCode asks before under `per_tool` (its `edit` covers `write` and `apply_patch`).
+const OPENCODE_ASK: [&str; 3] = ["bash", "edit", "webfetch"];
+
+/// OpenCode as `opencode acp --pure` on the gateway's Responses wire. XDG dirs are under the
+/// session home; the config there enables only the `alethio` provider and reads the worktree's
+/// compiled `AGENTS.md` and skills. The hub is passed in ACP `session/new`.
+fn opencode(i: &LaunchInput, effort: Option<&str>) -> Built {
+    let h = |p: &str| s(&i.home.join(p));
+    let mut model = json!({ "name": i.model, "limit": { "context": i.context_window.unwrap_or(128000), "output": 8192 } });
+    if let Some(e) = effort {
+        // Without `reasoning: true`: that flag makes OpenCode pick its own effort variant per turn.
+        model["options"] = json!({ "reasoningEffort": e });
+    }
+    let mut config = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "model": format!("alethio/{}", i.model),
+        "small_model": format!("alethio/{}", i.model),
+        "enabled_providers": ["alethio"],
+        "provider": { "alethio": {
+            "npm": "@ai-sdk/openai",
+            "name": "Alethio",
+            "options": { "baseURL": format!("{}/openai/v1", i.local), "apiKey": "{env:ALETHIO_GATEWAY_TOKEN}" },
+            "models": { i.model: model },
+        }},
+        "autoupdate": false,
+        "share": "disabled",
+        "formatter": false,
+        "lsp": false,
+        "instructions": [s(&i.cwd.join("AGENTS.md"))],
+        "skills": { "paths": [s(&i.cwd.join(".agents/skills")), h(".config/opencode/skills")] },
+    });
+    if matches!(i.floor, ApprovalFloor::PerTool | ApprovalFloor::Escalation) {
+        config["permission"] = OPENCODE_ASK.iter().map(|t| (t.to_string(), json!("ask"))).collect::<serde_json::Map<_, _>>().into();
+    }
+    let mut env = vec![
+        ("XDG_CONFIG_HOME", h(".config")),
+        ("XDG_DATA_HOME", h(".local/share")),
+        ("XDG_STATE_HOME", h(".local/state")),
+        ("XDG_CACHE_HOME", h(".cache")),
+        ("ALETHIO_GATEWAY_TOKEN", i.token.expose().into()),
+    ];
+    env.extend(OPENCODE_OFF.iter().map(|k| (*k, "1".to_string())));
+    Built {
+        program: i.paths.harness_dir.join(OPENCODE_ENTRY),
+        args: vec!["acp".into(), "--pure".into()],
+        env,
+        home_files: [
+            HomeFile { path: OPENCODE_CONFIG.into(), content: format!("{}\n", serde_json::to_string_pretty(&config).expect("json")) },
+            HomeFile { path: ".config/opencode/.gitignore".into(), content: OPENCODE_CONFIG_GITIGNORE.into() },
+        ]
+        .into_iter()
+        .chain(OPENCODE_PLUGIN_SEED.iter().map(|(path, content)| HomeFile { path: path.to_string(), content: content.to_string() }))
+        .collect(),
+        acp: AcpSetup { mcp: McpEntry::Acp, meta: None, config: vec![], rename: false },
+    }
+}
+
 /// The Claude profile under a shell that leaves a background `sleep` in the harness group,
 /// so a test can see whether the whole group dies. It also launches on a login source, so the
 /// session lifecycle can be tested before the real plan profiles exist.
@@ -683,6 +788,22 @@ const PROFILES: &[Profile] = &[
         },
         build: dsh,
         plan: Some(PlanProfile { provider: LoginProvider::Openai, build: dsh_plan, efforts: PlanEfforts::Slug }),
+    },
+    Profile {
+        id: "opencode",
+        approval: ApprovalModel::PerTool,
+        efforts: &[(Effort::Low, "low"), (Effort::Medium, "medium"), (Effort::High, "high"), (Effort::Max, "xhigh")],
+        refuse_repo_files: &[],
+        entry: OPENCODE_ENTRY,
+        versions: |p, _| {
+            let v = pkg_version(&nm(p, "opencode", "opencode-ai/package.json"));
+            (v.clone(), v)
+        },
+        build: opencode,
+        // API keys only. The plan route's request shaping was settled per harness against live
+        // ChatGPT (M5.2 P0-A rows 9 to 12); OpenCode's rows (Phase 3, P0-C O5 and O-L) have not run,
+        // so it has no plan profile and no `LOGIN_PAIRS` line, and never a Claude login.
+        plan: None,
     },
     Profile {
         id: "pi",

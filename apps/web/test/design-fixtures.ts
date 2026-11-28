@@ -42,7 +42,7 @@ export function fixture(complete = false): Api {
   ];
   return {
     me: me("device"),
-    nodes: [node({ name: "laptop", harnesses: ["claude-code", "codex", "pi", "dsh"], logins: signedIn() }), node({ id: NODE_B, name: "ec2-builder", harnesses: ["claude-code", "codex", "pi"] })],
+    nodes: [node({ name: "laptop", harnesses: ["claude-code", "codex", "pi", "dsh", "opencode"], logins: signedIn() }), node({ id: NODE_B, name: "ec2-builder", harnesses: ["claude-code", "codex", "pi"] })],
     sessions: [root, ...children, ...otherSessions],
     events: recordedEvents(complete),
     reply: {

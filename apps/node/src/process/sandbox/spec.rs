@@ -9,8 +9,10 @@ use serde::Deserialize;
 
 use super::{LoginGrant, Network, SandboxSpec};
 
-/// The approval and sandbox files a harness's launch writes into the session home.
-const APPROVAL_FILES: [&str; 4] = [".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json", ".dsh/cordis.patch.yml"];
+/// The approval and sandbox files a harness's launch writes into the session home. OpenCode's are
+/// two whole dirs: it reads every config file in `.config/opencode` and in `~/.opencode`, so an
+/// agent could otherwise add a second file that loosens its permissions.
+const APPROVAL_FILES: [&str; 6] = [".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json", ".dsh/cordis.patch.yml", ".config/opencode", ".opencode"];
 
 /// `credential-paths.json` and `sandbox-paths.json`. A path is `~/<rest>` (under the user's
 /// HOME) or absolute; a component `*` stands for every existing entry of its directory, and a
@@ -390,6 +392,8 @@ mod tests {
                 "work/homes/S1/.codex/config.toml",
                 "work/homes/S1/.pi/agent/settings.json",
                 "work/homes/S1/.dsh/cordis.patch.yml",
+                "work/homes/S1/.config/opencode",
+                "work/homes/S1/.opencode",
                 "work/worktrees/S1/.git",
                 "work/repos/scratch/.git/worktrees/S1/commondir",
                 "work/repos/scratch/.git/worktrees/S1/gitdir",
@@ -411,6 +415,7 @@ mod tests {
                 "work/homes/S1/.pi/agent",
                 "work/homes/S1/.pi",
                 "work/homes/S1/.dsh",
+                "work/homes/S1/.config",
                 "work/repos/scratch/.git/worktrees/S1",
                 "work/repos/scratch/.git",
                 "work/repos/scratch/.git/worktrees",

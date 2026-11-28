@@ -371,14 +371,19 @@ pub async fn local(dir: &std::path::Path, store: &Arc<alethio_node::outbox::Stor
 /// (`tests/fixtures/probe-agent.mjs`); a harness left out is not installed.
 pub fn probe_tree(dir: &std::path::Path, modes: &[(&str, &str)]) -> PathBuf {
     let root = dir.join("harness");
-    let layout: [(&str, &str, &str, &[&str]); 4] = [
+    let layout: [(&str, &str, &str, &[&str]); 5] = [
         ("claude-code", "@agentclientprotocol/claude-agent-acp", "dist/index.js", &[]),
         ("codex", "@agentclientprotocol/codex-acp", "dist/index.js", &["@openai/codex"]),
         ("dsh", "@deepseek-ai/dsh", "lib/bin.js", &[]),
+        ("opencode", "", "", &[]),
         ("pi", "pi-acp", "dist/index.js", &["@earendil-works/pi-coding-agent"]),
     ];
     for (id, pkg, entry, versioned) in layout {
         let Some((_, mode)) = modes.iter().find(|(h, _)| *h == id) else { continue };
+        if id == "opencode" {
+            opencode_probe(&root, mode);
+            continue;
+        }
         let nm = root.join(id).join("node_modules");
         let p = nm.join(pkg);
         std::fs::create_dir_all(p.join(entry).parent().unwrap()).unwrap();
@@ -393,9 +398,37 @@ pub fn probe_tree(dir: &std::path::Path, modes: &[(&str, &str)]) -> PathBuf {
     root
 }
 
+/// OpenCode's platform package name on this machine, as the node's launch resolves it.
+pub fn opencode_platform() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "opencode-darwin-arm64",
+        ("macos", _) => "opencode-darwin-x64",
+        ("linux", "aarch64") => "opencode-linux-arm64",
+        _ => "opencode-linux-x64",
+    }
+}
+
+/// OpenCode is a native binary, so its stand-in is a shell script beside the probe agent that logs
+/// the spawn and runs the agent under node (on the launch's PATH).
+fn opencode_probe(root: &std::path::Path, mode: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = probe_entry_dir(root, "opencode");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/probe-agent.mjs"), bin.join("probe-agent.mjs")).unwrap();
+    std::fs::write(bin.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(bin.join("mode"), mode).unwrap();
+    let script = "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$(date +%s)000\" >> \"$d/spawns.log\"\nexec node \"$d/probe-agent.mjs\" --spawn-logged \"$@\"\n";
+    std::fs::write(bin.join("opencode"), script).unwrap();
+    std::fs::set_permissions(bin.join("opencode"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper = root.join("opencode/node_modules/opencode-ai");
+    std::fs::create_dir_all(&wrapper).unwrap();
+    std::fs::write(wrapper.join("package.json"), r#"{"version":"0.0.0-probe"}"#).unwrap();
+}
+
 /// The entry's directory of harness `id` in a `probe_tree`, where `spawns.log` is written.
 pub fn probe_entry_dir(root: &std::path::Path, id: &str) -> PathBuf {
     match id {
+        "opencode" => root.join("opencode/node_modules").join(opencode_platform()).join("bin"),
         "claude-code" => root.join("claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist"),
         "codex" => root.join("codex/node_modules/@agentclientprotocol/codex-acp/dist"),
         "dsh" => root.join("dsh/node_modules/@deepseek-ai/dsh/lib"),

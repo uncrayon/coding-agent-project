@@ -53,6 +53,7 @@ const FLOORS: Record<string, ApprovalFloor[]> = {
   "claude-code": ["per_tool", "escalation", "none"],
   codex: ["escalation", "none"],
   dsh: ["none"],
+  opencode: ["per_tool", "escalation", "none"],
   pi: ["none"],
 };
 

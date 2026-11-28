@@ -267,7 +267,7 @@ A Rust binary: embedded in the Tauri app on desktops, headless on servers.
 | Codex | `codex-acp` | OpenAI via ChatGPT login or API key; or gateway |
 | Pi | community `pi-acp` over `pi --mode rpc`; MVP quality, pin a fork [open] | Any; Pi is multi-provider |
 | DeepSeek Harness (`dsh`) | built-in ACP server (`dsh --profile acp`); MIT; developer preview with breaking changes | DeepSeek natively; others via its providers |
-| OpenCode | ACP mode [verify] | Any |
+| OpenCode | built-in ACP server (`opencode acp --pure`, pinned 1.19.6, native binary per platform); MIT | Any gateway model with a provider key; no ChatGPT plan and no Claude login (its plan-route rows have not run, §6.2) |
 
 Models as providers (not harnesses): DeepSeek's Anthropic-format API
 (`api.deepseek.com/anthropic`) plugs into Claude Code via `ANTHROPIC_BASE_URL`;
@@ -313,7 +313,7 @@ minimal-attention principle.
 | Provider | Third-party harness use of the subscription | Our behaviour |
 |---|---|---|
 | Anthropic | Forbidden; enforced | Only the official Claude Code binary uses the Claude login. Other harnesses use Claude via API key. |
-| OpenAI (ChatGPT login) | Publicly encouraged by OpenAI staff; Pi and OpenCode support it; terms neither permit nor forbid it explicitly [verify current terms] | Pi has its own Sign in with ChatGPT registration. One ChatGPT sign-in, held by the node's broker, serves Codex, Pi and dsh through the gateway. |
+| OpenAI (ChatGPT login) | Publicly encouraged by OpenAI staff; Pi and OpenCode support it; terms neither permit nor forbid it explicitly [verify current terms] | Pi has its own Sign in with ChatGPT registration. One ChatGPT sign-in, held by the node's broker, serves Codex, Pi and dsh through the gateway. OpenCode stays on API keys until its plan-route rows (M5.2 Phase 3, P0-C O5 and O-L) run against live ChatGPT. |
 | API keys (any) | Allowed | Stored on the node, used by the gateway. |
 
 Why a broker rather than copying the token file into each harness: OAuth

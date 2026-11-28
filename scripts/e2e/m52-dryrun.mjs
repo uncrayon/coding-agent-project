@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { APP, LIVE, planned } from "./m52-live.mjs";
 import { SCENARIOS } from "./m52-scenarios.mjs";
 
-const SOURCES = ["m52-scenarios.mjs", "m52-broker.mjs", "m52-plan.mjs", "m52-sandbox.mjs", "m52-revoke.mjs", "m52-window.mjs"];
+const SOURCES = ["m52-scenarios.mjs", "m52-broker.mjs", "m52-plan.mjs", "m52-sandbox.mjs", "m52-revoke.mjs", "m52-window.mjs", "m52-opencode.mjs"];
 
 /** Step ids per scenario letter, from `step(ctx, "<id>"` and the `report.waiting|skip("<id>"` lines outside steps. */
 export function stepIds(dir = import.meta.dirname) {
