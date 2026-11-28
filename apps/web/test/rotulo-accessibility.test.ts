@@ -292,9 +292,8 @@ test("on a phone, a decision with two choices gives each a full-width button",as
   const view=await open(browser,built,fixture(),`/s/${SESSION_ULID}/approval/${REQ1}`,{width:390,height:844});
   try {
     await view.page.getByTestId("approval-option").first().waitFor();
-    const widths=await view.page.getByTestId("approval-option").evaluateAll(buttons=>buttons.map(b=>Math.round(b.getBoundingClientRect().width)));
-    assert.equal(widths.length,2);
-    assert.equal(widths[0],widths[1],JSON.stringify(widths));
+    const widths=await view.page.getByTestId("approval-option").evaluateAll(buttons=>buttons.map(b=>[Math.round(b.getBoundingClientRect().width),Math.round(b.parentElement!.clientWidth-parseFloat(getComputedStyle(b.parentElement!).paddingLeft)-parseFloat(getComputedStyle(b.parentElement!).paddingRight))]));
+    assert.deepEqual(widths.map(([button,row])=>button===row),[true,true],JSON.stringify(widths));
     assert.deepEqual(view.errors,[]);
   } finally {await view.close();}
 });
