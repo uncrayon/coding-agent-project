@@ -60,3 +60,14 @@ summary { cursor: pointer; }
 @media (max-width: 560px) {
   .guide-heading h1 { font-size: 1.875rem; }
 }
+.cf-steps { margin: 12px 0; padding-left: 20px; display: grid; gap: 6px; }
+.cf-form { display: grid; gap: 6px; max-width: 520px; margin-top: 12px; }
+.cf-form input, .cf-limit input { font: inherit; }
+.cf-limit { display: grid; gap: 4px; font-size: 0.75rem; color: var(--ink-muted); }
+.cf-limit input { width: 9rem; }
+.cf-actions { margin-top: 16px; }
+[data-testid^="cf-machine-"][data-state=on] .dot { --c: var(--status-done); }
+[data-testid^="cf-machine-"][data-state=starting] .dot { --c: var(--status-running); }
+.cf-limit input { background-color: var(--sunken); border: 1px solid var(--line-strong); padding: 8px 12px; }
+#cloudflare > * + * { margin-top: 12px; }
+#cloudflare .switch { margin-top: 12px; }

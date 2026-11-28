@@ -94,6 +94,11 @@ impl App {
             CloudflareRequest::Status => {
                 let mut v = self.cf(&["status"], None, false)?;
                 v["setup_available"] = sources(&self.opts.resources).is_some().into();
+                // The window names links; the addresses stay with the shell.
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("template_url");
+                    o.remove("tokens_page");
+                }
                 Ok(v)
             }
             CloudflareRequest::Connect { account, token } => {

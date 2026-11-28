@@ -238,7 +238,7 @@ test("manage opens manage_url through the opener and the window never leaves its
   assert.equal(page.url(), before);
   assert.equal(await page.locator("a").count(), 0, "no anchor can navigate the window");
   assert.equal((await page.content()).includes(ctx.labels.openai.manage_url), false, "the address is the shell's, not the page's");
-  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[href],[src],[action]")].map((e) => e.getAttribute("href") ?? e.getAttribute("src") ?? e.getAttribute("action"))), ["appearance.js", "setup.css", "setup.js"]);
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[href],[src],[action]")].map((e) => e.getAttribute("href") ?? e.getAttribute("src") ?? e.getAttribute("action"))), ["appearance.js", "setup.css", "setup.js", "cloudflare.js"]);
 });
 
 test("sandbox_failed offers Check", async (ctx) => {
@@ -633,3 +633,113 @@ test("a disabled switch looks unavailable next to an enabled one", async (ctx) =
   assert.deepEqual([off.disabled, on.disabled], [true, false]);
   assert.notEqual(off.color, on.color, "the disabled switch's label is muted");
 });
+
+// ---------- Cloud compute (docs/CLOUDFLARE-COMPUTE.md) ----------
+
+const A = "0c143065ad1e9a14d10e122ac062f617";
+const cfBase = { state: "off", account: null, relay: null, machines: [], limits: { max_machines: 1, idle_stop_min: 10, monthly_hours: 20, instance: "basic" }, usage: { month: "2026-11", minutes: 0 }, live: null, template_url: "https://dash.cloudflare.com/?to=/:account/api-tokens", tokens_page: "https://dash.cloudflare.com/?to=/:account/api-tokens", setup_available: true };
+const cfConnected = { ...cfBase, state: "connected", account: { id: A, name: "Ada's account", connected_at: "2026-11-28T00:00:00Z" } };
+const cfDeployed = { ...cfConnected, relay: { worker: "alethio-compute", url: "https://alethio-compute.ada.workers.dev", image: "x" }, machines: [{ n: 1, node: "node:01JCF00000000000000000000A", name: "Cloudflare 1", on: false, off_reason: null, token_sha256: "" }], usage: { month: "2026-11", minutes: 90 } };
+
+/** The Cloudflare command's mock: `status` answers `cf`, every other action `answers[action]`. */
+async function cfShow(page, cf, answers = {}) {
+  await page.evaluate(([c, a]) => {
+    window.__cf = c;
+    window.__mock.replies.cloudflare = (args) => (args.req.action === "status" ? window.__cf : a[args.req.action] ?? { ok: true });
+  }, [cf, answers]);
+  await page.evaluate(() => cfPoll());
+  await page.locator(id("cloudflare-section")).waitFor();
+}
+const cfCalls = async (page) => (await callsOf(page, "cloudflare")).map((c) => c.args.req).filter((r) => r.action !== "status");
+
+test("cloud compute is hidden until the shell answers, and off offers only Connect", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => cfPoll());
+  assert.equal(await page.locator(id("cloudflare-section")).isHidden(), true, "no answer, no card");
+  await cfShow(page, cfBase);
+  assert.equal(await page.locator(id("cf-connect-form")).isVisible(), true);
+  assert.equal(await page.locator(id("cf-setup")).count(), 0);
+  await page.locator(id("cf-template")).click();
+  assert.deepEqual(await cfCalls(page), [{ action: "open_link", link: "template" }], "the window names the link, never a URL");
+});
+
+test("connect sends the account and token once, clears the field, and names a refusal", async (ctx) => {
+  const page = await ctx.page();
+  await cfShow(page, cfBase, { connect: { refused: { why: "missing_permission", missing: "Workers Containers Write" } } });
+  await page.locator(id("cf-account")).fill(A);
+  await page.locator(id("cf-token")).fill("cf-secret-token");
+  await page.locator(id("cf-connect")).click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="cloudflare-error"]').textContent.length > 0);
+  assert.match(await text(page, "cloudflare-error"), /lacks Workers Containers Write/);
+  assert.equal(await page.locator(id("cf-token")).inputValue(), "", "the token never stays in the page");
+  assert.deepEqual((await cfCalls(page)).at(-1), { action: "connect", account: A, token: "cf-secret-token" });
+  assert.equal(await page.evaluate(() => document.body.innerText.includes("cf-secret-token")), false);
+});
+
+test("connected without a machine: the cost note, and setup needs a key to send", async (ctx) => {
+  const page = await ctx.page();
+  await page.evaluate(() => (window.__mock.status.keys = [{ provider: "deepseek", set: true, health: "ready" }, { provider: "openrouter", set: false }]));
+  await page.evaluate(() => poll());
+  await cfShow(page, cfConnected, { setup: { worker: "alethio-compute", url: "https://alethio-compute.ada.workers.dev", machines: [] } });
+  assert.match(await text(page, "cf-account-line"), /Ada's account/);
+  assert.match(await text(page, "cf-cost-note"), /Workers Paid.*10 idle minutes.*20 hours/s);
+  assert.equal(await page.locator(id("cf-send-openrouter")).count(), 0, "only keys that are saved can be sent");
+  await page.locator(id("cf-setup")).click();
+  assert.match(await text(page, "cloudflare-error"), /at least one key/);
+  assert.deepEqual(await cfCalls(page), []);
+  await page.locator(id("cf-send-deepseek")).check();
+  await page.locator(id("cf-setup")).click();
+  await page.waitForFunction(() => document.querySelector("#cloudflare-notice").textContent.includes("ready"));
+  assert.deepEqual(await cfCalls(page), [{ action: "setup", machines: 1, providers: ["deepseek"] }]);
+});
+
+test("a deployed machine: the switch, its states, the hours, teardown and disconnect confirm first", async (ctx) => {
+  const page = await ctx.page();
+  await cfShow(page, cfDeployed);
+  assert.equal(await page.locator(id("cf-machine-1")).getAttribute("data-state"), "off");
+  assert.match(await page.locator(id("cf-limits")).innerText(), /1\.5 of 20 hours/);
+  await page.locator(id("cf-machine-1-toggle")).click();
+  await page.waitForFunction(() => window.__calls.some((c) => c.cmd === "cloudflare" && c.args.req.action === "machine"));
+  assert.deepEqual((await cfCalls(page)).at(-1), { action: "machine", n: 1, on: true });
+  await cfShow(page, { ...cfDeployed, machines: [{ ...cfDeployed.machines[0], on: true }], live: { bridge: "connected", at: "x", running: [1] } });
+  assert.equal(await page.locator(id("cf-machine-1")).getAttribute("data-state"), "on");
+  await cfShow(page, { ...cfDeployed, machines: [{ ...cfDeployed.machines[0], off_reason: "monthly_budget" }] });
+  assert.match(await page.locator(id("cf-machine-1")).innerText(), /this month's hours are used/);
+  const before = (await cfCalls(page)).length;
+  await page.locator(id("cf-teardown")).click();
+  assert.equal((await cfCalls(page)).length, before, "teardown asks first");
+  assert.match(await page.locator(id("cf-confirm-teardown")).innerText(), /alethio-compute/);
+  await page.locator(id("cf-teardown-confirm")).click();
+  assert.deepEqual((await cfCalls(page)).at(-1), { action: "teardown" });
+  await page.locator(id("cf-disconnect")).click();
+  assert.match(await page.locator(id("cf-confirm-disconnect")).innerText(), /stays in your account/);
+  await page.locator(id("cf-disconnect-cancel")).click();
+  assert.equal(await page.locator(id("cf-confirm-disconnect")).count(), 0);
+});
+
+for (const style of ["original", "quiet", "low-light"])
+  test(`the cloud compute card in the ${style} preset: visible text, no overflow at 640 px`, async (ctx) => {
+    const page = await ctx.page("#connections", true);
+    await page.evaluate((s) => {
+      window.__mock.status.appearance = { style: s, textSize: "normal", spacing: "comfortable" };
+      window.__mock.status.keys = [{ provider: "deepseek", set: true, health: "ready" }];
+      window.__mock.holds.desktop_status = false;
+      window.__release("desktop_status", window.__mock.status);
+    }, style);
+    await page.evaluate(() => AlethioAppearance.ready);
+    await page.evaluate(() => poll());
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.preset), style);
+    for (const [label, cf] of [["off", cfBase], ["connected", cfConnected], ["deployed", { ...cfDeployed, machines: [{ ...cfDeployed.machines[0], on: true }], live: { bridge: "connected", at: "x", running: [1] } }]]) {
+      await cfShow(page, cf);
+      const card = page.locator(id("cloudflare-section"));
+      await card.scrollIntoViewIfNeeded();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${label}: no horizontal scroll`);
+      const colors = await card.evaluate((el) => {
+        const c = getComputedStyle(el);
+        const p = getComputedStyle(el.querySelector("p"));
+        return { bg: c.backgroundColor, fg: p.color };
+      });
+      assert.notEqual(colors.bg, colors.fg, `${label}: text differs from its card`);
+      await ctx.shot(card, `cloudflare-${style}-${label}`);
+    }
+  });
