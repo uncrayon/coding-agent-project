@@ -127,3 +127,10 @@ export function playwrightDriver(page) {
 }
 
 export { DESKTOP_ONLY, NOT_IN_DESKTOP_APP };
+
+export async function openModelPicker(page) {
+  const trigger = page.locator("[data-testid=pick-model] .picker-trigger");
+  await trigger.waitFor();
+  const closedPopover = await trigger.evaluate((t) => getComputedStyle(t).pointerEvents !== "none" && t.getAttribute("aria-expanded") === "false");
+  if (closedPopover) await trigger.click();
+}

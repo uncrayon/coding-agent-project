@@ -1,4 +1,4 @@
-import { readTheme, saveTheme, themePath, type Theme } from "../theme.ts";
+import { appearance, type AppearanceChange } from "../appearance.ts";
 import type { ApprovalModel, AuthMode, HarnessId, NodeView } from "@alethio/protocol";
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api.ts";
@@ -220,10 +220,60 @@ const SECTION_INFO: Record<SettingsSection, { title: string; description: string
 };
 const isSection = (value: string): value is SettingsSection => SETTINGS_SECTIONS.some(([id]) => id === value);
 
+type AppearanceSave = { kind: "idle" | "saving" | "saved" | "temporary" } | { kind: "error"; message: string };
+
+function AppearanceControls() {
+  const [value, setValue] = useState(appearance.current);
+  const [save, setSave] = useState<AppearanceSave>({ kind: "idle" });
+  const saving = save.kind === "saving";
+  const change = async (change: AppearanceChange) => {
+    if (saving) return;
+    setSave({ kind: "saving" });
+    try {
+      const receipt = await appearance.change(change);
+      setValue(receipt.value);
+      setSave({ kind: receipt.kind });
+    } catch (error) {
+      setValue(appearance.current());
+      setSave({ kind: "error", message: error instanceof Error ? error.message : "Could not save appearance. Try again." });
+    }
+  };
+  const presets = [
+    { value: "original", description: "Warm paper and strong ink." },
+    { value: "quiet", description: "Muted surfaces with clear contrast." },
+    { value: "low-light", description: "Dark surfaces for dim surroundings." },
+  ] as const;
+  const classic = value.style === "dark" || value.style === "light" || value.style === "system" ? value.style : "";
+  const message = save.kind === "saving" ? "Saving appearance…" : save.kind === "saved" ? "Appearance saved." : save.kind === "temporary" ? "Applied for this visit. This browser could not save your preference." : save.kind === "idle" ? appearance.issue() : null;
+  return <div class="appearance-controls" aria-busy={saving}>
+    <fieldset class="appearance-presets" disabled={saving}>
+      <legend>Appearance preset</legend>
+      <div class="appearance-preset-options">
+        {presets.map((preset) => <label class={`appearance-preset${value.style === preset.value ? " is-selected" : ""}`} key={preset.value}>
+          <input type="radio" name="appearance-preset" aria-label={appearance.styles[preset.value].label} aria-describedby={`appearance-${preset.value}-description`} value={preset.value} checked={value.style === preset.value} onChange={() => void change({ kind: "style", style: preset.value })} />
+          <span><strong>{appearance.styles[preset.value].label}</strong><span id={`appearance-${preset.value}-description`} class="appearance-description">{preset.description}</span></span>
+        </label>)}
+      </div>
+    </fieldset>
+    <label class="setting-row appearance-classic">Classic appearance<select aria-label="Classic appearance" value={classic} disabled={saving} onChange={(event) => { const style = event.currentTarget.value; if (appearance.isStyle(style)) void change({ kind: "style", style }); }}>
+      <option value="" disabled>Choose a Classic appearance</option><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option>
+    </select></label>
+    <p class="appearance-current">Current appearance: {appearance.styles[value.style].label}</p>
+    <fieldset class="appearance-reading" disabled={saving}>
+      <legend>Reading preferences</legend>
+      <label class="setting-row">Text size<select aria-label="Text size" value={value.textSize} onChange={(event) => { const textSize = event.currentTarget.value; if (appearance.isTextSize(textSize)) void change({ kind: "textSize", textSize }); }}>
+        {Object.entries(appearance.textSizes).map(([size, label]) => <option key={size} value={size}>{label}</option>)}
+      </select></label>
+      <label class="setting-row">Spacing<select aria-label="Spacing" value={value.spacing} onChange={(event) => { const spacing = event.currentTarget.value; if (appearance.isSpacing(spacing)) void change({ kind: "spacing", spacing }); }}>
+        {Object.entries(appearance.spacings).map(([spacing, label]) => <option key={spacing} value={spacing}>{label}</option>)}
+      </select></label>
+    </fieldset>
+    <div class="appearance-actions"><button class="btn secondary" disabled={saving} onClick={() => void change({ kind: "reset" })}>Reset appearance</button><p class="appearance-status" role="status">{message}</p></div>
+    {save.kind === "error" && <p class="form-error" role="alert">{save.message}</p>}
+  </div>;
+}
+
 export function Settings({ nav }: { nav: Navigate }) {
-  const [theme, setTheme] = useState<Theme>(readTheme);
-  const [themeSaving, setThemeSaving] = useState(false);
-  const [themeError, setThemeError] = useState<string | null>(null);
   const { nodes } = useDirectory();
   const can = useCan();
   const native = transport() === "desktop";
@@ -243,16 +293,9 @@ export function Settings({ nav }: { nav: Navigate }) {
   const selectSection = (id: SettingsSection) => {
     setSection(id);
     if (native) {
-      history.replaceState(null, "", themePath(`/settings#${id}`, readTheme()));
+      history.replaceState(null, "", appearance.path(`/settings#${id}`));
       document.querySelector(".settings-scroll")?.scrollTo({ top: 0 });
     } else document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
-  const changeTheme = async (value: string) => {
-    if (themeSaving || value !== "dark" && value !== "light" && value !== "system") return;
-    setThemeSaving(true); setThemeError(null);
-    try { await saveTheme(value); setTheme(value); }
-    catch (error) { setThemeError(error instanceof Error ? error.message : "Could not save appearance. Try again."); }
-    finally { setThemeSaving(false); }
   };
   const sections = native ? [["machines", "Machines"], ["permissions", "Permissions"], ["general", "Appearance"]] as const : SETTINGS_SECTIONS;
   const heading = (id: SettingsSection) => native ? null : <div class="settings-heading">{id === "harnesses" ? <h1>Harnesses &amp; models</h1> : <h2>{SETTINGS_SECTIONS.find(([key]) => key === id)?.[1]}</h2>}<p class="muted">{SECTION_INFO[id].description}</p></div>;
@@ -267,7 +310,7 @@ export function Settings({ nav }: { nav: Navigate }) {
     </section>
     <section id="permissions" class={`settings-section${native ? " settings-card" : ""}`} hidden={native && section !== "permissions"}>{heading("permissions")}<Approvals /></section>
     <section id="pairing" class={`settings-section${native ? " settings-card" : ""}`} hidden={native && section !== "pairing"}>{heading("pairing")}{can("grant") ? <PairAnother /> : <p class="muted">Pair new devices from a device with pairing permission.</p>}{can("act") && <Links nav={nav} />}</section>
-    <section id="general" class={`settings-section${native ? " settings-card" : ""}`} hidden={native && section !== "general"}>{heading("general")}<label class="setting-row">Appearance<select aria-label="Appearance" value={theme} disabled={themeSaving} onChange={(e) => void changeTheme(e.currentTarget.value)}><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option></select></label>{themeError && <p class="form-error" role="alert">{themeError}</p>}</section>
+    <section id="general" class={`settings-section${native ? " settings-card" : ""}`} hidden={native && section !== "general"}>{heading("general")}<AppearanceControls /></section>
   </>;
   return <div class={native ? "settings-shell" : "settings-layout"} data-testid="settings">
     <nav class="settings-navigation" aria-label="Settings">

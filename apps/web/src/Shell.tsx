@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { SessionSummary } from "@alethio/protocol";
 import type { Navigate, Route } from "./main.tsx";
 import { ulidOf } from "./api.ts";
@@ -24,6 +24,36 @@ export function Shell({ route, nav, children }: { route: Route; nav: Navigate; c
   const inboxLabel = pendingCount === undefined ? "Inbox" : `Inbox, ${pendingCount} pending notification${pendingCount === 1 ? "" : "s"}`;
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState(false);
+  const [mobile, setMobile] = useState(() => matchMedia("(max-width: 899.98px)").matches);
+  const drawer = useRef<HTMLElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const query = matchMedia("(max-width: 899.98px)");
+    const change = () => { setMobile(query.matches); if (!query.matches) setMenu(false); };
+    query.addEventListener("change", change);
+    return () => query.removeEventListener("change", change);
+  }, []);
+  useLayoutEffect(() => {
+    if (!mobile || !menu) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const controls = () => [...(drawer.current?.querySelectorAll<HTMLElement>('a[href],button:not(:disabled),input:not(:disabled),[tabindex="0"]') ?? [])];
+    controls()[0]?.focus();
+    const trap = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const choices = controls();
+      const first = choices[0], last = choices.at(-1);
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    };
+    addEventListener("keydown", trap);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      removeEventListener("keydown", trap);
+      menuButton.current?.focus();
+    };
+  }, [mobile, menu]);
   const high = route.name === "high" || route.name === "high-session";
   const acts = useCan()("act");
   const rows = sessionRoots(sessions ?? []).filter(({ s }) => s.title.toLowerCase().includes(query.toLowerCase()));
@@ -43,9 +73,11 @@ export function Shell({ route, nav, children }: { route: Route; nav: Navigate; c
     return () => removeEventListener("keydown", key);
   }, [acts, high]);
   return <div class={`app-shell route-${route.name} ${menu ? "navigation-open" : ""} ${route.name === "settings" ? "settings-route" : ""}`}>
-    <button class="mobile-menu btn ghost" aria-label="Open navigation" aria-expanded={menu} onClick={() => setMenu(!menu)}>☰</button>
+    <a class="skip-link" href="#main-content" onClick={(event) => { event.preventDefault(); content.current?.focus(); }}>Skip to content</a>
+    <button ref={menuButton} class="mobile-menu btn ghost" aria-label="Open navigation" aria-expanded={menu} aria-controls="sessions-drawer" onClick={() => setMenu(!menu)}>☰</button>
     {menu && <button class="navigation-scrim" aria-label="Close navigation" onClick={() => setMenu(false)} />}
-    <aside class="app-sidebar" aria-label="Sessions navigation">
+    <aside ref={drawer} id="sessions-drawer" class="app-sidebar" aria-label="Sessions navigation" inert={mobile && !menu} aria-hidden={mobile && !menu ? true : undefined}>
+      {mobile && menu && <button class="sidebar-close btn secondary" onClick={() => setMenu(false)}>Close navigation</button>}
       <div class="sidebar-brand"><a href="/" onClick={(e) => { e.preventDefault(); go("/"); }}>{document.title}</a><div class="mode-switch" aria-label="Experience">
         <button aria-pressed={!high} onClick={() => go(selected ? `/s/${selected}` : "/new")}>Low level</button>
         <button aria-pressed={high} onClick={() => go(selected ? `/high/s/${selected}` : "/high")}>High level</button>
@@ -73,6 +105,6 @@ export function Shell({ route, nav, children }: { route: Route; nav: Navigate; c
         </div>
       </div>
     </aside>
-    <div class="app-content">{children}</div>
+    <div ref={content} id="main-content" class="app-content" tabIndex={-1} inert={mobile && menu}>{children}</div>
   </div>;
 }

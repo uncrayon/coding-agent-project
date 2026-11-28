@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Browser } from "playwright";
-// @ts-expect-error: a plain .mjs module without types
 import { add, emptyTotal, playwrightDriver, walk } from "../../../scripts/e2e/parity.mjs";
 import { SCREENS } from "../src/screens.ts";
 import { me, PERMISSIONS, pendingEvents, SESSION_ULID, summary, type KindName } from "./fixtures.ts";

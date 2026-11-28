@@ -35,6 +35,7 @@ const FONTS = [
 
 rmSync(dist, { recursive: true, force: true });
 cpSync(join(here, "public"), dist, { recursive: true });
+copyFileSync(join(here, "../desktop/ui/appearance.js"), join(dist, "appearance.js"));
 for (const f of ["index.html", "manifest.webmanifest"]) {
   const path = join(dist, f);
   writeFileSync(path, readFileSync(path, "utf8").replaceAll("%PRODUCT_NAME%", productName()));

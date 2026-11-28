@@ -3,7 +3,12 @@
   "compilerOptions": {
     "lib": ["es2023", "dom", "dom.iterable"],
     "jsx": "react-jsx",
-    "jsxImportSource": "preact"
+    "jsxImportSource": "preact",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "legacy",
+    "allowJs": true,
+    "checkJs": false
   },
-  "include": ["src", "test"]
+  "include": ["src", "test/**/*.ts", "../desktop/ui/appearance.js"]
 }

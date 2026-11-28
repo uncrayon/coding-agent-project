@@ -40,7 +40,7 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
 import { AGENT_CAPABILITIES, FAKE_CAPABILITIES, FakeNode, loginOffer, withLogins } from "../../control-plane/dev/fake-node.ts";
-import { add, CSP_COUNTER, emptyTotal, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
+import { add, CSP_COUNTER, emptyTotal, openModelPicker, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
 import { SCREENS } from "../src/screens.ts";
 import { stack } from "./stack.mjs";
 
@@ -184,7 +184,7 @@ async function screens(browser) {
     });
     await page.getByTestId("new-task").click();
     await page.getByTestId("prompt").fill("create hello.txt containing hi");
-    await page.locator("[data-testid=chip-node] .dot.on").waitFor();
+    await page.getByRole("radiogroup", { name: "Machine", exact: true }).getByRole("radio", { name: "laptop", exact: true }).waitFor();
     const chip = (group, value) => page.locator(`[data-testid=${group}] [data-value="${value}"]`);
     await chip("pick-harness", "claude-code").waitFor();
     await chip("pick-harness", "pi").click({ force: true, timeout: 2000 }).catch(() => {});
@@ -244,7 +244,7 @@ async function screens(browser) {
     expect("create_bodies_agree", createBodies.every((b) => JSON.stringify(b) === JSON.stringify(body)));
     expect("esbuild_imports", setups.length === 1 && setups[0] === "apps/control-plane/build.mjs", setups.join(","));
 
-    expect("body_bg", bodyBg === "rgb(9, 16, 16)", bodyBg);
+    expect("body_bg", bodyBg === "rgb(255, 243, 217)", bodyBg);
     expect("fonts_loaded", fonts.includes("Instrument Sans") && fonts.includes("IBM Plex Mono"), fonts.join(","));
     expect("horizontal_overflow", worst <= 0, JSON.stringify(overflows));
     expect("third_party_requests", seen.thirdParty.length === 0, seen.thirdParty.join(" "));
@@ -268,11 +268,10 @@ async function settings(browser) {
     await page.getByTestId("open-settings").click();
     await page.waitForURL(/\/settings$/);
     await page.locator("[data-testid=harness-row]").nth(3).waitFor();
-    await page.locator("[data-testid=model-row]").nth(1).waitFor();
     const rows = await page.locator("[data-testid=harness-row]").evaluateAll((els) => els.map((e) => `${e.dataset.harness}=${e.dataset.state}`));
-    const models = await page.locator("[data-testid=model-row]").evaluateAll((els) => els.map((e) => `${e.dataset.model}=${e.dataset.available}`));
+    const models = [...new Set(await page.locator(".settings-models .mono").allTextContents())];
     const piDetail = await page.locator("[data-testid=harness-row][data-harness=pi] .detail").textContent();
-    const prices = await page.locator("[data-testid=model-row]").evaluateAll((els) => els.map((e) => e.textContent));
+    const keys = await page.locator(".settings-keys").innerText();
     await page.screenshot({ path: join(shots, "08-settings.png"), fullPage: true });
     const over = await overflow(page);
 
@@ -280,9 +279,9 @@ async function settings(browser) {
     observe("model_rows", models.join(" "));
     observe("settings_overflow", over > 0 ? `${over}px` : "none");
     expect("harness_rows", rows.join(" ") === "claude-code=ready codex=ready dsh=ready pi=not_installed", rows.join(" "));
-    expect("model_rows", models.join(" ") === "deepseek-flash=true openrouter/qwen3-coder=false", models.join(" "));
+    expect("model_rows", models.join(" ") === "deepseek-flash openrouter/qwen3-coder", models.join(" "));
     expect("pi_detail", Boolean(piDetail?.includes("not installed")), piDetail ?? "");
-    expect("prices", prices[0].includes("$0.15 in, $0.6 out per 1M, peak/off-peak") && prices[1].includes("no price"), prices.join(" | "));
+    expect("provider_key_availability", keys.includes("deepseek · configured on laptop") && keys.includes("openrouter · not set"), keys);
     expect("settings_overflow", over <= 0, `${over}px`);
     fake.close();
     await context.close();
@@ -928,6 +927,7 @@ async function picker(browser) {
     const readNewTask = async (size) => {
       await page.setViewportSize(size);
       await page.goto("/new");
+      await openModelPicker(page);
       await page.locator("[data-testid=model-group][data-source=openai]").waitFor();
       return page.evaluate(() => ({
         groups: [...document.querySelectorAll("[data-testid=model-group]")].map((g) => g.dataset.source),
@@ -1151,14 +1151,18 @@ async function design(browser) {
 
     await page.goto(`/s/${work.ulid}`);
     await page.getByTestId("approval-card").waitFor();
-    await page.getByTestId("expand").first().waitFor();
+    const whole = await page.locator("[data-testid=approval-card] .approval-command pre").evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.textContent.includes("line 40 of the notes"));
+    observe("approval_shows_whole_input", whole);
+    expect("approval_shows_whole_input", whole);
+    await page.locator("[data-testid=tool-card] > summary").first().click();
+    const clip = page.locator("[data-testid=tool-card] .clip").filter({ has: page.locator("[data-testid=expand]") }).first();
+    await clip.getByTestId("expand").waitFor();
     const cut = await cutBlocks(page);
     const without = cut.filter((c) => !c.toggle).length;
     observe("cut_blocks_without_toggle", without);
     expect("cut_blocks_without_toggle", cut.length > 0 && without === 0, JSON.stringify(cut));
-    const pre = page.locator("[data-testid=approval-card] .clip pre");
-    await page.locator("[data-testid=approval-card] [data-testid=expand]").click();
-    const fully = await pre.evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.textContent.includes("line 40 of the notes"));
+    await clip.getByTestId("expand").click();
+    const fully = await clip.locator("pre").evaluate((e) => e.scrollHeight <= e.clientHeight + 1 && e.textContent.includes("line 40 of the notes"));
     observe("expanded_fully_visible", fully);
     expect("expanded_fully_visible", fully);
     await page.screenshot({ path: join(shots, "design-expanded.png") });
@@ -1184,10 +1188,16 @@ async function design(browser) {
       return out;
     });
     observe("native_controls", `accent=${native.accent} color_scheme=${native.scheme} select_min_px=${native.selectPx}`);
-    expect("native_controls", native.accent === "--accent" && native.scheme === "light dark" && native.selectPx >= 44 && native.selectAppearance === "none", JSON.stringify(native));
+    expect("native_controls", native.accent === "--accent" && native.scheme === "light" && native.selectPx >= 44 && native.selectAppearance === "none", JSON.stringify(native));
+    await page.goto("/settings#general");
+    await page.getByLabel("Classic appearance", { exact: true }).selectOption("system");
+    await page.waitForFunction(() => !document.documentElement.dataset.preset && document.documentElement.dataset.theme);
+    await page.goto("/new");
+    await box.waitFor();
     const themes = {};
     for (const scheme of ["dark", "light"]) {
       await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, scheme);
       themes[scheme] = await page.evaluate(() => {
         const sel = document.createElement("select");
         document.body.append(sel);
@@ -1206,7 +1216,7 @@ async function design(browser) {
     const screensToCheck = [
       ["sessions", "/", "[data-testid=session-row]"],
       ["new", "/new", "[data-testid=new-task-sheet]"],
-      ["session", `/s/${work.ulid}`, "[data-testid=approval-tray]"],
+      ["session", `/s/${work.ulid}`, "[data-testid=approval-card]"],
       ["tree", `/trees/${work.ulid}`, "[data-testid=tree-agent]"],
       ["machines", "/machines", "[data-testid=machine]"],
       ["settings", "/settings", "[data-testid=harness-row]"],
@@ -1219,7 +1229,7 @@ async function design(browser) {
       for (const b of await barPadding(page)) bars.push({ screen: name, ...b, ok: b.pad >= (b.edge === "top" ? 47 : 34) });
     }
     await page.goto(`/s/${work.ulid}`);
-    await page.getByTestId("approval-tray").waitFor();
+    await page.getByTestId("approval-card").waitFor();
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
     const padded = bars.filter((b) => b.ok).length;
     observe("safe_area_bars", `${padded} of ${bars.length} padded`);

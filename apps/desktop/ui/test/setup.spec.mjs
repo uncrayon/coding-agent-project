@@ -1,5 +1,6 @@
 // The setup window's "Your logins" block (docs/M5.2-PLAN.md §4) against a mocked IPC.
 import assert from "node:assert/strict";
+import { PNG } from "pngjs";
 
 export const VIEWS = ["signed_out", "signing_in", "signed_in", "expired", "not_eligible", "unavailable", "locked", "key_gone", "refresh_stopped", "backoff", "revoke_failed", "sandbox_failed", "no_sandbox"];
 export const tests = [];
@@ -522,7 +523,8 @@ test("the first-run frame is neutral until native connection status is available
   assert.equal(await page.locator("#settings-navigation").isVisible(), false);
   assert.equal(await page.locator("#keys-section").isVisible(), false);
   assert.equal(await page.locator("#credential-section").isVisible(), false);
-  assert.equal(await text(page, "onboarding-state"), "Checking connections on this computer…");
+  assert.equal(await page.locator("#onboarding-state").isVisible(), false);
+  assert.equal(await page.locator("#onboarding-state").textContent(), "Checking connections on this computer…");
   await page.evaluate((offer) => {
     window.__mock.status.logins = [offer];
     window.__mock.holds.desktop_status = false;
@@ -562,7 +564,7 @@ test("saved light appearance is applied before desktop status resolves", async (
   const page = await ctx.page("?theme=light#connections", true);
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
   assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(241, 245, 246)");
-  await page.evaluate(() => { window.__mock.status.appearance.theme = "light"; window.__release("desktop_status", window.__mock.status); });
+  await page.evaluate(() => { window.__mock.status.appearance.style = "light"; window.__release("desktop_status", window.__mock.status); });
   await page.locator("#header-status").filter({ hasText: "This computer is connected" }).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
 });
@@ -574,4 +576,60 @@ test("system appearance follows OS changes while native status is still pending"
   await page.emulateMedia({ colorScheme: "dark" });
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
   assert.equal((await calls(page)).length, 0);
+});
+
+test("bundled Settings applies the complete canonical appearance before revealing", async (ctx) => {
+  const page = await ctx.page("?theme=light#connections", true);
+  assert.equal(await page.evaluate(() => document.documentElement.hidden), false);
+  assert.equal(await page.locator("body").isVisible(), false);
+  await page.evaluate(() => {
+    window.__mock.status.appearance = { style: "quiet", textSize: "largest", spacing: "compact" };
+    window.__release("desktop_status", window.__mock.status);
+  });
+  await page.evaluate(() => AlethioAppearance.ready);
+  assert.deepEqual(await page.evaluate(() => ({ hidden: document.documentElement.hidden, preset: document.documentElement.dataset.preset, textSize: document.documentElement.dataset.textSize, spacing: document.documentElement.dataset.spacing })), { hidden: false, preset: "quiet", textSize: "largest", spacing: "compact" });
+  assert.equal(await page.locator("#appearance-status").isHidden(), true);
+  assert.equal(await page.locator("body").isVisible(), true);
+});
+
+test("bundled Settings reveals a basic theme after timeout and recovers from the next canonical status", async (ctx) => {
+  const page = await ctx.page("?theme=dark#connections", true);
+  await page.evaluate(() => AlethioAppearance.ready);
+  assert.equal(await page.locator("body").isVisible(), true);
+  assert.match(await page.locator("#appearance-status").textContent(), /Showing the basic theme/);
+  await page.evaluate(() => {
+    window.__mock.status.appearance = { style: "quiet", textSize: "largest", spacing: "compact" };
+    window.__mock.holds.desktop_status = false;
+    window.__release("desktop_status", window.__mock.status);
+  });
+  await page.evaluate(() => poll());
+  assert.deepEqual(await page.evaluate(() => AlethioAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
+  assert.equal(await page.locator("#appearance-status").isHidden(), true);
+  assert.equal(await page.locator("#settings-navigation").isVisible(), true);
+});
+
+
+test("pending native Settings paints its dark canvas while keeping content unavailable", async (ctx) => {
+  const page = await ctx.page("?theme=dark#connections", true);
+  const pixel = PNG.sync.read(await page.screenshot({ clip: { x: 10, y: 10, width: 1, height: 1 } }));
+  assert.deepEqual([...pixel.data], [9, 16, 16, 255], "pending Settings must paint the dark canvas, never white");
+  assert.equal(await page.locator("body").isVisible(), false);
+  assert.equal(await page.getByRole("button", { name: "Appearance", exact: true }).count(), 0);
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  await page.evaluate(() => window.__release("desktop_status", window.__mock.status));
+  await page.evaluate(() => AlethioAppearance.ready);
+  assert.equal(await page.locator("body").isVisible(), true);
+  assert.equal(await page.getByRole("button", { name: "Appearance", exact: true }).count(), 1);
+});
+
+test("a disabled switch looks unavailable next to an enabled one", async (ctx) => {
+  const page = await ctx.page();
+  await page.getByRole("button", { name: "Phone & access", exact: true }).click();
+  const viewOnly = page.locator("label.switch", { hasText: "View only on this computer" });
+  await viewOnly.waitFor();
+  const look = (label) => label.evaluate((l) => ({ disabled: l.querySelector("input").disabled, color: getComputedStyle(l).color }));
+  const [off, on] = [await look(viewOnly), await look(page.locator("label.switch", { hasText: "Listen on the local network" }))];
+  assert.deepEqual([off.disabled, on.disabled], [true, false]);
+  assert.notEqual(off.color, on.color, "the disabled switch's label is muted");
 });

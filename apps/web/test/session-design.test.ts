@@ -97,6 +97,7 @@ test("a phone approval submits the recorded option and keeps actions reachable",
   assert.match((await s.page.locator(".approval-command").textContent()) ?? "", /pnpm test/);
   assert.match((await s.page.locator(".approval-context").textContent()) ?? "", /\/src\/project/);
   const allow = s.page.getByTestId("approval-option").filter({ hasText: "Allow" });
+  await allow.scrollIntoViewIfNeeded();
   const rect = await allow.boundingBox();
   assert.ok(rect && rect.y >= 0 && rect.y + rect.height <= 650, JSON.stringify(rect));
   await allow.click();

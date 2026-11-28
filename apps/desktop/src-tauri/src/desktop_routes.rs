@@ -159,11 +159,11 @@ fn appearance(core: &App, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     if req.method() == "PUT" && req.body().len() <= 128 {
         let appearance = match serde_json::from_slice::<alethio_desktop::config::Appearance>(req.body()) {
             Ok(value) => value,
-            Err(_) => return failure(400, "Choose dark, light or system appearance."),
+            Err(_) => return failure(400, "Choose a complete appearance, text size and spacing preference."),
         };
         if let Err(error) = core.set_appearance(appearance) { return failure(500, error); }
     } else if req.method() != "GET" {
-        return failure(400, "Choose dark, light or system appearance.");
+        return failure(400, "Choose a complete appearance, text size and spacing preference.");
     }
     json(200, serde_json::json!(core.appearance()))
 }

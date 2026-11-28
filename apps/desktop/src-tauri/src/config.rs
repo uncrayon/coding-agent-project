@@ -10,8 +10,50 @@ use serde::{Deserialize, Serialize};
 pub enum Theme { #[default] Dark, Light, System }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Appearance { pub theme: Theme }
+#[serde(rename_all = "kebab-case")]
+pub enum AppearanceStyle { #[default] Original, Quiet, LowLight, Dark, Light, System }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextSize { #[default] Normal, Large, Larger, Largest }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Spacing { #[default] Comfortable, Compact }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Appearance {
+    pub style: AppearanceStyle,
+    pub text_size: TextSize,
+    pub spacing: Spacing,
+}
+
+impl Appearance {
+    pub fn classic(theme: Theme) -> Self {
+        Self { style: match theme { Theme::Dark => AppearanceStyle::Dark, Theme::Light => AppearanceStyle::Light, Theme::System => AppearanceStyle::System }, ..Self::default() }
+    }
+
+    pub fn theme(self) -> Theme {
+        match self.style {
+            AppearanceStyle::Original | AppearanceStyle::Quiet | AppearanceStyle::Light => Theme::Light,
+            AppearanceStyle::LowLight | AppearanceStyle::Dark => Theme::Dark,
+            AppearanceStyle::System => Theme::System,
+        }
+    }
+}
+
+fn legacy_appearance() -> Appearance { Appearance::classic(Theme::Dark) }
+
+fn appearance_from_file<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Appearance, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Legacy { theme: Theme }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored { Current(Appearance), Legacy(Legacy) }
+    Ok(match Stored::deserialize(deserializer)? { Stored::Current(value) => value, Stored::Legacy(value) => Appearance::classic(value.theme) })
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopConfig {
@@ -31,7 +73,7 @@ pub struct DesktopConfig {
     pub install_id: String,
     #[serde(default = "completed_before_onboarding")]
     pub onboarding_complete: bool,
-    #[serde(default)]
+    #[serde(default = "legacy_appearance", deserialize_with = "appearance_from_file")]
     pub appearance: Appearance,
 }
 
@@ -104,19 +146,70 @@ mod tests {
     }
 
     #[test]
-    fn appearance_defaults_to_dark_and_round_trips_only_supported_preferences() {
+    fn new_installs_use_original_and_existing_files_keep_classic() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("desktop.json");
-        std::fs::write(&p, r#"{"port":4000,"install_id":"existing"}"#).unwrap();
-        let mut config = DesktopConfig::load_or_create(&p, || panic!()).unwrap();
-        assert_eq!(config.appearance, Appearance { theme: Theme::Dark });
-        for theme in [Theme::Light, Theme::System, Theme::Dark] {
-            config.appearance = Appearance { theme };
-            config.save(&p).unwrap();
-            assert_eq!(DesktopConfig::load_or_create(&p, || panic!()).unwrap().appearance, Appearance { theme });
+        assert_eq!(DesktopConfig::load_or_create(&p, || Ok(41234)).unwrap().appearance, Appearance::default());
+        for (appearance, expected) in [
+            ("", Theme::Dark),
+            (r#", "appearance":{"theme":"dark"}"#, Theme::Dark),
+            (r#", "appearance":{"theme":"light"}"#, Theme::Light),
+            (r#", "appearance":{"theme":"system"}"#, Theme::System),
+        ] {
+            let bytes = format!(r#"{{"port":4000,"install_id":"existing","lan":true,"pairing_epoch":7,"view_only":true,"onboarding_complete":false{appearance}}}"#);
+            std::fs::write(&p, &bytes).unwrap();
+            let config = DesktopConfig::load_or_create(&p, || panic!()).unwrap();
+            assert_eq!(config.appearance, Appearance::classic(expected));
+            assert_eq!((config.port, config.lan, config.pairing_epoch, config.view_only, config.onboarding_complete), (4000, true, 7, true, false));
+            assert_eq!(config.install_id, "existing");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bytes, "migration alone does not rewrite an existing file");
         }
-        for invalid in [r#"{"theme":"sepia"}"#, r#"{"theme":"dark","command":"set_lan"}"#, r#"{}"#] {
-            assert!(serde_json::from_str::<Appearance>(invalid).is_err(), "{invalid}");
+    }
+
+    #[test]
+    fn all_complete_preferences_round_trip_and_keep_the_legacy_navigation_projection() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("desktop.json");
+        let mut config = DesktopConfig::load_or_create(&p, || Ok(41234)).unwrap();
+        for (style, theme) in [(AppearanceStyle::Original, Theme::Light), (AppearanceStyle::Quiet, Theme::Light), (AppearanceStyle::LowLight, Theme::Dark), (AppearanceStyle::Dark, Theme::Dark), (AppearanceStyle::Light, Theme::Light), (AppearanceStyle::System, Theme::System)] {
+            for text_size in [TextSize::Normal, TextSize::Large, TextSize::Larger, TextSize::Largest] {
+                for spacing in [Spacing::Comfortable, Spacing::Compact] {
+                    let value = Appearance { style, text_size, spacing };
+                    assert_eq!(value.theme(), theme);
+                    assert!(serde_json::to_vec(&value).unwrap().len() <= 128);
+                    config.appearance = value;
+                    config.save(&p).unwrap();
+                    assert_eq!(DesktopConfig::load_or_create(&p, || panic!()).unwrap(), config);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complete_writes_reject_legacy_partial_extra_and_invalid_values() {
+        for invalid in [
+            r#"{"theme":"dark"}"#, r#"{}"#, r#"{"style":"original"}"#,
+            r#"{"style":"quiet","textSize":"normal","spacing":"comfortable","theme":"light"}"#,
+            r#"{"style":"sepia","textSize":"normal","spacing":"comfortable"}"#,
+            r#"{"style":"original","textSize":"huge","spacing":"comfortable"}"#,
+            r#"{"style":"original","textSize":"normal","spacing":"tiny"}"#,
+            r#"{"style":"original","style":"quiet","textSize":"normal","spacing":"comfortable"}"#,
+        ] { assert!(serde_json::from_str::<Appearance>(invalid).is_err(), "{invalid}"); }
+    }
+
+    #[test]
+    fn invalid_stored_appearance_does_not_replace_the_config() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("desktop.json");
+        for appearance in [
+            "null", "{}", r#"{"theme":"sepia"}"#, r#"{"theme":"dark","command":"set_lan"}"#,
+            r#"{"style":"original","textSize":"normal"}"#,
+            r#"{"style":"original","textSize":"normal","spacing":"comfortable","extra":true}"#,
+        ] {
+            let bytes = format!(r#"{{"port":4000,"install_id":"existing","appearance":{appearance}}}"#);
+            std::fs::write(&p, &bytes).unwrap();
+            assert!(DesktopConfig::load_or_create(&p, || panic!()).is_err(), "{appearance}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bytes);
         }
     }
 }

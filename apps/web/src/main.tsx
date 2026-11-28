@@ -16,7 +16,7 @@ import { transport } from "./transport.ts";
 import { openDesktopSettings } from "./desktop-settings.ts";
 import { DirectoryProvider } from "./directory.tsx";
 import { Shell } from "./Shell.tsx";
-import { applyTheme, initializeTheme, readTheme, themePath } from "./theme.ts";
+import { appearance } from "./appearance.ts";
 import { HighStart, HighSession } from "./views/High.tsx";
 import { EventsScreen } from "./views/Events.tsx";
 import { ApprovalScreen } from "./views/Approval.tsx";
@@ -76,7 +76,7 @@ function takeFragment(): Fragment | null {
   return login ? { login } : { pair: { code: pair![1]!, ticket: pair![2] ?? null } };
 }
 
-/** Under the top bar in view mode: what this window is for and where the actions are. */
+/** In view mode: what this window is for and where the actions are. */
 function ViewOnlyBanner() {
   return (
     <div class="banner view-only" data-testid="view-only-banner">
@@ -135,7 +135,6 @@ try {
 const ME_POLL_MS = 3000;
 
 function App() {
-  useEffect(() => { applyTheme(readTheme()); const media = matchMedia("(prefers-color-scheme: light)"); const change = () => { if (readTheme() === "system") applyTheme("system"); }; media.addEventListener("change", change); return () => media.removeEventListener("change", change); }, []);
   const [auth, setAuth] = useState<Auth>("loading");
   const [access, setAccess] = useState<Access>(NO_ACCESS);
   const [route, setRoute] = useState(() => routeOf(location.pathname));
@@ -195,7 +194,7 @@ function App() {
   }, []);
 
   const nav: Navigate = (path) => {
-    const target = themePath(path, readTheme());
+    const target = appearance.path(path);
     if (target !== `${location.pathname}${location.search}${location.hash}`) history.pushState(null, "", target);
     setRoute(routeOf(path));
   };
@@ -214,10 +213,10 @@ function App() {
     );
   if (auth === "unpaired" && transport() === "desktop") return <DesktopNeedsSetup />;
   if (auth === "unpaired") return <Pair onPaired={() => void check()} link={fragment && "pair" in fragment ? fragment.pair : null} />;
+  const screen = <DirectoryProvider>{route.name === "settings" ? <Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} /> : <Shell route={route} nav={nav}><Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} /></Shell>}</DirectoryProvider>;
   return (
     <PermissionsContext.Provider value={{ ...access, refresh }}>
-      {access.kind === "viewer" ? <ViewOnlyBanner /> : <ReadOnlyBanner />}
-      <DirectoryProvider>{route.name === "settings" ? <Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} /> : <Shell route={route} nav={nav}><Screen route={route} nav={nav} onUnauthorized={() => setAuth("unpaired")} /></Shell>}</DirectoryProvider>
+      {access.kind === "viewer" ? <div class="view-only-layout"><div class="view-only-content">{screen}</div><ViewOnlyBanner /></div> : <><ReadOnlyBanner />{screen}</>}
     </PermissionsContext.Provider>
   );
 }
@@ -247,5 +246,11 @@ function Screen({ route, nav, onUnauthorized }: { route: Route; nav: Navigate; o
   }
 }
 
-await initializeTheme();
-render(<App />, document.getElementById("app")!);
+function AppearanceNotice() {
+  const [message, setMessage] = useState(appearance.issue);
+  useEffect(() => appearance.subscribeIssue(setMessage), []);
+  return message ? <p class="appearance-notice" role="status">{message}</p> : null;
+}
+
+await appearance.ready;
+render(<><AppearanceNotice /><App /></>, document.getElementById("app")!);

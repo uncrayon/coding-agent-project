@@ -275,6 +275,10 @@ mod tests {
             ("main", "tauri://localhost/other.html"),
             ("main", "tauri://localhost/index.html?remote=1"),
             ("main", "tauri://localhost/index.html?theme=sepia"),
+            ("main", "tauri://localhost/index.html?theme=original"),
+            ("main", "tauri://localhost/index.html?theme=quiet"),
+            ("main", "tauri://localhost/index.html?theme=low-light"),
+            ("main", "tauri://localhost/index.html?theme=light&textSize=largest"),
             ("main", "tauri://localhost/index.html?theme=light&remote=1"),
             ("main", "tauri://localhost/index.html?theme=light&theme=dark"),
             ("main", "tauri://user@localhost/index.html"),
@@ -309,7 +313,7 @@ mod tests {
         let status = invoke(&main, "desktop_status", "{}").unwrap();
         assert_eq!(status["product"]["name"], "Alethio");
         assert_eq!(status["onboarding"], serde_json::json!({"complete":false,"ready":false}));
-        assert_eq!(status["appearance"], serde_json::json!({"theme":"dark"}));
+        assert_eq!(status["appearance"], serde_json::json!({"style":"original","textSize":"normal","spacing":"comfortable"}));
         assert!(invoke(&main, "login_labels", "{}").unwrap().get("openai").is_some());
         assert!(invoke(&main, "finish_onboarding", "{}").unwrap_err().contains("Connect a model"));
         windows.open_settings(crate::SettingsPage::Computer).unwrap();
@@ -330,7 +334,7 @@ mod tests {
         assert_eq!(call("main", request("POST", "/desktop/settings", r#"{"page":"access"}"#)).status(), 200);
         let appearance = call("main", request("GET", "/desktop/appearance", ""));
         assert_eq!(appearance.status(), 200);
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(appearance.body()).unwrap(), serde_json::json!({"theme":"dark"}));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(appearance.body()).unwrap(), serde_json::json!({"style":"original","textSize":"normal","spacing":"comfortable"}));
         assert_eq!(app.webview_windows().len(), 1);
         for (method, path, body, status) in [
             ("GET", "/desktop/settings", "", 400),
@@ -345,6 +349,42 @@ mod tests {
         assert_eq!(call("other", request("POST", "/desktop/settings", r#"{"page":"connections"}"#)).status(), 403);
         assert_eq!(call("other", request("GET", "/desktop/appearance", "")).status(), 403);
         assert!(serde_json::from_str::<crate::AppSettingsSection>(r#""https://example.com""#).is_err());
+    }
+
+    #[test]
+    fn appearance_route_commits_only_complete_preferences_and_keeps_failed_writes_unchanged() {
+        use super::window_test_fixture::{Fixture, Recorder, quit_and_check};
+        let fixture = Fixture::new();
+        let core = fixture.app();
+        core.boot(&Recorder::default()).unwrap();
+        let app = mock_builder().manage(core.clone()).build(tauri::generate_context!(test = true)).unwrap();
+        let call = |label: &str, method: &str, body: &str| {
+            let req = tauri::http::Request::builder().method(method).uri("/desktop/appearance").body(body.as_bytes().to_vec()).unwrap();
+            tauri::async_runtime::block_on(crate::desktop_routes::handle(app.handle(), label, req))
+        };
+        for style in ["original", "quiet", "low-light", "dark", "light", "system"] {
+            let body = serde_json::json!({"style":style,"textSize":"largest","spacing":"compact"});
+            let response = call("main", "PUT", &body.to_string());
+            assert_eq!(response.status(), 200);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(response.body()).unwrap(), body);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(call("main", "GET", "").body()).unwrap(), body);
+            assert_eq!(serde_json::to_value(alethio_desktop::config::DesktopConfig::load_or_create(&core.dirs.config_file(), || panic!()).unwrap().appearance).unwrap(), body);
+        }
+        let committed = std::fs::read(core.dirs.config_file()).unwrap();
+        for invalid in [
+            "{}", r#"{"theme":"light"}"#, r#"{"style":"quiet"}"#,
+            r#"{"style":"quiet","textSize":"largest","spacing":"compact","command":"set_lan"}"#,
+            r#"{"style":"quiet","textSize":200,"spacing":"compact"}"#,
+            r#"{"style":"quiet","textSize":"largest","spacing":"unknown"}"#,
+            r#"{"style":"unknown","textSize":"largest","spacing":"compact"}"#,
+        ] {
+            assert_eq!(call("main", "PUT", invalid).status(), 400, "{invalid}");
+            assert_eq!(std::fs::read(core.dirs.config_file()).unwrap(), committed);
+        }
+        assert_eq!(call("main", "PUT", &"x".repeat(129)).status(), 400);
+        assert_eq!(call("other", "PUT", r#"{"style":"quiet","textSize":"normal","spacing":"comfortable"}"#).status(), 403);
+        assert_eq!(std::fs::read(core.dirs.config_file()).unwrap(), committed);
+        quit_and_check(&core);
     }
 
     #[test]
@@ -364,23 +404,26 @@ mod tests {
         }
         windows.open_tasks().unwrap();
         windows.focus_settings().unwrap();
-        assert_eq!(main.url().unwrap(), crate::bundled_url("connections", alethio_desktop::config::Theme::Dark));
+        assert_eq!(main.url().unwrap(), crate::bundled_url("connections", alethio_desktop::config::Theme::Light));
         windows.open_settings(crate::SettingsPage::Access).unwrap();
-        assert_eq!(main.url().unwrap(), crate::bundled_url("access", alethio_desktop::config::Theme::Dark));
+        assert_eq!(main.url().unwrap(), crate::bundled_url("access", alethio_desktop::config::Theme::Light));
         assert_eq!(app.webview_windows().len(), 1);
     }
 
     #[test]
     fn every_document_navigation_starts_with_the_persisted_appearance() {
         use alethio_desktop::app::Windows;
-        use alethio_desktop::config::{Appearance, Theme};
+        use alethio_desktop::config::{Appearance, AppearanceStyle, TextSize, Spacing, Theme};
         use super::window_test_fixture::{Fixture, Recorder, quit_and_check};
-        for (theme, expected) in [(Theme::Light, "light"), (Theme::System, "system")] {
+        for (style, theme, expected) in [(AppearanceStyle::Original, Theme::Light, "light"), (AppearanceStyle::Quiet, Theme::Light, "light"), (AppearanceStyle::LowLight, Theme::Dark, "dark"), (AppearanceStyle::Dark, Theme::Dark, "dark"), (AppearanceStyle::Light, Theme::Light, "light"), (AppearanceStyle::System, Theme::System, "system")] {
             let fixture = Fixture::new();
             let core = fixture.app();
             core.boot(&Recorder::default()).unwrap();
-            core.set_appearance(Appearance { theme }).unwrap();
-            let app = mock_builder().manage(core.clone()).build(tauri::generate_context!(test = true)).unwrap();
+            let appearance = Appearance { style, text_size: TextSize::Largest, spacing: Spacing::Compact };
+            core.set_appearance(appearance).unwrap();
+            let app = mock_builder().invoke_handler(crate::setup_commands!()).manage(core.clone())
+                .manage(ProductInfo { name: "Alethio".into(), identifier: "i".into(), version: "0".into() })
+                .build(tauri::generate_context!(test = true)).unwrap();
             let windows = crate::TauriWindows::new(app.handle().clone(), &core);
             windows.open(alethio_desktop::scheme::MAIN_URL, false).unwrap();
             let main = app.get_webview_window("main").unwrap();
@@ -398,6 +441,7 @@ mod tests {
             windows.open_settings(crate::SettingsPage::Computer).unwrap();
             let native = crate::bundled_url("computer", theme);
             assert_eq!(main.url().unwrap(), native);
+            assert_eq!(invoke(&main, "desktop_status", "{}").unwrap()["appearance"], serde_json::to_value(appearance).unwrap());
             windows.focus_settings().unwrap();
             assert_eq!(main.url().unwrap(), native);
             windows.navigate_main(alethio_desktop::scheme::MAIN_URL);
