@@ -364,6 +364,12 @@ impl Supervisor {
             self.cfg.local.gateway.validate_api_helper(&start.harness, &start.model)
                 .map_err(|e| Refused { location: "budget", detail: e.into(), login: None })?;
         }
+        // A Claude-plan session runs with the user's real home, so only a host worktree or a repo
+        // checkout may hold it: a container would mount that home, a share or Dolt workspace is
+        // not this session's own.
+        if start.source == (ModelSource::Login { provider: LoginProvider::Anthropic }) && self.session_workspace(&start.repo).is_err() {
+            return Err(Refused::login(LoginRefusal::ForbiddenByPolicy));
+        }
         let Some(c) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
             return match Resolved::from(&start.source) {
                 Resolved::Gateway => Ok(Decided { source: Resolved::Gateway, models: vec![], confined: None }),
@@ -378,7 +384,12 @@ impl Supervisor {
                     ModelSource::Login { provider } => c.logins.models(provider),
                     ModelSource::Gateway => vec![],
                 };
-                let r = c.logins.check(start, &models, &self.login_live);
+                let mut r = c.logins.check(start, &models, &self.login_live);
+                // Claude Code's own login needs the keychain, which the profile denies; while a
+                // login puts launches under it, a Claude-plan session cannot run.
+                if r == Ok(Resolved::Login(LoginProvider::Anthropic)) && on {
+                    r = Err(LoginRefusal::ExcludesOtherLogin);
+                }
                 if let Ok(Resolved::Login(p)) = r {
                     self.login_live.register(session.clone(), p);
                 }

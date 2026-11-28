@@ -34,7 +34,7 @@ import type {
 import { DurableObject } from "cloudflare:workers";
 import { nodeBatchViolation, originOf } from "./allow.ts";
 import { node, swarm, user, type Env } from "./env.ts";
-import { loginOf } from "./logins.ts";
+import { loginOf, speaksLogin } from "./logins.ts";
 import { needOf, place, type Need } from "./placement.ts";
 import { snapshotOf } from "./registry-do.ts";
 import { EMPTY, isTerminal, step, type Fold } from "./summary.ts";
@@ -488,7 +488,7 @@ export class SessionDO extends DurableObject<Env> {
     const agents = features.includes("agents") && info.agent !== undefined;
     const login = loginOf(info.source);
     // A login session never starts on a node that does not name the feature: it would run on the gateway.
-    const blocked = (login !== null && !features.includes("logins")) || (info.agent?.required_api_lease === true && !["agents", "leases", "mixed_funding_v1"].every((f) => features.includes(f)));
+    const blocked = (login !== null && !speaksLogin(features, login.provider)) || (info.agent?.required_api_lease === true && !["agents", "leases", "mixed_funding_v1"].every((f) => features.includes(f)));
     for (let from = after; ; ) {
       const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, from).toArray()[0];
       if (!r) return null;

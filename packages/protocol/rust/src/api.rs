@@ -557,6 +557,9 @@ pub enum LoginRefusal {
     /// A sign-out while the grant's key in the login keychain cannot be read now. Only the
     /// setup window and the CLI offer "Sign out anyway".
     Locked,
+    /// A Claude-plan session while a ChatGPT grant puts launches under the sandbox profile, which
+    /// cannot hold Claude Code's own login (docs/CLAUDE-PLAN-LOGIN.md §7.7).
+    ExcludesOtherLogin,
 }
 
 /// The phone's `SetLogin` route body, reused as the setup window's `set_login` IPC argument.

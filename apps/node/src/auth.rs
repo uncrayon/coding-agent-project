@@ -11,7 +11,7 @@ use alethio_protocol::{HarnessId, LoginProvider, LoginRefusal, LoginState, Model
 use crate::logins::chatgpt::PlanModel;
 use crate::tokens::{Grant, TokenRoute};
 
-pub const LOGIN_PAIRS: &[(LoginProvider, &str)] = &[(LoginProvider::Openai, "codex"), (LoginProvider::Openai, "pi"), (LoginProvider::Openai, "dsh")];
+pub const LOGIN_PAIRS: &[(LoginProvider, &str)] = &[(LoginProvider::Openai, "codex"), (LoginProvider::Openai, "pi"), (LoginProvider::Openai, "dsh"), (LoginProvider::Anthropic, "claude-code")];
 
 /// Where a launch's model calls go once the pair, the login's state and its model are settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +138,8 @@ fn helper_models(harness: &HarnessId) -> &'static [String] {
 pub fn grant(session: SessionId, harness: HarnessId, resolved: Resolved, model: &str, listed: &[PlanModel]) -> Grant {
     match resolved {
         Resolved::Gateway => Grant::gateway(session, harness, model.to_string()),
-        Resolved::Login(_) => {
+        Resolved::Login(LoginProvider::Anthropic) => Grant { session, harness, route: TokenRoute::HubOnly, models: vec![] },
+        Resolved::Login(LoginProvider::Openai) => {
             let mut models = vec![model.to_string()];
             for slug in helper_models(&harness) {
                 if models.contains(slug) {
@@ -186,16 +187,16 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 3);
+        assert_eq!(seen, 4);
     }
 
     #[test]
     fn no_loginsoff_list_makes_the_effective_set_exceed_login_pairs_and_policy() {
         let ceiling = full();
-        assert_eq!(ceiling.iter().count(), 3);
+        assert_eq!(ceiling.iter().count(), 4);
         let mut lists: Vec<Vec<LoginProvider>> = vec![vec![]];
-        for _ in 0..3 {
-            let grown: Vec<_> = lists.iter().map(|l| [l.clone(), vec![LoginProvider::Openai]].concat()).collect();
+        for p in [LoginProvider::Openai, LoginProvider::Anthropic, LoginProvider::Openai] {
+            let grown: Vec<_> = lists.iter().map(|l| [l.clone(), vec![p]].concat()).collect();
             lists.extend(grown);
         }
         for off in &lists {
@@ -204,18 +205,49 @@ mod tests {
                 assert!(ceiling.allows(*p, harness), "{off:?} added {p:?} {harness}");
                 assert!(!off.contains(p), "{off:?} left {p:?} on");
             }
-            assert_eq!(eff.iter().count(), if off.is_empty() { 3 } else { 0 }, "{off:?}");
+            let want = LOGIN_PAIRS.iter().filter(|(p, _)| !off.contains(p)).count();
+            assert_eq!(eff.iter().count(), want, "{off:?}");
         }
         let text = include_str!("../../../packages/protocol/data/login-policy.json").replace(r#""harnesses": ["codex", "pi", "dsh"]"#, r#""harnesses": ["pi"]"#);
         let narrower = LoginPolicy::parse(&text).unwrap();
         let eff = EffectivePairs::from_policy(&narrower, &[]);
-        assert_eq!(eff.iter().map(|(_, harness)| harness.as_str()).collect::<Vec<_>>(), ["pi"]);
+        assert_eq!(eff.iter().map(|(_, harness)| harness.as_str()).collect::<Vec<_>>(), ["pi", "claude-code"]);
     }
 
     #[test]
     fn an_openai_login_is_refused_for_claude_code() {
         let r = run("claude-code", &full(), LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &LiveLogins::default());
         assert_eq!(r, Err(LoginRefusal::ForbiddenByPolicy));
+    }
+
+    fn claude(harness: &str, pairs: &EffectivePairs, state: LoginState, model: &str) -> Result<Resolved, LoginRefusal> {
+        let models = ["opus", "sonnet", "haiku"].map(plan);
+        check(&h(harness), &ModelSource::Login { provider: LoginProvider::Anthropic }, model, pairs, state, &models, &LiveLogins::default())
+    }
+
+    #[test]
+    fn a_claude_login_runs_only_claude_code() {
+        assert_eq!(claude("claude-code", &full(), LoginState::SignedIn, "sonnet"), Ok(Resolved::Login(LoginProvider::Anthropic)));
+        for harness in ["codex", "pi", "dsh", "opencode", "test-panic"] {
+            assert_eq!(claude(harness, &full(), LoginState::SignedIn, "sonnet"), Err(LoginRefusal::ForbiddenByPolicy), "{harness}");
+        }
+    }
+
+    #[test]
+    fn a_claude_login_is_refused_while_off_signed_out_or_on_a_model_it_does_not_offer() {
+        let off = EffectivePairs::new(&[LoginProvider::Anthropic]);
+        assert_eq!(claude("claude-code", &off, LoginState::SignedIn, "sonnet"), Err(LoginRefusal::ForbiddenByPolicy));
+        assert_eq!(claude("claude-code", &full(), LoginState::SignedOut, "sonnet"), Err(LoginRefusal::SignedOut));
+        assert_eq!(claude("claude-code", &full(), LoginState::NotEligible, "sonnet"), Err(LoginRefusal::NotEligible));
+        assert_eq!(claude("claude-code", &full(), LoginState::SignedIn, "gpt-5.5"), Err(LoginRefusal::Unavailable));
+        assert_eq!(claude("claude-code", &full(), LoginState::SignedIn, "deepseek-flash"), Err(LoginRefusal::Unavailable));
+    }
+
+    #[test]
+    fn a_claude_plan_grant_buys_no_model_call() {
+        let g = grant(session(), h("claude-code"), Resolved::Login(LoginProvider::Anthropic), "sonnet", &[plan("sonnet")]);
+        assert_eq!(g.route, TokenRoute::HubOnly);
+        assert!(g.models.is_empty());
     }
 
     #[test]

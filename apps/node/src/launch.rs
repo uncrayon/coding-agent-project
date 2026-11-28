@@ -284,6 +284,8 @@ struct Profile {
 }
 
 struct PlanProfile {
+    /// The one login this profile runs on; any other is refused at launch.
+    provider: LoginProvider,
     /// The granted models, the session's first, and the effort's harness-side value.
     build: fn(&LaunchInput, &[PlanSlug], Option<&str>) -> Built,
     efforts: PlanEfforts,
@@ -319,7 +321,8 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
     }
     Built {
         program: i.paths.node_bin.clone(),
-        args: vec![s(&nm(i.paths, "claude-code", "@agentclientprotocol/claude-agent-acp").join("dist/index.js"))],
+        // A gateway session never bills a Claude plan: the adapter refuses one it finds.
+        args: vec![s(&nm(i.paths, "claude-code", "@agentclientprotocol/claude-agent-acp").join("dist/index.js")), HIDE_CLAUDE_AUTH.into()],
         env: vec![
             ("CLAUDE_CONFIG_DIR", h(".claude")),
             ("CLAUDE_CODE_TMPDIR", h(SESSION_TMP)),
@@ -344,6 +347,50 @@ fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
         } else {
             vec![]
         },
+        acp: AcpSetup { mcp: McpEntry::Acp, meta: Some(json!({ "claudeCode": { "options": options } })), config: vec![("mode".into(), json!("default"))], rename: false },
+    }
+}
+
+/// The adapter flag that refuses every session and turn a Claude plan would pay for.
+pub const HIDE_CLAUDE_AUTH: &str = "--hide-claude-auth";
+
+/// Claude Code on the user's Claude plan (docs/CLAUDE-PLAN-LOGIN.md §7.4). The user's own
+/// `claude` runs with the user's real home and none of the gateway's variables, so it uses its
+/// own login; Alethio passes no credential. Only the user's own settings load: the worktree's
+/// `.claude/settings*.json` could set `env.ANTHROPIC_BASE_URL` and send the plan's credential
+/// elsewhere, or add hooks that run with the real home. The session's approval rules go in as the
+/// SDK's inline settings, which rank above the user's.
+fn claude_code_plan(i: &LaunchInput, _slugs: &[PlanSlug], effort: Option<&str>) -> Built {
+    let h = |p: &str| s(&i.home.join(p));
+    let mut options = json!({ "strictMcpConfig": true, "settingSources": ["user"] });
+    if let Some(e) = effort {
+        options["effort"] = json!(e);
+    }
+    let settings = if i.floor == ApprovalFloor::PerTool {
+        Some(json!({ "permissions": { "ask": CLAUDE_PER_TOOL_ASK } }))
+    } else if i.floor == ApprovalFloor::None {
+        Some(serde_json::from_str::<Value>(CLAUDE_READ_PERMISSIONS).expect("bundled claude-read-permissions.json loads"))
+    } else {
+        None
+    };
+    if let Some(settings) = settings {
+        options["settings"] = settings;
+    }
+    let home = (i.node_env)("HOME").unwrap_or_else(|| s(i.home));
+    Built {
+        program: i.paths.node_bin.clone(),
+        args: vec![s(&nm(i.paths, "claude-code", "@agentclientprotocol/claude-agent-acp").join("dist/index.js"))],
+        env: vec![
+            ("HOME", home),
+            ("CLAUDE_CODE_TMPDIR", h(SESSION_TMP)),
+            ("CLAUDE_CODE_EXECUTABLE", s(&i.paths.claude_bin)),
+            ("ANTHROPIC_MODEL", i.model.to_string()),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
+            ("DISABLE_AUTOUPDATER", "1".into()),
+            ("CLAUDE_AGENT_LOGS", h("adapter-logs")),
+            ("TERM", "dumb".into()),
+        ],
+        home_files: vec![],
         acp: AcpSetup { mcp: McpEntry::Acp, meta: Some(json!({ "claudeCode": { "options": options } })), config: vec![("mode".into(), json!("default"))], rename: false },
     }
 }
@@ -612,7 +659,7 @@ const PROFILES: &[Profile] = &[
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
         versions: |p, tmp| (claude_version(&p.claude_bin, tmp), pkg_version(&nm(p, "claude-code", "@agentclientprotocol/claude-agent-acp/package.json"))),
         build: claude_code,
-        plan: None,
+        plan: Some(PlanProfile { provider: LoginProvider::Anthropic, build: claude_code_plan, efforts: PlanEfforts::Table }),
     },
     Profile {
         id: "codex",
@@ -622,7 +669,7 @@ const PROFILES: &[Profile] = &[
         entry: "codex/node_modules/@agentclientprotocol/codex-acp/dist/index.js",
         versions: |p, _| (codex_version(p), pkg_version(&nm(p, "codex", "@agentclientprotocol/codex-acp/package.json"))),
         build: codex,
-        plan: Some(PlanProfile { build: codex_plan, efforts: PlanEfforts::Table }),
+        plan: Some(PlanProfile { provider: LoginProvider::Openai, build: codex_plan, efforts: PlanEfforts::Table }),
     },
     Profile {
         id: "dsh",
@@ -635,7 +682,7 @@ const PROFILES: &[Profile] = &[
             (v.clone(), v)
         },
         build: dsh,
-        plan: Some(PlanProfile { build: dsh_plan, efforts: PlanEfforts::Slug }),
+        plan: Some(PlanProfile { provider: LoginProvider::Openai, build: dsh_plan, efforts: PlanEfforts::Slug }),
     },
     Profile {
         id: "pi",
@@ -645,7 +692,7 @@ const PROFILES: &[Profile] = &[
         entry: "pi/node_modules/pi-acp/dist/index.js",
         versions: |p, _| (pkg_version(&nm(p, "pi", "@earendil-works/pi-coding-agent/package.json")), pkg_version(&nm(p, "pi", "pi-acp/package.json"))),
         build: pi,
-        plan: Some(PlanProfile { build: pi_plan, efforts: PlanEfforts::Slug }),
+        plan: Some(PlanProfile { provider: LoginProvider::Openai, build: pi_plan, efforts: PlanEfforts::Slug }),
     },
     #[cfg(feature = "test-auto-allow")]
     Profile {
@@ -656,7 +703,7 @@ const PROFILES: &[Profile] = &[
         entry: "claude-code/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
         versions: |_, _| (None, None),
         build: test_panic,
-        plan: Some(PlanProfile { build: |i, _, e| test_panic(i, e), efforts: PlanEfforts::Table }),
+        plan: Some(PlanProfile { provider: LoginProvider::Openai, build: |i, _, e| test_panic(i, e), efforts: PlanEfforts::Table }),
     },
 ];
 
@@ -681,7 +728,7 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     }
     let plan = match i.source {
         Resolved::Gateway => None,
-        Resolved::Login(provider) => Some((p.plan.as_ref().ok_or(LaunchRefusal::NoLoginProfile(provider))?, plan_slugs(i))),
+        Resolved::Login(provider) => Some((p.plan.as_ref().filter(|pp| pp.provider == provider).ok_or(LaunchRefusal::NoLoginProfile(provider))?, plan_slugs(i))),
     };
     let effort = match (i.effort, &plan) {
         (None, _) => None,
@@ -713,6 +760,8 @@ pub fn launch(i: &LaunchInput) -> Result<Launch, LaunchRefusal> {
     // Harness temp files stay in the session's own home, never the system temp dir (M5 e2e Q).
     env.push(("TMPDIR".into(), s(&i.home.join(SESSION_TMP))));
     env.push(("TMPPREFIX".into(), s(&i.home.join(SESSION_TMP).join("zsh"))));
+    // The profile's own value wins: a Claude-plan session sets the user's real HOME.
+    env.retain(|(k, _)| !b.env.iter().any(|(bk, _)| bk == k));
     env.extend(b.env.into_iter().map(|(k, v)| (k.to_string(), v)));
     Ok(Launch { spec: LaunchSpec { program: b.program, args: b.args, env, cwd: i.cwd.to_path_buf() }, home_files: b.home_files, acp: b.acp })
 }

@@ -633,3 +633,107 @@ test("a disabled switch looks unavailable next to an enabled one", async (ctx) =
   assert.deepEqual([off.disabled, on.disabled], [true, false]);
   assert.notEqual(off.color, on.color, "the disabled switch's label is muted");
 });
+
+// The Claude login (docs/CLAUDE-PLAN-LOGIN.md §7.3): Claude Code's own sign-in, in every Rótulo preset.
+const claude = (o = {}) => ({ provider: "anthropic", state: "signed_out", sign_in: { t: "idle" }, used_by: ["claude-code"], unsandboxed_live: 0, sign_out_offered: false, ...o });
+const claudeRow = (page) => page.locator(id("login-anthropic"));
+
+async function showClaude(page, logins, replies = {}) {
+  await page.evaluate(([l, r]) => {
+    window.__mock.status.logins = l;
+    Object.assign(window.__mock.replies, r);
+  }, [logins, replies]);
+  await page.evaluate(() => poll());
+  await claudeRow(page).waitFor();
+  return claudeRow(page).getAttribute("data-view");
+}
+
+test("the Claude row signs in through Terminal, checks, and signs out with a confirm", async (ctx) => {
+  const page = await ctx.page();
+  const L = ctx.labels.anthropic;
+  assert.equal(await showClaude(page, [login(), claude()], { claude_sign_in: { t: "done" }, set_login: { kind: "ok", revoke_failed: false } }), "signed_out");
+  assert.equal(await claudeRow(page).locator("h3").innerText(), L.title);
+  assert.equal(await text(page, "login-anthropic-say"), L.intro);
+  assert.equal(await page.locator(id("login-anthropic-consent")).count(), 0, "no consent box: the app holds nothing");
+  assert.equal(await page.locator(id("login-anthropic-sign-in")).innerText(), L.button);
+  await page.locator(id("login-anthropic-sign-in")).click();
+  await page.locator(id("login-anthropic-terminal")).waitFor();
+  assert.equal(await text(page, "login-anthropic-terminal"), L.sign_in_note);
+  assert.deepEqual((await callsOf(page, "claude_sign_in")).map((c) => c.args), [{}]);
+  assert.equal((await callsOf(page, "chatgpt_sign_in")).length, 0);
+  assert.equal((await callsOf(page, "open_link")).length, 0, "the window opens no address for it");
+  await page.locator(id("login-anthropic-check")).click();
+  await page.waitForFunction(() => window.__calls.some((c) => c.cmd === "set_login"));
+  assert.deepEqual((await callsOf(page, "set_login")).at(-1).args, { req: { provider: "anthropic", action: { kind: "check" } } });
+
+  assert.equal(await showClaude(page, [login(), claude({ state: "signed_in", sign_out_offered: true })]), "signed_in");
+  assert.equal(await claudeRow(page).locator("p").first().innerText(), L.signed_in.replace("{used_by}", "Claude Code"));
+  assert.equal(await page.locator(id("login-anthropic-excluded")).count(), 0);
+  await page.locator(id("login-anthropic-manage")).click();
+  await page.waitForFunction(() => window.__calls.some((c) => c.cmd === "open_link"));
+  assert.deepEqual((await callsOf(page, "open_link")).at(-1).args, { req: { link: "manage_claude" } });
+  await page.locator(id("login-anthropic-sign-out")).click();
+  assert.equal(await page.locator(id("login-anthropic-sign-out-panel")).locator("p").innerText(), L.sign_out_note);
+  await page.locator(id("login-anthropic-sign-out-confirm")).click();
+  await page.waitForFunction(() => window.__calls.filter((c) => c.cmd === "set_login").length === 2);
+  assert.deepEqual((await callsOf(page, "set_login")).at(-1).args, { req: { provider: "anthropic", action: { kind: "sign_out" } } });
+  assert.equal((await callsOf(page, "chatgpt_sign_out")).length, 0, "the ChatGPT sign-in is untouched");
+});
+
+test("the Claude row names each state, and the ChatGPT exclusion", async (ctx) => {
+  const page = await ctx.page();
+  const L = ctx.labels.anthropic;
+  for (const [state, words] of [["not_eligible", L.not_eligible], ["expired", L.expired]]) {
+    assert.equal(await showClaude(page, [claude({ state })]), state);
+    assert.equal(await text(page, "login-anthropic-say"), words, state);
+    assert.equal(await page.locator(id("login-anthropic-sign-in")).isVisible(), true, state);
+  }
+  assert.equal(await showClaude(page, [claude({ state: "unavailable" })]), "unavailable");
+  assert.equal(await claudeRow(page).locator("p").first().innerText(), L.unavailable);
+  assert.equal(await showClaude(page, [claude({ state: "unavailable", used_by: [] })]), "no_claude");
+  assert.equal(await claudeRow(page).locator("p").first().innerText(), L.no_claude);
+  assert.equal(await showClaude(page, [claude({ state: "no_sandbox" })]), "no_sandbox");
+  assert.equal(await showClaude(page, [login({ state: "signed_in", sign_out_offered: true }), claude({ state: "signed_in", sign_out_offered: true })]), "signed_in");
+  assert.equal(await text(page, "login-anthropic-excluded"), L.excludes_other_login, "a ChatGPT grant keeps Claude-plan sessions from running");
+  assert.equal(await showClaude(page, [claude()], { claude_sign_in: { t: "refused", why: "no_sandbox" } }), "signed_out");
+  await page.locator(id("login-anthropic-sign-in")).click();
+  await page.locator(id("login-anthropic-failure")).waitFor();
+  assert.equal(await page.locator(id("login-anthropic-failure")).getAttribute("data-why"), "no_sandbox");
+});
+
+for (const preset of ["original", "quiet", "low-light"]) {
+  test(`the Claude row reads in the ${preset} preset`, async (ctx) => {
+    const page = await ctx.page("", true);
+    await page.evaluate((p) => {
+      window.__mock.status.appearance = { style: p, textSize: "normal", spacing: "comfortable" };
+      window.__mock.holds.desktop_status = false;
+      window.__release("desktop_status", window.__mock.status);
+    }, preset);
+    await page.waitForFunction((p) => document.documentElement.dataset.preset === p, preset);
+    for (const [state, o] of [["signed_out", {}], ["signed_in", { sign_out_offered: true }]]) {
+      assert.equal(await showClaude(page, [login({ state: "signed_out" }), claude({ state, ...o })]), state);
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.preset), preset);
+      const look = await claudeRow(page).evaluate((row) => {
+        const rgb = (c) => (c.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+        const lum = ([r, g, b]) => [r, g, b].map((v) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+        let bg = null;
+        for (let el = row; el && !bg; el = el.parentElement) {
+          const c = getComputedStyle(el).backgroundColor;
+          if (c && !c.includes("rgba(0, 0, 0, 0)") && c !== "transparent") bg = c;
+        }
+        const ratio = (fg) => {
+          const [a, b] = [lum(rgb(fg)), lum(rgb(bg ?? "rgb(255,255,255)"))].sort((x, y) => y - x);
+          return (a + 0.05) / (b + 0.05);
+        };
+        const p = row.querySelector("p");
+        const h3 = row.querySelector("h3");
+        const buttons = [...row.querySelectorAll("button")].map((b) => ({ text: b.innerText, w: b.getBoundingClientRect().width, h: b.getBoundingClientRect().height }));
+        return { text: ratio(getComputedStyle(p).color), title: ratio(getComputedStyle(h3).color), buttons };
+      });
+      assert.ok(look.text >= 4.5, `${preset} ${state}: body text contrast ${look.text.toFixed(2)}`);
+      assert.ok(look.title >= 4.5, `${preset} ${state}: title contrast ${look.title.toFixed(2)}`);
+      assert.ok(look.buttons.length >= 1 && look.buttons.every((b) => b.w > 0 && b.h >= 24), `${preset} ${state}: ${JSON.stringify(look.buttons)}`);
+      await ctx.shot(page, `claude-${preset}-${state}`);
+    }
+  });
+}

@@ -4,7 +4,7 @@ import { emptyView, parseApi, reduceSession, type Event, type ForkRef, type Harn
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, loginOffer, withLogins, type Draft } from "../dev/fake-node.ts";
-import { firstRefusal, offerRefusal, parseLoginsOff, type LoginSource } from "../src/logins.ts";
+import { firstRefusal, forbiddenByPolicy, loginsOffFor, offerRefusal, parseLoginsOff, speaksLogin, type LoginSource } from "../src/logins.ts";
 import { place, type Need, type NodeRow } from "../src/placement.ts";
 import { EMPTY, step } from "../src/summary.ts";
 import { ulid } from "../src/util.ts";
@@ -90,8 +90,50 @@ describe("login placement rules", () => {
 
   test("LOGINS_OFF names only providers in the closed set", () => {
     assert.deepEqual(parseLoginsOff(undefined), []);
-    assert.deepEqual(parseLoginsOff(" openai , anthropic,, "), ["openai"]);
+    assert.deepEqual(parseLoginsOff(" openai , anthropic,, "), ["openai", "anthropic"]);
+    assert.deepEqual(parseLoginsOff("google, anthropic"), ["anthropic"]);
     assert.deepEqual(parseLoginsOff("nobody"), []);
+  });
+});
+
+const CLAUDE: LoginSource = { kind: "login", provider: "anthropic" };
+
+/** A node whose Claude Code offers the Claude login in `state`; `feature` names `logins_anthropic`. */
+function claudeCaps(state: LoginOffer["state"], feature = true): NodeCapabilities {
+  const c = caps(null);
+  return {
+    ...c,
+    features: [...new Set([...(c.features ?? []), ...(feature ? ["logins_anthropic"] : [])])],
+    harnesses: c.harnesses.map((h) => (h.id === "claude-code" ? { ...h, logins: [loginOffer(state, ["opus", "sonnet", "haiku"], "anthropic")] } : h)),
+  };
+}
+
+describe("Claude login rules (docs/CLAUDE-PLAN-LOGIN.md §7.6)", () => {
+  test("the Claude login is forbidden for every harness but claude-code, and when off", () => {
+    for (const harness of ["codex", "pi", "dsh", "opencode", "test-panic", ""]) assert.equal(forbiddenByPolicy(CLAUDE, harness, []), true, harness);
+    assert.equal(forbiddenByPolicy(CLAUDE, "claude-code", []), false);
+    assert.equal(forbiddenByPolicy(CLAUDE, "claude-code", ["anthropic"]), true, "LOGINS_OFF=anthropic");
+    assert.equal(forbiddenByPolicy(CLAUDE, "claude-code", ["openai"]), false);
+    assert.equal(forbiddenByPolicy(LOGIN, "claude-code", []), true, "and the ChatGPT login is not Claude Code's");
+  });
+
+  test("a Claude login job needs a node that names logins_anthropic", () => {
+    assert.equal(offerRefusal(row(1, claudeCaps("signed_in")), "claude-code", CLAUDE, "sonnet"), null);
+    assert.equal(offerRefusal(row(1, claudeCaps("signed_in", false)), "claude-code", CLAUDE, "sonnet"), "node_too_old");
+    assert.equal(offerRefusal(row(1, claudeCaps("signed_in")), "claude-code", CLAUDE, "gpt-5-codex"), "unavailable", "a model the plan offer does not list");
+    assert.equal(offerRefusal(row(1, claudeCaps("signed_out")), "claude-code", CLAUDE, "sonnet"), "signed_out");
+    assert.equal(offerRefusal(row(1, claudeCaps("signed_in")), "codex", CLAUDE, "sonnet"), "forbidden_by_policy", "no Claude offer on codex");
+    assert.equal(firstRefusal([row(1, claudeCaps("signed_in", false)), row(2, claudeCaps("not_eligible"))], "claude-code", CLAUDE, "sonnet"), "not_eligible", "a node that cannot speak it does not speak first");
+    const p = place(need({ harness: "claude-code" as HarnessId, model: "sonnet", source: CLAUDE }), [row(1, claudeCaps("signed_in", false)), row(2, claudeCaps("signed_in"))]);
+    assert.deepEqual(p.ok && p.node, id(2));
+  });
+
+  test("an old node is never sent anthropic in logins_off or a set_login", () => {
+    assert.deepEqual(loginsOffFor(["openai", "anthropic"], ["logins"]), ["openai"]);
+    assert.deepEqual(loginsOffFor(["openai", "anthropic"], ["logins", "logins_anthropic"]), ["openai", "anthropic"]);
+    assert.equal(speaksLogin(["logins"], "anthropic"), false);
+    assert.equal(speaksLogin(["logins_anthropic"], "anthropic"), false, "the base feature too");
+    assert.equal(speaksLogin(["logins"], "openai"), true);
   });
 });
 
@@ -163,6 +205,25 @@ describe("login create on workerd", () => {
     const nowhere = await login({ harness: "claude-code", node: nodes.n3, nodes: [nodes.n1] });
     assert.equal(nowhere.body.why, "forbidden_by_policy", "before the machine rules too");
     assert.equal((await s.api("/api/sessions", { cookie: p.cookie })).body.length, 0);
+  });
+
+  test("the Claude login is refused for every harness but claude-code, and placed only on a node that speaks it", async () => {
+    for (const name of ["n1", "n2", "n3"]) await offers(name, claudeCaps("signed_in"));
+    for (const harness of ["codex", "dsh", "pi"]) {
+      const r = await create({ source: CLAUDE, harness, model: "sonnet" });
+      assert.deepEqual([r.status, r.body], [409, { error: "login_unavailable", provider: "anthropic", why: "forbidden_by_policy" }], harness);
+    }
+    assert.equal((await s.api("/api/sessions", { cookie: p.cookie })).body.length, 0, "nothing started");
+    await offers("n1", claudeCaps("signed_in", false));
+    await offers("n2", claudeCaps("signed_out"));
+    await offers("n3", claudeCaps("signed_in"));
+    const pinned = await create({ source: CLAUDE, harness: "claude-code", model: "sonnet", node: nodes.n1 });
+    assert.deepEqual([pinned.status, pinned.body.why], [409, "node_too_old"]);
+    const r = await create({ source: CLAUDE, harness: "claude-code", model: "sonnet" });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const job = await fake("n3").job(r.body.session);
+    assert.deepEqual(job.body.kind === "start_session" && [job.body.harness, job.body.source], ["claude-code", CLAUDE]);
+    fake("n3").ack(job);
   });
 
   test("with two machines the signed-in one is chosen (end to end)", async () => {

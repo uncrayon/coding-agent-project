@@ -231,13 +231,15 @@ export function refusalWords(p: LoginProvider, why: LoginRefusal, machine: strin
       return `The sandbox check failed on ${machine}`;
     case "locked":
       return `${machine}: ${label(p, "locked")} "Sign out anyway" is in that computer's Alethio window.`;
+    case "excludes_other_login":
+      return `${machine}: ${label(p, "excludes_other_login")}`;
     case "unsandboxed_sessions_live":
     case "already_signed_in":
       return `${machine} cannot do that right now (${why.replaceAll("_", " ")}).`;
   }
 }
 
-const REFUSALS: readonly LoginRefusal[] = ["forbidden_by_policy", "node_too_old", "busy", "signed_out", "expired", "not_eligible", "unavailable", "no_sandbox", "sandbox_failed", "unsandboxed_sessions_live", "already_signed_in", "locked"];
+const REFUSALS: readonly LoginRefusal[] = ["forbidden_by_policy", "node_too_old", "busy", "signed_out", "expired", "not_eligible", "unavailable", "no_sandbox", "sandbox_failed", "unsandboxed_sessions_live", "already_signed_in", "locked", "excludes_other_login"];
 
 /** The refusal in a failed status's `detail`, `login_unavailable <why>`, or null for any other detail. */
 export const refusalOf = (detail: string | undefined): LoginRefusal | null => REFUSALS.find((r) => detail === `login_unavailable ${r}`) ?? null;

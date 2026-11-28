@@ -3,4 +3,4 @@
 /**
  * Phase 2 adds `Off`, `UnofficialBinary`, `ExcludesOtherLogin` and `NoticeNotShown`.
  */
-export type LoginRefusal = "forbidden_by_policy" | "node_too_old" | "busy" | "signed_out" | "expired" | "not_eligible" | "unavailable" | "no_sandbox" | "sandbox_failed" | "unsandboxed_sessions_live" | "already_signed_in" | "locked";
+export type LoginRefusal = "forbidden_by_policy" | "node_too_old" | "busy" | "signed_out" | "expired" | "not_eligible" | "unavailable" | "no_sandbox" | "sandbox_failed" | "unsandboxed_sessions_live" | "already_signed_in" | "locked" | "excludes_other_login";

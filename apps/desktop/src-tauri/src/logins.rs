@@ -31,9 +31,16 @@ pub fn sign_in_url_allowed(url: &str) -> bool {
     u.scheme() == "https" && u.host_str() == Some(SIGN_IN_HOST) && u.port().is_none() && u.username().is_empty() && u.password().is_none()
 }
 
-/// What the shell opens for the window: a sign-in URL as above, or exactly `manage`.
+/// What the shell opens for the window: a sign-in URL as above, exactly `manage`, or exactly the
+/// Claude login's manage URL.
 pub fn link_allowed(url: &str, manage: &str) -> bool {
-    url == manage || sign_in_url_allowed(url)
+    url == manage || url == claude_manage_url() || sign_in_url_allowed(url)
+}
+
+/// `labels.anthropic.manage_url` from the bundled policy, or none.
+pub fn claude_manage_url() -> String {
+    let policy = alethio_protocol::login_policy::login_policy();
+    policy.labels.get(&LoginProvider::Anthropic).and_then(|l| l.get("manage_url")).and_then(|v| v.as_str()).filter(|u| u.starts_with("https://")).unwrap_or("https://invalid.invalid/").to_string()
 }
 
 /// The window names a link; it never supplies a URL.
@@ -42,6 +49,8 @@ pub fn link_allowed(url: &str, manage: &str) -> bool {
 pub enum Link {
     Manage,
     SignIn,
+    /// The Claude login's manage URL.
+    ManageClaude,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +203,7 @@ impl Logins {
     pub fn open_link(&self, link: Link) -> Result<(), String> {
         let url = match link {
             Link::Manage => MANAGE_URL.to_string(),
+            Link::ManageClaude => claude_manage_url(),
             Link::SignIn => self.sign_in_url().ok_or("no sign-in is waiting")?,
         };
         self.open(&url)
@@ -311,7 +321,47 @@ impl Logins {
         match (provider, action) {
             (LoginProvider::Openai, LoginAction::Check) => self.check().map(|()| SetLoginOutcome::Ok { revoke_failed: false }),
             (LoginProvider::Openai, LoginAction::SignOut) => self.sign_out(&ChatgptSignOutRequest { forget_registration: false, without_revoking: false }),
+            (LoginProvider::Anthropic, LoginAction::Check) => self.claude_check().map(|()| SetLoginOutcome::Ok { revoke_failed: false }),
+            (LoginProvider::Anthropic, LoginAction::SignOut) => self.claude_sign_out(),
         }
+    }
+
+    /// `logins check claude`: the node reads Claude Code's status again.
+    pub fn claude_check(&self) -> Result<(), String> {
+        let out = self.run(&["check", "claude"]).map_err(|e| e.to_string())?;
+        self.invalidate();
+        if out.node_down() { Err("the node is not running".into()) } else { Ok(()) }
+    }
+
+    /// `logins claude sign-in`: the node opens Terminal on the user's own `claude auth login`.
+    /// `Done` means Terminal opened; the sign-in itself finishes there, and the status poll
+    /// shows it.
+    pub fn claude_sign_in(&self) -> SignInReply {
+        let out = match self.run(&["claude", "sign-in"]) {
+            Ok(o) => o,
+            Err(_) => return SignInReply::Failed { why: "could_not_start".into(), revoke_failed: false },
+        };
+        self.invalidate();
+        if out.node_down() {
+            return SignInReply::NodeNotRunning;
+        }
+        let v: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap_or_default();
+        match (v.get("refused"), v["step"].as_str()) {
+            (Some(refused), _) => SignInReply::Refused { why: key_of(&serde_json::json!({ "refused": refused })) },
+            (None, Some("terminal_opened")) => SignInReply::Done,
+            _ => SignInReply::Failed { why: "ended".into(), revoke_failed: false },
+        }
+    }
+
+    /// `logins claude sign-out`: the user's own `claude auth logout`, run by the node.
+    pub fn claude_sign_out(&self) -> Result<SetLoginOutcome, String> {
+        let out = self.run(&["claude", "sign-out"]).map_err(|e| e.to_string())?;
+        self.invalidate();
+        if out.node_down() {
+            return Err("the node is not running".into());
+        }
+        let first = out.stdout.lines().find(|l| l.starts_with('{')).ok_or_else(|| format!("sign-out: {}", out.stderr.lines().next().unwrap_or("no answer").trim()))?;
+        serde_json::from_str(first).map_err(|e| format!("sign-out: {e}"))
     }
 }
 
@@ -336,10 +386,10 @@ fn key_of(v: &serde_json::Value) -> String {
     }
 }
 
-/// `labels.openai`, for the window; the strings live only in `login-policy.json`.
+/// Each provider's labels, for the window; the strings live only in `login-policy.json`.
 pub fn labels() -> serde_json::Value {
     let policy = alethio_protocol::login_policy::login_policy();
-    serde_json::json!({ "openai": policy.labels.get(&LoginProvider::Openai) })
+    serde_json::json!({ "openai": policy.labels.get(&LoginProvider::Openai), "anthropic": policy.labels.get(&LoginProvider::Anthropic) })
 }
 
 #[cfg(test)]

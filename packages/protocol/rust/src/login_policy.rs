@@ -15,18 +15,40 @@ use crate::event::LoginProvider;
 /// `claude-code` and Phase 3 `opencode`.
 pub const LOGIN_HARNESSES: &[&str] = &["codex", "pi", "dsh"];
 
+/// The harnesses the Claude login can serve: Claude Code and nothing else, whatever the table
+/// says (docs/CLAUDE-PLAN-LOGIN.md). `LOGIN_HARNESSES` is the OpenAI login's closed set.
+pub const CLAUDE_LOGIN_HARNESSES: &[&str] = &["claude-code"];
+
+/// The closed set of harnesses `provider`'s login may ever serve.
+pub fn login_harnesses(provider: LoginProvider) -> &'static [&'static str] {
+    match provider {
+        LoginProvider::Openai => LOGIN_HARNESSES,
+        LoginProvider::Anthropic => CLAUDE_LOGIN_HARNESSES,
+    }
+}
+
 const POLICY_JSON: &str = include_str!("../../data/login-policy.json");
 
-/// How a provider's sign-in is carried out. Closed, like `LoginProvider`.
+/// The broker that holds a provider's grant. Closed, like `LoginProvider`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Broker {
     Chatgpt,
 }
 
+/// A harness CLI that signs in and holds its own credential; Alethio holds none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-pub struct SignInPolicy {
-    pub broker: Broker,
+#[serde(rename_all = "snake_case")]
+pub enum Cli {
+    Claude,
+}
+
+/// How a provider's sign-in is carried out: `{ "broker": … }` or `{ "cli": … }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SignInPolicy {
+    Broker { broker: Broker },
+    Cli { cli: Cli },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -48,12 +70,17 @@ impl LoginPolicy {
         let policy: LoginPolicy = serde_json::from_str(text).map_err(|e| e.to_string())?;
         for (provider, p) in &policy.providers {
             for (i, harness) in p.harnesses.iter().enumerate() {
-                if !LOGIN_HARNESSES.contains(&harness.as_str()) {
-                    return Err(format!("{provider:?}: harness {harness:?} is not in the closed set {LOGIN_HARNESSES:?}"));
+                let closed = login_harnesses(*provider);
+                if !closed.contains(&harness.as_str()) {
+                    return Err(format!("{provider:?}: harness {harness:?} is not in the closed set {closed:?}"));
                 }
                 if p.harnesses[..i].contains(harness) {
                     return Err(format!("{provider:?}: harness {harness:?} is listed twice"));
                 }
+            }
+            let sign_in_fits = matches!((provider, p.sign_in), (LoginProvider::Openai, SignInPolicy::Broker { broker: Broker::Chatgpt }) | (LoginProvider::Anthropic, SignInPolicy::Cli { cli: Cli::Claude }));
+            if !sign_in_fits {
+                return Err(format!("{provider:?}: sign_in {:?} is not this provider's", p.sign_in));
             }
             if !policy.labels.contains_key(provider) {
                 return Err(format!("{provider:?}: no labels"));
@@ -105,6 +132,26 @@ mod login_policy {
         for harness in ["claude-code", "opencode", ""] {
             assert!(!p.allows(LoginProvider::Openai, harness), "{harness}");
         }
+    }
+
+    #[test]
+    fn the_bundled_table_lets_only_claude_code_use_the_claude_login() {
+        let p = login_policy();
+        assert!(p.allows(LoginProvider::Anthropic, "claude-code"));
+        for harness in ["codex", "pi", "dsh", "opencode", "test-panic", ""] {
+            assert!(!p.allows(LoginProvider::Anthropic, harness), "{harness}");
+        }
+    }
+
+    #[test]
+    fn the_claude_login_cannot_be_given_another_harness_even_by_editing_the_table() {
+        for harness in ["codex", "pi", "dsh", "opencode", "Claude-Code", ""] {
+            let err = with(|v| v["providers"]["anthropic"]["harnesses"] = json!(["claude-code", harness])).unwrap_err();
+            assert!(err.contains("closed set"), "{harness}: {err}");
+        }
+        assert!(with(|v| v["providers"]["anthropic"]["sign_in"] = json!({ "broker": "chatgpt" })).unwrap_err().contains("sign_in"));
+        assert!(with(|v| v["providers"]["openai"]["sign_in"] = json!({ "cli": "claude" })).unwrap_err().contains("sign_in"));
+        assert!(with(|v| v["providers"]["anthropic"]["sign_in"] = json!({ "cli": "claude", "broker": "chatgpt" })).is_err());
     }
 
     #[test]

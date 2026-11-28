@@ -89,9 +89,41 @@ test("a provider or harness outside the closed sets is refused", () => {
     assert.throws(edit((v) => (v.providers.openai.harnesses = ["codex", harness])), /closed set/, harness);
   }
   assert.throws(edit((v) => (v.providers.openai.harnesses = ["pi", "pi"])), /twice/);
-  assert.throws(edit((v) => (v.providers.openai.sign_in.broker = "anthropic")), /closed set/);
+  assert.throws(edit((v) => (v.providers.openai.sign_in.broker = "anthropic")), /sign_in/);
   assert.throws(edit((v) => delete v.labels.openai), /no labels/);
   assert.throws(edit((v) => (v.labels.openai.breaks = ["a", 1])), /neither a string/);
   assert.doesNotThrow(edit((v) => (v.labels.openai.breaks = ["git over ssh"])));
-  assert.equal(loginPairAllowed("openai", "codex", parseLoginPolicy({ ...bundled(), providers: { openai: { ...bundled().providers.openai, harnesses: [] } } })), false);
+  assert.equal(loginPairAllowed("openai", "codex", parseLoginPolicy({ ...bundled(), providers: { ...bundled().providers, openai: { ...bundled().providers.openai, harnesses: [] } } })), false);
+});
+
+test("the bundled login policy lets only claude-code use the Claude login", () => {
+  assert.equal(loginPairAllowed("anthropic", "claude-code"), true);
+  for (const harness of ["codex", "pi", "dsh", "opencode", "test-panic", ""]) assert.equal(loginPairAllowed("anthropic", harness), false, harness);
+});
+
+test("the Claude login cannot be given another harness or another sign-in, even by editing the table", () => {
+  const edit = (f: (v: any) => void) => {
+    const v = bundled();
+    f(v);
+    return () => parseLoginPolicy(v);
+  };
+  for (const harness of ["codex", "pi", "dsh", "opencode", "Claude-Code", ""]) {
+    assert.throws(edit((v) => (v.providers.anthropic.harnesses = ["claude-code", harness])), /closed set/, harness);
+  }
+  assert.throws(edit((v) => (v.providers.anthropic.sign_in = { broker: "chatgpt" })), /sign_in/);
+  assert.throws(edit((v) => (v.providers.openai.sign_in = { cli: "claude" })), /sign_in/);
+  assert.throws(edit((v) => (v.providers.anthropic.sign_in = { cli: "claude", broker: "chatgpt" })), /sign_in/);
+});
+
+test("a Claude login offer parses only on claude-code", () => {
+  const hello = JSON.parse(fixture("valid/node_to_cp.hello/m52-logins.json"));
+  const offers = (id: string, logins: unknown[]) => {
+    const copy = structuredClone(hello);
+    copy.capabilities.harnesses = [{ ...copy.capabilities.harnesses[0], id, logins }];
+    return parseNodeToCp(JSON.stringify(copy));
+  };
+  const claude = { provider: "anthropic", state: "signed_in", models: ["sonnet"] };
+  assert.ok(offers("claude-code", [claude]).ok);
+  for (const harness of ["codex", "pi", "dsh"]) assert.equal(offers(harness, [claude]).ok, false, harness);
+  assert.deepEqual(parseApi("model_source", '{"kind":"login","provider":"anthropic"}'), { ok: true, value: { kind: "login", provider: "anthropic" } });
 });
