@@ -101,7 +101,7 @@ async function main() {
     const code = (await api(stack, cookie, "/api/pair/codes", { kind: "node" })).body.code;
     const t0 = Date.now();
     deployed = true;
-    const done = cli(stack.dirs.data, ["setup", "--worker-js", join(root, "apps/compute/dist/worker.js"), "--image-dir", join(root, "apps/compute/container"), "--worker", WORKER_NAME, "--input-stdin"], { input: JSON.stringify({ codes: [code], providers: ["deepseek"] }), env });
+    const done = cli(stack.dirs.data, ["setup", "--worker-js", join(root, "apps/compute/dist/worker.js"), "--image-dir", join(root, "apps/compute/container"), "--worker", WORKER_NAME, "--logs", "--input-stdin"], { input: JSON.stringify({ codes: [code], providers: ["deepseek"] }), env });
     expect("l.setup", done.url?.startsWith("https://") && done.machines?.length === 1, `${done.worker} in ${Math.round((Date.now() - t0) / 1000)} s`);
     const cloud = done.machines[0];
 

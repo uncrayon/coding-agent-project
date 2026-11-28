@@ -53,14 +53,15 @@ pub fn valid_worker(name: &str) -> bool {
 
 /// `wrangler.jsonc` for the relay (§3): two Durable Object classes, the container class's image
 /// and size, and the cap on instances.
-pub fn wrangler_config(worker: &str, image_dir: &Path, limits: &Limits) -> serde_json::Value {
+pub fn wrangler_config(worker: &str, image_dir: &Path, limits: &Limits, logs: bool) -> serde_json::Value {
     serde_json::json!({
         "name": worker,
         "main": "worker.js",
         "no_bundle": true,
         "compatibility_date": COMPATIBILITY_DATE,
         "workers_dev": true,
-        "observability": { "enabled": false },
+        // Off by default: request logs would hold node traffic metadata. `--logs` (the live test) turns them on.
+        "observability": { "enabled": logs },
         "containers": [{
             "class_name": "NodeContainer",
             "image": image_dir.join("Dockerfile").display().to_string(),
@@ -165,6 +166,8 @@ pub struct Setup<'a> {
     pub scratch: &'a Path,
     pub src: &'a Sources,
     pub worker: &'a str,
+    /// Workers Logs on the relay, for diagnosing a failed start.
+    pub logs: bool,
 }
 
 impl Setup<'_> {
@@ -219,7 +222,7 @@ impl Setup<'_> {
         if !self.src.image_dir.join("Dockerfile").is_file() {
             return Err(format!("no Dockerfile in {}", self.src.image_dir.display()));
         }
-        let config = wrangler_config(self.worker, &self.src.image_dir, limits);
+        let config = wrangler_config(self.worker, &self.src.image_dir, limits, self.logs);
         std::fs::write(dir.join("wrangler.jsonc"), serde_json::to_vec_pretty(&config).expect("json")).map_err(|e| e.to_string())?;
         docker_config(&dir.join("home"))?;
         let env = wrangler_env(account, token, &dir.join("home"));
@@ -313,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_config_caps_instances_at_the_machine_count_and_names_both_classes() {
-        let c = wrangler_config("alethio-compute", Path::new("/img"), &Limits { max_machines: 2, ..Limits::default() });
+        let c = wrangler_config("alethio-compute", Path::new("/img"), &Limits { max_machines: 2, ..Limits::default() }, false);
         assert_eq!(c["containers"][0]["max_instances"], 2);
         assert_eq!(c["containers"][0]["instance_type"], "basic");
         assert_eq!(c["containers"][0]["image"], "/img/Dockerfile");

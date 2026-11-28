@@ -20,7 +20,7 @@ pub const USAGE: &str = "usage: alethio-node cloudflare <command> --data <dir>
   connect --account <id> --token-stdin    check a token and keep it sealed under the Keychain
   disconnect                              forget the token, the relay and the Keychain item
   limits [--set <json>]                   the cost guards
-  setup --worker-js <f> --image-dir <d> [--wrangler <bin>] [--worker <name>] --input-stdin
+  setup --worker-js <f> --image-dir <d> [--wrangler <bin>] [--worker <name>] [--logs] --input-stdin
   machine on|off <n>                      the user's switch; the bridge in serve acts on it
   teardown [--wrangler <bin>]             delete the Worker, its container app and images
   adopt --cp <url> --node <id> --name <n> --token-stdin --work-root <d> --node-bin <f>
@@ -100,7 +100,7 @@ pub async fn main(argv: Vec<String>) -> Result<serde_json::Value, String> {
             let worker = args.opt("--worker").unwrap_or_else(|| setup::DEFAULT_WORKER.into());
             let scratch = data.join("tmp");
             let http = Http::new();
-            let done = Setup { store: &store, api: &http, db: &db, cp_url: &id.cp_url, scratch: &scratch, src: &src, worker: &worker }.run(input).await?;
+            let done = Setup { store: &store, api: &http, db: &db, cp_url: &id.cp_url, scratch: &scratch, src: &src, worker: &worker, logs: args.flag("--logs") }.run(input).await?;
             serde_json::to_value(done).map_err(|e| e.to_string())
         }
         "machine" => {
