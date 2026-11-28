@@ -2,6 +2,7 @@ import type { SessionState } from "@alethio/protocol";
 import type { NodeView, SessionSummary } from "@alethio/protocol";
 import { useState } from "preact/hooks";
 import { api, ulidOf } from "../api.ts";
+import { Engrane } from "../engrane.ts";
 import { relTime, stateLabel } from "../format.ts";
 import type { Navigate } from "../main.tsx";
 import { useReplication } from "../poll.ts";
@@ -55,7 +56,7 @@ export function SessionList({ nav, sheet }: { nav: Navigate; sheet: boolean }) {
       <header class="topbar">
         <h1>Sessions</h1>
         <button class="btn secondary push settings-entry" aria-label="Settings" title="Settings" data-testid="open-settings" onClick={() => nav("/settings")}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3-1 3-3 1-2 3 2 2-1 3 3 2 1 3h4l1-3 3-1 2-3-2-2 1-3-3-2-1-3z" /><circle cx="11" cy="11" r="3" /></svg><span>Settings</span>
+          <Engrane name="settings" /><span>Settings</span>
         </button>
         {acts && <button class="btn primary" data-testid="new-task" disabled={readOnly} onClick={() => nav("/new")}>New task</button>}
       </header>
