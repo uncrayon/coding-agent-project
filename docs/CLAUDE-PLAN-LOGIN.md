@@ -1,7 +1,9 @@
 # Claude plan sign-in for the Claude Code harness: decision record
 
-Status: **open, waiting on the owner's call on the terms (§4).** Nothing in
-this record is built yet. Written 2026-11-28.
+Status: **decided 2026-11-28.** The owner chose to rely on Claude Code's own
+login, the way T3 Code does (§6): "We are simply using the login of claude
+in Claude Code." §4's open points were put to the owner and settled by that
+answer; §7 is what is built.
 
 ## 1. The ask
 
@@ -77,7 +79,7 @@ gave. The desktop bundle carries neither the CLI nor the SDK (ARCHITECTURE
   consent line for this; the Claude side has no matching permission in
   Anthropic's text.
 
-## 5. Proposed design, if the owner accepts the carve-out reading
+## 5. The design first proposed (superseded by §7)
 
 - **Policy.** `login-policy.json` gains provider `anthropic` with
   `harnesses: ["claude-code"]` and `sign_in: { "cli": "claude" }` (no
@@ -102,3 +104,85 @@ gave. The desktop bundle carries neither the CLI nor the SDK (ARCHITECTURE
   real sign-in.
 - **Picker.** "Your Claude plan" models appear only when the harness is
   Claude Code and the node reports the login on.
+
+## 6. How T3 Code does it (read 2026-11-28)
+
+[T3 Code](https://github.com/pingdotgg/t3code) (MIT, `main` at `9f887c5`) is
+an open-source GUI that runs Claude Code, Codex and others on the user's
+machine and from a phone, which is Alethio's shape.
+
+- **It never signs in itself.** The README says it drives the agents the
+  user is already signed in to and does not resell tokens; setup is "install
+  Claude Code and run `claude auth login`" (`README.md`,
+  `docs/user/install.md`).
+- **Sign-in is the vendor's command in a terminal.** On the Welcome page,
+  Claude Code's Sign in "opens a setup terminal using the vendor's
+  installer" (`docs/user/welcome-page.md`); a signed-out session tells the
+  user to run `claude auth login` on that machine
+  (`apps/server/src/provider/Drivers/ClaudeHome.ts`).
+- **Status comes from Claude Code's own report.** It reads the account
+  fields Claude Code reports (`subscriptionType`, `tokenSource`,
+  `apiKeySource`, `email`) from the SDK's initialize result and labels the
+  plan from them (`apps/server/src/provider/ClaudeProvider.ts`). It never
+  reads the Keychain or a credentials file.
+- **It keeps the user's real home.** It spawns `claude` with the host env,
+  and never moves `HOME`, because that "hides macOS Keychain credentials".
+  A second account is a separate `CLAUDE_CONFIG_DIR` that the user signs in
+  with `CLAUDE_CONFIG_DIR=… claude auth login` (`ClaudeHome.ts`,
+  `docs/user/providers-claude.md`).
+
+Compared with §4: T3 Code does nothing that reading forbids. It offers no
+login of its own, holds no token and leaves the binary unmodified. Like §4.B
+proposes, its Sign in only runs Anthropic's CLI. It is built on the Agent
+SDK too, so it rests on the same end-user carve-out §4.A names, which is the
+owner's accepted risk.
+
+## 7. What Alethio builds
+
+Same as T3 Code, inside Alethio's login model (`login-policy.json`,
+`LOGIN_PAIRS`, the node's `Logins`):
+
+1. **Policy.** Provider `anthropic`, harnesses `["claude-code"]` only, with
+   sign-in kind `claude_cli` (no broker). `LOGIN_PAIRS` gains `(Anthropic,
+   claude-code)` and nothing else; the TS and Rust parsers refuse
+   `anthropic` with any other harness, and `openai` with `claude-code`.
+2. **Status.** The node runs the user's `claude auth status --json` with
+   the real `HOME`, no `CLAUDE_CONFIG_DIR` and no `ANTHROPIC_*` variables,
+   and keeps only the state: `signed_in` (logged in, first-party, a paid
+   plan, no API key in front of it), `signed_out`, `not_eligible` (a free
+   plan, an API key or a cloud provider would pay) or `unavailable`. Email,
+   organization and tokens are never parsed or kept.
+3. **Sign-in.** Settings' Sign in opens Terminal running the user's
+   `claude auth login --claudeai`: Anthropic's own flow, which stores its
+   own credential in the user's Keychain. The node then rereads the status.
+   **Sign-out** runs `claude auth logout`, which signs Claude Code out on
+   this Mac, in Terminal too; Settings says so.
+4. **Plan launch.** A Claude Code session on `anthropic` runs the user's
+   `claude` with the user's real `HOME` and no gateway variables, so Claude
+   Code uses its own login. User settings are not loaded
+   (`settingSources: ["project", "local"]`): the session's approval rules
+   come in through the SDK's `settings` option, and the user's hooks and
+   permissions stay out. The session token buys no model call
+   (`TokenRoute::HubOnly`); it reaches only the hub.
+5. **Gateway sessions never bill the plan.** Every gateway Claude Code
+   session runs the adapter with `--hide-claude-auth`, so a plan login
+   found by accident is refused, not used.
+6. **Refusals on the server side.** The control plane refuses
+   `{login, anthropic}` for any harness but `claude-code` (policy) and on a
+   node without the `logins_anthropic` feature. The node refuses it at
+   launch (`EffectivePairs`); the gateway answers 403 to any model call on a
+   `HubOnly` token, and has no Claude credential at all. API helpers already
+   need the gateway source.
+7. **One sandbox rule.** A Claude-plan session needs the Keychain, so it
+   cannot run under the ChatGPT sandbox profile. While a ChatGPT grant is
+   on, a Claude-plan launch is refused (`excludes_other_login`); while a
+   Claude-plan session is live, a ChatGPT sign-in is refused (the existing
+   `unsandboxed_sessions_live`). Turning both on for one Mac is a later
+   change (the Phase 2 plan's nested sandbox).
+8. **Picker.** "Your Claude plan" models (`opus`, `sonnet`, `haiku`, the
+   aliases Claude Code resolves to the plan's current models) show only
+   under Claude Code, and only on a node that reports the login signed in.
+
+Out of scope: Claude for any other harness, any Claude token in env
+(`CLAUDE_CODE_OAUTH_TOKEN`, `setup-token`), and Linux (the existing
+`no_sandbox` rule still applies to every login).
