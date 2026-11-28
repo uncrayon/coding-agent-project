@@ -24,6 +24,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   --keyline: #16130f; --trim: 0 3px 0 #16130f; --hard-shadow: 3px 3px 0 #16130f; --button-drop: 2px 2px 0 #16130f;
   --letter: #1238c4; --letter-shadow: 1px 1px 0 #ff8a00, 2px 2px 0 #ff8a00, 3px 3px 0 #16130f; --letter-shadow-sm: 2px 2px 0 #ff8a00;
   --rail-sparkle: #ff8a00; --ribbon: #ff8a00; --on-ribbon: #16130f; --band-line: #c5005e;
+  --icon-keyline: var(--keyline); --icon-shadow: var(--rail-sparkle);
   --banner: #ffd23f; --banner-ink: #16130f; --banner-line: #16130f; --banner-link: #1238c4; --banner-glyph: #7a5200;
 }
 [data-preset="quiet"] {
@@ -43,6 +44,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   --keyline: #2a2c33; --trim: none; --hard-shadow: none; --button-drop: none;
   --letter: #1e3aa8; --letter-shadow: 2px 2px 0 #e8a33a; --letter-shadow-sm: none;
   --rail-sparkle: #8c1d4f; --ribbon: transparent; --on-ribbon: var(--rail-ink); --band-line: #8c1d4f;
+  --icon-keyline: var(--surface); --icon-shadow: #e8a33a;
   --banner: #f6ebd0; --banner-ink: #1b1e25; --banner-line: #6e4c00; --banner-link: #1e3aa8; --banner-glyph: #6e4c00;
 }
 [data-preset="low-light"] {
@@ -63,6 +65,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   --keyline: #0b1226; --trim: none; --hard-shadow: none; --button-drop: none;
   --letter: #8fadff; --letter-shadow: 2px 2px 0 #a9507a; --letter-shadow-sm: 1px 1px 0 #a9507a;
   --rail-sparkle: #ff5c9d; --ribbon: #2c4380; --on-ribbon: #f8ecd4; --band-line: #c4769c;
+  --icon-keyline: var(--keyline); --icon-shadow: var(--rail-sparkle);
   --banner: #2c2414; --banner-ink: #f2e6ce; --banner-line: #b8923f; --banner-link: #8fadff; --banner-glyph: #e9b949;
 }
 [data-preset] { --radius-xs: 0; --radius-sm: 2px; --radius-md: 2px; --radius-lg: 2px; }
@@ -258,6 +261,45 @@ html[data-text-size="largest"] { --reading-scale: 2; }
 [data-preset] :is(.btn.primary, .settings-shell button.primary):active:not(:disabled) { transform: translate(2px, 2px); box-shadow: none; }
 [data-preset] :is(.btn.primary, .settings-shell button.primary):disabled { box-shadow: none; }
 [data-preset=quiet] :is(.btn.primary, .settings-shell button.primary):active:not(:disabled) { transform: none; }
+/* One control scale. Every .btn is one height (--control-h on a desk, --control-h-touch under 900px; both 44px, the
+   target the rail, search and Settings already keep), and primary, secondary and danger share one padding, type
+   size and icon size, whatever row they sit in. The drop above is a shadow, so it never changes the box. :is()
+   takes its heaviest selector's weight, so the scale outranks the per-screen sizes in shell, high and session CSS.
+   The composer's picker triggers and recipe plate sit beside Start/Run, so they take --control-h too, and so does a
+   picker trigger outside the bar (Task options), since one class keeps one size. Fields come in two classes: a
+   .form-field sets a value in a form or a settings row (the sidebar search, the New task project select and API
+   thresholds, the Settings appearance selects) and is --control-h like a button; a .filter-field narrows a list beside
+   filter chips (Raw events actor and payload filter) and is compact. Chips, filters and tabs (Sessions filters, Raw
+   events type filters, the Settings pairing kinds, the segmented .tab rows, a .control-compact chip such as a
+   machine's workspace) are one compact size on a desk and a full touch target on a phone. Phone decisions (approval
+   and High decision actions) are one step larger. */
+[data-preset] {
+  --control-h: 44px; --control-h-touch: 44px; --control-pad: 14px; --control-font: .8125rem; --control-icon: 22px;
+  --control-h-compact: 36px; --control-pad-compact: 12px;
+  --control-h-lg: 48px; --control-font-lg: .875rem;
+}
+@media (max-width: 899.98px) { [data-preset] { --control-h: var(--control-h-touch); --control-h-compact: var(--control-h-touch); } }
+[data-preset] :is(.btn, .approval-screen .approval-actions .btn) { min-height: var(--control-h); padding-block: 4px; line-height: 1.25; }
+[data-preset] :is(.btn, .approval-screen .approval-actions .btn):not(.ghost) { padding-inline: var(--control-pad); font-size: var(--control-font); }
+[data-preset] :is(.picker-trigger, .composer-bar .recipe-selection-label) { min-height: var(--control-h); box-sizing: border-box; }
+[data-preset] .picker-trigger { justify-content: center; font-size: var(--control-font); }
+[data-preset] .composer-bar .recipe-selection-label { display: inline-flex; align-items: center; padding-block: 4px; line-height: 1.25; }
+[data-preset] :is(.session-filters button, .chip.pick:not(.picker-options *), .event-filter, .tab, [role=tab], .control-compact, .filter-field) { box-sizing: border-box; height: auto; min-height: var(--control-h-compact); padding-block: 4px; padding-inline-start: var(--control-pad-compact); font-size: var(--control-font); line-height: 1.25; }
+[data-preset] :is(.session-filters button, .chip.pick:not(.picker-options *), .event-filter, .tab, [role=tab], .control-compact, .filter-field):not(select) { padding-inline-end: var(--control-pad-compact); }
+/* A form field keeps its own end padding (a select's arrow, a number's spinner) and takes the control height and type. */
+[data-preset] :is(input, select).form-field { box-sizing: border-box; height: auto; min-height: var(--control-h); padding-block: 4px; padding-inline-start: var(--control-pad-compact); font-size: var(--control-font); line-height: 1.25; }
+@media (max-width: 899.98px) {
+  [data-preset] .task-picker .picker-options .chip { min-height: var(--control-h-touch); }
+  [data-preset] :is(.approval-screen .approval-actions, .high-decision-actions, .designed-session .approval-actions)>.btn { min-height: var(--control-h-lg); }
+  [data-preset] :is(.approval-screen .approval-actions, .high-decision-actions, .designed-session .approval-actions)>.btn:not(.ghost) { font-size: var(--control-font-lg); }
+}
+/* --control-icon is the only size an icon inside a button gets; icon fills and strokes belong to the icon set. */
+[data-preset] :is(.btn, button, .sidebar-action) svg { width: var(--control-icon); height: var(--control-icon); flex: none; }
+/* Engrane icons (apps/web/src/engrane.ts): a currentColor body, an --icon-keyline keyline and flap and a 2-unit hard
+   offset in --icon-shadow. The header Settings button paints the body in --accent. Original's rail hover and current
+   fill is cream, so the rail-ink body would turn into an ink blob there: it takes --accent too. */
+[data-preset] .settings-entry svg { color: var(--accent); }
+[data-preset=original] .sidebar-action:is(:hover,[aria-current=page]) svg { color: var(--accent); }
 /* Pending approvals: a sign plate that keeps its warmth. */
 [data-preset] .pending-banner { background: var(--banner); color: var(--banner-ink); --ink: var(--banner-ink); --ink-muted: var(--banner-ink); --ink-faint: var(--banner-ink); --accent-ink: var(--banner-link); --status-waiting: var(--banner-glyph); border: 2px solid var(--banner-line); }
 /* Selects are live controls: raised enamel with a keyline, not a grey well. */

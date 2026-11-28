@@ -9,6 +9,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PRESETS, SCREENS, openScreen } from "../../apps/web/test/gallery.ts";
+import { ENGRANE } from "../../apps/web/src/engrane.ts";
 
 const here = import.meta.dirname;
 const repo = join(here, "../..");
@@ -38,6 +39,9 @@ const COMPONENTS = [
   ["raw-events", "event-row", "Event row", "Sequence, actor, event type and time. Expand to inspect the recorded payload.", '[data-testid="event-row"]'],
   ["tree", "agent-tree-node", "Agent tree node", "The participant, state, harness and limits together.", '[data-testid="tree-agent"]'],
   ["phone-sessions", "session-list-item", "Session list item", "Title, state and execution metadata together. Selected rows carry text and a border or underline.", ".phone-sessions .row"],
+  ["sessions", "engrane-rail", "Engrane icons on the rail", "The Inbox envelope and Settings cog in the rail footer: a --rail-ink body, an --icon-keyline keyline and flap and a 2-unit --icon-shadow offset.", ".sidebar-actions"],
+  ["inbox", "engrane-rail-current", "Engrane icons, current page", "Inbox is the current page: the --selection fill and an underline. Original's fill is cream, so the current or hovered icon takes --accent instead of the ink.", ".sidebar-actions"],
+  ["sessions", "engrane-header", "Engrane cog in the header button", "The Settings button in the Sessions header: the cog's body in --accent, with the same keyline and offset as the rail.", '[data-testid="open-settings"]'],
 ];
 // Components wider than a tile keep their first 760 px so the text stays legible; the rest are cropped whole.
 const WIDE = new Set(["event-row", "agent-tree-node"]);
@@ -47,6 +51,7 @@ const GROUPS = {
   "Paint, trim and offsets": { paint: "Approval and decision header band", "on-paint": "Text on the painted band", "paint-line": "3 px rule under page headers and the selected session", "band-line": "Border of approval and decision cards", tile: "5 px rule above page headers", trim: "Dark band under the header paint rule", "hard-shadow": "Zero-blur offset on approval and decision cards", "button-drop": "Zero-blur drop on primary buttons; a press moves into it", "shadow-pop": "Popover menus such as pickers" },
   "Needs you": { banner: "Pending-approval plate", "banner-ink": "Text on the plate", "banner-line": "Plate border", "banner-link": "Link on the plate", "banner-glyph": "◆ glyph on the plate" },
   Interaction: { accent: "Primary action fill", "on-accent": "Primary action label", "accent-ink": "Links and action text", "accent-wash": "Attention surface and notices", focus: "Palette focus token", selection: "Selected fill on the rail, bars, tabs and filters: cream in Original, near-white on Quiet's pale rail, lifted navy in Low-light", "selection-ink": "Selected text", "selection-muted": "Selected metadata", "chip-bg": "Chip fill", "chip-line": "Chip border", "chip-ink": "Chip text" },
+  Icons: { "icon-keyline": "Engrane keyline round the icon body and the envelope flap", "icon-shadow": "Engrane 2-unit hard offset under the icon" },
   Status: { "status-running": "Working", "status-waiting": "Awaiting approval", "status-blocked": "Blocked", "status-done": "Finished", "status-failed": "Failed", "status-cancelled": "Cancelled" },
 };
 const TEXT_SHADOWS = new Set(["brand-shadow", "letter-shadow", "letter-shadow-sm"]);
@@ -55,7 +60,9 @@ const BOX_SHADOWS = new Set(["trim", "hard-shadow", "button-drop", "shadow-pop"]
 /** Custom properties of every rule whose selector is exactly `selector`, comments stripped. */
 function declarations(css, selector) {
   const props = {};
-  for (const [, sel, body] of css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g))
+  // Rules inside @media (the phone control heights) are not the preset's own values.
+  const top = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, "");
+  for (const [, sel, body] of top.matchAll(/([^{}]+)\{([^{}]*)\}/g))
     if (sel.trim() === selector) for (const [, name, value] of body.matchAll(/--([\w-]+)\s*:\s*([^;]+)/g)) props[name] = value.trim().replace(/\s+/g, " ");
   return props;
 }
@@ -131,6 +138,40 @@ function appearanceSwatch(preset, css = read(join(ui, "rotulo.css"))) {
   return [...rule[1].matchAll(/#[0-9a-f]{6}/gi)].map(([hex]) => hex.toUpperCase());
 }
 
+const px = (value) => (value.endsWith("rem") ? `${parseFloat(value) * 16}px` : value);
+
+/** The control scale, read from the shared [data-preset] block. */
+function controlScale(t) {
+  const c = (name) => { assert.ok(t.shared[name], `rotulo.css [data-preset] has no --${name}`); return px(t.shared[name]); };
+  const rows = [
+    ["Buttons and picker triggers", `<code>.btn</code>, the composer's picker triggers and recipe plate. <code>--control-h</code> ${c("control-h")} on a desk and <code>--control-h-touch</code> ${c("control-h-touch")} below 900 px; <code>--control-pad</code> ${c("control-pad")} inline padding. Filled, outlined and danger buttons share one height, padding and type size; the hard drop is a shadow, so it never changes the box.`],
+    ["Form fields", `<code>.form-field</code>: a text, number or select field that sets a value in a form or a settings row (the rail search, the New task project select and API thresholds, the Settings appearance selects). As tall as a button, <code>--control-h</code> ${c("control-h")}, with ${c("control-pad-compact")} start padding; the end padding stays free for a select arrow or number spinner.`],
+    ["Compact controls", `Chips, filters, segmented tabs, <code>.filter-field</code> (a field that narrows a list beside filter chips: the Raw events actor select and payload filter) and <code>.control-compact</code> (a clickable chip, such as a machine's workspace). <code>--control-h-compact</code> ${c("control-h-compact")} on a desk with <code>--control-pad-compact</code> ${c("control-pad-compact")} padding; a full ${c("control-h-touch")} touch target below 900 px.`],
+    ["Phone decisions", `Approval and High decision buttons below 900 px are one step larger: <code>--control-h-lg</code> ${c("control-h-lg")} with <code>--control-font-lg</code> ${c("control-font-lg")} type.`],
+    ["Control type", `<code>--control-font</code> ${c("control-font")} for every button, field, chip, filter and tab.`],
+    ["Icons in controls", `<code>--control-icon</code> ${c("control-icon")} is the only size an icon inside a button or rail action gets; its fill and lines belong to the icon set.`],
+  ];
+  return `<section><h2>Control scale</h2><p>One scale for every control, so controls that share a row are one height and one class of control keeps one size on every screen. <code>apps/web/test/rotulo-accessibility.test.ts</code> checks both, and that every phone button is a full touch target.</p><dl class="spec">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("\n")}</dl></section>`;
+}
+
+/** Engrane samples drawn from apps/web/src/engrane.ts with each preset's resolved colours. */
+function engraneSamples(t) {
+  const svg = (name, size) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">${ENGRANE[name]}</svg>`;
+  const kits = PRESETS.map((p) => {
+    const v = (name) => e(resolve(t[p], t[p][name]));
+    const paint = `--icon-keyline:${v("icon-keyline")};--icon-shadow:${v("icon-shadow")}`;
+    const current = p === "original" ? v("accent") : v("selection-ink");
+    return `<div class="engrane-kit" data-variant="${p}"><p class="eyebrow">${NAMES[p]}</p><div class="engrane-row" aria-hidden="true">`
+      + `<span class="engrane-ground" style="background:${v("rail")};color:${v("rail-ink")};${paint}" title="Rail">${svg("inbox", 22)}${svg("settings", 22)}</span>`
+      + `<span class="engrane-ground" style="background:${v("rail")};${paint}" title="Rail, current or hovered"><span class="engrane-cell" style="background:${v("selection")};color:${current}">${svg("settings", 22)}</span></span>`
+      + `<span class="engrane-button" style="background:${v("surface-raised")};color:${v("ink")};border-color:${v("line-strong")};${paint}"><span style="color:${v("accent")}">${svg("settings", 22)}</span>Settings</span>`
+      + `<span class="engrane-ground" style="background:${v("rail")};color:${v("rail-ink")};${paint}" title="48 px">${svg("settings", 48)}${svg("inbox", 48)}</span>`
+      + `</div><p class="source">Rail · rail current or hovered · header button · 48 px. Keyline ${v("icon-keyline").toUpperCase()}, offset ${v("icon-shadow").toUpperCase()}.</p></div>`;
+  }).join("");
+  const classic = `<div class="engrane-kit"><p class="eyebrow">Classic Dark, Light and System</p><div class="engrane-row" aria-hidden="true"><span class="engrane-ground classic" style="--icon-keyline:currentColor;--icon-shadow:transparent">${svg("inbox", 22)}${svg("settings", 22)}${svg("settings", 48)}${svg("inbox", 48)}</span></div><p class="source">Flat in currentColor: no offset, the keyline in the body colour and the flap cut in the ground colour.</p></div>`;
+  return `<article class="engrane"><header><h3>Engrane icons</h3><p>The Settings cog and Inbox envelope, drawn from <code>apps/web/src/engrane.ts</code> on the rail and in the header button.</p></header>${kits}${classic}</article>`;
+}
+
 function systemPage(t) {
   const P = (preset, name) => resolve(t[preset], t[preset][name]).toUpperCase();
   const dim = appearanceSwatch("low-light");
@@ -164,13 +205,17 @@ function systemPage(t) {
     ["Reading size", "100%, 115%, 130% and 200%, saved independently of the preset and spacing."],
     ["Spacing", "16 px work gap in Comfortable and 10 px in Compact. Compact keeps mobile target sizes."],
     ["Shape", `Square plates and 2 px corners (<code>--radius-xs</code> ${e(t.shared["radius-xs"] ?? "")}, others ${e(t.shared["radius-md"] ?? "")}). Status pills keep rounded ends. Page headers carry a 5 px <code>--tile</code> rule above and a 3 px <code>--paint-line</code> rule below.`],
+    ["Controls", `One control scale: buttons and form fields ${px(t.shared["control-h"])}, compact chips, tabs and filters ${px(t.shared["control-h-compact"])} on a desk and ${px(t.shared["control-h-touch"])} on a phone, phone decision buttons ${px(t.shared["control-h-lg"])}, ${px(t.shared["control-font"])} control type and <code>--control-icon</code> ${px(t.shared["control-icon"])} icons. See Control scale below.`],
+    ["Engrane icons", `The Settings cog and Inbox envelope (<code>apps/web/src/engrane.ts</code>, 24-unit grid) are built in three layers: a body in currentColor; a 1.25-unit keyline round the body, and the envelope flap, in <code>--icon-keyline</code>; and the same shape 2 units down and right as a hard, zero-blur offset in <code>--icon-shadow</code>. The offset's cog hole lies under the body's hole, so the hole shows the ground. Original: keyline <code>--keyline</code> (${P("original", "icon-keyline")}), offset <code>--rail-sparkle</code> (${P("original", "icon-shadow")}). Quiet: keyline <code>--surface</code> (${P("quiet", "icon-keyline")}), offset ${P("quiet", "icon-shadow")}. Low-light: keyline <code>--keyline</code> (${P("low-light", "icon-keyline")}), offset <code>--rail-sparkle</code> (${P("low-light", "icon-shadow")}). On the rail the body is <code>--rail-ink</code>; in the header Settings button it is <code>--accent</code>. Original's rail hover and current fill is cream, so the hovered or current icon takes <code>--accent</code> rather than turning into an ink blob. Classic Dark, Light and System draw the same shapes flat in currentColor: the offset is transparent, the keyline is the body colour and the envelope flap is cut in the ground colour.`],
     ["Desktop", "264 px session rail, work area and a contextual inspector where the screen needs it."],
     ["Phone", "Below 900 px navigation moves to a drawer or bottom bar and content reflows. Primary touch controls are at least 44 px. The bottom bar takes up real space in the layout."],
   ];
   body += `<section><h2>Rules</h2><dl class="spec">${rules.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("\n")}</dl></section>`;
+  body += controlScale(t);
   body += `<section><h2>Sign references</h2><p>Rótulo takes its cues from the hand-painted shop signs (rótulos) of Mexico City: fondas, tlapalerías, misceláneas and taquerías lettered by sign painters in flat enamel on plaster. From them come the black-outlined, extruded letters, the swallowtail ribbons, the small sparkles and the yellow plate that calls out what matters. The reference photographs stay out of this document.</p></section>`;
   body += `<section><h2>Component library</h2><div class="filters">${presetSelect("Preview preset")}</div><div class="tiles components">`;
   for (const [, name, title, use] of COMPONENTS) body += `<article><header><h3>${e(title)}</h3><p>${e(use)}</p></header>${variants(`component-${name}`, title)}</article>`;
+  body += engraneSamples(t);
   body += `<article><header><h3>Status pill and harness plate</h3><p>Pair the colour with a state label and glyph. Use the harness name or a mono plate for identity.</p></header><ul class="states"><li>◌ Running</li><li>◆ Awaiting approval</li><li>○ Blocked</li><li>✓ Done</li><li>× Failed</li><li>⊘ Cancelled</li></ul><p class="plates"><code>CC</code> Claude Code · <code>CX</code> Codex · <code>PI</code> Pi · <code>DS</code> DeepSeek Harness · <code>OC</code> OpenCode</p></article></div></section>`;
   body += `<section><h2>Interaction and accessibility</h2><ul class="guidelines">
 <li>Selection, status and decisions always carry a visible label, checkmark, underline or glyph as well as colour.</li>

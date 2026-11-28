@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { SessionSummary } from "@alethio/protocol";
 import type { Navigate, Route } from "./main.tsx";
 import { ulidOf } from "./api.ts";
+import { Engrane } from "./engrane.ts";
 import { sessionRoots, useDirectory } from "./directory.tsx";
 import { relTime } from "./format.ts";
 import { usd } from "./spend.ts";
@@ -83,7 +84,7 @@ export function Shell({ route, nav, children }: { route: Route; nav: Navigate; c
         <button aria-pressed={high} onClick={() => go(selected ? `/high/s/${selected}` : "/high")}>High level</button>
       </div></div>
       {acts && <button class="sidebar-new btn secondary" data-testid="sidebar-new-task" onClick={() => go(high ? "/high" : "/new")}>New task <kbd>⌘N</kbd></button>}
-      <input class="session-search" type="search" aria-label={high ? "Search tasks" : "Search sessions"} placeholder={high ? "Search tasks" : "Search sessions"} value={query} onInput={(e) => setQuery(e.currentTarget.value)} />
+      <input class="session-search form-field" type="search" aria-label={high ? "Search tasks" : "Search sessions"} placeholder={high ? "Search tasks" : "Search sessions"} value={query} onInput={(e) => setQuery(e.currentTarget.value)} />
       <div class="sidebar-sessions">
         {sessions === null && <p class="muted pad">Loading sessions…</p>}
         {groups.map((group) => group.rows.length > 0 && <section key={group.title}><h2 class="group-label">{group.title}</h2>{group.rows.map(({ s, approvals, spend }) => <a key={s.session} class="sidebar-session" href={high ? `/high/s/${ulidOf(s.session)}` : `/s/${ulidOf(s.session)}`} aria-current={selected === ulidOf(s.session) ? "page" : undefined} onClick={(e) => { e.preventDefault(); go(high ? `/high/s/${ulidOf(s.session)}` : `/s/${ulidOf(s.session)}`); }}>
@@ -96,11 +97,11 @@ export function Shell({ route, nav, children }: { route: Route; nav: Navigate; c
         {nodes?.map((n) => <a key={n.node} href="/machines" onClick={(e) => { e.preventDefault(); go("/machines"); }}><span class={`dot ${n.online ? "on" : ""}`} /><span class="truncate">{n.name}</span><span class="mono">{n.online ? n.live_sessions ? `${n.live_sessions} running` : "online" : `offline ${relTime(n.last_seen)}`}</span></a>)}
         <div class="sidebar-actions">
           <a class="sidebar-action" href="/inbox" aria-label={inboxLabel} title={inboxLabel} aria-current={route.name === "inbox" ? "page" : undefined} onClick={(e) => { e.preventDefault(); go("/inbox"); }}>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m3 6 9 7 9-7" /></svg>
+            <Engrane name="inbox" />
             {pendingCount !== undefined && pendingCount > 0 && <span class="sidebar-inbox-count" aria-hidden="true">{pendingCount > 99 ? "99+" : pendingCount}</span>}
           </a>
           <a class="sidebar-action" href="/settings" aria-label="Settings" title="Settings" aria-current={route.name === "settings" ? "page" : undefined} onClick={(e) => { e.preventDefault(); go("/settings"); }}>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3-1 3-3 1-2 3 2 2-1 3 3 2 1 3h4l1-3 3-1 2-3-2-2 1-3-3-2-1-3z" /><circle cx="11" cy="11" r="3" /></svg>
+            <Engrane name="settings" />
           </a>
         </div>
       </div>

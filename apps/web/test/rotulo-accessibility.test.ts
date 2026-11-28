@@ -3,6 +3,7 @@ import { after, before, test } from "node:test";
 import { REQ1, SESSION_ULID } from "../../../packages/protocol/ts/test/events.ts";
 import { installWcag } from "./contrast.ts";
 import { fixture } from "./design-fixtures.ts";
+import { PRESETS, SCREENS, openScreen } from "./gallery.ts";
 import { node, signedIn } from "./login-fixtures.ts";
 import { bundle, launch, open, type Bundle } from "./pwa.ts";
 import type { Browser, Page } from "playwright";
@@ -356,5 +357,145 @@ test("raw event column headings sit over their columns",async()=>{
     await view.page.getByTestId("event-row").first().waitFor();
     const lefts=await view.page.evaluate(()=>[".event-table-head",".event-columns:not(.event-table-head)"].map(s=>[...document.querySelector(s)!.children].map(c=>Math.round(c.getBoundingClientRect().left))));
     assert.deepEqual(lefts[0],lefts[1]);
+  } finally {await view.close();}
+});
+
+// One control scale: controls that share a row (the same flex or grid parent, the composer bar or the page header)
+// are one height, and controls of one kind (filled and outlined buttons, filters, tabs, pickers) share one padding and
+// type size; on a phone every button is a full touch target and the decision buttons are a step larger.
+async function buttonFindings(page: Page, phone: boolean) {
+  return page.evaluate((phone) => {
+    const name = (element: Element) => `${element.tagName.toLowerCase()}${[...element.classList].slice(0, 2).map((c) => `.${c}`).join("")} "${(element.textContent ?? "").trim().slice(0, 24)}"`;
+    const shown = (element: Element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility === "visible";
+    const kinds = [".btn.ghost", ".btn", ".picker-trigger", ".recipe-selection-label", "select", ".session-filters button", ".chip.pick", ".event-filter", ".tab,[role=tab]"];
+    const kind = (element: Element) => kinds.find((selector) => element.matches(selector))!;
+    const found: string[] = [];
+    if (phone) {
+      for (const element of document.body.querySelectorAll("button,.btn,[role=button]")) {
+        const { height } = element.getBoundingClientRect();
+        if (shown(element) && height < 43.5) found.push(`${name(element)} is ${height.toFixed(1)}px tall`);
+      }
+      for (const element of document.body.querySelectorAll(":is(.approval-actions,.high-decision-actions)>.btn")) {
+        const { height } = element.getBoundingClientRect();
+        if (shown(element) && height < 47.5) found.push(`decision ${name(element)} is ${height.toFixed(1)}px tall`);
+      }
+    }
+    const rows = new Map<Element, Element[]>();
+    for (const control of document.body.querySelectorAll(kinds.join(","))) {
+      if (!shown(control)) continue;
+      const parent = control.parentElement!;
+      const row = control.closest(".page-header,.session-head,.high-header,.events-header,.topbar,.settings-header,.composer-bar") ?? (/flex|grid/.test(getComputedStyle(parent).display) ? parent : null);
+      if (row) rows.set(row, [...rows.get(row) ?? [], control]);
+    }
+    for (const controls of rows.values()) {
+      const lines: Element[][] = [];
+      for (const control of controls.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)) {
+        const top = control.getBoundingClientRect().top;
+        const line = lines.at(-1);
+        if (line?.some((other) => top < other.getBoundingClientRect().bottom - 1)) line.push(control); else lines.push([control]);
+      }
+      for (const line of lines) for (const [index, first] of line.entries()) for (const other of line.slice(index + 1)) {
+        const [a, b] = [first, other].map((element) => ({ height: element.getBoundingClientRect().height, style: getComputedStyle(element), kind: kind(element) }));
+        if (Math.abs(a!.height - b!.height) > 1) found.push(`${name(first)} is ${a!.height.toFixed(1)}px but ${name(other)} beside it is ${b!.height.toFixed(1)}px`);
+        if (a!.kind !== b!.kind || a!.kind === ".btn.ghost") continue;
+        for (const property of ["fontSize", "paddingLeft", "paddingRight"] as const) if (a!.style[property] !== b!.style[property]) found.push(`${name(first)} ${property} ${a!.style[property]} but ${name(other)} beside it ${b!.style[property]}`);
+      }
+    }
+    return found;
+  }, phone);
+}
+
+// One class of control keeps one size on every screen, not only within a row: a filter alone on Raw events or a picker
+// trigger alone under Task options is compared with the same class everywhere else at the same width.
+const controlClasses = {
+  // Filters, filter fields, pairing chips, compact chips and segmented tabs are one compact class: one height, type size and padding.
+  "compact controls (filters, filter fields, chips, tabs)": ".session-filters button,.event-filter,.chip.pick:not(.picker-options *),.control-compact,.filter-field,.tab,[role=tab]",
+  // Form fields set a value in a form or settings row and are as tall as a button.
+  "form fields": ".form-field",
+  "picker triggers": ".picker-trigger",
+  buttons: ".btn:not(.ghost):not(:is(.approval-actions,.high-decision-actions)>.btn)",
+  "decision buttons": ":is(.approval-actions,.high-decision-actions)>.btn:not(.ghost)",
+};
+type ControlSample = { group: string; name: string; height: string; fontSize: string; paddingLeft: string };
+async function controlSamples(page: Page) {
+  return page.evaluate((classes) => {
+    const samples: ControlSample[] = [];
+    for (const [group, selector] of Object.entries(classes)) for (const element of document.body.querySelectorAll(selector)) {
+      if (element.getClientRects().length === 0 || getComputedStyle(element).visibility !== "visible") continue;
+      const style = getComputedStyle(element);
+      const name = `${element.tagName.toLowerCase()}${[...element.classList].slice(0, 2).map((c) => `.${c}`).join("")} "${(element.textContent ?? "").trim().slice(0, 24)}"`;
+      samples.push({ group, name, height: `${Math.round(element.getBoundingClientRect().height)}px`, fontSize: style.fontSize, paddingLeft: style.paddingLeft });
+    }
+    return samples;
+  }, controlClasses);
+}
+
+for(const preset of PRESETS) test(`${preset}: controls in one row share one size, one control class keeps one size across screens, and on a 390px phone every button is at least 44px tall and decisions 48px`,async()=>{
+  const report: string[]=[];
+  const seen=new Map<string,Map<string,string>>();
+  for(const screen of SCREENS) for(const phone of screen.width<900?[true]:[false,true]) {
+    const where=`${screen.key}${phone&&screen.width>=900?" @390":""}`;
+    const view=await openScreen(browser,built,screen,preset,"normal",phone?{width:390,height:844}:{width:screen.width,height:screen.height});
+    try {
+      for(const finding of await buttonFindings(view.page,phone)) report.push(`${where} · ${finding}`);
+      for(const sample of await controlSamples(view.page)) for(const property of ["height","fontSize","paddingLeft"] as const) {
+        const key=`${sample.group} ${property} ${phone?"on a phone":"on a desk"}`;
+        const values=seen.get(key) ?? new Map<string,string>();
+        if(!values.has(sample[property])) values.set(sample[property],`${where} · ${sample.name}`);
+        seen.set(key,values);
+      }
+      assert.deepEqual(view.errors,[],screen.key);
+    } finally {await view.close();}
+  }
+  for(const [key,values] of seen) if(values.size>1) report.push(`${key} differs across screens: ${[...values].map(([value,example])=>`${value} (${example})`).join(", ")}`);
+  assert.deepEqual([...new Set(report)],[]);
+});
+
+// Engrane icons: the Settings header button and the rail's inbox and Settings links draw the painted cog and envelope.
+// In Rótulo the 2-unit offset is painted in the preset's --icon-shadow and the keyline in --icon-keyline; in Classic the
+// offset is transparent and the keyline is the body colour, so the icon is flat in currentColor.
+const ENGRANE_COLOURS = {
+  original: { keyline: "rgb(22, 19, 15)", shadow: "rgb(255, 138, 0)", header: "rgb(18, 56, 196)" },
+  quiet: { keyline: "rgb(255, 253, 248)", shadow: "rgb(232, 163, 58)", header: "rgb(30, 58, 168)" },
+  "low-light": { keyline: "rgb(11, 18, 38)", shadow: "rgb(255, 92, 157)", header: "rgb(143, 173, 255)" },
+} as const;
+for(const style of [...PRESETS,"dark","light","system"] as const) test(`${style}: Settings and Inbox draw the Engrane shapes, ${style in ENGRANE_COLOURS?"with the painted offset":"flat with no offset"}`,async()=>{
+  const view=await openScreen(browser,built,SCREENS.find((screen)=>screen.key==="sessions")!,style as typeof PRESETS[number]);
+  try {
+    assert.equal(await view.page.locator("html").getAttribute("data-preset"),style in ENGRANE_COLOURS?style:null);
+    const icons=await view.page.evaluate(()=>Object.fromEntries(Object.entries({header:'[data-testid="open-settings"] svg',settings:'.sidebar-action[href="/settings"] svg',inbox:'.sidebar-action[href="/inbox"] svg'}).map(([where,selector])=>{
+      const svg=document.querySelector(selector)!;
+      const paint=(path: Element|null)=>path&&{d:path.getAttribute("d")!.slice(0,14),fill:getComputedStyle(path).fill,stroke:getComputedStyle(path).stroke,transform:path.getAttribute("transform")};
+      const box=svg.getBoundingClientRect();
+      return [where,{icon:svg.getAttribute("data-icon"),width:box.width,color:getComputedStyle(svg).color,offset:paint(svg.querySelector(".engrane-offset")),body:paint(svg.querySelector(".engrane-body")),flap:paint(svg.querySelector(".engrane-flap"))}];
+    })));
+    const colours=ENGRANE_COLOURS[style as keyof typeof ENGRANE_COLOURS];
+    for(const [where,icon] of Object.entries(icons)) {
+      const shape=where==="inbox"?"M3.35 5H18.65Q":"M9.4 4.34L9.31";
+      assert.equal(icon.icon,where==="inbox"?"inbox":"settings",where);
+      assert.ok(icon.width>=22,`${where} icon is ${icon.width}px`);
+      assert.equal(icon.body?.d,shape,where);
+      assert.equal(icon.offset?.d,shape,where);
+      assert.equal(icon.offset?.transform,"translate(2 2)",where);
+      assert.equal(icon.body?.fill,icon.color,`${where} body is currentColor`);
+      assert.equal(Boolean(icon.flap),where==="inbox",where);
+      if(colours) {
+        assert.equal(icon.offset?.fill,colours.shadow,`${where} offset`);
+        assert.equal(icon.body?.stroke,colours.keyline,`${where} keyline`);
+        if(icon.flap) assert.equal(icon.flap.stroke,colours.keyline,`${where} flap`);
+        if(where==="header") assert.equal(icon.color,colours.header,"header gear body is --accent");
+      } else {
+        assert.equal(icon.offset?.fill,"rgba(0, 0, 0, 0)",`${where} offset is transparent in Classic`);
+        assert.equal(icon.offset?.stroke,"rgba(0, 0, 0, 0)",`${where} offset is transparent in Classic`);
+        assert.equal(icon.body?.stroke,icon.color,`${where} keyline is the body colour in Classic`);
+        if(icon.flap) assert.notEqual(icon.flap.stroke,icon.color,"the flap still reads as a cut in Classic");
+      }
+    }
+    if(style==="original") {
+      // Original's rail hover is cream: the hovered gear takes --accent rather than turning into an ink blob.
+      await view.page.locator('.sidebar-action[href="/settings"]').hover();
+      assert.equal(await view.page.locator('.sidebar-action[href="/settings"] svg').evaluate((svg)=>getComputedStyle(svg).color),colours!.header);
+    }
+    assert.deepEqual(view.errors,[]);
   } finally {await view.close();}
 });

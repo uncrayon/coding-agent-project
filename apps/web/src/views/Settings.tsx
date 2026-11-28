@@ -255,16 +255,16 @@ function AppearanceControls() {
         </label>)}
       </div>
     </fieldset>
-    <label class="setting-row appearance-classic">Classic appearance<select aria-label="Classic appearance" value={classic} disabled={saving} onChange={(event) => { const style = event.currentTarget.value; if (appearance.isStyle(style)) void change({ kind: "style", style }); }}>
+    <label class="setting-row appearance-classic">Classic appearance<select class="form-field" aria-label="Classic appearance" value={classic} disabled={saving} onChange={(event) => { const style = event.currentTarget.value; if (appearance.isStyle(style)) void change({ kind: "style", style }); }}>
       <option value="" disabled>Choose a Classic appearance</option><option value="dark">Dark</option><option value="light">Light</option><option value="system">Follow system</option>
     </select></label>
     <p class="appearance-current">Current appearance: {appearance.styles[value.style].label}</p>
     <fieldset class="appearance-reading" disabled={saving}>
       <legend>Reading preferences</legend>
-      <label class="setting-row">Text size<select aria-label="Text size" value={value.textSize} onChange={(event) => { const textSize = event.currentTarget.value; if (appearance.isTextSize(textSize)) void change({ kind: "textSize", textSize }); }}>
+      <label class="setting-row">Text size<select class="form-field" aria-label="Text size" value={value.textSize} onChange={(event) => { const textSize = event.currentTarget.value; if (appearance.isTextSize(textSize)) void change({ kind: "textSize", textSize }); }}>
         {Object.entries(appearance.textSizes).map(([size, label]) => <option key={size} value={size}>{label}</option>)}
       </select></label>
-      <label class="setting-row">Spacing<select aria-label="Spacing" value={value.spacing} onChange={(event) => { const spacing = event.currentTarget.value; if (appearance.isSpacing(spacing)) void change({ kind: "spacing", spacing }); }}>
+      <label class="setting-row">Spacing<select class="form-field" aria-label="Spacing" value={value.spacing} onChange={(event) => { const spacing = event.currentTarget.value; if (appearance.isSpacing(spacing)) void change({ kind: "spacing", spacing }); }}>
         {Object.entries(appearance.spacings).map(([spacing, label]) => <option key={spacing} value={spacing}>{label}</option>)}
       </select></label>
     </fieldset>
