@@ -122,8 +122,9 @@ No new rule in `placement.ts`. A Cloudflare machine is a node row like any other
 - A new task runs where the user picks (default: this computer). The machine picker lists the
   Cloudflare machine when it is on; picking it requires a `repo` workspace.
 - A tree's machine allow-list (`nodes`) decides whether children may go there. The New task and
-  High-level flows add a choice "Allow Cloudflare machines" that puts the Cloudflare machines in
-  `nodes`; off by default.
+  High-level flows' existing choice "Let agents use my other machines" (`nodes: "any"`, off by
+  default) is what lets them; with a Cloudflare machine set up, it says so and that Cloudflare
+  bills hours past the included usage.
 - A spawn with `node: "any"` goes to the spawner's node while it has room
   (`max_live_sessions`), then to the least busy allowed machine: this is how extra agents
   overflow to Cloudflare. A spawn may also name the machine (`node: "Cloudflare 1"`).
@@ -132,7 +133,8 @@ No new rule in `placement.ts`. A Cloudflare machine is a node row like any other
   eligible, so the agent tree shows where each agent ran.
 
 The node advertises the feature `cloudflare_compute`, which the UI uses only for the machine's
-label and icon.
+"Cloudflare" label on the Machines page and that note. `apps/control-plane/test/cloudflare-placement.test.ts`
+pins these rows down.
 
 ## 5. Cost and limits
 

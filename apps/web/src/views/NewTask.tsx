@@ -372,6 +372,9 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
             <input type="checkbox" data-testid="new-task-allow-machines" checked={allowOthers} onChange={(e) => setAllowOthers(e.currentTarget.checked)} /> Let agents use my other machines
           </label>
         )}
+        {allowOthers && nodes?.some((n) => (n.capabilities.features ?? []).includes("cloudflare_compute")) && (
+          <p class="muted small" data-testid="new-task-cloudflare-note">Includes your Cloudflare machines, for helpers when this computer is busy. Cloudflare bills container hours past your plan's included usage.</p>
+        )}
         {pick?.node && (
           <>
             <Picker
