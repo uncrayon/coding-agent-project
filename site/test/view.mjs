@@ -91,7 +91,7 @@ async function audit(page, where) {
   if (width.page > width.viewport) fail(where, `scrolls sideways: ${JSON.stringify(width)}`);
 }
 
-const BG = { light: "rgb(255, 243, 217)", dark: "rgb(24, 31, 42)" };
+const BG = { light: "rgb(251, 239, 214)", dark: "rgb(24, 31, 42)" };
 
 async function run(viewport, colorScheme) {
   const where = `${viewport.width}x${viewport.height} ${colorScheme}`;

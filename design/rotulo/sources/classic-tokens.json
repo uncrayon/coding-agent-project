@@ -1,0 +1,423 @@
+{
+ "name": "Alethio",
+ "version": 1,
+ "color": {
+  "themes": [
+   {
+    "id": "dark",
+    "name": "Dark"
+   },
+   {
+    "id": "light",
+    "name": "Light"
+   }
+  ],
+  "tokens": [
+   {
+    "name": "bg",
+    "value": {
+     "dark": "#091010",
+     "light": "#f1f5f6"
+    },
+    "usage": "App ground behind panels: window background, the gutter between sidebar and thread."
+   },
+   {
+    "name": "surface",
+    "value": {
+     "dark": "#0f1616",
+     "light": "#f9fcfc"
+    },
+    "usage": "Main panels: the session thread, settings pages, the sidebar list."
+   },
+   {
+    "name": "surface-raised",
+    "value": {
+     "dark": "#161e1f",
+     "light": "#ffffff"
+    },
+    "usage": "Things that sit on a panel: Composer, ApprovalCard, menus, popovers."
+   },
+   {
+    "name": "surface-sunken",
+    "value": {
+     "dark": "#060b0b",
+     "light": "#e9eff0"
+    },
+    "usage": "Wells that hold raw material: event payloads, code, terminal output, StatusPill ground."
+   },
+   {
+    "name": "surface-hover",
+    "value": {
+     "dark": "#1a2424",
+     "light": "#e1e9e9"
+    },
+    "usage": "Hover and selected rows (SessionListItem selected, EventRow hover). Text on it stays ink or ink-muted."
+   },
+   {
+    "name": "line",
+    "value": {
+     "dark": "#262e2f",
+     "light": "#d5dedf"
+    },
+    "usage": "Hairline dividers between rows and panels. Decorative only; never the only boundary of a control."
+   },
+   {
+    "name": "line-strong",
+    "value": {
+     "dark": "#677373",
+     "light": "#828f90"
+    },
+    "usage": "Borders of controls (inputs, pickers, buttons) and the tick marks of the instrument scale; 3:1 on surface and surface-raised."
+   },
+   {
+    "name": "ink",
+    "value": {
+     "dark": "#e4ebeb",
+     "light": "#111c1c"
+    },
+    "usage": "Primary text on bg, surface, surface-raised, surface-sunken, surface-hover and accent-wash."
+   },
+   {
+    "name": "ink-muted",
+    "value": {
+     "dark": "#a6b2b3",
+     "light": "#495758"
+    },
+    "usage": "Secondary text (metadata, timestamps, picker labels) on surface, surface-raised and surface-hover."
+   },
+   {
+    "name": "ink-faint",
+    "value": {
+     "dark": "#879394",
+     "light": "#5d6a6b"
+    },
+    "usage": "Tertiary text (placeholders, seq numbers, empty-state hints) on surface, surface-raised and surface-sunken."
+   },
+   {
+    "name": "accent",
+    "value": {
+     "dark": "#e2b25c",
+     "light": "#95651c"
+    },
+    "usage": "Brass. The one accent: fill of the primary action and of a pending human decision. Pair with on-accent text. At most one accent fill per view."
+   },
+   {
+    "name": "accent-ink",
+    "value": {
+     "dark": "#e6ba65",
+     "light": "#865817"
+    },
+    "usage": "Brass as text or icon on surface and accent-wash: links into deeper levels (\"Raw event #1042 \u203a\"), the active picker."
+   },
+   {
+    "name": "on-accent",
+    "value": {
+     "dark": "#201504",
+     "light": "#ffffff"
+    },
+    "usage": "Text and icons on an accent fill."
+   },
+   {
+    "name": "accent-wash",
+    "value": {
+     "dark": "#2b2110",
+     "light": "#fcf1db"
+    },
+    "usage": "Ground of an ApprovalCard header and of a waiting StatusPill: the place where a human hand is needed."
+   },
+   {
+    "name": "focus",
+    "value": {
+     "dark": "#62c9f0",
+     "light": "#0068b2"
+    },
+    "usage": "Keyboard focus ring: 2px solid, offset 2px so it always lands on the surface, never on an accent fill. 3:1 on every surface."
+   },
+   {
+    "name": "status-waiting",
+    "value": {
+     "dark": "#f8d264",
+     "light": "#8a580c"
+    },
+    "usage": "Waiting for approval. Brightest status in dark, so the eye finds it first. Text and glyph on surfaces and accent-wash."
+   },
+   {
+    "name": "status-running",
+    "value": {
+     "dark": "#6accfd",
+     "light": "#004f97"
+    },
+    "usage": "Running: an agent is working. Text and glyph on surfaces."
+   },
+   {
+    "name": "status-done",
+    "value": {
+     "dark": "#5fc995",
+     "light": "#0e6c43"
+    },
+    "usage": "Done: finished and accepted. Text and glyph on surfaces."
+   },
+   {
+    "name": "status-blocked",
+    "value": {
+     "dark": "#e78748",
+     "light": "#742b00"
+    },
+    "usage": "Blocked: cannot continue without something other than an approval (budget hit, dependency, offline machine). Text and glyph on surfaces."
+   },
+   {
+    "name": "status-failed",
+    "value": {
+     "dark": "#ef635d",
+     "light": "#6c010c"
+    },
+    "usage": "Failed: ended with an error. Text and glyph on surfaces. Always paired with the word and the cross glyph."
+   },
+   {
+    "name": "status-cancelled",
+    "value": {
+     "dark": "#868e8e",
+     "light": "#525858"
+    },
+    "usage": "Cancelled: stopped by a person or a parent. Neutral on purpose; label is struck through. Text and glyph on surfaces."
+   },
+   {
+    "name": "chip-bg",
+    "value": {
+     "dark": "#1d2627",
+     "light": "#e9eff0"
+    },
+    "usage": "Harness plate ground (HarnessChip). Neutral for every harness: identity is the name, never a vendor colour."
+   },
+   {
+    "name": "chip-line",
+    "value": {
+     "dark": "#303a3b",
+     "light": "#c8d3d4"
+    },
+    "usage": "Harness plate border."
+   },
+   {
+    "name": "chip-ink",
+    "value": {
+     "dark": "#c0cbcc",
+     "light": "#364445"
+    },
+    "usage": "Harness plate text and monogram on chip-bg."
+   }
+  ]
+ },
+ "type": {
+  "fonts": [],
+  "families": {
+   "sans": "\"Instrument Sans\", \"Segoe UI\", system-ui, sans-serif",
+   "mono": "\"IBM Plex Mono\", ui-monospace, \"SF Mono\", Menlo, Consolas, monospace"
+  },
+  "groups": [
+   {
+    "name": "Interface",
+    "family": "sans",
+    "styles": [
+     {
+      "name": "display",
+      "fontSize": "28px",
+      "lineHeight": "34px",
+      "fontWeight": 600,
+      "letterSpacing": "-0.01em",
+      "sample": "Every event, one level deeper",
+      "usage": "Page titles in settings and empty states. One per view."
+     },
+     {
+      "name": "title",
+      "fontSize": "18px",
+      "lineHeight": "24px",
+      "fontWeight": 600,
+      "sample": "Fix flaky test in payments/retry.spec.ts",
+      "usage": "Session title above the thread; dialog titles."
+     },
+     {
+      "name": "heading",
+      "fontSize": "14px",
+      "lineHeight": "20px",
+      "fontWeight": 600,
+      "sample": "Harnesses & models",
+      "usage": "Section and card headings; agent names in the tree."
+     },
+     {
+      "name": "body",
+      "fontSize": "14px",
+      "lineHeight": "21px",
+      "fontWeight": 400,
+      "sample": "I found the race in retry.ts: the timer is armed before the lock is taken.",
+      "usage": "Agent and user messages in the thread; descriptive text."
+     },
+     {
+      "name": "small",
+      "fontSize": "12.5px",
+      "lineHeight": "18px",
+      "fontWeight": 400,
+      "sample": "Updated 4 min ago \u00b7 laptop",
+      "usage": "Metadata lines, list item secondary text, picker values in compact rows."
+     },
+     {
+      "name": "label",
+      "fontSize": "11px",
+      "lineHeight": "14px",
+      "fontWeight": 600,
+      "letterSpacing": "0.06em",
+      "sample": "HARNESS",
+      "usage": "Uppercase field labels above picker values and table column heads. Never for sentences."
+     }
+    ]
+   },
+   {
+    "name": "Mono",
+    "family": "mono",
+    "styles": [
+     {
+      "name": "mono",
+      "fontSize": "13px",
+      "lineHeight": "20px",
+      "fontWeight": 400,
+      "sample": "pnpm vitest run packages/payments --reporter=dot",
+      "usage": "Commands, file paths, code, tool arguments in the thread."
+     },
+     {
+      "name": "mono-log",
+      "fontSize": "12px",
+      "lineHeight": "18px",
+      "fontWeight": 400,
+      "sample": "1042  14:02:11.384  codex.sub-2  tool_call  {\"name\":\"shell\"}",
+      "usage": "Event log rows and raw payloads. Tabular by nature: columns align on the character grid."
+     },
+     {
+      "name": "mono-figure",
+      "fontSize": "12px",
+      "lineHeight": "16px",
+      "fontWeight": 500,
+      "sample": "$0.42 \u00b7 18.3k tok \u00b7 #1042",
+      "usage": "Figures in prose UI: cost, tokens, seq numbers, durations. Always mono so digits never jump while streaming."
+     },
+     {
+      "name": "mono-plate",
+      "fontSize": "10.5px",
+      "lineHeight": "12px",
+      "fontWeight": 600,
+      "letterSpacing": "0.04em",
+      "sample": "CC  CX  PI  DS  OC",
+      "usage": "Two-letter harness monograms inside the HarnessChip plate."
+     }
+    ]
+   }
+  ]
+ },
+ "spacing": {
+  "tokens": [
+   {
+    "name": "space-2",
+    "value": "2px",
+    "usage": "Gap between a glyph and its label inside a pill; tick-mark offsets."
+   },
+   {
+    "name": "space-4",
+    "value": "4px",
+    "usage": "Inner padding of chips and pills; gap between stacked metadata lines."
+   },
+   {
+    "name": "space-6",
+    "value": "6px",
+    "usage": "Vertical padding of dense rows (EventRow, AgentTreeNode)."
+   },
+   {
+    "name": "space-8",
+    "value": "8px",
+    "usage": "Gap between pickers in the Composer; control inner padding."
+   },
+   {
+    "name": "space-12",
+    "value": "12px",
+    "usage": "Card inner padding on dense surfaces; list item padding; tree indent per level."
+   },
+   {
+    "name": "space-16",
+    "value": "16px",
+    "usage": "Panel padding; gap between thread messages."
+   },
+   {
+    "name": "space-24",
+    "value": "24px",
+    "usage": "Gap between thread turns; settings section padding."
+   },
+   {
+    "name": "space-32",
+    "value": "32px",
+    "usage": "Gap between settings sections; empty-state margins."
+   },
+   {
+    "name": "space-48",
+    "value": "48px",
+    "usage": "Page-level top margin on the new-task screen."
+   }
+  ]
+ },
+ "radius": {
+  "tokens": [
+   {
+    "name": "radius-xs",
+    "value": "4px",
+    "usage": "Harness plates, code wells, event payload wells."
+   },
+   {
+    "name": "radius-sm",
+    "value": "8px",
+    "usage": "Buttons, inputs, pickers, list rows."
+   },
+   {
+    "name": "radius-md",
+    "value": "12px",
+    "usage": "Cards and the Composer. The largest radius in the system."
+   },
+   {
+    "name": "radius-full",
+    "value": "999px",
+    "usage": "Status dots and StatusPill only. Nothing else is round."
+   }
+  ]
+ },
+ "shadow": {
+  "tokens": [
+   {
+    "name": "shadow-pop",
+    "value": {
+     "dark": "0 8px 24px rgba(0,0,0,0.55), 0 0 0 1px rgba(255,255,255,0.04)",
+     "light": "0 8px 24px rgba(17,28,28,0.14), 0 0 0 1px rgba(17,28,28,0.04)"
+    },
+    "usage": "Menus and picker popovers only. Panels and cards use borders, not shadows."
+   }
+  ]
+ },
+ "size": {
+  "tokens": [
+   {
+    "name": "size-row",
+    "value": "28px",
+    "usage": "Height of a dense row: EventRow, AgentTreeNode, menu item."
+   },
+   {
+    "name": "size-control",
+    "value": "32px",
+    "usage": "Height of buttons and pickers."
+   },
+   {
+    "name": "size-sidebar",
+    "value": "264px",
+    "usage": "Desktop session sidebar width."
+   },
+   {
+    "name": "size-thread",
+    "value": "760px",
+    "usage": "Max width of the thread column and the Composer."
+   }
+  ]
+ }
+}
