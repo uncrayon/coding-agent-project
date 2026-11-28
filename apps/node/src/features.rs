@@ -16,6 +16,8 @@ enum Needs {
 const FEATURES: &[(&str, Needs)] = &[
     ("agents", Needs::Peer),
     ("capabilities", Needs::Nothing),
+    // A Cloudflare machine (docs/CLOUDFLARE-COMPUTE.md §4): for the machine's label only.
+    ("cloudflare_compute", Needs::Flag("cloudflare_compute")),
     ("endpoints", Needs::Nothing),
     ("leases", Needs::Peer),
     ("logins", Needs::Nothing),

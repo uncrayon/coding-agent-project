@@ -59,6 +59,7 @@ const USAGE: &str = "usage:
   alethio-node logins chatgpt cancel --data <dir>
   alethio-node logins chatgpt sign-out [--forget-registration] [--without-revoking] [--offline] --data <dir>
   alethio-node logins stop-unsandboxed --data <dir>
+  alethio-node cloudflare <status|connect|disconnect|limits|setup|machine|teardown|adopt> --data <dir>
   alethio-node guard --parent <pid> --grace-ms <n> [--keep-fd <n>] -- <program> <args…>
   alethio-node guard --self-test --node-pid <pid> --user-home <dir> --canary <file> --outside <file> --socket <path> --session-home <dir>";
 
@@ -399,6 +400,11 @@ async fn serve(args: Args) -> Result<ExitCode> {
     }));
     if let Some(ms) = args.opt("--cp-failover-ms") {
         opts.failover = Duration::from_millis(ms.parse()?);
+    }
+    if !flags.iter().any(|f| f == "cloudflare_compute") {
+        // Optional Cloudflare compute: idle (one status read per tick) until a machine is on.
+        let cf = Arc::new(alethio_node::cloudflare::store::CfStore::new(&data.join("node.sqlite"), Arc::new(alethio_node::cloudflare::keychain::Keychain::default())));
+        tokio::spawn(alethio_node::cloudflare::bridge::run(cf, id.cp_url.clone(), alethio_node::connector::proxy::process_env()));
     }
     let link = Link { coord: Some(coord), cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };
     eprintln!("serve: node {} connecting", store.node());
@@ -821,6 +827,10 @@ async fn async_main(mut os_argv: Vec<std::ffi::OsString>) -> ExitCode {
         "endpoints" => endpoints_cmd(args).map(|_| ExitCode::SUCCESS),
         "repo" => repo_cmd(args).map(|_| ExitCode::SUCCESS),
         "logins" => logins_cmd(args).await,
+        "cloudflare" => alethio_node::cloudflare::cli::main(args.0).await.map(|v| {
+            println!("{v}");
+            ExitCode::SUCCESS
+        }).map_err(Into::into),
         #[cfg(feature = "test-auto-allow")]
         "run-once" => run_once(args).await.map(|_| ExitCode::SUCCESS),
         other => Err(format!("unknown command {other:?}\n{USAGE}").into()),
