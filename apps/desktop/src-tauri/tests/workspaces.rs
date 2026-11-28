@@ -368,3 +368,18 @@ fn a_subdirectory_source_change_or_parent_commit_refuses_a_stale_accept() {
     assert!(accept(&f.work, SESSION, &token).unwrap_err().contains("project changed"));
     assert_eq!(fs::read_to_string(selected.join("code.txt")).unwrap(), "selected original\n");
 }
+
+#[test]
+fn an_untracked_nested_repository_is_left_out_of_the_snapshot_instead_of_failing() {
+    let f = Fixture::new();
+    let nested = f.source.join("other-project");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    fs::write(nested.join("theirs.txt"), "another repository\n").unwrap();
+    fs::write(f.source.join("notes.txt"), "untracked notes\n").unwrap();
+    let item = register(&f.work, &f.source).unwrap();
+    let path = f.start(&item);
+    assert_eq!(fs::read_to_string(path.join("notes.txt")).unwrap(), "untracked notes\n");
+    assert!(!path.join("other-project").exists());
+    assert_eq!(register(&f.work, &f.source).unwrap().id, item.id);
+}
