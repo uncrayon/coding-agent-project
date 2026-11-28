@@ -109,7 +109,12 @@ async function main() {
     cli(stack.dirs.data, ["machine", "on", "1"], { env });
     await restartNode(stack, { env });
     const t1 = Date.now();
-    const caps = await until("the Cloudflare machine's hello", 600_000, () => nodeCapabilities(stack.dirs.cp, cloud.node), 5000).catch(() => null);
+    // Fails fast when the bridge turned the machine off (start_failed), with the relay's answer from the node log.
+    const caps = await until("the Cloudflare machine's hello", 600_000, () => {
+      const st = cli(stack.dirs.data, ["status"], { env });
+      if (st.machines?.[0]?.off_reason) throw new Error(`machine off: ${st.machines[0].off_reason}; ${stack.node.lines.filter((l) => /cloudflare bridge/.test(l.line)).map((l) => l.line).slice(-3).join(" | ")}`);
+      return nodeCapabilities(stack.dirs.cp, cloud.node);
+    }, 5000).catch((e) => (console.log(`l.online: ${e.message}`), null));
     expect("l.online", (caps?.features ?? []).includes("cloudflare_compute"), caps ? `hello after ${Math.round((Date.now() - t1) / 1000)} s; harnesses ${caps.harnesses.map((h) => `${h.id}:${h.state}`).join(",")}` : "no hello");
     if (!caps) return;
     await until("pi ready on the machine", 300_000, () => nodeCapabilities(stack.dirs.cp, cloud.node)?.harnesses.some((h) => h.id === "pi" && h.state === "ready"), 5000).catch(() => null);
@@ -154,6 +159,14 @@ async function main() {
         removed = cli(stack.dirs.data, ["teardown"], { env });
       } catch (e) {
         console.log(`teardown: ${e.message}`);
+      }
+      if ((await cfApi("/workers/scripts")).result?.some((s) => s.id === WORKER_NAME)) {
+        // Last resort, so a failed run never leaves the Worker: wrangler with the token, in a scratch HOME.
+        const home = join(run, "rm-home");
+        mkdirSync(join(home, ".docker"), { recursive: true });
+        writeFileSync(join(home, ".docker/config.json"), "{}");
+        const r = spawnSync("wrangler", ["delete", WORKER_NAME, "--force"], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, DOCKER_CONFIG: join(home, ".docker"), CLOUDFLARE_API_TOKEN: CF_TOKEN, CLOUDFLARE_ACCOUNT_ID: CF_ACCOUNT, CI: "1", WRANGLER_SEND_METRICS: "false" } });
+        console.log(`fallback delete of ${WORKER_NAME}: exit ${r.status}`);
       }
       const scripts = await cfApi("/workers/scripts");
       const apps = await cfApi("/containers/applications");

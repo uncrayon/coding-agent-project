@@ -206,7 +206,8 @@ export class NodeContainer extends DurableObject<Env> {
     if (!container) return reply(500, { error: "no_container_binding" });
     switch (action) {
       case "start":
-        return this.start(container, Number(n));
+        // An error here is the bridge's only clue (the Worker keeps no logs), so it is answered.
+        return this.start(container, Number(n)).catch((e: unknown) => reply(500, { error: "start_failed", detail: String(e).slice(0, 300) }));
       case "renew":
         if (!container.running) return reply(409, { running: false });
         await container.setInactivityTimeout(DEAD_MAN_MS);

@@ -114,7 +114,7 @@ pub async fn main(argv: Vec<String>) -> Result<serde_json::Value, String> {
             serde_json::to_value(m).map_err(|e| e.to_string())
         }
         "teardown" => {
-            let removed = setup::teardown(&store, &Http::new(), &data.join("tmp"), &wrangler(&args)).await?;
+            let removed = tokio::task::block_in_place(|| setup::teardown(&store, &data.join("tmp"), &wrangler(&args)))?;
             Ok(json!({ "ok": true, "removed": removed }))
         }
         "adopt" => adopt(&db, &args).map(|node| json!({ "adopted": node })),

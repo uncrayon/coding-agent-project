@@ -22,6 +22,10 @@ use crate::connector::proxy;
 pub const TICK: Duration = Duration::from_secs(5);
 /// How often a running machine is renewed; the relay's dead-man stop is 10 minutes.
 pub const RENEW_EVERY: Duration = Duration::from_secs(120);
+/// A start is retried this often, at most `START_TRIES` times, before the machine is turned off as
+/// `start_failed`: right after a deploy the container application can take minutes to roll out.
+pub const START_RETRY: Duration = Duration::from_secs(20);
+pub const START_TRIES: u32 = 12;
 
 /// What one decision asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +163,8 @@ struct Session {
     activity: Arc<Mutex<HashMap<u8, Instant>>>,
     running: BTreeSet<u8>,
     renewed: HashMap<u8, Instant>,
+    /// Failed starts per machine and when the last one was tried.
+    start_failures: HashMap<u8, (u32, Instant)>,
     counted: Instant,
     carry_secs: u64,
 }
@@ -166,7 +172,7 @@ struct Session {
 impl Session {
     fn new(store: Arc<CfStore>, relay_url: String, secret: String, cp_url: String, env: proxy::Env) -> Self {
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(60)).build().expect("a client");
-        Session { store, relay_url, secret, cp_url, env, http, streams: HashMap::new(), activity: Arc::default(), running: BTreeSet::new(), renewed: HashMap::new(), counted: Instant::now(), carry_secs: 0 }
+        Session { store, relay_url, secret, cp_url, env, http, streams: HashMap::new(), activity: Arc::default(), running: BTreeSet::new(), renewed: HashMap::new(), start_failures: HashMap::new(), counted: Instant::now(), carry_secs: 0 }
     }
 
     async fn run(mut self, ws: proxy::Ws) -> String {
@@ -195,10 +201,21 @@ impl Session {
     }
 
     async fn machine_call(&self, n: u8, action: &str) -> Option<serde_json::Value> {
-        let r = self.http.post(format!("{}/machine/{n}/{action}", self.relay_url)).bearer_auth(&self.secret).send().await.ok()?;
+        let r = match self.http.post(format!("{}/machine/{n}/{action}", self.relay_url)).bearer_auth(&self.secret).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("cloudflare bridge: machine {n} {action}: {}", e.to_string().lines().next().unwrap_or_default());
+                return None;
+            }
+        };
         let status = r.status().as_u16();
-        let body = r.json::<serde_json::Value>().await.ok()?;
-        (status == 200 || status == 409).then_some(body)
+        let text = r.text().await.unwrap_or_default();
+        if status != 200 && status != 409 {
+            // The relay's answer names the cause (`start_failed` and its detail); it carries no secret.
+            eprintln!("cloudflare bridge: machine {n} {action} answered {status}: {}", text.chars().take(300).collect::<String>());
+            return None;
+        }
+        serde_json::from_str(&text).ok()
     }
 
     /// One decision round; false once nothing is on or running, which ends the session.
@@ -226,17 +243,29 @@ impl Session {
                     eprintln!("cloudflare bridge: machine {n} off ({why})");
                     let _ = self.store.set_machine(n, false, Some(why));
                 }
-                Action::Start(n) => match self.machine_call(n, "start").await {
-                    Some(v) if v["running"] == true => {
-                        self.running.insert(n);
-                        self.renewed.insert(n, now);
-                        self.activity.lock().unwrap().insert(n, now);
+                Action::Start(n) => {
+                    if self.start_failures.get(&n).is_some_and(|(_, at)| now.duration_since(*at) < START_RETRY) {
+                        continue;
                     }
-                    _ => {
-                        eprintln!("cloudflare bridge: machine {n} did not start");
-                        let _ = self.store.set_machine(n, false, Some("start_failed"));
+                    match self.machine_call(n, "start").await {
+                        Some(v) if v["running"] == true => {
+                            self.start_failures.remove(&n);
+                            self.running.insert(n);
+                            self.renewed.insert(n, now);
+                            self.activity.lock().unwrap().insert(n, now);
+                        }
+                        _ => {
+                            let tries = self.start_failures.get(&n).map_or(0, |(t, _)| *t) + 1;
+                            eprintln!("cloudflare bridge: machine {n} did not start (try {tries} of {START_TRIES})");
+                            if tries >= START_TRIES {
+                                self.start_failures.remove(&n);
+                                let _ = self.store.set_machine(n, false, Some("start_failed"));
+                            } else {
+                                self.start_failures.insert(n, (tries, now));
+                            }
+                        }
                     }
-                },
+                }
                 Action::Renew(n) => match self.machine_call(n, "renew").await {
                     Some(v) if v["running"] == true => {
                         self.renewed.insert(n, now);

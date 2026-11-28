@@ -104,11 +104,26 @@ fn wrangler_env(account: &Account, token: &str, home: &Path) -> Vec<(String, Str
             env.push((k.into(), v));
         }
     }
-    // Docker's contexts live under the real home; wrangler's must not.
-    if let Ok(h) = std::env::var("HOME") {
-        env.push(("DOCKER_CONFIG".into(), Path::new(&h).join(".docker").display().to_string()));
-    }
+    // A Docker config of its own in the scratch home, with no credential helper: the registry
+    // login wrangler makes is a short-lived token that lands in that file and is deleted with it,
+    // never in the user's Keychain or ~/.docker (whose helper also cannot prompt from here).
+    env.push(("DOCKER_CONFIG".into(), home.join(".docker").display().to_string()));
     env
+}
+
+/// The scratch home's Docker config (see `wrangler_env`): no credential helper, and the user's
+/// CLI plugin directories, where `buildx` lives.
+fn docker_config(home: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(home.join(".docker")).map_err(|e| e.to_string())?;
+    std::fs::write(home.join(".docker/config.json"), docker_config_json(std::env::var_os("HOME").map(PathBuf::from).as_deref()).to_string()).map_err(|e| e.to_string())
+}
+
+fn docker_config_json(user_home: Option<&Path>) -> serde_json::Value {
+    let mut dirs: Vec<String> = user_home.map(|h| h.join(".docker/cli-plugins").display().to_string()).into_iter().collect();
+    dirs.extend(["/opt/homebrew/lib/docker/cli-plugins", "/usr/local/lib/docker/cli-plugins", "/usr/libexec/docker/cli-plugins", "/usr/lib/docker/cli-plugins"].map(String::from));
+    // An `auths` entry stops Docker detecting a default helper (osxkeychain on macOS), so the
+    // registry login stays in this file.
+    serde_json::json!({ "auths": { "registry.cloudflare.com": {} }, "cliPluginsExtraDirs": dirs })
 }
 
 fn wrangler(src: &Sources, dir: &Path, env: &[(String, String)], args: &[&str], stdin: Option<&str>) -> Result<String, String> {
@@ -206,9 +221,17 @@ impl Setup<'_> {
         }
         let config = wrangler_config(self.worker, &self.src.image_dir, limits);
         std::fs::write(dir.join("wrangler.jsonc"), serde_json::to_vec_pretty(&config).expect("json")).map_err(|e| e.to_string())?;
+        docker_config(&dir.join("home"))?;
         let env = wrangler_env(account, token, &dir.join("home"));
-        wrangler(self.src, dir, &env, &["deploy"], None)?;
-        wrangler(self.src, dir, &env, &["secret", "bulk"], Some(&worker_secrets(secret, machines, keys)))?;
+        let deployed = wrangler(self.src, dir, &env, &["deploy"], None).and_then(|_| wrangler(self.src, dir, &env, &["secret", "bulk"], Some(&worker_secrets(secret, machines, keys))));
+        if let Err(e) = deployed {
+            // A deploy can fail after the Worker exists (the image push is last): remove what it left.
+            let left = remove(self.src, dir, &env, self.worker);
+            return Err(match left {
+                Ok(_) => format!("{e}\n(removed what the failed deploy left)"),
+                Err(r) => format!("{e}\n(could not remove what it left: {r}; delete {} in the dashboard)", self.worker),
+            });
+        }
         Ok(())
     }
 }
@@ -218,13 +241,31 @@ pub const PROVIDERS: [&str; 2] = ["deepseek", "openrouter"];
 
 /// Removes what setup deployed: the Worker (with its Durable Objects), its container application
 /// and the images it pushed. Each step is tried; the first failure is reported after the rest ran.
-pub async fn teardown(store: &CfStore, api: &dyn Api, scratch: &Path, src_wrangler: &Path) -> Result<Vec<String>, String> {
+pub fn teardown(store: &CfStore, scratch: &Path, src_wrangler: &Path) -> Result<Vec<String>, String> {
     let relay = store.status().map_err(|e| e.to_string())?.relay.ok_or("nothing is set up")?;
     let (account, token) = store.token().map_err(|e| e.to_string())?;
     let dir = scratch.join(format!("cloudflare-rm-{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, random::<6>())));
     std::fs::create_dir_all(dir.join("home")).map_err(|e| e.to_string())?;
     let env = wrangler_env(&account, &token, &dir.join("home"));
     let src = Sources { worker_js: PathBuf::new(), image_dir: PathBuf::new(), wrangler: src_wrangler.to_path_buf() };
+    let result = docker_config(&dir.join("home")).and_then(|_| remove(&src, &dir, &env, &relay.worker));
+    let _ = std::fs::remove_dir_all(&dir);
+    let done = result?;
+    store.clear_relay().map_err(|e| e.to_string())?;
+    Ok(done)
+}
+
+/// JSON in wrangler's output, after any banner lines.
+fn json_in(text: &str) -> Vec<serde_json::Value> {
+    text.find('[').and_then(|i| serde_json::from_str(&text[i..]).ok()).unwrap_or_default()
+}
+
+/// Deletes the container applications named after `worker`, the Worker (its Durable Objects with
+/// it) and the images named after it. Every step is tried; the first failure is reported after.
+fn remove(src: &Sources, dir: &Path, env: &[(String, String)], worker: &str) -> Result<Vec<String>, String> {
+    let apps: Vec<String> = wrangler(src, dir, env, &["containers", "list", "--json"], None)
+        .map(|t| json_in(&t).iter().filter(|a| a["name"].as_str().is_some_and(|n| n.starts_with(worker))).filter_map(|a| a["id"].as_str().map(String::from)).collect())
+        .unwrap_or_default();
     let mut done = Vec::new();
     let mut first_err: Option<String> = None;
     let mut note = |r: Result<String, String>| match r {
@@ -233,32 +274,27 @@ pub async fn teardown(store: &CfStore, api: &dyn Api, scratch: &Path, src_wrangl
             first_err.get_or_insert(e);
         }
     };
-    let apps = api.get(&token, &format!("/accounts/{}/containers/applications", account.id)).await.map_err(|e| e.to_string())?;
-    let ids: Vec<String> = apps.body["result"].as_array().into_iter().flatten().filter(|a| a["name"].as_str().is_some_and(|n| n.starts_with(&relay.worker))).filter_map(|a| a["id"].as_str().map(String::from)).collect();
-    for id in &ids {
-        note(wrangler(&src, &dir, &env, &["containers", "delete", id], None).map(|_| format!("container application {id}")));
+    for id in &apps {
+        note(wrangler(src, dir, env, &["containers", "delete", id], None).map(|_| format!("container application {id}")));
     }
-    note(wrangler(&src, &dir, &env, &["delete", &relay.worker, "--force"], None).map(|_| format!("Worker {}", relay.worker)));
-    if let Ok(list) = wrangler(&src, &dir, &env, &["containers", "images", "list", "--json"], None) {
-        let start = list.find('[').unwrap_or(0);
-        let images: Vec<serde_json::Value> = serde_json::from_str(&list[start..]).unwrap_or_default();
-        for img in images {
+    let exists = wrangler(src, dir, env, &["deployments", "list", "--name", worker], None).is_ok();
+    if exists {
+        note(wrangler(src, dir, env, &["delete", worker, "--force"], None).map(|_| format!("Worker {worker}")));
+    }
+    if let Ok(list) = wrangler(src, dir, env, &["containers", "images", "list", "--json"], None) {
+        for img in json_in(&list) {
             let Some(name) = img["name"].as_str() else { continue };
-            if !name.starts_with(&relay.worker) {
+            if !name.starts_with(worker) {
                 continue;
             }
             for tag in img["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()) {
-                note(wrangler(&src, &dir, &env, &["containers", "images", "delete", &format!("{name}:{tag}")], None).map(|_| format!("image {name}:{tag}")));
+                note(wrangler(src, dir, env, &["containers", "images", "delete", &format!("{name}:{tag}")], None).map(|_| format!("image {name}:{tag}")));
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     match first_err {
         Some(e) => Err(e),
-        None => {
-            store.clear_relay().map_err(|e| e.to_string())?;
-            Ok(done)
-        }
+        None => Ok(done),
     }
 }
 
@@ -300,6 +336,15 @@ mod tests {
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(keys.iter().all(|k| ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "HOME", "XDG_CONFIG_HOME", "WRANGLER_SEND_METRICS", "CI", "PATH", "TMPDIR", "LANG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"].contains(k)), "{keys:?}");
         assert!(env.contains(&("HOME".into(), "/scratch/home".into())));
+        assert!(env.contains(&("DOCKER_CONFIG".into(), "/scratch/home/.docker".into())), "never the user's own Docker credential store");
+    }
+
+    #[test]
+    fn the_scratch_docker_config_has_no_credential_helper_and_finds_buildx() {
+        let c = docker_config_json(Some(Path::new("/Users/ada")));
+        assert!(c.get("credsStore").is_none() && c.get("credHelpers").is_none());
+        assert!(c["auths"].as_object().is_some_and(|a| !a.is_empty()), "a non-empty auths keeps Docker off its default helper");
+        assert_eq!(c["cliPluginsExtraDirs"][0], "/Users/ada/.docker/cli-plugins");
     }
 
     #[test]
