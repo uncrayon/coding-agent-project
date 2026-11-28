@@ -123,7 +123,7 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
       </div>
       <div class="chips">
         {workspaces.map((w) => (
-          <button key={w.provider} type="button" class={`chip mono ${w.ready ? "" : "dim"}`} data-testid="machine-workspace" data-provider={w.provider} onClick={() => setDetail(detail === w.provider ? null : w.provider)}>
+          <button key={w.provider} type="button" class={`chip mono control-compact ${w.ready ? "" : "dim"}`} data-testid="machine-workspace" data-provider={w.provider} onClick={() => setDetail(detail === w.provider ? null : w.provider)}>
             {w.provider}
           </button>
         ))}

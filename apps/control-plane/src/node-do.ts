@@ -17,6 +17,7 @@ import {
 import { DurableObject } from "cloudflare:workers";
 import { config, session, swarm, user, type Env } from "./env.ts";
 import { fail, iso, Meta, migrate, ulid, type Failure } from "./util.ts";
+import { loginsOffFor, speaksLogin } from "./logins.ts";
 
 const SCHEMA = [
   ["CREATE TABLE delivery(session TEXT PRIMARY KEY, acked_seq INTEGER, in_flight_seq INTEGER)"],
@@ -177,7 +178,7 @@ export class NodeDO extends DurableObject<Env> {
     const leases = caps.features?.includes("leases") ? { budget_leases: true } : {};
     this.send(ws, { t: "welcome", protocol: PROTOCOL_VERSION, node: f.node, server_time: iso(), ...(await this.whereAmI(caps)), ...updates, ...leases });
     this.meta.set("welcomed", this.meta.get("socket")!);
-    if (caps.features?.includes("logins")) this.send(ws, { t: "logins_off", providers: config(this.env).loginsOff });
+    if (caps.features?.includes("logins")) this.send(ws, { t: "logins_off", providers: loginsOffFor(config(this.env).loginsOff, caps.features) });
     this.sql.exec("UPDATE delivery SET in_flight_seq = NULL");
     const sessions = await user(this.env).nodeSessions(f.node);
     for (const s of sessions) this.sql.exec("INSERT OR IGNORE INTO delivery(session, acked_seq, in_flight_seq) VALUES (?, 0, NULL)", s);
@@ -242,7 +243,7 @@ export class NodeDO extends DurableObject<Env> {
     const ws = this.welcomed();
     const status = this.status();
     if (!ws || !status.online) return fail(503, { error: "node_offline" });
-    if (!status.capabilities?.features?.includes("logins")) return fail(409, { error: "login_unavailable", provider: req.provider, why: "node_too_old" });
+    if (!speaksLogin(status.capabilities?.features, req.provider)) return fail(409, { error: "login_unavailable", provider: req.provider, why: "node_too_old" });
     const call = ulid() as LoginCallId;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const answer = new Promise<SetLoginOutcome | Failure>((settle) => {

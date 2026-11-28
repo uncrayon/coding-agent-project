@@ -125,15 +125,21 @@ enum AdminRoute {
     Cancel,
     SignOut,
     StopUnsandboxed,
+    ClaudeCheck,
+    ClaudeSignIn,
+    ClaudeSignOut,
 }
 
-const ADMIN_ROUTES: [(&str, Method, AdminRoute); 6] = [
+const ADMIN_ROUTES: [(&str, Method, AdminRoute); 9] = [
     ("/admin/logins/status", Method::GET, AdminRoute::Status),
     ("/admin/logins/chatgpt/check", Method::POST, AdminRoute::Check),
     ("/admin/logins/chatgpt/sign-in", Method::POST, AdminRoute::SignIn),
     ("/admin/logins/chatgpt/cancel", Method::POST, AdminRoute::Cancel),
     ("/admin/logins/chatgpt/sign-out", Method::POST, AdminRoute::SignOut),
     ("/admin/logins/stop-unsandboxed", Method::POST, AdminRoute::StopUnsandboxed),
+    ("/admin/logins/claude/check", Method::POST, AdminRoute::ClaudeCheck),
+    ("/admin/logins/claude/sign-in", Method::POST, AdminRoute::ClaudeSignIn),
+    ("/admin/logins/claude/sign-out", Method::POST, AdminRoute::ClaudeSignOut),
 ];
 
 /// Every admin path with its method.
@@ -265,6 +271,15 @@ async fn admin(ctx: &Ctx, parts: &http::request::Parts, body: Incoming) -> Respo
         },
         AdminRoute::SignIn => sign_in(logins.clone(), body["consent_background_use"] == Value::Bool(true)).await,
         AdminRoute::StopUnsandboxed => json(serde_json::json!({ "stopped": logins.stop_unsandboxed().await })),
+        AdminRoute::ClaudeCheck => {
+            let state = logins.check(alethio_protocol::LoginProvider::Anthropic).await;
+            json(serde_json::json!({ "provider": "anthropic", "state": state }))
+        }
+        AdminRoute::ClaudeSignIn => match logins.claude_sign_in().await {
+            Ok(()) => json(serde_json::json!({ "step": "terminal_opened" })),
+            Err(why) => json_response(StatusCode::CONFLICT, &serde_json::json!({ "refused": refusal_name(why) })),
+        },
+        AdminRoute::ClaudeSignOut => json(serde_json::to_value(logins.claude_sign_out().await).expect("an outcome serializes")),
     }
 }
 

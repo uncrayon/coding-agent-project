@@ -255,6 +255,83 @@ mod policy {
         assert!(env(&dsh.unwrap(), "DEEPSEEK_BASE_URL").is_none());
     }
 
+    const CLAUDE: Resolved = Resolved::Login(LoginProvider::Anthropic);
+
+    /// A Claude-plan launch on a node whose own HOME is `/Users/me`, at `floor`.
+    fn claude_plan(model: &str, floor: ApprovalFloor, wt: &Path) -> Result<Launch, LaunchRefusal> {
+        let token = SessionToken::mint();
+        let h = HarnessId::parse("claude-code").unwrap();
+        let env_with_home = |k: &str| if k == "HOME" { Some("/Users/me".to_string()) } else { node_env(k) };
+        let input = LaunchInput {
+            harness: &h,
+            model,
+            effort: None,
+            source: CLAUDE,
+            paths: &paths(),
+            home: Path::new("/home/s"),
+            cwd: wt,
+            local: "http://127.0.0.1:4321",
+            token: &token,
+            proxy_env: ProxyEnv::Drop,
+            node_env: &env_with_home,
+            floor,
+            context_window: None,
+            sandboxed: false,
+            plan_models: &[],
+        };
+        launch(&input)
+    }
+
+    /// docs/CLAUDE-PLAN-LOGIN.md §7.4: the user's own `claude` with its own login, nothing of ours.
+    #[test]
+    fn a_claude_plan_session_runs_the_users_claude_with_no_gateway_and_no_credential() {
+        let wt = tempfile::tempdir().unwrap();
+        let l = claude_plan("sonnet", ApprovalFloor::None, wt.path()).unwrap();
+        assert_eq!(env(&l, "HOME").as_deref(), Some("/Users/me"), "the real home, where Claude Code's own login is found");
+        assert_eq!(l.spec.env.iter().filter(|(k, _)| k == "HOME").count(), 1);
+        assert_eq!(env(&l, "CLAUDE_CODE_EXECUTABLE").as_deref(), Some("/opt/claude"));
+        assert_eq!(env(&l, "ANTHROPIC_MODEL").as_deref(), Some("sonnet"));
+        for k in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "DEEPSEEK_API_KEY", "ALETHIO_NODE_TOKEN"] {
+            assert!(env(&l, k).is_none(), "{k} is not set");
+        }
+        assert!(l.spec.env.iter().all(|(_, v)| !v.contains("alt_") && v != "leak"), "no session token and no node secret in the env");
+        assert!(!l.spec.args.iter().any(|a| a == alethio_node::launch::HIDE_CLAUDE_AUTH), "the plan session is the one that may bill the plan");
+        assert!(l.home_files.is_empty(), "nothing is written into the user's Claude Code settings");
+        let options = &l.acp.meta.as_ref().unwrap()["claudeCode"]["options"];
+        assert_eq!(options["settingSources"], serde_json::json!(["user"]), "the worktree's settings, which could redirect the plan's credential, are not loaded");
+        assert_eq!(options["strictMcpConfig"], serde_json::json!(true));
+        assert!(options["settings"]["permissions"].is_object(), "the approval rules go in inline");
+        let per_tool = claude_plan("opus", ApprovalFloor::PerTool, wt.path()).unwrap();
+        assert_eq!(per_tool.acp.meta.as_ref().unwrap()["claudeCode"]["options"]["settings"]["permissions"]["ask"], serde_json::json!(["Bash", "Edit", "Write", "WebFetch"]));
+    }
+
+    #[test]
+    fn a_gateway_claude_code_session_refuses_to_bill_a_claude_plan() {
+        let wt = tempfile::tempdir().unwrap();
+        let l = run("claude-code", None, wt.path(), ProxyEnv::Keep).0.unwrap();
+        assert!(l.spec.args.iter().any(|a| a == alethio_node::launch::HIDE_CLAUDE_AUTH), "{:?}", l.spec.args);
+        assert_eq!(env(&l, "HOME").as_deref(), Some("/home/s"));
+    }
+
+    /// Even past `auth::check`, a profile launches only on its own provider's login.
+    #[test]
+    fn no_harness_but_claude_code_launches_on_the_claude_login_and_claude_code_launches_on_no_other() {
+        let wt = tempfile::tempdir().unwrap();
+        for harness in ["codex", "pi", "dsh"] {
+            let (r, _) = run_from(harness, None, wt.path(), ProxyEnv::Keep, CLAUDE);
+            assert_eq!(r.unwrap_err(), LaunchRefusal::NoLoginProfile(LoginProvider::Anthropic), "{harness}");
+        }
+        let (r, _) = run_from("claude-code", None, wt.path(), ProxyEnv::Keep, OPENAI);
+        assert_eq!(r.unwrap_err(), LaunchRefusal::NoLoginProfile(LoginProvider::Openai));
+        assert_eq!(LaunchRefusal::NoLoginProfile(LoginProvider::Anthropic).to_string(), "no_login_profile anthropic");
+    }
+
+    #[test]
+    fn a_claude_plan_grant_is_hub_only() {
+        let g = auth::grant(session(), HarnessId::parse("claude-code").unwrap(), CLAUDE, "sonnet", &listed(&["sonnet"]));
+        assert_eq!((g.route, g.models.len()), (TokenRoute::HubOnly, 0));
+    }
+
     #[test]
     fn the_token_route_is_plan_for_a_plan_session_and_gateway_otherwise() {
         let harness = HarnessId::parse("codex").unwrap();
@@ -550,6 +627,34 @@ mod lifecycle {
                 assert_eq!(r.sup.unsandboxed_live(), 0);
                 r.sup.handle_job(b.clone(), Job::Cancel).await;
                 hb.await.unwrap();
+            }
+
+            /// docs/CLAUDE-PLAN-LOGIN.md §7.4: the plan session has the real home, so a container
+            /// (which would mount it) is refused even with no login putting launches under the profile.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_claude_plan_session_is_refused_in_a_container_workspace() {
+                let r = sandboxed::rig("lifecycle-claude-container", false).await;
+                let claude = ModelSource::Login { provider: LoginProvider::Anthropic };
+                let repo = RepoRef::Container { node: r.node.clone(), name: "box".into() };
+                let start = Start { harness: HarnessId::parse("claude-code").unwrap(), model: "sonnet".into(), source: claude, ..plan("hi", repo, None) };
+                let (s, h) = r.launch(start);
+                h.await.unwrap();
+                assert_eq!(r.last_status(&s).detail.as_deref(), Some("login_unavailable forbidden_by_policy"));
+                assert!(!has_event(&r, &s, "compiled"), "nothing launched");
+            }
+
+            /// docs/CLAUDE-PLAN-LOGIN.md §7.7: Claude Code's own login needs the keychain the
+            /// profile denies, so no Claude-plan session starts while launches take the profile.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_claude_plan_session_is_refused_while_a_login_puts_launches_under_the_profile() {
+                let r = sandboxed::rig("lifecycle-claude-excluded", true).await;
+                let claude = ModelSource::Login { provider: LoginProvider::Anthropic };
+                let start = Start { harness: HarnessId::parse("claude-code").unwrap(), model: "sonnet".into(), source: claude, ..plan("hi", r.scratch(), None) };
+                let (s, h) = r.launch(start);
+                h.await.unwrap();
+                assert_eq!(r.last_status(&s).detail.as_deref(), Some("login_unavailable excludes_other_login"));
+                assert_eq!((r.sup.login_live(LoginProvider::Anthropic), r.sup.unsandboxed_live()), (0, 0), "nothing registered");
+                assert!(!has_event(&r, &s, "compiled"), "nothing launched");
             }
 
             #[tokio::test(flavor = "multi_thread")]

@@ -39,14 +39,14 @@ for (const [name, fn] of tests) {
   const ctx = {
     base,
     facts,
-    labels: { openai: policy.labels.openai },
+    labels: { openai: policy.labels.openai, anthropic: policy.labels.anthropic },
     page: async (path = "", holdStatus = false) => {
       const page = await context.newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(String(e)));
       page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
       page.errors = errors;
-      await page.addInitScript(mockIpc, { labels: { openai: policy.labels.openai }, holdStatus });
+      await page.addInitScript(mockIpc, { labels: { openai: policy.labels.openai, anthropic: policy.labels.anthropic }, holdStatus });
       await page.goto(`${base}${path}`);
       return page;
     },

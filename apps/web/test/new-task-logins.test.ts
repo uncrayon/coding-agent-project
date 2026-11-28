@@ -170,3 +170,49 @@ test("the body carries the source", async () => {
   assert.equal(await refused.page.getByRole("alert").textContent(), "Not signed in on laptop", "a 409 at create shows the same words as a refused start");
   await refused.close();
 });
+
+const CLAUDE_PLAN = { kind: "login", provider: "anthropic" };
+const claudeOffer = (state: LoginState = "signed_in") => ({ provider: "anthropic" as const, state, models: state === "signed_in" ? ["opus", "sonnet", "haiku"] : [] });
+
+test("only Claude Code shows the Claude plan group", async () => {
+  const s = await newTask({ nodes: [node({ logins: { ...signedIn(), "claude-code": [claudeOffer()] } })] });
+  for (const h of ["codex", "pi", "dsh"]) {
+    await s.page.locator(`[data-testid=pick-harness] [data-value=${h}]`).click();
+    assert.equal(await group(s.page, "anthropic").count(), 0, `${h} never offers Claude-plan models`);
+  }
+  await s.page.locator("[data-testid=pick-harness] [data-value=claude-code]").click();
+  assert.equal(await group(s.page, "anthropic").locator(".group-title").textContent(), "Your Claude plan");
+  assert.equal(await group(s.page, "anthropic").getByTestId("model-group-note").textContent(), "Using Claude plan");
+  assert.deepEqual(await chips(s.page, "anthropic"), ["opus", "sonnet", "haiku"]);
+  assert.equal(await group(s.page, "openai").count(), 0, "and no ChatGPT plan on Claude Code");
+  await s.close();
+});
+
+test("a Claude-plan task sends the anthropic source with Claude Code, after the first-use notice", async () => {
+  const s = await newTask({ nodes: [node({ logins: { "claude-code": [claudeOffer()] } })] });
+  await s.page.locator("[data-testid=pick-harness] [data-value=claude-code]").click();
+  await group(s.page, "anthropic").locator("[data-value=sonnet]").click();
+  await start(s.page);
+  const box = s.page.getByTestId("login-first-use");
+  await box.waitFor();
+  assert.equal(await box.locator("h3").textContent(), "You're using your Claude plan");
+  await s.page.getByTestId("login-first-use-confirm").click();
+  await s.page.getByRole("alert").waitFor();
+  const body = created(s.seen)[0]!.body as Record<string, unknown>;
+  assert.deepEqual([body.source, body.model, body.harness], [CLAUDE_PLAN, "sonnet", "claude-code"]);
+  await s.close();
+
+  const out = await newTask({ nodes: [node({ logins: { "claude-code": [claudeOffer("signed_out")] } })] });
+  await out.page.locator("[data-testid=pick-harness] [data-value=claude-code]").click();
+  assert.equal(await group(out.page, "anthropic").getAttribute("data-enabled"), "false");
+  assert.equal(await group(out.page, "anthropic").locator("[data-value]").count(), 0, "signed out offers no chip");
+  await out.close();
+
+  const excluded = await newTask({ nodes: [node({ logins: { "claude-code": [claudeOffer()] } })], reply: { [CREATE]: { status: 409, body: { error: "login_unavailable", provider: "anthropic", why: "excludes_other_login" } } } });
+  await set(excluded.page, "alethio.first-use.anthropic", "1");
+  await excluded.page.locator("[data-testid=pick-harness] [data-value=claude-code]").click();
+  await group(excluded.page, "anthropic").locator("[data-value=opus]").click();
+  await start(excluded.page);
+  assert.match((await excluded.page.getByRole("alert").textContent())!, /Claude plan sessions cannot run while the ChatGPT sign-in is on/);
+  await excluded.close();
+});

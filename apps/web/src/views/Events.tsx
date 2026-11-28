@@ -51,8 +51,8 @@ export function EventsScreen({ ulid, nav, onUnauthorized }: { ulid: string; nav:
         <div class="event-types" role="group" aria-label="Event type">
           {["all", ...types].map((t) => <button key={t} type="button" class="event-filter" data-testid="events-type" aria-pressed={type === t} onClick={() => setType(t)}>{t}</button>)}
         </div>
-        <label class="event-actor"><span class="filter-label">ACTOR</span><select aria-label="Actor" data-testid="events-actor" value={actor} onChange={(e) => setActor(e.currentTarget.value)}><option value="all">All actors ({actors.length})</option>{actors.map((a) => <option key={a} value={a}>{a}</option>)}</select></label>
-        <input type="search" aria-label="Filter payloads" data-testid="events-search" placeholder="Filter payloads" value={search} onInput={(e) => setSearch(e.currentTarget.value)} />
+        <label class="event-actor"><span class="filter-label">ACTOR</span><select class="filter-field" aria-label="Actor" data-testid="events-actor" value={actor} onChange={(e) => setActor(e.currentTarget.value)}><option value="all">All actors ({actors.length})</option>{actors.map((a) => <option key={a} value={a}>{a}</option>)}</select></label>
+        <input type="search" class="filter-field" aria-label="Filter payloads" data-testid="events-search" placeholder="Filter payloads" value={search} onInput={(e) => setSearch(e.currentTarget.value)} />
       </div>
       {ended && ended !== "unauthorized" && <p class="stream-error" role="alert">{ended === "unreachable" ? <>Can't reach the control plane. <button class="btn secondary" data-testid="events-retry" onClick={retry}>Retry</button></> : ended === "not_found" ? "Session not found." : "You cannot read this session."}</p>}
       {state.error && <p class="stream-error" role="alert">{state.error}</p>}

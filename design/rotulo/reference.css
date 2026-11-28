@@ -108,3 +108,13 @@ footer { padding: 16px 0; }
   .spec dd + dt { margin-top: 12px; }
   th,td { padding: 8px; }
 }
+/* Engrane icon samples: the icon set drawn with each preset's resolved colours. */
+.engrane-kit { padding: 0 12px 12px; }
+.engrane-kit .eyebrow { margin: 12px 0 6px; }
+.engrane-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.engrane-ground { display: inline-flex; align-items: center; gap: 14px; padding: 11px 14px; border: 1px solid var(--line); }
+.engrane-ground.classic { background: var(--card); color: var(--ink); --icon-flap: var(--card); }
+.engrane-cell { display: inline-grid; place-items: center; width: 44px; height: 44px; }
+.engrane-button { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px; border: 1px solid; font-size: .8125rem; }
+.engrane-button > span { display: inline-flex; }
+.engrane svg { flex: none; }

@@ -174,6 +174,15 @@ pub async fn chatgpt_sign_out<R: Runtime>(window: WebviewWindow<R>, core: Core<'
     blocking(move || core.logins().sign_out(&req)).await?
 }
 
+/// Opens Terminal on the user's own `claude auth login`; answers once Terminal opened. The node
+/// then follows Claude Code's status, which the window reads on its usual poll.
+#[tauri::command]
+pub async fn claude_sign_in<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>) -> Result<SignInReply, String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    blocking(move || core.logins().claude_sign_in()).await
+}
+
 /// "Stop them" for sessions launched before any login was on.
 #[tauri::command]
 pub async fn stop_unsandboxed<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>) -> Result<(), String> {
@@ -226,6 +235,7 @@ macro_rules! setup_commands {
             $crate::ipc::chatgpt_sign_in,
             $crate::ipc::chatgpt_cancel,
             $crate::ipc::chatgpt_sign_out,
+            $crate::ipc::claude_sign_in,
             $crate::ipc::stop_unsandboxed,
             $crate::ipc::login_labels,
             $crate::ipc::open_link,
@@ -262,6 +272,7 @@ mod tests {
         ("set_login", r#"{"req":{"provider":"openai","action":{"kind":"check"}}}"#),
         ("logins_check", "{}"),
         ("chatgpt_sign_in", r#"{"req":{"consent_background_use":true}}"#),
+        ("claude_sign_in", "{}"),
         ("chatgpt_cancel", "{}"),
         ("chatgpt_sign_out", r#"{"req":{"forget_registration":false,"without_revoking":false}}"#),
         ("stop_unsandboxed", "{}"),
@@ -500,7 +511,7 @@ mod tests {
     /// A capability that grants the commands to every window and to the PWA's origin: with it
     /// the ACL no longer refuses, so what refuses is the guard.
     const WIDENED: &str = r#"{"identifier":"widened","windows":["*"],"webviews":["*"],"remote":{"urls":["http://127.0.0.1:*","cp://localhost/*"]},
-        "permissions":["allow-desktop-status","allow-set-provider-key","allow-delete-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-finish-onboarding","allow-open-app-settings","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-stop-unsandboxed","allow-login-labels","allow-open-link","allow-cloudflare"]}"#;
+        "permissions":["allow-desktop-status","allow-set-provider-key","allow-delete-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-finish-onboarding","allow-open-app-settings","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-claude-sign-in","allow-stop-unsandboxed","allow-login-labels","allow-open-link","allow-cloudflare"]}"#;
 
     #[test]
     fn every_native_command_rejects_remote_content_even_with_a_widened_capability() {

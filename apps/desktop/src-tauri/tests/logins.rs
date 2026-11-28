@@ -250,3 +250,49 @@ fn the_labels_the_window_gets_are_the_policys_and_include_the_manage_url() {
     assert_eq!(l["openai"]["manage_url"], "https://chatgpt.com/settings/usage");
     assert_eq!(l["openai"]["button"], "Continue with ChatGPT");
 }
+
+/// docs/CLAUDE-PLAN-LOGIN.md §7.3: the shell only asks the node, which runs the user's `claude`.
+#[test]
+fn the_claude_login_goes_through_the_nodes_claude_commands_and_opens_no_browser() {
+    let f = fixture();
+    let app = f.app();
+    let opened = with_opener(&app);
+    assert_eq!(app.logins().claude_sign_in(), SignInReply::Done, "Terminal opened");
+    assert_eq!(app.logins().set_login(LoginProvider::Anthropic, LoginAction::Check).unwrap(), SetLoginOutcome::Ok { revoke_failed: false });
+    assert_eq!(app.logins().set_login(LoginProvider::Anthropic, LoginAction::SignOut).unwrap(), SetLoginOutcome::Ok { revoke_failed: false });
+    let data = app.dirs.node.display();
+    assert_eq!(argv(&f), [format!("claude sign-in --data {data}"), format!("check claude --data {data}"), format!("claude sign-out --data {data}")]);
+    assert!(opened.lock().unwrap().is_empty(), "the shell opens no URL for it");
+    std::fs::write(f.fake("claude-sign-in-refused"), "{\"refused\":\"no_sandbox\"}\n").unwrap();
+    assert_eq!(app.logins().claude_sign_in(), SignInReply::Refused { why: "no_sandbox".into() });
+    std::fs::write(f.fake("node-down"), "").unwrap();
+    assert_eq!(app.logins().claude_sign_in(), SignInReply::NodeNotRunning);
+}
+
+#[test]
+fn the_claude_row_lists_only_claude_code() {
+    let f = fixture();
+    std::fs::write(
+        f.fake("logins-status"),
+        r#"{"storage":"none","any_on":false,"logins":[{"provider":"openai","state":"signed_out","off":false,"sign_out_offered":false,"unsandboxed_live":0},{"provider":"anthropic","state":"signed_in","off":false,"sign_out_offered":true,"unsandboxed_live":0}]}"#,
+    )
+    .unwrap();
+    let app = f.app();
+    app.status.update(|s| s.harnesses = vec![harness("codex", "ready"), harness("pi", "ready"), harness("dsh", "ready"), harness("claude-code", "ready")]);
+    let l = app.desktop_status(product()).logins;
+    let claude = l.iter().find(|v| v.provider == LoginProvider::Anthropic).expect("a Claude row");
+    assert_eq!(claude.used_by.iter().map(|h| h.as_str()).collect::<Vec<_>>(), ["claude-code"]);
+    let chatgpt = l.iter().find(|v| v.provider == LoginProvider::Openai).unwrap();
+    assert!(!chatgpt.used_by.iter().any(|h| h.as_str() == "claude-code"));
+    assert_eq!(alethio_desktop::logins::labels()["anthropic"]["group"], "Your Claude plan");
+}
+
+#[test]
+fn manage_claude_opens_the_policys_claude_usage_page_and_nothing_else() {
+    let f = fixture();
+    let app = f.app();
+    let opened = with_opener(&app);
+    app.logins().open_link(Link::ManageClaude).unwrap();
+    assert_eq!(*opened.lock().unwrap(), ["https://claude.ai/settings/usage"]);
+    assert!(!alethio_desktop::logins::link_allowed("https://claude.ai/login", alethio_desktop::logins::MANAGE_URL));
+}

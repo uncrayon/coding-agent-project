@@ -402,9 +402,98 @@ function signOutPanel(l, view) {
   );
 }
 
+// The Claude login (docs/CLAUDE-PLAN-LOGIN.md §7): Claude Code's own sign-in. The window never
+// signs in itself: Sign in asks the node to open Terminal on the user's own `claude auth login`,
+// Check rereads Claude Code's status, and Sign out runs the user's own `claude auth logout`.
+async function claudeSignIn(l) {
+  if (ui.loginAction.kind === "running") return;
+  const u = lui(l.provider);
+  u.failure = null;
+  ui.loginAction = { kind: "running" };
+  $("login-error").textContent = "";
+  render();
+  try {
+    const r = await invoke("claude_sign_in");
+    if (r.t === "done") u.terminal = true;
+    else if (r.t === "node_not_running") u.failure = { why: "node_not_running" };
+    else u.failure = { why: r.why };
+  } catch (e) {
+    $("login-error").textContent = errorText(e);
+  } finally {
+    ui.loginAction = { kind: "idle" };
+    await poll();
+  }
+  render();
+}
+
+async function claudeSignOut(l) {
+  const u = lui(l.provider);
+  u.confirmOut = null;
+  u.terminal = false;
+  await loginAct("set_login", { req: { provider: l.provider, action: { kind: "sign_out" } } });
+  render();
+}
+
+function claudeRow(l, L) {
+  const u = lui(l.provider);
+  const view = l.state === "unavailable" && l.used_by.length === 0 ? "no_claude" : l.state;
+  if (view === "signed_in") u.terminal = false;
+  const t = (id) => `login-${l.provider}-${id}`;
+  const btn = (id, label, fn, cls) => h("button", { "data-testid": t(id), class: cls ?? "small", disabled: ui.loginAction.kind === "running", on: { click: fn } }, label);
+  const check = () => btn("check", L.check, () => loginAct("set_login", { req: { provider: l.provider, action: { kind: "check" } } }));
+  const signIn = () => btn("sign-in", L.button, () => claudeSignIn(l), "primary");
+  const manage = () => btn("manage", L.manage, () => loginAct("open_link", { req: { link: "manage_claude" } }), "link");
+  const used = list(l.used_by.map((id) => harnessNames[id] ?? id));
+  const chatgptOn = (status?.logins ?? []).some((o) => o.provider === "openai" && o.sign_out_offered);
+  const body = [];
+  const say = (text, attrs) => body.push(h("p", attrs ?? {}, text));
+  if (u.failure) say(u.failure.why === "node_not_running" ? "This computer's node is still starting. Try again in a moment." : `Terminal did not open (${u.failure.why}).`, { class: "warn", role: "alert", "data-testid": t("failure"), "data-why": u.failure.why });
+  switch (view) {
+    case "signed_in":
+      say(fill(L.signed_in, { used_by: used }));
+      if (chatgptOn) say(L.excludes_other_login, { class: "warn", "data-testid": t("excluded") });
+      body.push(h("div", { class: "actions" }, manage(), check()));
+      break;
+    case "signed_out":
+    case "expired":
+    case "not_eligible":
+      say(view === "signed_out" ? L.intro : L[view], { "data-testid": t("say") });
+      if (u.terminal) say(L.sign_in_note, { class: "note", "data-testid": t("terminal") });
+      body.push(h("div", { class: "actions" }, signIn(), check()));
+      break;
+    case "no_claude":
+      say(L.no_claude);
+      body.push(h("div", { class: "actions" }, check()));
+      break;
+    case "unavailable":
+      say(L.unavailable);
+      body.push(h("div", { class: "actions" }, check()));
+      break;
+    case "no_sandbox":
+      say("Not available on Linux yet.");
+      break;
+    default:
+      say(L.unavailable);
+  }
+  if (view !== "no_sandbox" && l.sign_out_offered) {
+    if (u.confirmOut) {
+      body.push(
+        h(
+          "div",
+          { class: "confirm", "data-testid": t("sign-out-panel") },
+          h("p", {}, L.sign_out_note),
+          h("div", { class: "row" }, h("button", { "data-testid": t("sign-out-confirm"), on: { click: () => claudeSignOut(l) } }, L.sign_out), h("button", { "data-testid": t("sign-out-cancel"), on: { click: () => ((u.confirmOut = null), render()) } }, "Cancel")),
+        ),
+      );
+    } else body.push(h("div", { class: "actions" }, btn("sign-out", "Sign out", () => ((u.confirmOut = { forget: false }), render()))));
+  }
+  return h("div", { class: "login", "data-testid": `login-${l.provider}`, "data-state": l.state, "data-view": view }, h("h3", {}, h("span", { class: "dot" }), L.title), body);
+}
+
 function loginRow(l) {
   const L = loginLabels?.[l.provider];
   if (!L) return null;
+  if (l.provider === "anthropic") return claudeRow(l, L);
   const u = lui(l.provider);
   const view = loginViewName(l);
   const t = (id) => `login-${l.provider}-${id}`;

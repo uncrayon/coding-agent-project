@@ -34,7 +34,6 @@ impl std::fmt::Debug for SessionToken {
     }
 }
 
-/// Phase 2 adds `HubOnly` (a Claude-login session's token, which buys no model call).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenRoute {
     /// The grant's model is a keyed gateway route.
@@ -42,6 +41,9 @@ pub enum TokenRoute {
     /// A ChatGPT-plan session: the grant names the session's plan model and the harness's
     /// helper models. It buys calls only while the session has a turn running (M5.2 §1.8).
     Plan,
+    /// A Claude-plan session: its `claude` reaches Anthropic with its own login, so the token
+    /// reaches only the hub. Every gateway model call and listing on it is refused.
+    HubOnly,
 }
 
 #[derive(Clone, Debug, PartialEq)]

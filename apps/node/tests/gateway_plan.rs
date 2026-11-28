@@ -530,6 +530,30 @@ mod routes {
         assert_eq!(r.calls(&session, 2).await.iter().map(|c| c.outcome).collect::<Vec<_>>(), [ModelCallOutcome::RejectedScope, ModelCallOutcome::RejectedScope]);
     }
 
+    /// docs/CLAUDE-PLAN-LOGIN.md §7.4 and §7.6: a Claude-plan session's token reaches the hub only.
+    #[tokio::test]
+    async fn a_claude_plan_token_buys_no_model_call_on_any_route() {
+        let r = rig("claude-hub-only", &["gpt-5.5", "gpt-6-sol"], true).await;
+        let session = new_session();
+        let grant = Grant { session: session.clone(), harness: HarnessId::parse("claude-code").unwrap(), route: TokenRoute::HubOnly, models: vec![] };
+        let token = r.tokens.mint(grant).expose().to_string();
+        r.tokens.set_turn_active(&session, 1, true);
+        for model in ["gpt-5.5", "deepseek-flash", "sonnet", "no-such-model"] {
+            let (status, body) = status_and_body(r.post(&token, &plan_req(model)).await).await;
+            assert_eq!((status, body["error"]["type"].clone()), (403, json!("model_out_of_scope")), "{model} on the Responses wire");
+        }
+        let messages = json!({"model": "sonnet", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+        let resp = Rig::client().post(format!("{}/anthropic/v1/messages", r.url)).bearer_auth(&token).json(&messages).send().await.unwrap();
+        let (status, body) = status_and_body(resp).await;
+        assert_eq!((status, body["error"]["type"].clone()), (403, json!("model_out_of_scope")), "the Anthropic wire");
+        for path in ["/openai/v1/models", "/anthropic/v1/models"] {
+            let (status, listed) = status_and_body(r.get(Some(&token), path).await).await;
+            assert_eq!((status, listed["data"].clone()), (200, json!([])), "{path} lists nothing");
+        }
+        assert_eq!((r.responses().len(), r.keyed_hits.load(Ordering::SeqCst)), (0, 0), "no upstream saw a call");
+        assert!(r.calls(&session, 5).await.iter().all(|c| c.outcome == ModelCallOutcome::RejectedScope));
+    }
+
     #[tokio::test]
     async fn a_gateway_without_set_plan_resolves_no_plan_model() {
         let r = rig("plan-unset", &["gpt-5.5"], false).await;

@@ -54,10 +54,11 @@ const USAGE: &str = "usage:
   alethio-node repo push <repo> --dir <git dir> [--trunk main] --data <dir>
   alethio-node repo clone <repo> <dest> --data <dir>
   alethio-node logins status [--json] --data <dir>
-  alethio-node logins check [chatgpt] --data <dir>
+  alethio-node logins check [chatgpt|claude] --data <dir>
   alethio-node logins chatgpt sign-in --consent-background-use --data <dir>
   alethio-node logins chatgpt cancel --data <dir>
   alethio-node logins chatgpt sign-out [--forget-registration] [--without-revoking] [--offline] --data <dir>
+  alethio-node logins claude sign-in|sign-out --data <dir>
   alethio-node logins stop-unsandboxed --data <dir>
   alethio-node cloudflare <status|connect|disconnect|limits|setup|machine|teardown|adopt> --data <dir>
   alethio-node guard --parent <pid> --grace-ms <n> [--keep-fd <n>] -- <program> <args…>
@@ -254,7 +255,9 @@ async fn serve(args: Args) -> Result<ExitCode> {
         Sandboxing::Present(Err(why)) => eprintln!("serve: no sandbox: {why}"),
         Sandboxing::Absent => eprintln!("serve: no sandbox on this OS"),
     }
-    let logins = Logins::new(broker.clone(), sandbox.clone(), &data.join("node.sqlite"), plan);
+    let claude_bin = (paths.claude_bin != Path::new("none")).then(|| paths.claude_bin.clone());
+    let claude = alethio_node::logins::claude::ClaudeLogin::new(claude_bin, &|k| std::env::var(k).ok(), &data.join("run"), Box::new(alethio_node::logins::claude::open_terminal));
+    let logins = Logins::new(broker.clone(), claude, sandbox.clone(), &data.join("node.sqlite"), plan);
     let current_cp: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(id.cp_url.clone()));
     let upstream = alethio_node::gitproxy::GitUpstream { current: current_cp.clone(), node_token: id.token.clone() };
     if args.flag("--status-lines") {
@@ -611,7 +614,7 @@ fn print_sign_out(outcome: &SetLoginOutcome) -> Result<ExitCode> {
             ExitCode::SUCCESS
         }
         SetLoginOutcome::Refused { why } => {
-            eprintln!("alethio-node: chatgpt sign-out refused: {}", alethio_node::logins::refusal_name(*why));
+            eprintln!("alethio-node: sign-out refused: {}", alethio_node::logins::refusal_name(*why));
             ExitCode::FAILURE
         }
     })
@@ -628,7 +631,7 @@ async fn offline_sign_out(args: &Args, data: &Path, o: SignOutOpts) -> Result<Ex
     let plan: &'static PlanConfig = Box::leak(Box::new(plan_config(&hooks)?));
     let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.to_path_buf() }, Box::new(Keychain::default()), plan, Arc::default(), hooks.openai()));
     broker.start().await;
-    let logins = Logins::new(broker, Sandboxing::Absent, &data.join("node.sqlite"), plan);
+    let logins = Logins::new(broker, alethio_node::logins::claude::ClaudeLogin::absent(), Sandboxing::Absent, &data.join("node.sqlite"), plan);
     let mut outcome = alethio_node::logins::sign_out_outcome(logins.chatgpt_sign_out(o).await);
     if let SetLoginOutcome::Ok { revoke_failed } = &mut outcome {
         *revoke_failed |= logins.status().logins.iter().any(|l| l.detail == Some(LoginDetail::RevokeFailed));
@@ -659,6 +662,17 @@ async fn logins_cmd(args: Args) -> Result<ExitCode> {
             }
         }
         ["check"] | ["check", "chatgpt"] => println!("{}", node.call(Method::POST, "/admin/logins/chatgpt/check", none).await?.text().await?),
+        ["check", "claude"] => println!("{}", node.call(Method::POST, "/admin/logins/claude/check", none).await?.text().await?),
+        ["claude", "sign-in"] => {
+            let r = node.call(Method::POST, "/admin/logins/claude/sign-in", none).await?;
+            let refused = r.status() == 409;
+            println!("{}", r.text().await?);
+            return Ok(if refused { ExitCode::FAILURE } else { ExitCode::SUCCESS });
+        }
+        ["claude", "sign-out"] => {
+            let outcome: SetLoginOutcome = parse_json(&node.call(Method::POST, "/admin/logins/claude/sign-out", none).await?.text().await?)?;
+            return print_sign_out(&outcome);
+        }
         ["chatgpt", "cancel"] => {
             node.call(Method::POST, "/admin/logins/chatgpt/cancel", none).await?;
         }
@@ -688,7 +702,7 @@ async fn logins_cmd(args: Args) -> Result<ExitCode> {
             let done = serde_json::from_str::<serde_json::Value>(&last).is_ok_and(|v| v["step"] == "done");
             return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
-        _ => return Err(format!("usage: alethio-node logins status|check|chatgpt sign-in|cancel|sign-out|stop-unsandboxed\n{USAGE}").into()),
+        _ => return Err(format!("usage: alethio-node logins status|check [chatgpt|claude]|chatgpt sign-in|cancel|sign-out|claude sign-in|sign-out|stop-unsandboxed\n{USAGE}").into()),
     }
     Ok(ExitCode::SUCCESS)
 }

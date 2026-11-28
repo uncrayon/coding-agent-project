@@ -21,6 +21,9 @@ const FEATURES: &[(&str, Needs)] = &[
     ("endpoints", Needs::Nothing),
     ("leases", Needs::Peer),
     ("logins", Needs::Nothing),
+    // The Claude login's shapes (`anthropic`, `excludes_other_login`): a control plane sends them
+    // only to a node that names this.
+    ("logins_anthropic", Needs::Nothing),
     ("mixed_funding_v1", Needs::Peer),
     ("mirror", Needs::Flag("mirror")),
 ];
@@ -69,14 +72,14 @@ mod tests {
 
     #[test]
     fn a_verified_node_advertises_agents_endpoints_and_leases_and_mirror_only_when_asked() {
-        assert_eq!(advertised(&PeerSupport::Verified, &[]), ["agents", "capabilities", "endpoints", "leases", "logins", "mixed_funding_v1"]);
-        assert_eq!(advertised(&PeerSupport::Verified, &["mirror"]), ["agents", "capabilities", "endpoints", "leases", "logins", "mixed_funding_v1", "mirror"]);
+        assert_eq!(advertised(&PeerSupport::Verified, &[]), ["agents", "capabilities", "endpoints", "leases", "logins", "logins_anthropic", "mixed_funding_v1"]);
+        assert_eq!(advertised(&PeerSupport::Verified, &["mirror"]), ["agents", "capabilities", "endpoints", "leases", "logins", "logins_anthropic", "mixed_funding_v1", "mirror"]);
     }
 
     #[test]
     fn a_node_whose_self_test_fails_advertises_neither_agents_nor_leases() {
         let failed = PeerSupport::Unavailable("no socket table".into());
-        assert_eq!(advertised(&failed, &["mirror"]), ["capabilities", "endpoints", "logins", "mirror"]);
+        assert_eq!(advertised(&failed, &["mirror"]), ["capabilities", "endpoints", "logins", "logins_anthropic", "mirror"]);
     }
 
     #[test]

@@ -295,6 +295,7 @@ const loginRefusal = oneOf<P.LoginRefusal>([
   "unsandboxed_sessions_live",
   "already_signed_in",
   "locked",
+  "excludes_other_login",
 ]);
 const capScope = oneOf<P.CapScope>(["turn", "hour"]);
 const loginDetail = oneOf<P.LoginDetail>(["locked", "key_gone", "refresh_stopped", "backoff", "revoke_failed"]);

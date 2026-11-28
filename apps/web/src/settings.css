@@ -5,7 +5,7 @@
   background: var(--bg);
 }
 .settings-entry { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 14px; }
-.settings-entry svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.settings-entry svg { width: 22px; height: 22px; flex: none; }
 .settings-native-link { text-align: left; min-height: 40px; padding: 6px 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--ink-muted); font: inherit; cursor: pointer; }
 .settings-native-link:hover { background: var(--surface-hover); color: var(--ink); }
 .settings-navigation {
