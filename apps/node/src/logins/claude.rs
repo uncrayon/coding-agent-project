@@ -48,6 +48,8 @@ pub struct ClaudeLogin {
     state: watch::Sender<LoginState>,
     /// One `claude auth` call at a time.
     cli: Mutex<()>,
+    /// A sign-in's status poll is running; a second click starts no second one.
+    polling: std::sync::atomic::AtomicBool,
 }
 
 /// The fields of `claude auth status --json` the state needs. The rest is not read.
@@ -101,7 +103,7 @@ impl ClaudeLogin {
     /// sign-in script. The state starts `unavailable` until the first `check`.
     pub fn new(bin: Option<PathBuf>, node_env: &dyn Fn(&str) -> Option<String>, run_dir: &Path, terminal: Terminal) -> Arc<Self> {
         let env = PASS.iter().filter_map(|k| node_env(k).map(|v| (k.to_string(), v))).collect();
-        Arc::new(Self { bin, env, run_dir: run_dir.to_path_buf(), terminal, state: watch::channel(LoginState::Unavailable).0, cli: Mutex::new(()) })
+        Arc::new(Self { bin, env, run_dir: run_dir.to_path_buf(), terminal, state: watch::channel(LoginState::Unavailable).0, cli: Mutex::new(()), polling: Default::default() })
     }
 
     /// A node with no `claude`: never signed in, and nothing to run.
@@ -172,6 +174,9 @@ impl ClaudeLogin {
             return Err(LoginRefusal::Unavailable);
         }
         eprintln!("logins: claude sign-in opened in Terminal");
+        if self.polling.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
             let end = tokio::time::Instant::now() + SIGN_IN_WAIT;
@@ -180,8 +185,11 @@ impl ClaudeLogin {
                 let Some(l) = me.upgrade() else { return };
                 if l.check().await == LoginState::SignedIn {
                     eprintln!("logins: claude signed in");
-                    return;
+                    break;
                 }
+            }
+            if let Some(l) = me.upgrade() {
+                l.polling.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         });
         Ok(())

@@ -325,6 +325,8 @@ and refresher. Tokens never leave the node.
 
 **Dated note, 2026-11-11.** M5.2 builds the broker for the ChatGPT plan only (`docs/M5.2-PLAN.md`). The node holds the grant and the gateway adds the bearer, so a harness never receives a token.
 
+**Dated note, 2026-11-28.** The Claude plan is built, for Claude Code only, without a broker: the user's own `claude` signs in with Anthropic in Terminal and keeps its own credential; Alethio reads only `claude auth status` and holds nothing. Plan sessions run the user's `claude` with its real home and a hub-only token; gateway Claude Code sessions refuse to bill a plan. Decision, sources and the T3 Code comparison: `docs/CLAUDE-PLAN-LOGIN.md`.
+
 **M5 decision.** The desktop bundle carries neither the Claude Code CLI nor the Claude Agent SDK (both under Anthropic's all-rights-reserved terms); `check-bundle.mjs` refuses their paths, their licence line and any unlisted executable. With the user's own supported `claude`, the shell fetches the pinned SDK tarball from the npm registry once, checks its sha512 and assembles the claude-code tree under app-data; the user's CLI runs through the gateway with a session home.
 
 ---

@@ -159,10 +159,15 @@ Same as T3 Code, inside Alethio's login model (`login-policy.json`,
    this Mac, in Terminal too; Settings says so.
 4. **Plan launch.** A Claude Code session on `anthropic` runs the user's
    `claude` with the user's real `HOME` and no gateway variables, so Claude
-   Code uses its own login. User settings are not loaded
-   (`settingSources: ["project", "local"]`): the session's approval rules
-   come in through the SDK's `settings` option, and the user's hooks and
-   permissions stay out. The session token buys no model call
+   Code uses its own login. Only the user's own settings load
+   (`settingSources: ["user"]`, as the Phase 2 plan chose): the worktree's
+   `.claude/settings*.json` stay out, so a repository, or an agent's earlier
+   turn, cannot set `env.ANTHROPIC_BASE_URL` and send the plan's credential
+   elsewhere, nor add hooks that run with the real home. The session's
+   approval rules come in through the SDK's `settings` option, which ranks
+   above user settings. Only a host git worktree or a repo checkout may run
+   on the plan; a container, share or Dolt workspace is refused, so the real
+   home is never mounted anywhere. The session token buys no model call
    (`TokenRoute::HubOnly`); it reaches only the hub.
 5. **Gateway sessions never bill the plan.** Every gateway Claude Code
    session runs the adapter with `--hide-claude-auth`, so a plan login
@@ -182,6 +187,17 @@ Same as T3 Code, inside Alethio's login model (`login-policy.json`,
 8. **Picker.** "Your Claude plan" models (`opus`, `sonnet`, `haiku`, the
    aliases Claude Code resolves to the plan's current models) show only
    under Claude Code, and only on a node that reports the login signed in.
+
+**What the server side cannot stop.** Every refusal above covers the paths
+Alethio mediates. While no ChatGPT grant is on, sessions of other harnesses
+run unsandboxed as the user, as in M5.1, so their agents could run the
+user's `claude` themselves or read Claude Code's keychain item. Signing in
+makes that reachable. Closing it needs those sessions sandboxed whenever the
+Claude login is on (the Phase 2 nested-sandbox work).
+
+**Deploy order.** A node with this change offers `anthropic` on claude-code,
+which an older control plane rejects at parse. Ship the control plane first
+(the desktop bundle ships both together).
 
 Out of scope: Claude for any other harness, any Claude token in env
 (`CLAUDE_CODE_OAUTH_TOKEN`, `setup-token`), and Linux (the existing

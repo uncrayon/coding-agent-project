@@ -298,7 +298,7 @@ mod policy {
         assert!(!l.spec.args.iter().any(|a| a == alethio_node::launch::HIDE_CLAUDE_AUTH), "the plan session is the one that may bill the plan");
         assert!(l.home_files.is_empty(), "nothing is written into the user's Claude Code settings");
         let options = &l.acp.meta.as_ref().unwrap()["claudeCode"]["options"];
-        assert_eq!(options["settingSources"], serde_json::json!(["project", "local"]), "the user's own settings, hooks included, are not loaded");
+        assert_eq!(options["settingSources"], serde_json::json!(["user"]), "the worktree's settings, which could redirect the plan's credential, are not loaded");
         assert_eq!(options["strictMcpConfig"], serde_json::json!(true));
         assert!(options["settings"]["permissions"].is_object(), "the approval rules go in inline");
         let per_tool = claude_plan("opus", ApprovalFloor::PerTool, wt.path()).unwrap();
@@ -627,6 +627,20 @@ mod lifecycle {
                 assert_eq!(r.sup.unsandboxed_live(), 0);
                 r.sup.handle_job(b.clone(), Job::Cancel).await;
                 hb.await.unwrap();
+            }
+
+            /// docs/CLAUDE-PLAN-LOGIN.md §7.4: the plan session has the real home, so a container
+            /// (which would mount it) is refused even with no login putting launches under the profile.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_claude_plan_session_is_refused_in_a_container_workspace() {
+                let r = sandboxed::rig("lifecycle-claude-container", false).await;
+                let claude = ModelSource::Login { provider: LoginProvider::Anthropic };
+                let repo = RepoRef::Container { node: r.node.clone(), name: "box".into() };
+                let start = Start { harness: HarnessId::parse("claude-code").unwrap(), model: "sonnet".into(), source: claude, ..plan("hi", repo, None) };
+                let (s, h) = r.launch(start);
+                h.await.unwrap();
+                assert_eq!(r.last_status(&s).detail.as_deref(), Some("login_unavailable forbidden_by_policy"));
+                assert!(!has_event(&r, &s, "compiled"), "nothing launched");
             }
 
             /// docs/CLAUDE-PLAN-LOGIN.md §7.7: Claude Code's own login needs the keychain the

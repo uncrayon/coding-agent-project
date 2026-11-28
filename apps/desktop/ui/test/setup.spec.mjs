@@ -654,7 +654,7 @@ test("the Claude row signs in through Terminal, checks, and signs out with a con
   assert.equal(await showClaude(page, [login(), claude()], { claude_sign_in: { t: "done" }, set_login: { kind: "ok", revoke_failed: false } }), "signed_out");
   assert.equal(await claudeRow(page).locator("h3").innerText(), L.title);
   assert.equal(await text(page, "login-anthropic-say"), L.intro);
-  assert.equal(await page.locator(id("login-anthropic-consent")).count(), 0, "no consent box: Alethio holds nothing");
+  assert.equal(await page.locator(id("login-anthropic-consent")).count(), 0, "no consent box: the app holds nothing");
   assert.equal(await page.locator(id("login-anthropic-sign-in")).innerText(), L.button);
   await page.locator(id("login-anthropic-sign-in")).click();
   await page.locator(id("login-anthropic-terminal")).waitFor();
@@ -709,7 +709,7 @@ for (const preset of ["original", "quiet", "low-light"]) {
       window.__mock.holds.desktop_status = false;
       window.__release("desktop_status", window.__mock.status);
     }, preset);
-    await page.evaluate(() => AlethioAppearance.ready);
+    await page.waitForFunction((p) => document.documentElement.dataset.preset === p, preset);
     for (const [state, o] of [["signed_out", {}], ["signed_in", { sign_out_offered: true }]]) {
       assert.equal(await showClaude(page, [login({ state: "signed_out" }), claude({ state, ...o })]), state);
       assert.equal(await page.evaluate(() => document.documentElement.dataset.preset), preset);

@@ -317,6 +317,8 @@ impl Logins {
         login_policy()
             .providers
             .keys()
+            // A node with no `claude` has no Claude login to offer.
+            .filter(|&&p| p != LoginProvider::Anthropic || self.claude.installed())
             .filter_map(|&p| {
                 let state = self.offer(p)?;
                 let models: Vec<String> = match state {
@@ -633,18 +635,43 @@ async fn recheck_claude(me: Weak<ClaudeLogin>) {
 }
 
 /// Follows the Claude login for one `Logins`: republishes the offers on every change, and stops
-/// the live Claude-plan sessions when it leaves `signed_in` (a sign-out in Terminal, a plan that
-/// no longer pays). It ends with its `Logins`.
+/// the live Claude-plan sessions when it reads signed out or not eligible (a sign-out in Terminal,
+/// a plan that no longer pays). An `unavailable` read, a slow or failed `claude auth status`,
+/// stops nothing. It ends with its `Logins`.
+/// The stop a change of the Claude login makes: only into signed out or not eligible.
+fn claude_stop_for(last: LoginState, now: LoginState) -> Option<LoginFailure> {
+    if last == now {
+        return None;
+    }
+    match now {
+        LoginState::SignedOut => Some(LoginFailure::SignedOut),
+        LoginState::NotEligible => Some(LoginFailure::NotEligible),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod claude_follow {
+    use super::*;
+
+    #[test]
+    fn a_failed_status_read_stops_no_claude_session_and_a_sign_out_does() {
+        assert_eq!(claude_stop_for(LoginState::SignedIn, LoginState::Unavailable), None, "a slow or failed claude auth status");
+        assert_eq!(claude_stop_for(LoginState::SignedIn, LoginState::SignedOut), Some(LoginFailure::SignedOut));
+        assert_eq!(claude_stop_for(LoginState::Unavailable, LoginState::SignedOut), Some(LoginFailure::SignedOut));
+        assert_eq!(claude_stop_for(LoginState::SignedIn, LoginState::NotEligible), Some(LoginFailure::NotEligible));
+        assert_eq!(claude_stop_for(LoginState::SignedOut, LoginState::SignedOut), None);
+        assert_eq!(claude_stop_for(LoginState::Unavailable, LoginState::SignedIn), None);
+    }
+}
+
 async fn follow_claude(me: Weak<Logins>, mut claude: watch::Receiver<LoginState>) {
     let mut last = *claude.borrow_and_update();
     while claude.changed().await.is_ok() {
         let now = *claude.borrow_and_update();
         let Some(l) = me.upgrade() else { return };
         l.publish();
-        if last == LoginState::SignedIn && now != LoginState::SignedIn
-            && let Some(s) = l.sessions()
-        {
-            let why = if now == LoginState::NotEligible { LoginFailure::NotEligible } else { LoginFailure::SignedOut };
+        if let (Some(why), Some(s)) = (claude_stop_for(last, now), l.sessions()) {
             let n = s.stop_login_sessions(LoginProvider::Anthropic, why).await;
             eprintln!("logins: claude became {}; stopped {n} plan session(s)", name(now));
         }

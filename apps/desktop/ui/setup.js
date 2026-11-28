@@ -447,7 +447,7 @@ function claudeRow(l, L) {
   const chatgptOn = (status?.logins ?? []).some((o) => o.provider === "openai" && o.sign_out_offered);
   const body = [];
   const say = (text, attrs) => body.push(h("p", attrs ?? {}, text));
-  if (u.failure) say(u.failure.why === "node_not_running" ? "Alethio is still starting. Try again in a moment." : `Terminal did not open (${u.failure.why}).`, { class: "warn", role: "alert", "data-testid": t("failure"), "data-why": u.failure.why });
+  if (u.failure) say(u.failure.why === "node_not_running" ? "This computer's node is still starting. Try again in a moment." : `Terminal did not open (${u.failure.why}).`, { class: "warn", role: "alert", "data-testid": t("failure"), "data-why": u.failure.why });
   switch (view) {
     case "signed_in":
       say(fill(L.signed_in, { used_by: used }));

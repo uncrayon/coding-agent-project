@@ -364,6 +364,12 @@ impl Supervisor {
             self.cfg.local.gateway.validate_api_helper(&start.harness, &start.model)
                 .map_err(|e| Refused { location: "budget", detail: e.into(), login: None })?;
         }
+        // A Claude-plan session runs with the user's real home, so only a host worktree or a repo
+        // checkout may hold it: a container would mount that home, a share or Dolt workspace is
+        // not this session's own.
+        if start.source == (ModelSource::Login { provider: LoginProvider::Anthropic }) && self.session_workspace(&start.repo).is_err() {
+            return Err(Refused::login(LoginRefusal::ForbiddenByPolicy));
+        }
         let Some(c) = self.confine.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
             return match Resolved::from(&start.source) {
                 Resolved::Gateway => Ok(Decided { source: Resolved::Gateway, models: vec![], confined: None }),

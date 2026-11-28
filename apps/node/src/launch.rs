@@ -356,11 +356,13 @@ pub const HIDE_CLAUDE_AUTH: &str = "--hide-claude-auth";
 
 /// Claude Code on the user's Claude plan (docs/CLAUDE-PLAN-LOGIN.md §7.4). The user's own
 /// `claude` runs with the user's real home and none of the gateway's variables, so it uses its
-/// own login; Alethio passes no credential. It loads no user settings (their hooks, permissions
-/// and helpers stay out): the session's approval rules go in as the SDK's inline settings.
+/// own login; Alethio passes no credential. Only the user's own settings load: the worktree's
+/// `.claude/settings*.json` could set `env.ANTHROPIC_BASE_URL` and send the plan's credential
+/// elsewhere, or add hooks that run with the real home. The session's approval rules go in as the
+/// SDK's inline settings, which rank above the user's.
 fn claude_code_plan(i: &LaunchInput, _slugs: &[PlanSlug], effort: Option<&str>) -> Built {
     let h = |p: &str| s(&i.home.join(p));
-    let mut options = json!({ "strictMcpConfig": true, "settingSources": ["project", "local"] });
+    let mut options = json!({ "strictMcpConfig": true, "settingSources": ["user"] });
     if let Some(e) = effort {
         options["effort"] = json!(e);
     }
