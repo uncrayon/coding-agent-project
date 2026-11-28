@@ -83,6 +83,11 @@ pub fn is_activity(m: &Message) -> bool {
     }
 }
 
+/// `https://` as `wss://`, `http://` as `ws://`.
+pub fn ws_url(url: &str) -> String {
+    if let Some(r) = url.strip_prefix("https://") { format!("wss://{r}") } else if let Some(r) = url.strip_prefix("http://") { format!("ws://{r}") } else { url.to_string() }
+}
+
 pub fn token_sha256(token: &str) -> String {
     sha2::Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -121,7 +126,7 @@ pub async fn run(store: Arc<CfStore>, cp_url: String, env: proxy::Env) {
             }
             Err(_) => continue,
         };
-        let url = format!("{}/bridge", relay.url.replacen("https://", "wss://", 1));
+        let url = format!("{}/bridge", ws_url(&relay.url));
         match proxy::dial(&url, &secret, &env).await {
             Ok(ws) => {
                 backoff = Duration::from_secs(1);
@@ -306,7 +311,7 @@ impl Session {
         };
         let (tx, rx) = mpsc::unbounded_channel();
         self.streams.insert(id, Stream::Ws(tx));
-        let url = format!("{}{}", self.cp_url.trim_end_matches('/').replacen("http", "ws", 1), open.path);
+        let url = format!("{}{}", ws_url(self.cp_url.trim_end_matches('/')), open.path);
         tokio::spawn(pump(url, token, self.env.clone(), id, machine, rx, out.clone(), self.activity.clone()));
     }
 }
@@ -439,6 +444,12 @@ mod tests {
         assert_eq!(machine_of(&ms, Some("t1")), None);
         assert_eq!(machine_of(&ms, None), None);
         assert_eq!(machine_of(&[Machine { token_sha256: String::new(), ..m(1, true) }], Some("Bearer ")), None);
+    }
+
+    #[test]
+    fn urls_become_websocket_urls() {
+        assert_eq!(ws_url("https://alethio-compute.x.workers.dev"), "wss://alethio-compute.x.workers.dev");
+        assert_eq!(ws_url("http://127.0.0.1:8787"), "ws://127.0.0.1:8787");
     }
 
     #[test]

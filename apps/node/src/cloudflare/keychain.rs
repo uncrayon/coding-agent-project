@@ -122,6 +122,40 @@ impl Keys for Keychain {
     }
 }
 
+/// The store the CLI and `serve` use: the Keychain, or in a test build with
+/// `ALETHIO_TEST_CF_KEY_FILE` set, a key file the hermetic e2e made (the user's Keychain is never
+/// touched by a test).
+pub fn default_keys() -> std::sync::Arc<dyn Keys> {
+    #[cfg(any(feature = "test-auto-allow", feature = "test-fake-upstream"))]
+    if let Some(f) = std::env::var_os("ALETHIO_TEST_CF_KEY_FILE") {
+        return std::sync::Arc::new(FileKeys(f.into()));
+    }
+    std::sync::Arc::new(Keychain::default())
+}
+
+/// Test builds only: the key in a file.
+#[cfg(any(feature = "test-auto-allow", feature = "test-fake-upstream"))]
+pub struct FileKeys(std::path::PathBuf);
+
+#[cfg(any(feature = "test-auto-allow", feature = "test-fake-upstream"))]
+impl Keys for FileKeys {
+    fn key(&self, create: bool) -> Result<Zeroizing<[u8; 32]>, KeyError> {
+        match std::fs::read(&self.0) {
+            Ok(b) => <[u8; 32]>::try_from(b.as_slice()).map(Zeroizing::new).map_err(|_| KeyError::Gone),
+            Err(_) if create => {
+                let key = random::<32>();
+                std::fs::write(&self.0, key).map_err(|_| KeyError::Locked)?;
+                Ok(Zeroizing::new(key))
+            }
+            Err(_) => Err(KeyError::Gone),
+        }
+    }
+    fn forget(&self) -> Result<(), KeyError> {
+        let _ = std::fs::remove_file(&self.0);
+        Ok(())
+    }
+}
+
 /// A key store in memory, for tests and for the container node, which keeps nothing sealed.
 #[derive(Default)]
 pub struct MemoryKeys(std::sync::Mutex<Option<[u8; 32]>>);

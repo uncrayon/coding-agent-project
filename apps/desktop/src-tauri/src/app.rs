@@ -13,8 +13,10 @@ use alethio_protocol::{
     ClaudeCli, DeleteProviderKeyReply, DeleteProviderKeyRequest, DesktopStatus, LanView, PairStateResponse, PhonePairing, PhoneState, ProductInfo, ProviderId, ProviderKeyView, SdkState, SetProviderKeyReply, SetProviderKeyRequest, SidecarName, SidecarState,
 };
 
+mod cloudflare;
 mod cred;
 
+pub use cloudflare::CloudflareRequest;
 pub use cred::{KEYRING_LOCKED, StoreOpener};
 
 use crate::claude::{self, Range};

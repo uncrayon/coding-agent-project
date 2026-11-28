@@ -3,39 +3,11 @@
 // running a real `alethio-node`) and carries their control plane traffic to the user's node over
 // one outbound WebSocket (`BridgeDO`). It holds no control plane state.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { CHUNK, T, close, closeOf, decode, encode, forwardable, json, keptHeaders, parse, same, text, type Frame, type Head, type Open, type Status } from "./frames.ts";
+import { CHUNK, T, close, closeOf, decode, encode, forwardable, json, keptHeaders, parse, text, type Head, type Open, type Status } from "./frames.ts";
+import { CP_HOST, DEAD_MAN_MS, PROVIDER_HOSTS, VERSION, authorized, closeCode, injectKey, machineOf, reply, type Env } from "./relay.ts";
 
-export interface Env {
-  BRIDGE: DurableObjectNamespace;
-  MACHINE: DurableObjectNamespace;
-  /** Bearer of the bridge and of every `/machine/...` call; set by setup, never logged. */
-  RELAY_SECRET: string;
-  /** `NODE_<n>`: machine n's node id and token as `<node id> <token>`. */
-  [machine: `NODE_${number}`]: string | undefined;
-  /** `KEY_<provider>`: a model key the user sent; injected on egress, never seen by the container. */
-  [key: `KEY_${string}`]: string | undefined;
-}
 
-export const VERSION = "1";
-/** The control plane, as the container sees it: an intercepted name that is not on the Internet. */
-export const CP_HOST = "cp.alethio";
-/** The provider hosts whose key the Worker adds (the node's `gateway-profile.json`). */
-export const PROVIDER_HOSTS: Record<string, string> = { deepseek: "api.deepseek.com", openrouter: "openrouter.ai" };
-export const PLACEHOLDER_KEY = "proxy-injected";
-/** A machine whose bridge has not renewed it for this long stops (§5 guard 2). */
-export const DEAD_MAN_MS = 10 * 60 * 1000;
-export const MAX_MACHINES = 4;
 
-const bearer = (req: Request) => req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
-const authorized = (req: Request, env: Env) => typeof env.RELAY_SECRET === "string" && env.RELAY_SECRET.length >= 32 && same(bearer(req), env.RELAY_SECRET);
-const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-
-export function machineOf(path: string): { n: number; action: "start" | "stop" | "renew" | "status" } | null {
-  const m = /^\/machine\/([1-9])\/(start|stop|renew|status)$/.exec(path);
-  if (!m) return null;
-  const n = Number(m[1]);
-  return n <= MAX_MACHINES ? { n, action: m[2] as "start" | "stop" | "renew" | "status" } : null;
-}
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -44,7 +16,9 @@ export default {
     if (!authorized(req, env)) return reply(401, { error: "unauthorized" });
     if (url.pathname === "/bridge") {
       if (req.headers.get("upgrade") !== "websocket") return reply(426, { error: "websocket_required" });
-      return env.BRIDGE.get(env.BRIDGE.idFromName("bridge")).fetch(req);
+      const own = new Request(req);
+      own.headers.delete("x-alethio-from-container");
+      return env.BRIDGE.get(env.BRIDGE.idFromName("bridge")).fetch(own);
     }
     const m = machineOf(url.pathname);
     if (m && req.method === (m.action === "status" ? "GET" : "POST")) {
@@ -60,8 +34,10 @@ export class ToControlPlane extends WorkerEntrypoint<Env> {
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const upgrade = req.headers.get("upgrade") === "websocket";
-    if (url.hostname !== CP_HOST || !forwardable(url.pathname + url.search, upgrade)) return reply(403, { error: "not_a_node_route" });
-    return this.env.BRIDGE.get(this.env.BRIDGE.idFromName("bridge")).fetch(req);
+    if (url.hostname !== (this.env.TEST_CP_HOST ?? CP_HOST) || !forwardable(url.pathname + url.search, upgrade)) return reply(403, { error: "not_a_node_route" });
+    const fwd = new Request(req);
+    fwd.headers.set("x-alethio-from-container", "1");
+    return this.env.BRIDGE.get(this.env.BRIDGE.idFromName("bridge")).fetch(fwd);
   }
 }
 
@@ -76,13 +52,6 @@ export class KeyInjector extends WorkerEntrypoint<Env> {
   }
 }
 
-/** A copy of `req` whose credential header carries `key`; a request with none gets no key. */
-export function injectKey(req: Request, key: string): Request {
-  const headers = new Headers(req.headers);
-  if (headers.has("x-api-key")) headers.set("x-api-key", key);
-  if (headers.has("authorization")) headers.set("authorization", `Bearer ${key}`);
-  return new Request(req, { headers });
-}
 
 interface Pending {
   status: (s: Status) => void;
@@ -113,7 +82,7 @@ export class BridgeDO extends DurableObject<Env> {
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const upgrade = req.headers.get("upgrade") === "websocket";
-    if (url.pathname === "/bridge" && url.hostname !== CP_HOST) {
+    if (url.pathname === "/bridge" && !req.headers.has("x-alethio-from-container")) {
       for (const old of this.ctx.getWebSockets("bridge")) old.close(4000, "replaced");
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1], ["bridge"]);
@@ -222,8 +191,6 @@ export class BridgeDO extends DurableObject<Env> {
   }
 }
 
-/** A code `close()` accepts: 1000 or 3000..4999; anything else is 1011. */
-export const closeCode = (code: number) => (code === 1000 || (code >= 3000 && code <= 4999) ? code : 1011);
 
 /** One Cloudflare machine: its container runs `alethio-node serve` against `http://cp.alethio`. */
 export class NodeContainer extends DurableObject<Env> {
@@ -235,6 +202,7 @@ export class NodeContainer extends DurableObject<Env> {
   async fetch(req: Request): Promise<Response> {
     const [, n, action] = new URL(req.url).pathname.split("/");
     const container = this.ctx.container;
+    if (!container && this.env.TEST_NO_CONTAINER === "1") return reply(200, { running: action !== "stop", started: false, test: true });
     if (!container) return reply(500, { error: "no_container_binding" });
     switch (action) {
       case "start":
@@ -277,4 +245,3 @@ export class NodeContainer extends DurableObject<Env> {
   }
 }
 
-export type { Frame };

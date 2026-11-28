@@ -10,7 +10,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use super::api::{self, Http};
-use super::keychain::{Keychain, Keys};
+use super::keychain::Keys;
 use super::setup::{self, Setup, SetupInput, Sources};
 use super::store::{Account, CfStore, Limits};
 use crate::outbox::{Identity, now_rfc3339, open_db, read_identity, write_identity};
@@ -48,7 +48,7 @@ fn stdin_secret() -> Result<Zeroizing<String>, String> {
 }
 
 fn keys() -> Arc<dyn Keys> {
-    Arc::new(Keychain::default())
+    super::keychain::default_keys()
 }
 
 fn wrangler(args: &Args) -> PathBuf {
@@ -118,6 +118,8 @@ pub async fn main(argv: Vec<String>) -> Result<serde_json::Value, String> {
             Ok(json!({ "ok": true, "removed": removed }))
         }
         "adopt" => adopt(&db, &args).map(|node| json!({ "adopted": node })),
+        #[cfg(any(feature = "test-auto-allow", feature = "test-fake-upstream"))]
+        "test-relay" => test_relay(&store, &args),
         other => Err(format!("unknown cloudflare command {other:?}\n{USAGE}")),
     }
 }
@@ -141,6 +143,27 @@ pub async fn connect(store: &CfStore, api: &dyn api::Api, account: &str, token: 
             Ok(json!({ "ok": true, "account": acct }))
         }
     }
+}
+
+/// Test builds only: records a relay that a hermetic test runs on local workerd, as setup would
+/// after a deploy. Stdin: `{"account", "secret", "url", "machines": [{"n", "node", "token"}]}`.
+#[cfg(any(feature = "test-auto-allow", feature = "test-fake-upstream"))]
+fn test_relay(store: &CfStore, args: &Args) -> Result<serde_json::Value, String> {
+    use super::store::{Machine, Relay};
+    let _ = args;
+    let raw = stdin_secret()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let s = |k: &str| v[k].as_str().map(String::from).ok_or(format!("test-relay needs {k}"));
+    let account = Account { id: s("account")?, name: "Hermetic test".into(), connected_at: now_rfc3339() };
+    store.connect(&account, "hermetic-test-token").map_err(|e| e.to_string())?;
+    let machines: Vec<Machine> = v["machines"]
+        .as_array()
+        .ok_or("test-relay needs machines")?
+        .iter()
+        .map(|m| Machine { n: m["n"].as_u64().unwrap_or(1) as u8, node: m["node"].as_str().unwrap_or_default().into(), name: format!("Cloudflare {}", m["n"]), on: false, off_reason: None, token_sha256: super::bridge::token_sha256(m["token"].as_str().unwrap_or_default()) })
+        .collect();
+    store.set_relay(&Relay { worker: "alethio-compute-hermetic".into(), url: s("url")?, image: String::new() }, &s("secret")?, &machines).map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true }))
 }
 
 /// In the container: writes the identity the relay passed in, as `enroll` would after a claim.

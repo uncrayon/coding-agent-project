@@ -403,7 +403,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
     }
     if !flags.iter().any(|f| f == "cloudflare_compute") {
         // Optional Cloudflare compute: idle (one status read per tick) until a machine is on.
-        let cf = Arc::new(alethio_node::cloudflare::store::CfStore::new(&data.join("node.sqlite"), Arc::new(alethio_node::cloudflare::keychain::Keychain::default())));
+        let cf = Arc::new(alethio_node::cloudflare::store::CfStore::new(&data.join("node.sqlite"), alethio_node::cloudflare::keychain::default_keys()));
         tokio::spawn(alethio_node::cloudflare::bridge::run(cf, id.cp_url.clone(), alethio_node::connector::proxy::process_env()));
     }
     let link = Link { coord: Some(coord), cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };

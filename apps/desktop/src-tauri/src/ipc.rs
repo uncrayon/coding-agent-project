@@ -197,6 +197,14 @@ pub async fn open_link<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, req
     core.logins().open_link(req.link)
 }
 
+/// Settings' Cloudflare card: one command, the action in the request (docs/CLOUDFLARE-COMPUTE.md).
+#[tauri::command]
+pub async fn cloudflare<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, req: alethio_desktop::app::CloudflareRequest) -> Result<serde_json::Value, String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    blocking(move || core.cloudflare(req)).await?
+}
+
 #[macro_export]
 macro_rules! setup_commands {
     () => {
@@ -220,7 +228,8 @@ macro_rules! setup_commands {
             $crate::ipc::chatgpt_sign_out,
             $crate::ipc::stop_unsandboxed,
             $crate::ipc::login_labels,
-            $crate::ipc::open_link
+            $crate::ipc::open_link,
+            $crate::ipc::cloudflare
         ]
     };
 }
@@ -237,7 +246,7 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    const COMMANDS: [(&str, &str); 20] = [
+    const COMMANDS: [(&str, &str); 21] = [
         ("desktop_status", "{}"),
         ("set_provider_key", r#"{"req":{"provider":"deepseek","key":"sk-test"}}"#),
         ("delete_provider_key", r#"{"req":{"provider":"deepseek"}}"#),
@@ -258,6 +267,7 @@ mod tests {
         ("stop_unsandboxed", "{}"),
         ("login_labels", "{}"),
         ("open_link", r#"{"req":{"link":"manage"}}"#),
+        ("cloudflare", r#"{"req":{"action":"status"}}"#),
     ];
 
     #[test]
