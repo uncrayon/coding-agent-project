@@ -206,6 +206,14 @@ pub async fn open_link<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, req
     core.logins().open_link(req.link)
 }
 
+/// Settings' Cloudflare card: one command, the action in the request (docs/CLOUDFLARE-COMPUTE.md).
+#[tauri::command]
+pub async fn cloudflare<R: Runtime>(window: WebviewWindow<R>, core: Core<'_>, req: alethio_desktop::app::CloudflareRequest) -> Result<serde_json::Value, String> {
+    guard(&window)?;
+    let core = core.inner().clone();
+    blocking(move || core.cloudflare(req)).await?
+}
+
 #[macro_export]
 macro_rules! setup_commands {
     () => {
@@ -230,7 +238,8 @@ macro_rules! setup_commands {
             $crate::ipc::claude_sign_in,
             $crate::ipc::stop_unsandboxed,
             $crate::ipc::login_labels,
-            $crate::ipc::open_link
+            $crate::ipc::open_link,
+            $crate::ipc::cloudflare
         ]
     };
 }
@@ -269,6 +278,7 @@ mod tests {
         ("stop_unsandboxed", "{}"),
         ("login_labels", "{}"),
         ("open_link", r#"{"req":{"link":"manage"}}"#),
+        ("cloudflare", r#"{"req":{"action":"status"}}"#),
     ];
 
     #[test]
@@ -501,7 +511,7 @@ mod tests {
     /// A capability that grants the commands to every window and to the PWA's origin: with it
     /// the ACL no longer refuses, so what refuses is the guard.
     const WIDENED: &str = r#"{"identifier":"widened","windows":["*"],"webviews":["*"],"remote":{"urls":["http://127.0.0.1:*","cp://localhost/*"]},
-        "permissions":["allow-desktop-status","allow-set-provider-key","allow-delete-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-finish-onboarding","allow-open-app-settings","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-claude-sign-in","allow-stop-unsandboxed","allow-login-labels","allow-open-link"]}"#;
+        "permissions":["allow-desktop-status","allow-set-provider-key","allow-delete-provider-key","allow-pair-phone","allow-reset-pairing","allow-set-lan","allow-open-main","allow-finish-onboarding","allow-open-app-settings","allow-claim-code","allow-set-view-only","allow-retry-credential","allow-set-login","allow-logins-check","allow-chatgpt-sign-in","allow-chatgpt-cancel","allow-chatgpt-sign-out","allow-claude-sign-in","allow-stop-unsandboxed","allow-login-labels","allow-open-link","allow-cloudflare"]}"#;
 
     #[test]
     fn every_native_command_rejects_remote_content_even_with_a_widened_capability() {

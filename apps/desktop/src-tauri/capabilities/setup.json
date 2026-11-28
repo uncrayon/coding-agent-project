@@ -25,6 +25,7 @@
     "allow-stop-unsandboxed",
     "allow-login-labels",
     "allow-open-link",
+    "allow-cloudflare",
     "allow-finish-onboarding",
     "allow-open-app-settings"
   ]

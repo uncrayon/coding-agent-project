@@ -8,6 +8,7 @@
 <script src="appearance.js"></script>
 <link rel="stylesheet" href="setup.css">
 <script src="setup.js" defer></script>
+<script src="cloudflare.js" defer></script>
 </head>
 <body>
 <main class="settings-shell" data-ui="native" data-testid="setup">
@@ -68,6 +69,11 @@
             </form>
             <p id="key-result" class="note" role="status"></p>
             <details class="storage-details"><summary>Where API keys are stored</summary><p class="note" id="key-where"></p></details>
+          </section>
+          <section class="settings-card" aria-labelledby="h-cloudflare" id="cloudflare-section" data-testid="cloudflare-section" hidden>
+            <h2 id="h-cloudflare">Cloud compute</h2><div id="cloudflare" data-testid="cloudflare"></div>
+            <p class="note" id="cloudflare-notice" role="status"></p>
+            <p class="warn" id="cloudflare-error" data-testid="cloudflare-error" role="alert"></p>
           </section>
         </div>
       </div>

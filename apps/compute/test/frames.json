@@ -1,0 +1,37 @@
+[
+ {
+  "name": "ws_open",
+  "type": 1,
+  "id": 1,
+  "payload_utf8": "{\"path\":\"/node/connect\",\"authorization\":\"Bearer tok\"}",
+  "hex": "01000000017b2270617468223a222f6e6f64652f636f6e6e656374222c22617574686f72697a6174696f6e223a2242656172657220746f6b227d"
+ },
+ {
+  "name": "ws_text",
+  "type": 3,
+  "id": 7,
+  "payload_utf8": "{\"t\":\"hello\"}",
+  "hex": "03000000077b2274223a2268656c6c6f227d"
+ },
+ {
+  "name": "http_end",
+  "type": 18,
+  "id": 4294967295,
+  "payload_utf8": "",
+  "hex": "12ffffffff"
+ },
+ {
+  "name": "http_head",
+  "type": 16,
+  "id": 2,
+  "payload_utf8": "{\"method\":\"POST\",\"path\":\"/git/r/git-upload-pack\",\"headers\":[[\"content-type\",\"x\"]]}",
+  "hex": "10000000027b226d6574686f64223a22504f5354222c2270617468223a222f6769742f722f6769742d75706c6f61642d7061636b222c2268656164657273223a5b5b22636f6e74656e742d74797065222c2278225d5d7d"
+ },
+ {
+  "name": "http_status",
+  "type": 19,
+  "id": 2,
+  "payload_utf8": "{\"status\":200,\"headers\":[]}",
+  "hex": "13000000027b22737461747573223a3230302c2268656164657273223a5b5d7d"
+ }
+]

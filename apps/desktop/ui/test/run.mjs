@@ -118,7 +118,7 @@ function mockIpc({ labels, holdStatus }) {
       }
       if (cmd === "login_labels") return mock.labels;
       if (mock.holds[cmd]) return new Promise((resolve, reject) => (releases[cmd] = { resolve, reject }));
-      const r = mock.replies[cmd];
+      const r = typeof mock.replies[cmd] === "function" ? mock.replies[cmd](args) : mock.replies[cmd];
       if (r && r.__throw) throw r.__throw;
       return r === undefined ? null : r;
     },

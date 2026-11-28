@@ -112,6 +112,20 @@ impl GatewayProfile {
         serde_json::from_str(text).map_err(|e| e.to_string())
     }
 
+    /// On a Cloudflare machine (docs/CLOUDFLARE-COMPUTE.md §3): each provider base over plain HTTP
+    /// to the same host, which the relay Worker intercepts on the container's own machine and sends
+    /// on over HTTPS with the key added. The container holds no key and needs no interception CA.
+    pub fn over_relay(mut self) -> Self {
+        for p in &mut self.providers {
+            for url in p.base.values_mut() {
+                if let Some(rest) = url.strip_prefix("https://") {
+                    *url = format!("http://{rest}");
+                }
+            }
+        }
+        self
+    }
+
     fn provider(&self, id: &ProviderId) -> Option<&ProviderRoute> {
         self.providers.iter().find(|p| &p.id == id)
     }
@@ -1296,6 +1310,9 @@ mod tests {
 
     #[test]
     fn the_bundled_profile_has_openai_chatgpt_brokered_with_no_static_models() {
+        let relayed = GatewayProfile::bundled().over_relay();
+        assert!(relayed.providers.iter().flat_map(|p| p.base.values()).all(|u| u.starts_with("http://") && !u.starts_with("http://127.")), "same hosts, plain HTTP");
+        assert_eq!(relayed.providers.iter().flat_map(|p| p.base.values()).count(), GatewayProfile::bundled().providers.iter().flat_map(|p| p.base.values()).count());
         let p = GatewayProfile::bundled();
         let plan = p.providers.iter().find(|x| x.id.as_str() == "openai-chatgpt").unwrap();
         assert_eq!(plan.auth, ProviderAuth::Brokered);

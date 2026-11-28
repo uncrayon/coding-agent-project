@@ -18,7 +18,7 @@
     {
       "id": "linux-box-base",
       "ref": "ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852",
-      "use": "the base of scripts/linux-box/Dockerfile"
+      "use": "the base of scripts/linux-box/Dockerfile and apps/compute/container/Dockerfile"
     }
   ],
   "binaries": [

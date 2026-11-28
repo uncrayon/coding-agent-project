@@ -97,6 +97,7 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
       <button type="button" class="machine-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span class={`dot ${n.online ? "on" : ""}`} />
         <span class="machine-name">{n.name}</span>
+        {(n.capabilities.features ?? []).includes("cloudflare_compute") && <span class="pill" data-testid="machine-cloudflare" title="Runs in a container on your Cloudflare account">Cloudflare</span>}
         <span class="pill" data-state={n.online ? "ready" : "not_installed"}>
           {n.online ? "online" : `last seen ${n.last_seen ? relTime(n.last_seen) : "never"}`}
         </span>

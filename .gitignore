@@ -19,3 +19,5 @@ apps/desktop/src-tauri/tauri.product.json
 .env
 .e2e-linux/
 .claude/worktrees/
+.e2e-cf/
+apps/compute/container/bundle/
