@@ -214,6 +214,19 @@ find and delete them in the dashboard too.
 
 In this slice: §2 (API token), §3 with one machine, §4 as stated, §5 guards 1 to 5, §6, §8.
 
+**Verified live (2026-11-28, `scripts/e2e/live-cloudflare.mjs`, run 5: 7 of 7).** The token is
+checked against the real API; setup deploys `alethio-compute-test` in about a minute; the container's
+node says hello through the relay 45 s after start, with Codex and Pi ready; a tree on this computer
+spawns a child that is placed on the Cloudflare machine, clones the repo over the relay's git path,
+and makes a DeepSeek call that the Worker signs (status 200, priced by the gateway); teardown leaves
+no Worker, container application or image. What the earlier runs taught, now in the code: a start
+right after a deploy is refused ("no container instance … try again later") while the application
+rolls out, so the bridge retries; Docker's credential helper must not be wrangler's (a scratch Docker
+config); a failed deploy removes what it left; and TLS interception inside the container failed, so
+model calls use the plain-HTTP intercept (§3). `wrangler dev` could not start any container in the
+environments available (even Cloudflare's minimal example), so `scripts/e2e/cloudflare-dev-start.sh`
+is kept for an environment where local containers work.
+
 Left for later:
 
 1. OAuth with a public client once Alethio owns a domain (same scopes; the Settings card swaps
