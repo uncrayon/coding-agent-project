@@ -337,7 +337,7 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
       <p class="new-task-description">{high ? "Say the outcome in your own words. A recipe picks how the helpers work. You hear from them when a decision is yours or the result is ready." : "Describe the outcome. It runs with the harness, model and machine below, and every prompt, tool call and approval is recorded in the session."}</p>
       {native && <section class="project-selection" aria-label="Project for this task">
         <label class="project-selection-heading" for="task-project">Project for this task</label>
-        <select id="task-project" aria-label="Project" data-testid="choose-project" disabled={picking} aria-busy={picking} value={projectChoice.kind === "project" ? projectChoice.project.id : projectChoice.kind === "practice" ? "practice" : ""} onChange={(event) => selectProject(event.currentTarget.value)}>
+        <select id="task-project" class="form-field" aria-label="Project" data-testid="choose-project" disabled={picking} aria-busy={picking} value={projectChoice.kind === "project" ? projectChoice.project.id : projectChoice.kind === "practice" ? "practice" : ""} onChange={(event) => selectProject(event.currentTarget.value)}>
           {projectChoice.kind === "unselected" && <option value="" disabled hidden>{picking ? "Preparing project…" : "Choose a project"}</option>}
           {recentProjects.map((item) => <option key={item.id} value={item.id}>{item.label}{recentProjects.some((other) => other.source !== item.source && other.label === item.label) ? ` · ${item.source}` : ""}</option>)}
           <option value="practice">Practice workspace · no project files</option>

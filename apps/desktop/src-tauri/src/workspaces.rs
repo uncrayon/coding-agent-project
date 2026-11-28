@@ -173,7 +173,8 @@ fn secretish(path: &str) -> bool {
 fn paths(dir: &Path, args: &[&str]) -> Result<BTreeSet<String>, String> {
     output(git_command(dir, args))?
         .split(|b| *b == 0)
-        .filter(|b| !b.is_empty())
+        // Git lists an untracked nested repository as "dir/"; it is another project, not part of this snapshot.
+        .filter(|b| !b.is_empty() && !b.ends_with(b"/"))
         .map(|b| {
             let path = String::from_utf8(b.to_vec()).map_err(err)?;
             if !safe_relative(&path) {
