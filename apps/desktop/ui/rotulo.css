@@ -74,7 +74,12 @@ html[data-text-size="largest"] { --reading-scale: 2; }
 [data-preset] .mode-switch { border-color: var(--rail-line); background: transparent; border-radius: 2px; }
 [data-preset] .mode-switch button { color: var(--rail-ink); min-height: 44px; height: auto; flex: 1; line-height: 1.5; white-space: normal; }
 [data-preset] .mode-switch button[aria-pressed=true] { color: var(--selection-ink); background: var(--selection); text-decoration: underline; text-underline-offset: 4px; }
-[data-preset] .sidebar-new { background: var(--surface-raised) !important; color: var(--ink); border-color: var(--line-strong); }
+/* New task is the rail's primary action: bold, and filled or dropped so it never reads as the search field under it. */
+[data-preset] .sidebar-new { background: var(--surface-raised) !important; color: var(--ink); border: 2px solid var(--keyline); font-weight: 700; box-shadow: var(--button-drop); }
+[data-preset] .sidebar-new:active { transform: translate(2px, 2px); box-shadow: none; }
+[data-preset=original] .sidebar-new { width: calc(100% - 2px); }
+[data-preset]:is([data-preset=quiet],[data-preset=low-light]) .sidebar-new { background: var(--accent) !important; color: var(--on-accent); border-color: var(--accent); }
+[data-preset]:is([data-preset=quiet],[data-preset=low-light]) .sidebar-new:active { transform: none; }
 [data-preset] .session-search { background: var(--surface-raised); color: var(--ink); border: 1px solid var(--line-strong); border-radius: 0; height: auto; min-height: 44px; padding: 8px 10px; }
 [data-preset] input::placeholder, [data-preset] textarea::placeholder { color: var(--ink-muted); opacity: 1; }
 [data-preset] :is(.group-label, .sidebar-session time, .sidebar-session-meta, .sidebar-machines, .sidebar-machines .mono, .sidebar-action, .app-sidebar .muted, .app-sidebar .status-glyph) { color: var(--rail-ink); }
@@ -173,6 +178,10 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   .high-task.has-decision { padding-bottom: 0; }
   .high-task.has-decision .high-decision-actions { position: static; padding: 12px 0 0; }
   .high-task.has-decision .high-decision-actions>.btn { flex: 1 1 100%; }
+  /* Stacked full-width decisions: the primary's ink drop falls straight down, so its edges line up with the button below. */
+  [data-preset] :is(.approval-screen .approval-actions, .high-decision-actions, .designed-session .approval-actions)>.btn.primary:not(:disabled) { box-shadow: var(--trim); }
+  [data-preset] :is(.approval-screen .approval-actions, .high-decision-actions, .designed-session .approval-actions)>.btn.primary:active:not(:disabled) { transform: translateY(3px); box-shadow: none; }
+  [data-preset=quiet] :is(.approval-screen .approval-actions, .high-decision-actions, .designed-session .approval-actions)>.btn.primary:active:not(:disabled) { transform: none; }
   .appearance-preset-options { grid-template-columns: minmax(0,1fr); }
   .settings-layout { display: flex; flex-direction: column; }
   .settings-layout .settings-navigation { position: static; display: flex; flex-wrap: wrap; gap: 4px; padding: 12px; max-height: none; }
