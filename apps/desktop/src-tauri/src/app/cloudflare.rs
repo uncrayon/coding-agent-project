@@ -25,15 +25,16 @@ pub enum CfLink {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CloudflareRequest {
-    Status,
+    // Empty struct variants, so `deny_unknown_fields` refuses extra keys on them too.
+    Status {},
     Connect { account: String, token: String },
-    Disconnect,
+    Disconnect {},
     OpenLink { link: CfLink },
     Limits { limits: serde_json::Value },
     /// Mints `machines` node codes on the control plane and runs setup with them.
     Setup { machines: u8, providers: Vec<String> },
     Machine { n: u8, on: bool },
-    Teardown,
+    Teardown {},
 }
 
 /// A dashboard URL the shell may open: https on dash.cloudflare.com only.
@@ -91,7 +92,7 @@ impl App {
 
     pub fn cloudflare(&self, req: CloudflareRequest) -> Result<serde_json::Value, String> {
         match req {
-            CloudflareRequest::Status => {
+            CloudflareRequest::Status {} => {
                 let mut v = self.cf(&["status"], None, false)?;
                 v["setup_available"] = sources(&self.opts.resources).is_some().into();
                 // The window names links; the addresses stay with the shell.
@@ -107,7 +108,7 @@ impl App {
                 }
                 self.cf(&["connect", "--account", &account.to_ascii_lowercase(), "--token-stdin"], Some(token.trim()), false)
             }
-            CloudflareRequest::Disconnect => self.cf(&["disconnect"], None, false),
+            CloudflareRequest::Disconnect {} => self.cf(&["disconnect"], None, false),
             CloudflareRequest::OpenLink { link } => {
                 let st = self.cf(&["status"], None, false)?;
                 let url = match link {
@@ -134,7 +135,7 @@ impl App {
                 self.cf(&["setup", "--worker-js", &w, "--image-dir", &i, "--wrangler", &wr, "--input-stdin"], Some(&input), true)
             }
             CloudflareRequest::Machine { n, on } => self.cf(&["machine", if on { "on" } else { "off" }, &n.to_string()], None, false),
-            CloudflareRequest::Teardown => {
+            CloudflareRequest::Teardown {} => {
                 let wrangler = sources(&self.opts.resources).map(|s| s.2).unwrap_or_else(|| PathBuf::from("wrangler"));
                 self.cf(&["teardown", "--wrangler", &wrangler.display().to_string()], None, true)
             }
