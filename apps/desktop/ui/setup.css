@@ -42,6 +42,7 @@ summary { cursor: pointer; }
 .login[data-view=signing_in] .dot { --c: var(--status-running); }
 .login[data-view=expired] .dot, .login[data-view=locked] .dot, .login[data-view=backoff] .dot, .login[data-view=refresh_stopped] .dot, .login[data-view=unavailable] .dot { --c: var(--status-waiting); }
 .login[data-view=not_eligible] .dot, .login[data-view=key_gone] .dot, .login[data-view=sandbox_failed] .dot { --c: var(--status-failed); }
+.login[data-view=no_claude] .dot { --c: var(--status-waiting); }
 .service-list { display: grid; gap: 12px; }
 .navigation-message { max-width: 940px; margin: 0 auto; }
 .settings-shell[data-view=onboarding] { grid-template-columns: minmax(0, 1fr); }

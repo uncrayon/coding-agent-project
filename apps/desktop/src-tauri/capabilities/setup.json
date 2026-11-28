@@ -19,6 +19,7 @@
     "allow-set-login",
     "allow-logins-check",
     "allow-chatgpt-sign-in",
+    "allow-claude-sign-in",
     "allow-chatgpt-cancel",
     "allow-chatgpt-sign-out",
     "allow-stop-unsandboxed",
