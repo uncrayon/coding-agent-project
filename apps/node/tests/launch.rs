@@ -68,7 +68,7 @@ fn claude_shell_scratch_uses_the_session_temp_directory() {
 #[test]
 fn each_profile_env_is_allowlist_plus_profile_only_and_token_only_where_allowed() {
     let wt = tempfile::tempdir().unwrap();
-    for h in ["claude-code", "codex", "dsh", "pi"] {
+    for h in ["claude-code", "codex", "dsh", "opencode", "pi"] {
         let (l, token) = run(h, None, wt.path(), ProxyEnv::Keep);
         let l = l.unwrap();
         assert!(l.spec.env.iter().all(|(_, v)| v != "leak"), "{h}: no secret or node token from the node env");
@@ -220,10 +220,88 @@ fn codex_gets_a_model_catalog_entry_for_gateway_models() {
 #[test]
 fn every_profile_path_puts_the_node_runtimes_directory_first() {
     let wt = tempfile::tempdir().unwrap();
-    for h in ["claude-code", "codex", "dsh", "pi"] {
+    for h in ["claude-code", "codex", "dsh", "opencode", "pi"] {
         let l = run(h, None, wt.path(), ProxyEnv::Keep).0.unwrap();
         assert_eq!(env(&l, "PATH").as_deref(), Some("/usr/bin:/bin"), "{h}");
     }
+}
+
+fn opencode_config(l: &Launch) -> serde_json::Value {
+    serde_json::from_str(&l.home_files.iter().find(|f| f.path == ".config/opencode/opencode.json").expect("opencode config").content).unwrap()
+}
+
+#[test]
+fn opencode_runs_as_opencode_acp_with_home_and_xdg_under_the_session_home() {
+    let wt = tempfile::tempdir().unwrap();
+    let l = run("opencode", None, wt.path(), ProxyEnv::Keep).0.unwrap();
+    let bin = l.spec.program.display().to_string();
+    assert!(bin.starts_with("/h/opencode/node_modules/opencode-") && bin.ends_with("/bin/opencode"), "the platform binary, not the postinstall wrapper: {bin}");
+    assert_eq!(l.spec.args, ["acp", "--pure"]);
+    for (k, v) in [("HOME", "/home/s"), ("XDG_CONFIG_HOME", "/home/s/.config"), ("XDG_DATA_HOME", "/home/s/.local/share"), ("XDG_STATE_HOME", "/home/s/.local/state"), ("XDG_CACHE_HOME", "/home/s/.cache"), ("TMPDIR", "/home/s/tmp")] {
+        assert_eq!(env(&l, k).as_deref(), Some(v), "{k}");
+    }
+    assert_eq!(l.acp.mcp, McpEntry::Acp, "the hub comes through ACP session/new");
+    assert_eq!(
+        l.home_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        [".config/opencode/opencode.json", ".config/opencode/.gitignore", ".config/opencode/package.json", ".config/opencode/package-lock.json", ".config/opencode/node_modules/.alethio"],
+        "the plugin install's own check finds node_modules and a matching lock, so it never reaches the npm registry"
+    );
+}
+
+#[test]
+fn the_opencode_config_enables_only_alethio_and_turns_project_config_off() {
+    let wt = tempfile::tempdir().unwrap();
+    let l = run("opencode", None, wt.path(), ProxyEnv::Keep).0.unwrap();
+    let cfg = opencode_config(&l);
+    assert_eq!(cfg["enabled_providers"], serde_json::json!(["alethio"]));
+    assert_eq!(cfg["provider"].as_object().unwrap().keys().collect::<Vec<_>>(), ["alethio"]);
+    let p = &cfg["provider"]["alethio"];
+    assert_eq!(p["npm"], "@ai-sdk/openai");
+    assert_eq!(p["options"]["baseURL"], "http://127.0.0.1:4321/openai/v1");
+    assert_eq!(p["options"]["apiKey"], "{env:ALETHIO_GATEWAY_TOKEN}", "the token stays in the env, not the file");
+    assert_eq!((cfg["model"].as_str(), cfg["small_model"].as_str()), (Some("alethio/deepseek-flash"), Some("alethio/deepseek-flash")), "the title helper is the session's own model");
+    assert!(cfg.get("mcp").is_none(), "no MCP server but the hub, which comes over ACP");
+    assert_eq!(cfg["instructions"], serde_json::json!([wt.path().join("AGENTS.md").display().to_string()]));
+    assert_eq!(cfg["skills"]["paths"], serde_json::json!([wt.path().join(".agents/skills").display().to_string(), "/home/s/.config/opencode/skills"]));
+    assert_eq!(env(&l, "OPENCODE_DISABLE_PROJECT_CONFIG").as_deref(), Some("1"), "the worktree's opencode.json and .opencode/ are never read");
+}
+
+#[test]
+fn opencode_updates_sharing_lsp_downloads_and_the_models_fetch_are_off() {
+    let wt = tempfile::tempdir().unwrap();
+    let l = run("opencode", None, wt.path(), ProxyEnv::Keep).0.unwrap();
+    let cfg = opencode_config(&l);
+    assert_eq!((cfg["autoupdate"].as_bool(), cfg["share"].as_str(), cfg["lsp"].as_bool(), cfg["formatter"].as_bool()), (Some(false), Some("disabled"), Some(false), Some(false)));
+    for k in ["OPENCODE_DISABLE_MODELS_FETCH", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_DISABLE_LSP_DOWNLOAD", "OPENCODE_DISABLE_DEFAULT_PLUGINS", "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_EXTERNAL_SKILLS"] {
+        assert_eq!(env(&l, k).as_deref(), Some("1"), "{k}");
+    }
+    assert!(l.spec.args.contains(&"--pure".to_string()), "no external plugins");
+}
+
+#[test]
+fn opencode_effort_reaches_the_model_options_and_each_floor_sets_its_permissions() {
+    let wt = tempfile::tempdir().unwrap();
+    for (e, wire) in [(Effort::Low, "low"), (Effort::Medium, "medium"), (Effort::High, "high"), (Effort::Max, "xhigh")] {
+        let cfg = opencode_config(&run("opencode", Some(e), wt.path(), ProxyEnv::Keep).0.unwrap());
+        let m = &cfg["provider"]["alethio"]["models"]["deepseek-flash"];
+        assert_eq!(m["options"]["reasoningEffort"], wire, "{e:?}");
+        assert!(m.get("reasoning").is_none(), "reasoning: true would make opencode pick its own variant");
+    }
+    assert!(opencode_config(&run("opencode", None, wt.path(), ProxyEnv::Keep).0.unwrap())["provider"]["alethio"]["models"]["deepseek-flash"].get("options").is_none());
+    let ask = serde_json::json!({ "bash": "ask", "edit": "ask", "webfetch": "ask" });
+    for f in [ApprovalFloor::PerTool, ApprovalFloor::Escalation] {
+        assert_eq!(opencode_config(&with_floor("opencode", f, None).unwrap())["permission"], ask, "{f:?}");
+    }
+    assert!(opencode_config(&with_floor("opencode", ApprovalFloor::None, Some(64000)).unwrap()).get("permission").is_none(), "none keeps opencode's own defaults");
+    assert_eq!(opencode_config(&with_floor("opencode", ApprovalFloor::None, Some(64000)).unwrap())["provider"]["alethio"]["models"]["deepseek-flash"]["limit"]["context"], 64000);
+}
+
+#[test]
+fn opencode_has_no_login_profile_so_neither_chatgpt_nor_claude_plans_reach_it() {
+    let wt = tempfile::tempdir().unwrap();
+    let (l, _) = run_from("opencode", None, wt.path(), ProxyEnv::Keep, Resolved::Login(LoginProvider::Openai));
+    assert_eq!(l.unwrap_err(), LaunchRefusal::NoLoginProfile(LoginProvider::Openai));
+    assert!(auth::LOGIN_PAIRS.iter().all(|(_, h)| *h != "opencode"));
 }
 
 mod policy {

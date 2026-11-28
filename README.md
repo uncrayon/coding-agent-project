@@ -2,7 +2,7 @@
 
 Alethio runs AI coding-agent harnesses on your own machines and lets you drive
 them from your phone. You start a session in the phone PWA, pick a harness
-(Claude Code, Codex, DeepSeek Harness `dsh` or Pi), a model and an effort, and
+(Claude Code, Codex, DeepSeek Harness `dsh`, OpenCode or Pi), a model and an effort, and
 it runs on your laptop over ACP. Every event streams to the phone, and you
 answer approvals there. Each version of the workspace is a git commit with
 `Agent-Session`, `Causation-Id`, `Harness` and `Model` trailers.
@@ -43,7 +43,7 @@ plans are [`docs/M1-PLAN.md`](docs/M1-PLAN.md),
 | `apps/control-plane` | The Worker and its Durable Objects (`UserDO`, `SessionDO`, `NodeDO`, `RegistryDO`, per tree `SwarmDO`, `TaskBoardDO`, `TopicDO`, and per repo `RepoDO`), run on workerd, Cloudflare or Celld; `src/repl/` is replication, `src/git/` the repo remote |
 | `packages/agentctl` | `agentctl`: deploy to Cloudflare, replicate, promote, migrate, digest and wipe |
 | `apps/node` | `alethio-node`, the Rust execution node: node link, outbox, harness supervisor, git worktrees, model gateway, MCP hub, skills compiler |
-| `apps/node/harness` | The pinned harness packages: Claude Code's ACP adapter, Codex (`codex-acp`), `dsh`, Pi with `pi-acp` |
+| `apps/node/harness` | The pinned harness packages: Claude Code's ACP adapter, Codex (`codex-acp`), `dsh`, OpenCode (`opencode-ai` and its platform binaries, launched as `opencode acp`), Pi with `pi-acp` |
 | `apps/web` | The phone PWA (Preact), served by the Worker |
 | `packages/protocol` | The wire types: Rust is the source of truth, TypeScript is generated |
 | `scripts/` | Dev server, checks, smoke scripts and the acceptance scripts |
@@ -51,7 +51,7 @@ plans are [`docs/M1-PLAN.md`](docs/M1-PLAN.md),
 ## Run it locally
 
 You need Node.js 22, pnpm 10, Rust 1.97, git, python3, and the Claude Code CLI
-(`claude`) on `PATH`. `pnpm install` installs Codex, `dsh` and Pi into
+(`claude`) on `PATH`. `pnpm install` installs Codex, `dsh`, OpenCode and Pi into
 `apps/node/harness`. The steps use DeepSeek, which serves both API formats the
 harnesses speak.
 
@@ -150,7 +150,7 @@ New task picks the tree's approval floor. `escalation` (the default) lets an
 agent work inside its sandbox and asks the phone for anything outside it;
 `per_tool` asks before every shell command, edit and fetch; `none` asks
 nothing. A child's harness must enforce the floor, so a tree with a `dsh` or Pi
-child needs `none` (only Claude Code and Codex enforce `escalation`). Profile
+child needs `none` (Claude Code, Codex and OpenCode enforce `escalation`; OpenCode meets it by asking per tool). Profile
 tool rules can only deny; the denies of every ancestor apply to a child.
 Outbound A2A calls need an explicit `tool_policy` rule allowing `a2a`/`call`.
 The server names `agents`, `board`, `topic` and `a2a`, and the skill name
@@ -197,7 +197,7 @@ over, stop both processes and delete `.data/`.
 
 Since M5 the whole local stack installs as one app on a Mac (or a Linux
 desktop): the control plane on a bundled workerd, the node, a Node.js runtime
-and the Codex, Pi and `dsh` harnesses. Since M5.1 the app's main window is a
+and the Codex, Pi, `dsh` and OpenCode harnesses. Since M5.1 the app's main window is a
 full client with the phone's screens: New task, follow-up messages, End
 session, and approvals when your phone allows them (below).
 

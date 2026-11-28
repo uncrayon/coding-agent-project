@@ -19,19 +19,21 @@ pub struct Layout {
     pub instructions: &'static str,
 }
 
-pub const LAYOUTS: [Layout; 4] = [
+pub const LAYOUTS: [Layout; 5] = [
     Layout { harness: "claude-code", skills_dir: ".claude/skills", instructions: "CLAUDE.md" },
     Layout { harness: "codex", skills_dir: ".agents/skills", instructions: "AGENTS.md" },
     Layout { harness: "dsh", skills_dir: ".agents/skills", instructions: "AGENTS.md" },
+    Layout { harness: "opencode", skills_dir: ".agents/skills", instructions: "AGENTS.md" },
     Layout { harness: "pi", skills_dir: ".agents/skills", instructions: "AGENTS.md" },
 ];
 
 /// A `share` child's compile target: the user-level paths each harness reads from its session
 /// home (M3 P0), so nothing generated lands in the worktree it shares.
-pub const LAYOUTS_HOME: [Layout; 4] = [
+pub const LAYOUTS_HOME: [Layout; 5] = [
     Layout { harness: "claude-code", skills_dir: ".claude/skills", instructions: ".claude/CLAUDE.md" },
     Layout { harness: "codex", skills_dir: ".codex/skills", instructions: ".codex/AGENTS.md" },
     Layout { harness: "dsh", skills_dir: ".dsh/skills", instructions: ".dsh/AGENTS.md" },
+    Layout { harness: "opencode", skills_dir: ".config/opencode/skills", instructions: ".config/opencode/AGENTS.md" },
     Layout { harness: "pi", skills_dir: ".pi/agent/skills", instructions: ".pi/agent/AGENTS.md" },
 ];
 
@@ -45,6 +47,7 @@ const PRIMER_TEMPLATE: &str = include_str!("../data/primer.md");
 fn tool_naming(harness: &str) -> (&'static str, &'static str) {
     match harness {
         "codex" => ("", "tools in the `mcp__alethio` namespace"),
+        "opencode" => ("alethio_", "tools named `alethio_<server>__<tool>`"),
         _ => ("mcp__alethio__", "tools named `mcp__alethio__<server>__<tool>`"),
     }
 }

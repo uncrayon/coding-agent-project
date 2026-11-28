@@ -178,7 +178,7 @@ function createFailure(f: Failure, where: string): string {
 }
 
 /** Which floors each harness's launch config can enforce (M3 P0); the control plane checks again. */
-const FLOORS: Record<string, ApprovalFloor[]> = { "claude-code": ["per_tool", "escalation", "none"], codex: ["escalation", "none"], dsh: ["none"], pi: ["none"] };
+const FLOORS: Record<string, ApprovalFloor[]> = { "claude-code": ["per_tool", "escalation", "none"], codex: ["escalation", "none"], dsh: ["none"], opencode: ["per_tool", "escalation", "none"], pi: ["none"] };
 const FLOOR_LABEL: Record<ApprovalFloor, string> = { per_tool: "ask for every tool", escalation: "ask outside the sandbox", none: "never ask" };
 
 export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; nodes: NodeView[] | null; high?: boolean; recipe?: Recipe }) {

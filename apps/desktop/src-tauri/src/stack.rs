@@ -41,7 +41,7 @@ pub struct Paths {
     pub node_runtime: PathBuf,
     pub cp_config: PathBuf,
     pub codes_mjs: PathBuf,
-    /// `harness/`: the bundled `codex`, `pi`, `dsh` trees.
+    /// `harness/`: the bundled `codex`, `pi`, `dsh`, `opencode` trees.
     pub harness: PathBuf,
     pub gateway_models: Vec<String>,
 }

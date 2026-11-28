@@ -219,6 +219,15 @@ mod tests {
     }
 
     #[test]
+    fn opencode_runs_on_api_keys_only_and_is_never_paired_with_a_login() {
+        assert!(LOGIN_PAIRS.iter().all(|(_, harness)| *harness != "opencode"), "no login of any provider, the Claude subscription included, may serve opencode");
+        let r = run("opencode", &full(), LoginState::SignedIn, "gpt-5.5", &["gpt-5.5"], &LiveLogins::default());
+        assert_eq!(r, Err(LoginRefusal::ForbiddenByPolicy));
+        let gateway = check(&h("opencode"), &ModelSource::Gateway, "deepseek-flash", &full(), LoginState::SignedIn, &[], &LiveLogins::default());
+        assert_eq!(gateway, Ok(Resolved::Gateway));
+    }
+
+    #[test]
     fn a_pair_outside_the_effective_set_is_forbidden_by_policy() {
         let live = LiveLogins::default();
         let off = EffectivePairs::new(&[LoginProvider::Openai]);

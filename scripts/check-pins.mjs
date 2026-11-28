@@ -72,7 +72,7 @@ for (const lock of ['pnpm-lock.yaml', 'Cargo.lock']) {
   if (!existsSync(join(root, lock))) problems.push(`MISSING ${lock}`);
 }
 
-const HARNESS_PACKAGES = ['@agentclientprotocol/claude-agent-acp', '@agentclientprotocol/codex-acp', '@deepseek-ai/dsh', '@earendil-works/pi-coding-agent', 'pi-acp'];
+const HARNESS_PACKAGES = ['@agentclientprotocol/claude-agent-acp', '@agentclientprotocol/codex-acp', '@deepseek-ai/dsh', '@earendil-works/pi-coding-agent', 'pi-acp', 'opencode-ai', 'opencode-darwin-arm64', 'opencode-darwin-x64', 'opencode-linux-arm64', 'opencode-linux-x64'];
 const CODEX_RANGE = /^0\.165\.\d+(-(darwin|linux|win32)-(arm64|x64))?$/;
 let harnessWithSha = 0;
 let codex = 'none';

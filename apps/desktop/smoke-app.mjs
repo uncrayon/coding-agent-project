@@ -3,7 +3,7 @@
 //   node apps/desktop/smoke-app.mjs --app <the app's executable> [--logs <dir>]
 // Launches the app with a fresh HOME and a PATH that holds no `claude`, then checks, each from its
 // own source: run/state.json is written by that pid; workerd answers /healthz; `alethio-node
-// identity` names the node and the link is connected; codex, pi and dsh are ready (each answered
+// identity` names the node and the link is connected; codex, pi, dsh and opencode are ready (each answered
 // ACP initialize on the bundled Node) and claude-code is not_installed; the node verified peer
 // binding; the shell claims its own credential (a desktop row with a secret store, a viewer row
 // without one, docs/M5.1-PLAN.md §1.4) and its last_seen advances, which only the PWA running in the
@@ -155,10 +155,10 @@ async function main() {
   facts.push("node connected");
   const hs = await until("harness probes settled", 120_000, () => {
     const h = state().harnesses;
-    return h.length >= 4 && h.every((x) => x.state !== "broken" || !x.probe || x.probe.next_at === null) && h;
+    return h.length >= 5 && h.every((x) => x.state !== "broken" || !x.probe || x.probe.next_at === null) && h;
   });
   const by = Object.fromEntries(hs.map((h) => [h.id, h]));
-  const init = ["codex", "pi", "dsh"].map((id) => `${id}=${by[id]?.state === "ready" ? "ok" : `${by[id]?.state}:${by[id]?.detail}`}`);
+  const init = ["codex", "pi", "dsh", "opencode"].map((id) => `${id}=${by[id]?.state === "ready" ? "ok" : `${by[id]?.state}:${by[id]?.detail}`}`);
   if (init.some((x) => !x.endsWith("=ok"))) fail(`harness initialize: ${init.join(" ")}`);
   facts.push(`harness initialize: ${init.join(" ")}`);
   if (by["claude-code"]?.state !== "not_installed") fail(`claude-code is ${by["claude-code"]?.state}: ${by["claude-code"]?.detail}`);

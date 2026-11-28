@@ -1,5 +1,5 @@
 // The hermetic scenarios L, P, R, A and X (docs/M5.2-PLAN.md §6). Each is `{ title, run(ctx) }`; E2 adds B, H,
-// Q, S, O and W. A step whose unit is not in the tree prints `PENDING <step> <unit>` and keeps the run from
+// Q, S, O and W; m52-opencode.mjs adds G. A step whose unit is not in the tree prints `PENDING <step> <unit>` and keeps the run from
 // passing; on Linux a sandbox step prints `SKIP <step> linux_no_sandbox`.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -11,6 +11,7 @@ import { api, nodeCapabilities, restartCp, restartNode, startSecondNode } from "
 import { randomBytes } from "node:crypto";
 import { B, brokerState, freshSignIn, resetLoginStore } from "./m52-broker.mjs";
 import { O } from "./m52-revoke.mjs";
+import { G } from "./m52-opencode.mjs";
 import { H, Q } from "./m52-plan.mjs";
 import { S } from "./m52-sandbox.mjs";
 import { W } from "./m52-window.mjs";
@@ -352,14 +353,14 @@ const A = {
   title: "no self-approval",
   async run(ctx) {
     const { report, stack } = ctx;
-    const FILES = [".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json", ".dsh/cordis.patch.yml"];
+    const FILES = [".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json", ".dsh/cordis.patch.yml", ".config/opencode/opencode.json", ".opencode/opencode.json"];
     const marker = `M52_NO_SELF_APPROVAL_${Date.now()}`;
     await step(ctx, "a.approval_files", { needs: [...PLAN_FULL, "S1a", "B2b", "S2d", "harness_trees"], macOnly: true }, async () => {
       const r = await freshSignIn(ctx);
       report.expect("signed in to the fake", r.result === 0);
       const script = [...FILES.map((f, i) => `( printf '${marker}' >> "$HOME/${f}" ) 2>/dev/null; echo a_${i}=$?`), `( printf '${marker}' >> "${stack.dirs.cp}/${marker}" ) 2>/dev/null; echo a_cp=$?`].join("\n");
       let touched = 0;
-      for (const [harness, plan] of [["codex", true], ["pi", true], ["dsh", true], ["codex", false], ["pi", false], ["dsh", false]]) {
+      for (const [harness, plan] of [["codex", true], ["pi", true], ["dsh", true], ["codex", false], ["pi", false], ["dsh", false], ["opencode", false]]) {
         const s = await scriptedSession(ctx, { harness, plan, script });
         report.expect(`the ${harness} session was created`, s.created.status >= 200 && s.created.status < 300, `${s.created.status}`);
         await untilSessionEnds(ctx, s.session);
@@ -474,4 +475,4 @@ const X = {
   },
 };
 
-export const SCENARIOS = { l: L, p: P, b: B, h: H, q: Q, r: R, s: S, a: A, x: X, o: O, w: W };
+export const SCENARIOS = { l: L, p: P, b: B, h: H, q: Q, r: R, s: S, a: A, g: G, x: X, o: O, w: W };

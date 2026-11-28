@@ -16,13 +16,14 @@ export type Frame = CpToNode;
 
 const gateway = { state: "ready", detail: null, auth: "gateway_api_key" } as const;
 
-/** What a node with every M2 harness but Pi reports: efforts per docs/M2-P0.md, OpenRouter configured without a key. */
+/** What a node with every harness but Pi reports (OpenCode on API keys only): efforts per docs/M2-P0.md, OpenRouter configured without a key. */
 export const FAKE_CAPABILITIES: NodeCapabilities = {
   os: "linux-x86_64",
   harnesses: [
     { id: "claude-code" as HarnessId, version: "2.1.318", adapter_version: "0.100.0", models: ["deepseek-flash"], efforts: ["low", "medium", "high", "max"], approval_model: "per_tool", ...gateway },
     { id: "codex" as HarnessId, version: "0.165.0", adapter_version: "2.5.0", models: ["deepseek-flash", "openrouter/qwen3-coder"], efforts: ["low", "medium", "high", "max"], approval_model: "escalation_only", ...gateway },
     { id: "dsh" as HarnessId, version: "0.2.1-rc.5", adapter_version: "0.2.1-rc.5", models: ["deepseek-flash"], efforts: ["low", "high", "max"], approval_model: "escalation_only", ...gateway },
+    { id: "opencode" as HarnessId, version: "1.19.6", adapter_version: "1.19.6", models: ["deepseek-flash"], efforts: ["low", "medium", "high", "max"], approval_model: "per_tool", ...gateway },
     { id: "pi" as HarnessId, version: "missing", adapter_version: "missing", models: [], efforts: [], approval_model: "none", ...gateway, state: "not_installed", detail: "pi is not installed under apps/node/harness/pi" },
   ],
   gateway: {

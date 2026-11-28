@@ -28,6 +28,7 @@
   "harnesses": [
     "codex",
     "dsh",
+    "opencode",
     "pi"
   ],
   "claude_code_base": "harness-base/claude-code",
@@ -56,7 +57,8 @@
     "^harness/codex/node_modules/@openai/codex-(linux|darwin)-(x64|arm64)/vendor/",
     "^harness/dsh/node_modules/@deepseek-ai/libreoffice-kit-[a-z0-9-]+/",
     "^harness/dsh/node_modules/sherpa-onnx-[a-z0-9-]+/",
-    "^harness/dsh/node_modules/@img/sharp-libvips-[a-z0-9-]+/"
+    "^harness/dsh/node_modules/@img/sharp-libvips-[a-z0-9-]+/",
+    "^harness/opencode/node_modules/opencode-(linux|darwin)-(x64|arm64)/bin/opencode$"
   ],
   "key_providers": [
     "deepseek",
@@ -71,7 +73,8 @@
       "^harness/codex/node_modules/@openai/codex-(linux|darwin)-(x64|arm64)/vendor/",
       "^harness/dsh/node_modules/(@deepseek-ai/node-addon-system-|@deepseek-ai/libreoffice-kit-|@img/sharp-|@img/sharp-libvips-|@koromix/koffi-|@vscode/ripgrep-|node-addon-require-builtin-|sherpa-onnx-)[a-z0-9-]+/",
       "^harness/dsh/node_modules/(node-pty|fsevents)/",
-      "^harness/pi/node_modules/@earendil-works/pi-tui/native/"
+      "^harness/pi/node_modules/@earendil-works/pi-tui/native/",
+      "^harness/opencode/node_modules/opencode-(linux|darwin)-(x64|arm64)/bin/opencode$"
     ]
   }
 }

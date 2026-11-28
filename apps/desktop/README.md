@@ -40,7 +40,7 @@ app's user to check that none of this hands an agent a usable credential.
 | the control plane | `cp/worker.js` and `cp/workerd.capnp`, built from `apps/control-plane` |
 | the node | `bin/alethio-node`, the release build of `apps/node` |
 | Node.js | `node/bin/node`, the official v22.23.4 tarball, SHA-256 in `bundle.json` |
-| harnesses | `harness/{codex,pi,dsh}`, `pnpm deploy` trees with the hoisted linker |
+| harnesses | `harness/{codex,pi,dsh,opencode}`, `pnpm deploy` trees with the hoisted linker |
 | Claude Code | `harness-base/claude-code`: the ACP adapter without the Claude Agent SDK. With the user's own supported `claude`, the shell fetches the pinned SDK from npm at first use and checks its sha512 (`src-tauri/src/claude_sdk.rs`). No Claude Code CLI or SDK is ever bundled. |
 
 Both sidecars run under `alethio-node guard --parent <shell pid>`, so they die

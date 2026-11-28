@@ -243,6 +243,7 @@ const NATIVE_STATUS = {
     { id: "claude-code", version: "missing", adapter_version: "0.100.0", models: [], efforts: [], state: "not_installed", detail: "Claude Code CLI not found", approval_model: "per_tool", auth: "gateway_api_key" },
     { id: "codex", version: "2.5.0", adapter_version: "2.5.0", models: ["gpt-5.5"], efforts: [], state: "ready", detail: null, approval_model: "per_tool", auth: "gateway_api_key" },
     { id: "pi", version: "1.5.0", adapter_version: "0.0.34", models: ["deepseek-flash"], efforts: [], state: "ready", detail: null, approval_model: "per_tool", auth: "gateway_api_key" },
+    { id: "opencode", version: "1.19.6", adapter_version: "1.19.6", models: ["deepseek-flash"], efforts: [], state: "ready", detail: null, approval_model: "per_tool", auth: "gateway_api_key" },
   ],
   claude: {
     t: "missing",
