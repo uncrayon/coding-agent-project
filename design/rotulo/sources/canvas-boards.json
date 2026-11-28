@@ -1,0 +1,52 @@
+{
+  "Events.dc.html": {
+    "title": "c · Desktop · Same session, raw events",
+    "width": 1440,
+    "height": 900
+  },
+  "Main.dc.html": {
+    "title": "a · Desktop · New task",
+    "width": 1440,
+    "height": 900
+  },
+  "PhoneApproval.dc.html": {
+    "title": "f · Phone · Approval request",
+    "width": 390,
+    "height": 844
+  },
+  "PhoneSessions.dc.html": {
+    "title": "e · Phone · Sessions",
+    "width": 390,
+    "height": 844
+  },
+  "Session.dc.html": {
+    "title": "b · Desktop · Live session",
+    "width": 1440,
+    "height": 900
+  },
+  "Settings.dc.html": {
+    "title": "d · Desktop · Settings",
+    "width": 1440,
+    "height": 1204
+  },
+  "HighStart.dc.html": {
+    "title": "g · Desktop · High level, start",
+    "width": 1440,
+    "height": 900
+  },
+  "HighWorking.dc.html": {
+    "title": "h · Desktop · High level, working",
+    "width": 1440,
+    "height": 900
+  },
+  "HighResult.dc.html": {
+    "title": "i · Desktop · High level, result",
+    "width": 1440,
+    "height": 900
+  },
+  "PhoneHigh.dc.html": {
+    "title": "j · Phone · High level, working",
+    "width": 390,
+    "height": 844
+  }
+}
