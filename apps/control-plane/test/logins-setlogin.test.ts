@@ -92,6 +92,14 @@ describe("SetLogin", () => {
     await fake.hello("laptop", LOGIN_CAPABILITIES);
   });
 
+  test("a Claude SetLogin goes only to a node that names logins_anthropic", async () => {
+    const before = fake.frames.filter((x) => x.t === "set_login").length;
+    const r = await setLogin({ provider: "anthropic", action: { kind: "check" } });
+    assert.deepEqual([r.status, r.body], [409, { error: "login_unavailable", provider: "anthropic", why: "node_too_old" }]);
+    await sleep(100);
+    assert.equal(fake.frames.filter((x) => x.t === "set_login").length, before, "the frame was never sent");
+  });
+
   test("a sign-out answered ok with revoke_failed reaches the phone as 200 with revoke_failed", async () => {
     const { res, frame } = await answered(SIGN_OUT, { kind: "ok", revoke_failed: true });
     assert.deepEqual([res.status, res.body], [200, { kind: "ok", revoke_failed: true }]);
@@ -181,5 +189,12 @@ describe("LoginsOff", () => {
     await connect();
     assert.deepEqual((await fakes[0]!.loginsOff()).providers, ["openai"], "only providers in the closed set");
     await until("the frame once per welcome", () => fakes[0]!.frames.filter((f) => f.t === "logins_off").length === 1);
+
+    s.env.LOGINS_OFF = "openai,anthropic";
+    await s.restart();
+    links[1]![2] = { ...links[1]![2], features: [...(links[1]![2].features ?? []), "logins_anthropic"] };
+    await connect();
+    assert.deepEqual((await fakes[0]!.loginsOff()).providers, ["openai"], "a node without logins_anthropic never reads anthropic");
+    assert.deepEqual((await fakes[1]!.loginsOff()).providers, ["openai", "anthropic"]);
   });
 });

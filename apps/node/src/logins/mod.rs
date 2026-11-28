@@ -2,6 +2,7 @@
 //! the setup window and the phone all call the functions here.
 
 pub mod chatgpt;
+pub mod claude;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
@@ -18,6 +19,7 @@ use crate::auth::EffectivePairs;
 use crate::gateway::plan::PlanConfig;
 use crate::process::sandbox::{Sandbox, SandboxHealth};
 use chatgpt::{ChatgptBroker, GrantPresence, PlanModel, StorageKind};
+use claude::ClaudeLogin;
 
 /// The `settings` key of the `LoginsOff` list: a JSON array of providers.
 pub const LOGINS_OFF: &str = "logins_off";
@@ -27,6 +29,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(250);
 
 pub struct Logins {
     chatgpt: Arc<ChatgptBroker>,
+    claude: Arc<ClaudeLogin>,
     gate: Arc<Mutex<()>>,
     sandbox: Sandboxing,
     db: PathBuf,
@@ -229,14 +232,18 @@ fn read_off(db: &Path) -> OffList {
 
 /// The refusals that stand while an attempt waits: the policy, the off list and the sandbox.
 fn standing(sandbox: &Sandboxing, off: &OffList) -> Result<(), LoginRefusal> {
+    standing_for(LoginProvider::Openai, sandbox, off)
+}
+
+fn standing_for(p: LoginProvider, sandbox: &Sandboxing, off: &OffList) -> Result<(), LoginRefusal> {
     if matches!(sandbox, Sandboxing::Absent) {
         return Err(LoginRefusal::NoSandbox);
     }
-    if !login_policy().providers.contains_key(&LoginProvider::Openai) {
+    if !login_policy().providers.contains_key(&p) {
         return Err(LoginRefusal::ForbiddenByPolicy);
     }
     match off {
-        OffList::Read(l) if l.contains(&LoginProvider::Openai) => return Err(LoginRefusal::ForbiddenByPolicy),
+        OffList::Read(l) if l.contains(&p) => return Err(LoginRefusal::ForbiddenByPolicy),
         OffList::Unreadable => return Err(LoginRefusal::Unavailable),
         OffList::Read(_) => {}
     }
@@ -257,12 +264,12 @@ fn name(v: impl Serialize) -> String {
 
 impl Logins {
     /// Reads the off list from `node.sqlite` at `db`; an unreadable one fails closed.
-    pub fn new(chatgpt: Arc<ChatgptBroker>, sandbox: Sandboxing, db: &Path, plan: &'static PlanConfig) -> Arc<Self> {
+    pub fn new(chatgpt: Arc<ChatgptBroker>, claude: Arc<ClaudeLogin>, sandbox: Sandboxing, db: &Path, plan: &'static PlanConfig) -> Arc<Self> {
         let off = read_off(db);
         if off == OffList::Unreadable {
             eprintln!("logins: the off list cannot be read; every launch takes the profile until the control plane sends one");
         }
-        let logins = Self { chatgpt, gate: Arc::default(), sandbox, db: db.to_path_buf(), off: watch::channel(off).0, sessions: OnceLock::new(), plan, offers: watch::channel(vec![]).0 };
+        let logins = Self { chatgpt, claude, gate: Arc::default(), sandbox, db: db.to_path_buf(), off: watch::channel(off).0, sessions: OnceLock::new(), plan, offers: watch::channel(vec![]).0 };
         logins.publish();
         Arc::new(logins)
     }
@@ -272,6 +279,8 @@ impl Logins {
     pub fn attach(self: &Arc<Self>, sessions: Weak<dyn LoginSessions>) {
         if self.sessions.set(sessions).is_ok() {
             tokio::spawn(follow(Arc::downgrade(self), self.chatgpt.changes(), self.off.subscribe()));
+            tokio::spawn(follow_claude(Arc::downgrade(self), self.claude.changes()));
+            tokio::spawn(recheck_claude(Arc::downgrade(&self.claude)));
         }
     }
 
@@ -293,6 +302,7 @@ impl Logins {
         }
         match p {
             LoginProvider::Openai => self.chatgpt.login_state(),
+            LoginProvider::Anthropic => self.claude.state(),
         }
     }
 
@@ -342,7 +352,11 @@ impl Logins {
             LoginProvider::Openai => {
                 let _ = self.chatgpt.refresh_models().await;
             }
+            LoginProvider::Anthropic => {
+                self.claude.check().await;
+            }
         }
+        self.publish();
     }
 
     fn recheck(&self) -> Option<Recheck> {
@@ -356,6 +370,7 @@ impl Logins {
     pub fn models(&self, p: LoginProvider) -> Vec<PlanModel> {
         match p {
             LoginProvider::Openai => self.chatgpt.models(),
+            LoginProvider::Anthropic => self.claude.models(),
         }
     }
 
@@ -398,6 +413,36 @@ impl Logins {
         r
     }
 
+    /// Opens Terminal on the user's own `claude auth login` (docs/CLAUDE-PLAN-LOGIN.md §7.3).
+    /// Alethio receives nothing from it; the node rereads Claude Code's status until it reads
+    /// signed in.
+    pub async fn claude_sign_in(&self) -> Result<(), LoginRefusal> {
+        let standing = standing_for(LoginProvider::Anthropic, &self.sandbox, &self.off.borrow());
+        let r = match standing {
+            Ok(()) => self.claude.sign_in().await,
+            Err(why) => Err(why),
+        };
+        if let Err(why) = &r {
+            eprintln!("logins: claude sign-in refused {}", refusal_name(*why));
+        }
+        self.publish();
+        r
+    }
+
+    /// The user's own `claude auth logout`, then every live Claude-plan session stopped.
+    pub async fn claude_sign_out(&self) -> SetLoginOutcome {
+        let r = self.claude.sign_out().await;
+        if let Some(s) = self.sessions() {
+            let n = s.stop_login_sessions(LoginProvider::Anthropic, LoginFailure::SignedOut).await;
+            eprintln!("logins: claude signed out; stopped {n} plan session(s)");
+        }
+        self.publish();
+        match r {
+            Ok(()) => SetLoginOutcome::Ok { revoke_failed: false },
+            Err(why) => SetLoginOutcome::Refused { why },
+        }
+    }
+
     pub async fn chatgpt_cancel(&self) {
         self.chatgpt.cancel().await;
     }
@@ -430,7 +475,8 @@ impl Logins {
             }
         }
         match p {
-            LoginProvider::Openai => self.chatgpt.check().await,
+            LoginProvider::Openai => drop(self.chatgpt.check().await),
+            LoginProvider::Anthropic => drop(self.claude.check().await),
         };
         self.publish();
         self.state(p)
@@ -450,6 +496,7 @@ impl Logins {
     pub async fn set_login(&self, p: LoginProvider, action: LoginAction) -> SetLoginOutcome {
         match (p, action) {
             (LoginProvider::Openai, LoginAction::SignOut) => sign_out_outcome(self.chatgpt_sign_out(SignOutOpts::default()).await),
+            (LoginProvider::Anthropic, LoginAction::SignOut) => self.claude_sign_out().await,
             (_, LoginAction::Check) => {
                 self.check(p).await;
                 SetLoginOutcome::Ok { revoke_failed: false }
@@ -496,7 +543,17 @@ impl Logins {
             sign_out_offered: self.chatgpt.sign_out_offered(),
             unsandboxed_live: self.sessions().map_or(0, |s| s.unsandboxed_live()),
         };
-        LoginsStatus { storage, any_on: self.any_on(), logins: vec![login] }
+        let c = LoginProvider::Anthropic;
+        let claude = LoginStatus {
+            provider: c,
+            state: self.state(c),
+            off: self.is_off(c),
+            detail: None,
+            sign_out_offered: self.claude.installed() && self.claude.state() != LoginState::SignedOut,
+            unsandboxed_live: self.sessions().map_or(0, |s| s.unsandboxed_live()),
+        };
+        let logins = [login, claude].into_iter().filter(|l| login_policy().providers.contains_key(&l.provider)).collect();
+        LoginsStatus { storage, any_on: self.any_on(), logins }
     }
 }
 
@@ -558,6 +615,40 @@ async fn follow(me: Weak<Logins>, mut broker: watch::Receiver<LoginState>, mut o
                 eprintln!("logins: rechecked the chatgpt offer; the next recheck waits {} s", every.as_secs());
             }
         }
+    }
+}
+
+/// How often the node rereads Claude Code's status on its own, for a sign-in or sign-out the user
+/// made in their own terminal.
+const CLAUDE_RECHECK: Duration = Duration::from_secs(120);
+
+async fn recheck_claude(me: Weak<ClaudeLogin>) {
+    loop {
+        match me.upgrade() {
+            Some(c) if c.installed() => drop(c.check().await),
+            Some(_) | None => return,
+        }
+        tokio::time::sleep(CLAUDE_RECHECK).await;
+    }
+}
+
+/// Follows the Claude login for one `Logins`: republishes the offers on every change, and stops
+/// the live Claude-plan sessions when it leaves `signed_in` (a sign-out in Terminal, a plan that
+/// no longer pays). It ends with its `Logins`.
+async fn follow_claude(me: Weak<Logins>, mut claude: watch::Receiver<LoginState>) {
+    let mut last = *claude.borrow_and_update();
+    while claude.changed().await.is_ok() {
+        let now = *claude.borrow_and_update();
+        let Some(l) = me.upgrade() else { return };
+        l.publish();
+        if last == LoginState::SignedIn && now != LoginState::SignedIn
+            && let Some(s) = l.sessions()
+        {
+            let why = if now == LoginState::NotEligible { LoginFailure::NotEligible } else { LoginFailure::SignedOut };
+            let n = s.stop_login_sessions(LoginProvider::Anthropic, why).await;
+            eprintln!("logins: claude became {}; stopped {n} plan session(s)", name(now));
+        }
+        last = now;
     }
 }
 

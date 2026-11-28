@@ -228,7 +228,7 @@ fn logins(broker: &Arc<ChatgptBroker>, host: Host, sandbox: &Option<Arc<Sandbox>
         Host::NoSandbox => Sandboxing::Absent,
         Host::Sandboxed => Sandboxing::Present(Ok(sandbox.clone().unwrap())),
     };
-    let logins = Logins::new(broker.clone(), sandboxing, &data.join("node.sqlite"), cfg);
+    let logins = Logins::new(broker.clone(), alethio_node::logins::claude::ClaudeLogin::absent(), sandboxing, &data.join("node.sqlite"), cfg);
     if let Some(sessions) = sessions {
         let _ = sessions.logins.set(Arc::downgrade(&logins));
         let _ = sessions.broker.set(Arc::downgrade(broker));

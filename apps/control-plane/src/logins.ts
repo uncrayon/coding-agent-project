@@ -25,14 +25,23 @@ const OFFER_REFUSAL = {
   sandbox_failed: "sandbox_failed",
 } as const satisfies Record<string, LoginRefusal | null>;
 
-const hasFeature = (n: NodeRow) => (n.caps?.features ?? []).includes("logins");
+/** The hello features a node must name to take `provider`'s shapes: the Claude login is newer than `logins`. */
+export const loginFeatures = (provider: LoginProvider): string[] => (provider === "anthropic" ? ["logins", "logins_anthropic"] : ["logins"]);
+
+/** Whether a node naming `features` may be sent `provider`'s login shapes: an offer, a job, a `set_login`, a `logins_off` entry. */
+export const speaksLogin = (features: readonly string[] | undefined, provider: LoginProvider): boolean => loginFeatures(provider).every((f) => (features ?? []).includes(f));
+
+/** `off` as a node naming `features` can read it: without `logins_anthropic`, no `anthropic`. */
+export const loginsOffFor = (off: readonly LoginProvider[], features: readonly string[] | undefined): LoginProvider[] => off.filter((p) => speaksLogin(features, p));
+
+const hasFeature = (n: NodeRow, provider: LoginProvider = "openai") => speaksLogin(n.caps?.features, provider);
 
 /**
  * What this machine's last offer says about running `harness` on `source` with `model`: null when it
- * can. A machine with unknown capabilities or without the `logins` feature gets no login job.
+ * can. A machine with unknown capabilities or without the provider's login feature gets no login job.
  */
 export function offerRefusal(n: NodeRow, harness: string, source: LoginSource, model: string): LoginRefusal | null {
-  if (n.caps === null || !hasFeature(n)) return "node_too_old";
+  if (n.caps === null || !hasFeature(n, source.provider)) return "node_too_old";
   const info: HarnessInfo | undefined = n.caps.harnesses.find((h) => h.id === harness);
   const offer = info?.logins?.find((o) => o.provider === source.provider);
   if (!offer) return "forbidden_by_policy";
@@ -46,7 +55,7 @@ export function offerRefusal(n: NodeRow, harness: string, source: LoginSource, m
  * `node_too_old` only when none names the feature. Null when no machine could run the harness at all.
  */
 export function firstRefusal(candidates: NodeRow[], harness: string, source: LoginSource, model: string): LoginRefusal | null {
-  const speaking = candidates.filter(hasFeature);
+  const speaking = candidates.filter((n) => hasFeature(n, source.provider));
   const pool = speaking.length > 0 ? speaking : candidates;
   const first = pool[0];
   return first ? offerRefusal(first, harness, source, model) : null;

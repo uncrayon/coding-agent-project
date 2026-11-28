@@ -184,16 +184,19 @@ pub enum ModelSource {
     /// A provider key on the node, through the gateway, priced by it.
     #[default]
     Gateway,
-    /// A plan login for `provider`. OpenAI: the node's broker holds it and the gateway adds it upstream.
+    /// A plan login for `provider`. OpenAI: the node's broker holds it and the gateway adds it
+    /// upstream. Anthropic: the user's own `claude` uses its own login; Alethio holds nothing.
     Login { provider: LoginProvider },
 }
 
-/// Closed set: a new login provider is a terms decision, not data. Phase 2 adds `Anthropic`.
+/// Closed set: a new login provider is a terms decision, not data (docs/CLAUDE-PLAN-LOGIN.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum LoginProvider {
     Openai,
+    /// The Claude plan, through Claude Code's own login. Claude Code only.
+    Anthropic,
 }
 
 /// Phase 2 adds `Off` and `UnofficialBinary`.

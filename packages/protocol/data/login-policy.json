@@ -2,7 +2,9 @@
   "comment": "Narrows LOGIN_PAIRS in apps/node/src/auth.rs (ARCHITECTURE §6.2).",
   "providers": {
     "openai": { "harnesses": ["codex", "pi", "dsh"], "max_live": 4,
-                "sign_in": { "broker": "chatgpt" } }
+                "sign_in": { "broker": "chatgpt" } },
+    "anthropic": { "harnesses": ["claude-code"], "max_live": 4,
+                   "sign_in": { "cli": "claude" } }
   },
   "labels": {
     "openai": {
@@ -33,6 +35,32 @@
       "too_long": "This conversation is too long for your ChatGPT plan. Start a new session, or compact this one first.",
       "refused": "The ChatGPT plan refused this request ({param}).",
       "spend": "Your ChatGPT plan pays. Its limits are shared with your other ChatGPT apps."
+    },
+    "anthropic": {
+      "title": "Claude Code sign-in", "group": "Your Claude plan", "block": "Claude Code sign-in",
+      "button": "Sign in in Terminal", "sign_out": "Sign out of Claude Code", "check": "Check again",
+      "picker_note": "Using Claude plan",
+      "first_use": "You're using your Claude plan", "first_use_body": "This session runs Claude Code on this computer with Claude Code's own sign-in, so your Claude plan pays.",
+      "first_use_ok": "Got it", "manage": "Manage usage",
+      "manage_url": "https://claude.ai/settings/usage",
+      "intro": "Claude Code on this computer can use your Claude plan (Pro or Max) through its own sign-in. Alethio never sees or stores it: Claude Code signs in with Anthropic in Terminal and keeps the sign-in in your login keychain. Only Claude Code sessions use it.",
+      "sign_in_note": "Terminal opens and runs Claude Code's own sign-in. Finish it in your browser, then come back here.",
+      "sign_out_note": "This signs Claude Code out on this computer, in Terminal too.",
+      "signed_in": "Signed in to Claude Code. Used by {used_by}.",
+      "signed_out": "Claude Code is not signed in on this computer.",
+      "expired": "Claude Code's sign-in expired. Sign in again.",
+      "not_eligible": "Claude Code is signed in, but not with a Claude Pro or Max plan, or an API key pays first. Sign in with your Claude plan in Terminal.",
+      "unavailable": "Alethio could not read Claude Code's sign-in status. Check again.",
+      "no_claude": "Claude Code is not installed on this computer.",
+      "excludes_other_login": "Claude plan sessions cannot run while the ChatGPT sign-in is on for this computer. Sign out of ChatGPT here to use your Claude plan.",
+      "revoke_failed": "Signed out here.",
+      "usage_limit": "Usage limit reached. Try again at {time}.",
+      "usage_limit_no_time": "Usage limit reached.",
+      "turn_cap": "This turn used its {n} plan calls.",
+      "hourly_cap": "This computer used its {n} plan calls this hour; try again at {time}.",
+      "too_long": "This conversation is too long for your Claude plan. Start a new session, or compact this one first.",
+      "refused": "Claude Code refused this request ({param}).",
+      "spend": "Your Claude plan pays. Its limits are shared with your other Claude apps."
     }
   }
 }

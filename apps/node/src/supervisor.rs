@@ -378,7 +378,12 @@ impl Supervisor {
                     ModelSource::Login { provider } => c.logins.models(provider),
                     ModelSource::Gateway => vec![],
                 };
-                let r = c.logins.check(start, &models, &self.login_live);
+                let mut r = c.logins.check(start, &models, &self.login_live);
+                // Claude Code's own login needs the keychain, which the profile denies; while a
+                // login puts launches under it, a Claude-plan session cannot run.
+                if r == Ok(Resolved::Login(LoginProvider::Anthropic)) && on {
+                    r = Err(LoginRefusal::ExcludesOtherLogin);
+                }
                 if let Ok(Resolved::Login(p)) = r {
                     self.login_live.register(session.clone(), p);
                 }

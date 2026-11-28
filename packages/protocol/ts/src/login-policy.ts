@@ -6,15 +6,24 @@
 import type { LoginProvider } from "./generated/index.ts";
 import bundled from "../../data/login-policy.json" with { type: "json" };
 
-export const LOGIN_PROVIDERS: readonly LoginProvider[] = ["openai"];
+export const LOGIN_PROVIDERS: readonly LoginProvider[] = ["openai", "anthropic"];
 
 /** The harnesses a login can serve. Closed: a new one is a code change, not data. Phase 2 adds `claude-code` and Phase 3 `opencode`. */
 export const LOGIN_HARNESSES: readonly string[] = ["codex", "pi", "dsh"];
 
+/** The harnesses the Claude login can serve: Claude Code and nothing else, whatever the table says (docs/CLAUDE-PLAN-LOGIN.md). `LOGIN_HARNESSES` is the OpenAI login's closed set. */
+export const CLAUDE_LOGIN_HARNESSES: readonly string[] = ["claude-code"];
+
+/** The closed set of harnesses `provider`'s login may ever serve. */
+export const loginHarnesses = (provider: LoginProvider): readonly string[] => (provider === "anthropic" ? CLAUDE_LOGIN_HARNESSES : LOGIN_HARNESSES);
+
+/** How a provider signs in: the node's broker holds the grant, or the harness CLI holds its own. */
+export type SignInPolicy = { broker: "chatgpt" } | { cli: "claude" };
+
 export interface ProviderPolicy {
   harnesses: string[];
   max_live: number;
-  sign_in: { broker: "chatgpt" };
+  sign_in: SignInPolicy;
 }
 
 /** Label values are strings, except lists of strings such as `breaks`. */
@@ -37,18 +46,25 @@ function provider(key: string): LoginProvider {
   return key as LoginProvider;
 }
 
-function providerPolicy(v: unknown, path: string): ProviderPolicy {
+function signIn(p: LoginProvider, v: unknown, path: string): SignInPolicy {
+  const o = obj(v, path);
+  const keys = Object.keys(o).join(",");
+  if (p === "openai" && keys === "broker" && o.broker === "chatgpt") return { broker: "chatgpt" };
+  if (p === "anthropic" && keys === "cli" && o.cli === "claude") return { cli: "claude" };
+  throw new Error(`${path}: ${JSON.stringify(o)} is not this provider's sign_in`);
+}
+
+function providerPolicy(p: LoginProvider, v: unknown, path: string): ProviderPolicy {
   const o = obj(v, path);
   if (!Array.isArray(o.harnesses)) throw new Error(`${path}.harnesses: expected an array`);
+  const closed = loginHarnesses(p);
   const harnesses = o.harnesses.map((h, i) => {
-    if (typeof h !== "string" || !LOGIN_HARNESSES.includes(h)) throw new Error(`${path}.harnesses[${i}]: ${JSON.stringify(h)} is not in the closed set ${LOGIN_HARNESSES.join(", ")}`);
+    if (typeof h !== "string" || !closed.includes(h)) throw new Error(`${path}.harnesses[${i}]: ${JSON.stringify(h)} is not in the closed set ${closed.join(", ")}`);
     return h;
   });
   if (new Set(harnesses).size !== harnesses.length) throw new Error(`${path}.harnesses: a harness is listed twice`);
   if (typeof o.max_live !== "number" || !Number.isSafeInteger(o.max_live) || o.max_live < 0) throw new Error(`${path}.max_live: expected a non-negative integer`);
-  const broker = obj(o.sign_in, `${path}.sign_in`).broker;
-  if (broker !== "chatgpt") throw new Error(`${path}.sign_in.broker: ${JSON.stringify(broker)} is not in the closed set chatgpt`);
-  return { harnesses, max_live: o.max_live, sign_in: { broker } };
+  return { harnesses, max_live: o.max_live, sign_in: signIn(p, o.sign_in, `${path}.sign_in`) };
 }
 
 function labels(v: unknown, path: string): LoginLabels {
@@ -64,7 +80,10 @@ function labels(v: unknown, path: string): LoginLabels {
 export function parseLoginPolicy(v: unknown): LoginPolicy {
   const o = obj(v, "$");
   const policy: LoginPolicy = { providers: {}, labels: {} };
-  for (const [k, x] of Object.entries(obj(o.providers, "$.providers"))) policy.providers[provider(k)] = providerPolicy(x, `$.providers.${k}`);
+  for (const [k, x] of Object.entries(obj(o.providers, "$.providers"))) {
+    const p = provider(k);
+    policy.providers[p] = providerPolicy(p, x, `$.providers.${k}`);
+  }
   for (const [k, x] of Object.entries(obj(o.labels, "$.labels"))) {
     const p = provider(k);
     if (policy.providers[p] === undefined) throw new Error(`labels for ${k}, which the table does not list`);
