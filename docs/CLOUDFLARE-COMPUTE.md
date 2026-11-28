@@ -98,11 +98,13 @@ https://dash.cloudflare.com/?to=/:account/api-tokens&name=Alethio%20compute&perm
 | Cloudflare machine | A container from the image `alethio-node` (linux-x64 node, Node.js, Codex and Pi harness trees, git). | Its own `node.sqlite` on the container's disk; model keys are a placeholder. |
 
 **Model keys.** The cloud node's gateway prices and caps every call exactly as on the Mac, but
-the real key never enters the container: the node stores the placeholder `proxy-injected`, and the
-Worker intercepts HTTPS to each provider host (`interceptOutboundHttps`, the documented
-"securely inject credentials" pattern) and replaces the `Authorization` header with the key from
-its secret. The container trusts Cloudflare's container CA for those hosts only through the
-system trust store. Which keys go to Cloudflare is the user's choice per provider at setup
+the real key never enters the container: the node stores the placeholder `proxy-injected`, its
+gateway (started with the `cloudflare_compute` feature) calls each provider host over plain HTTP,
+and the Worker intercepts that host (`interceptOutboundHttp`, the documented "securely inject
+credentials" pattern), puts the key from its secret in the credential header and sends the request
+on over HTTPS. The plain-HTTP hop never leaves the machine the container runs on. (Live run 4
+showed the HTTPS-intercept variant failing in the container's TLS before any request reached the
+Worker, so the design avoids TLS interception altogether.) Which keys go to Cloudflare is the user's choice per provider at setup
 ("Send my DeepSeek key to my Cloudflare account"); a provider not sent shows as
 `provider_key_missing` on that machine and placement skips it for that model.
 

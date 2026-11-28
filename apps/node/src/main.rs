@@ -273,7 +273,9 @@ async fn serve(args: Args) -> Result<ExitCode> {
         PeerSupport::Unavailable(reason) => eprintln!("serve: peer binding unavailable: {reason}; every session token is refused, agents and leases are off"),
     }
     let admin = local_http::Admin { node_token: id.token.clone(), logins: logins.clone() };
-    let local = local_services(&args, &data, &store, gateway_profile(&hooks)?, Some(upstream.clone()), peer == PeerSupport::Verified, Some(admin)).await?;
+    // A Cloudflare machine sends model calls through its relay, which adds the key (docs/CLOUDFLARE-COMPUTE.md §3).
+    let profile = if args.opt("--features").is_some_and(|f| f.split(',').any(|x| x == "cloudflare_compute")) { gateway_profile(&hooks)?.over_relay() } else { gateway_profile(&hooks)? };
+    let local = local_services(&args, &data, &store, profile, Some(upstream.clone()), peer == PeerSupport::Verified, Some(admin)).await?;
     std::io::Write::write_all(&mut lock, local.url.rsplit(':').next().unwrap_or_default().as_bytes())?;
     let tmp = private_dir(&data.join("tmp"))?;
     let sched = match args.opt("--probe-timeouts") {

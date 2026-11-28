@@ -41,7 +41,7 @@ export class ToControlPlane extends WorkerEntrypoint<Env> {
   }
 }
 
-/** HTTPS to a provider host: the placeholder key becomes the key the user sent (§3 Model keys). */
+/** A model call to a provider host: sent on over HTTPS with the key the user sent (§3 Model keys). */
 export class KeyInjector extends WorkerEntrypoint<Env> {
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -230,7 +230,8 @@ export class NodeContainer extends DurableObject<Env> {
     if (!node || !token) return reply(404, { error: "no_such_machine" });
     await container.interceptOutboundHttp(CP_HOST, this.ctx.exports.ToControlPlane!);
     const providers = Object.keys(PROVIDER_HOSTS).filter((p) => this.env[`KEY_${p}`]);
-    for (const p of providers) await container.interceptOutboundHttps(PROVIDER_HOSTS[p]!, this.ctx.exports.KeyInjector!);
+    // Plain HTTP from the container (its node's gateway is set up so), on this machine only; the injector sends it on over HTTPS.
+    for (const p of providers) await container.interceptOutboundHttp(PROVIDER_HOSTS[p]!, this.ctx.exports.KeyInjector!);
     container.start({
       enableInternet: true,
       env: { ALETHIO_NODE_ID: node, ALETHIO_NODE_TOKEN: token, ALETHIO_MACHINE_NAME: `Cloudflare ${n}`, ALETHIO_CP_URL: `http://${CP_HOST}`, ALETHIO_PROVIDERS: providers.join(",") },
