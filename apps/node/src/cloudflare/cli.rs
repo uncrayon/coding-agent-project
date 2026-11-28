@@ -198,7 +198,7 @@ mod tests {
     use super::super::keychain::MemoryKeys;
     use super::*;
 
-    const A: &str = "0c143065ad1e9a14d10e122ac062f617";
+    const A: &str = "0123456789abcdef0123456789abcdef";
 
     #[tokio::test]
     async fn connect_stores_a_good_token_and_refuses_a_bad_one_without_storing_it() {

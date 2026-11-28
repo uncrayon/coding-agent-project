@@ -326,7 +326,7 @@ mod tests {
         Account { id: id.into(), name: "Test".into(), connected_at: "2026-11-28T00:00:00Z".into() }
     }
 
-    const A: &str = "0c143065ad1e9a14d10e122ac062f617";
+    const A: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
     fn off_until_connected_then_the_token_opens_and_is_not_in_the_database_in_the_clear() {

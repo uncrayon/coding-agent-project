@@ -636,7 +636,7 @@ test("a disabled switch looks unavailable next to an enabled one", async (ctx) =
 
 // ---------- Cloud compute (docs/CLOUDFLARE-COMPUTE.md) ----------
 
-const A = "0c143065ad1e9a14d10e122ac062f617";
+const A = "0123456789abcdef0123456789abcdef";
 const cfBase = { state: "off", account: null, relay: null, machines: [], limits: { max_machines: 1, idle_stop_min: 10, monthly_hours: 20, instance: "basic" }, usage: { month: "2026-11", minutes: 0 }, live: null, template_url: "https://dash.cloudflare.com/?to=/:account/api-tokens", tokens_page: "https://dash.cloudflare.com/?to=/:account/api-tokens", setup_available: true };
 const cfConnected = { ...cfBase, state: "connected", account: { id: A, name: "Ada's account", connected_at: "2026-11-28T00:00:00Z" } };
 const cfDeployed = { ...cfConnected, relay: { worker: "alethio-compute", url: "https://alethio-compute.ada.workers.dev", image: "x" }, machines: [{ n: 1, node: "node:01JCF00000000000000000000A", name: "Cloudflare 1", on: false, off_reason: null, token_sha256: "" }], usage: { month: "2026-11", minutes: 90 } };

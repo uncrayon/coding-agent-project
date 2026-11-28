@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn wranglers_environment_is_closed_and_its_home_is_the_scratch_dir() {
-        let a = Account { id: "0c143065ad1e9a14d10e122ac062f617".into(), name: "x".into(), connected_at: String::new() };
+        let a = Account { id: "0123456789abcdef0123456789abcdef".into(), name: "x".into(), connected_at: String::new() };
         let env = wrangler_env(&a, "tok", Path::new("/scratch/home"));
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(keys.iter().all(|k| ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "HOME", "XDG_CONFIG_HOME", "WRANGLER_SEND_METRICS", "CI", "PATH", "TMPDIR", "LANG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"].contains(k)), "{keys:?}");

@@ -51,8 +51,8 @@ mod tests {
 
     #[test]
     fn account_ids_are_32_lowercase_hex() {
-        assert!(valid_account("0c143065ad1e9a14d10e122ac062f617"));
-        for bad in ["", "0C143065AD1E9A14D10E122AC062F617", "0c143065ad1e9a14d10e122ac062f61", "0c143065ad1e9a14d10e122ac062f61z", "../../etc/passwd/aaaaaaaaaaaaaaaa"] {
+        assert!(valid_account("0123456789abcdef0123456789abcdef"));
+        for bad in ["", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdez", "../../etc/passwd/aaaaaaaaaaaaaaaa"] {
             assert!(!valid_account(bad), "{bad}");
         }
     }

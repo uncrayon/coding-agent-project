@@ -115,7 +115,7 @@ async function main() {
     // This computer's node: the relay recorded as setup would, the machine on, the bridge running.
     const keyFile = join(run, "cf-test-key");
     const env = { ALETHIO_TEST_CF_KEY_FILE: keyFile };
-    cli(stack.dirs.data, ["test-relay"], { input: JSON.stringify({ account: "0c143065ad1e9a14d10e122ac062f617", secret, url: `http://127.0.0.1:${relayPort}`, machines: [{ n: 1, node: claim.node, token: claim.token }] }), env });
+    cli(stack.dirs.data, ["test-relay"], { input: JSON.stringify({ account: "0123456789abcdef0123456789abcdef", secret, url: `http://127.0.0.1:${relayPort}`, machines: [{ n: 1, node: claim.node, token: claim.token }] }), env });
     cli(stack.dirs.data, ["machine", "on", "1"], { env });
     await restartNode(stack, { env });
 
