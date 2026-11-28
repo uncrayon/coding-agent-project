@@ -6,7 +6,7 @@ html[data-text-size="larger"] { --reading-scale: 1.3; }
 html[data-text-size="largest"] { --reading-scale: 2; }
 [data-spacing="compact"] { --work-gap: 10px; }
 [data-preset="original"] {
-  --bg: #fff3d9; --surface: #fffdf7; --surface-raised: #ffffff;
+  --bg: #fff3d9; --surface: #fbf6ea; --surface-raised: #fffcf4;
   --surface-sunken: #fff3d9; --surface-hover: #f5e5bd;
   --line: #776b57; --line-strong: #776b57;
   --ink: #22252a; --ink-muted: #53504a; --ink-faint: #53504a;
