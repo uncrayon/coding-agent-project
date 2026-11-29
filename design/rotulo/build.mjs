@@ -156,7 +156,8 @@ function controlScale(t) {
 
 /** Engrane samples drawn from apps/web/src/engrane.ts with each preset's resolved colours. */
 function engraneSamples(t) {
-  const svg = (name, size) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">${ENGRANE[name]}</svg>`;
+  const paths = (name) => ENGRANE[name].map((attrs) => `<path ${Object.entries(attrs).map(([k, v]) => `${k}="${e(v)}"`).join(" ")}/>`).join("");
+  const svg = (name, size) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">${paths(name)}</svg>`;
   const kits = PRESETS.map((p) => {
     const v = (name) => e(resolve(t[p], t[p][name]));
     const paint = `--icon-keyline:${v("icon-keyline")};--icon-shadow:${v("icon-shadow")}`;
@@ -347,7 +348,7 @@ async function capture() {
         const page = await context.newPage();
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
-        await page.addInitScript({ content: `${mock}\nmockIpc(${JSON.stringify({ labels: { openai: policy.labels.openai }, holdStatus: false })}); Object.assign(window.__mock.status, ${JSON.stringify(NATIVE_STATUS)}); window.__mock.status.appearance.style = ${JSON.stringify(preset)};` });
+        await page.addInitScript({ content: `${mock}\nmockIpc(${JSON.stringify({ labels: { openai: policy.labels.openai }, holdStatus: false, productName: JSON.parse(read(join(repo, "product.json"))).name })}); Object.assign(window.__mock.status, ${JSON.stringify(NATIVE_STATUS)}); window.__mock.status.appearance.style = ${JSON.stringify(preset)};` });
         await page.route("http://native-settings.test/**", (route) => {
           const path = new URL(route.request().url()).pathname.slice(1) || "index.html";
           const type = types[extname(path)];
@@ -355,7 +356,7 @@ async function capture() {
         });
         for (const [key] of NATIVE) {
           await page.goto(`http://native-settings.test/#${key}`);
-          await page.evaluate(() => AlethioAppearance.ready);
+          await page.evaluate(() => AppAppearance.ready);
           await page.locator(`#${key}-page`).waitFor({ state: "visible" });
           await page.evaluate(() => document.fonts.ready);
           assert.equal(await page.locator("html").getAttribute("data-preset"), preset);

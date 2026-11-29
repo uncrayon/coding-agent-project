@@ -1,7 +1,7 @@
 // @ts-check
 "use strict";
 
-var AlethioAppearance = (() => {
+var AppAppearance = (() => {
   /** @satisfies {Record<string, {label: string, theme: "light" | "dark" | "system", preset: boolean}>} */
   const styles = {
     original: { label: "Original", theme: "light", preset: true },

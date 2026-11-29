@@ -13,7 +13,7 @@ test("appearance startup renders Settings with the default complete preference",
   const screen = await open(browser, assets, { me: me("device") }, "/settings#general");
   try {
     assert.deepEqual(screen.errors, []);
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
     await screen.page.getByRole("radio", { name: /Original/ }).waitFor({ timeout: 3000 });
     assert.equal(await screen.page.getByRole("radio", { name: /Original/ }).isChecked(), true);
   } finally { await screen.close(); }
@@ -22,18 +22,18 @@ test("appearance startup renders Settings with the default complete preference",
 test("browser migration preserves Classic values and ignores appearance query parameters", async () => {
   const screen = await open(browser, { ...assets, js: "" }, { me: null }, "/?theme=dark");
   try {
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
     for (const style of ["dark", "light", "system"]) {
       await screen.page.evaluate((style) => localStorage.setItem("alethio.theme", style), style);
       await screen.page.reload();
-      assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style, textSize: "normal", spacing: "comfortable" });
+      assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style, textSize: "normal", spacing: "comfortable" });
       assert.equal(await screen.page.evaluate(() => document.documentElement.dataset.preset), undefined);
     }
     for (const invalid of ["broken", "null", "{}", '{"style":"quiet"}', '{"style":"quiet","textSize":"normal","spacing":"comfortable","extra":true}']) {
       await screen.page.evaluate((value) => localStorage.setItem("alethio.appearance", value), invalid);
       await screen.page.reload();
-      assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
-      assert.match(await screen.page.evaluate(() => AlethioAppearance.issue()) ?? "", /could not be loaded/);
+      assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
+      assert.match(await screen.page.evaluate(() => AppAppearance.issue()) ?? "", /could not be loaded/);
       assert.equal(await screen.page.evaluate(() => localStorage.getItem("alethio.appearance")), invalid);
     }
     assert.deepEqual(screen.errors, []);
@@ -47,12 +47,12 @@ test("every style persists with independent text size and spacing across browser
       for (const textSize of ["normal", "large", "larger", "largest"] as const) {
         for (const spacing of ["comfortable", "compact"] as const) {
           await screen.page.evaluate(async ({ style, textSize, spacing }) => {
-            await AlethioAppearance.change({ kind: "style", style });
-            await AlethioAppearance.change({ kind: "textSize", textSize });
-            await AlethioAppearance.change({ kind: "spacing", spacing });
+            await AppAppearance.change({ kind: "style", style });
+            await AppAppearance.change({ kind: "textSize", textSize });
+            await AppAppearance.change({ kind: "spacing", spacing });
           }, { style, textSize, spacing });
           await screen.page.reload();
-          assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style, textSize, spacing });
+          assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style, textSize, spacing });
           assert.deepEqual(await screen.page.evaluate(() => JSON.parse(localStorage.getItem("alethio.appearance") ?? "null")), { style, textSize, spacing });
           const root = await screen.page.evaluate(() => ({ preset: document.documentElement.dataset.preset ?? null, textSize: document.documentElement.dataset.textSize, spacing: document.documentElement.dataset.spacing }));
           assert.deepEqual(root, { preset: ["original", "quiet", "low-light"].includes(style) ? style : null, textSize, spacing });
@@ -67,7 +67,7 @@ test("only Classic System follows an OS appearance change", async () => {
   const screen = await open(browser, { ...assets, js: "" }, { me: null }, "/");
   try {
     for (const style of ["original", "quiet", "low-light", "dark", "light", "system"] as const) {
-      await screen.page.evaluate((style) => AlethioAppearance.change({ kind: "style", style }), style);
+      await screen.page.evaluate((style) => AppAppearance.change({ kind: "style", style }), style);
       for (const colorScheme of ["dark", "light"] as const) {
         await screen.page.emulateMedia({ colorScheme });
         const expected = style === "system" ? colorScheme : style === "low-light" || style === "dark" ? "dark" : "light";
@@ -84,12 +84,12 @@ test("preset changes preserve reading preferences and Reset restores the complet
     await screen.page.getByLabel("Text size", { exact: true }).selectOption("largest");
     await screen.page.getByLabel("Spacing", { exact: true }).selectOption("compact");
     await screen.page.getByRole("radio", { name: /Quiet/ }).check();
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
     await screen.page.getByLabel("Classic appearance", { exact: true }).selectOption("dark");
     assert.equal(await screen.page.locator(".appearance-presets").getByRole("radio", { checked: true }).count(), 0);
     assert.equal(await screen.page.locator(".appearance-current").textContent(), "Current appearance: Classic dark");
     await screen.page.getByRole("button", { name: "Reset appearance", exact: true }).click();
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
     assert.equal(await screen.page.getByRole("radio", { name: /Original/ }).isChecked(), true);
     assert.equal(await screen.page.getByLabel("Classic appearance", { exact: true }).inputValue(), "");
     assert.equal(await screen.page.locator(".appearance-status").textContent(), "Appearance saved.");
@@ -102,7 +102,7 @@ test("blocked browser storage still applies changes and reports that they last f
   try {
     await screen.page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error("Storage blocked"); }; });
     await screen.page.getByRole("radio", { name: /Low-light/ }).check();
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "low-light", textSize: "normal", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "low-light", textSize: "normal", spacing: "comfortable" });
     assert.equal(await screen.page.locator(".appearance-status").textContent(), "Applied for this visit. This browser could not save your preference.");
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
@@ -119,11 +119,11 @@ test("a successful native read applies all canonical fields before revealing the
     await screen.page.reload();
     assert.equal(await screen.page.evaluate(() => document.documentElement.hidden), false);
     assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "hidden");
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
     release();
-    await screen.page.evaluate(() => AlethioAppearance.ready);
+    await screen.page.evaluate(() => AppAppearance.ready);
     assert.deepEqual(await screen.page.evaluate(() => ({ hidden: document.documentElement.hidden, preset: document.documentElement.dataset.preset, textSize: document.documentElement.dataset.textSize, spacing: document.documentElement.dataset.spacing })), { hidden: false, preset: "quiet", textSize: "largest", spacing: "compact" });
-    assert.equal(await screen.page.evaluate(() => AlethioAppearance.issue()), null);
+    assert.equal(await screen.page.evaluate(() => AppAppearance.issue()), null);
     assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.deepEqual(screen.errors, []);
   } finally { release(); await screen.close(); }
@@ -143,15 +143,15 @@ test("native timeout reveals a bounded fallback and ignores late reads and polls
       lateFinished();
     });
     await screen.page.reload();
-    await screen.page.evaluate(() => AlethioAppearance.ready);
+    await screen.page.evaluate(() => AppAppearance.ready);
     assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
-    assert.match(await screen.page.evaluate(() => AlethioAppearance.issue()) ?? "", /Showing the basic theme/);
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
-    await screen.page.evaluate(() => AlethioAppearance.change({ kind: "reset" }));
+    assert.match(await screen.page.evaluate(() => AppAppearance.issue()) ?? "", /Showing the basic theme/);
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
+    await screen.page.evaluate(() => AppAppearance.change({ kind: "reset" }));
     release();
     await late;
-    await screen.page.evaluate(() => AlethioAppearance.receiveNative({ style: "low-light", textSize: "largest", spacing: "compact" }));
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
+    await screen.page.evaluate(() => AppAppearance.receiveNative({ style: "low-light", textSize: "largest", spacing: "compact" }));
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "original", textSize: "normal", spacing: "comfortable" });
     assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.deepEqual(screen.errors, []);
   } finally { release(); await screen.close(); }
@@ -166,11 +166,11 @@ test("native malformed responses preserve the current preference and permit a la
     await screen.page.getByRole("radio", { name: /Quiet/ }).click();
     await screen.page.getByRole("alert").waitFor();
     assert.match(await screen.page.getByRole("alert").textContent() ?? "", /Could not confirm/);
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "dark", textSize: "large", spacing: "compact" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "dark", textSize: "large", spacing: "compact" });
     await screen.page.route("**/desktop/appearance", (route) => route.fulfill({ contentType: "application/json", body: route.request().postData() ?? JSON.stringify({ style: "dark", textSize: "large", spacing: "compact" }) }));
     await screen.page.getByRole("radio", { name: /Quiet/ }).click();
-    await screen.page.waitForFunction(() => AlethioAppearance.current().style === "quiet");
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "quiet", textSize: "large", spacing: "compact" });
+    await screen.page.waitForFunction(() => AppAppearance.current().style === "quiet");
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "quiet", textSize: "large", spacing: "compact" });
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
 });
@@ -184,16 +184,16 @@ test("queued native changes send complete snapshots in order without losing inde
       return route.fulfill({ contentType: "application/json", body: route.request().postData() ?? "{}" });
     });
     await screen.page.evaluate(() => Promise.all([
-      AlethioAppearance.change({ kind: "style", style: "quiet" }),
-      AlethioAppearance.change({ kind: "textSize", textSize: "largest" }),
-      AlethioAppearance.change({ kind: "spacing", spacing: "compact" }),
+      AppAppearance.change({ kind: "style", style: "quiet" }),
+      AppAppearance.change({ kind: "textSize", textSize: "largest" }),
+      AppAppearance.change({ kind: "spacing", spacing: "compact" }),
     ]));
     assert.deepEqual(writes, [
       { style: "quiet", textSize: "normal", spacing: "comfortable" },
       { style: "quiet", textSize: "largest", spacing: "comfortable" },
       { style: "quiet", textSize: "largest", spacing: "compact" },
     ]);
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
 });
@@ -213,7 +213,7 @@ test("native controls stay disabled during a save and preserve all prior fields 
     assert.equal(await screen.page.locator(".appearance-status").textContent(), "Saving appearance…");
     release();
     await screen.page.getByRole("alert").waitFor();
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), saved);
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), saved);
     assert.equal(await screen.page.getByLabel("Text size", { exact: true }).inputValue(), "larger");
     assert.equal(await screen.page.getByRole("radio", { name: /Quiet/ }).isChecked(), true);
     assert.equal(await screen.page.getByRole("button", { name: "Reset appearance", exact: true }).isDisabled(), false);
@@ -225,7 +225,7 @@ test("malformed native startup reveals only the query projection and reports the
   const screen = await open(browser, { ...assets, native: true }, { me: me("desktop"), reply: { "GET /desktop/appearance": { status: 200, body: { theme: "dark" } }, "PUT /desktop/appearance": { status: 200, body: { style: "original", textSize: "normal", spacing: "comfortable" } } } }, "/settings?theme=light#general");
   try {
     await screen.page.getByLabel("Classic appearance", { exact: true }).waitFor();
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "light", textSize: "normal", spacing: "comfortable" });
     assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
     assert.match(await screen.page.locator(".appearance-notice").textContent() ?? "", /Showing the basic theme/);
     await screen.page.getByRole("button", { name: "Reset appearance", exact: true }).click();
@@ -263,7 +263,7 @@ test("an unavailable canonical appearance prevents partial writes while an expli
     await screen.page.getByRole("radio", { name: "Quiet", exact: true }).click();
     await screen.page.getByRole("alert").filter({ hasText: "Could not load saved appearance" }).waitFor();
     assert.deepEqual(screen.seen.filter(r => r.method === "PUT"), []);
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "dark", textSize: "normal", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "dark", textSize: "normal", spacing: "comfortable" });
     await screen.page.getByRole("button", { name: "Reset appearance", exact: true }).click();
     await screen.page.locator(".appearance-status").filter({ hasText: "Appearance saved." }).waitFor();
     assert.deepEqual(screen.seen.filter(r => r.method === "PUT").map(r => r.body), [{ style: "original", textSize: "normal", spacing: "comfortable" }]);
@@ -285,12 +285,12 @@ test("a lost native save reply is re-read before the next independent change", a
     reads.body = { style: "low-light", textSize: "normal", spacing: "comfortable" };
     writes.status = 200;
     writes.body = { style: "low-light", textSize: "large", spacing: "comfortable" };
-    await screen.page.evaluate(() => AlethioAppearance.change({ kind: "textSize", textSize: "large" }));
+    await screen.page.evaluate(() => AppAppearance.change({ kind: "textSize", textSize: "large" }));
     assert.deepEqual(screen.seen.filter(r => r.method === "PUT").map(r => r.body), [
       { style: "low-light", textSize: "normal", spacing: "comfortable" },
       { style: "low-light", textSize: "large", spacing: "comfortable" },
     ]);
-    assert.deepEqual(await screen.page.evaluate(() => AlethioAppearance.current()), { style: "low-light", textSize: "large", spacing: "comfortable" });
+    assert.deepEqual(await screen.page.evaluate(() => AppAppearance.current()), { style: "low-light", textSize: "large", spacing: "comfortable" });
     assert.deepEqual(screen.errors, []);
   } finally { await screen.close(); }
 });
@@ -313,9 +313,9 @@ test("pending native task document paints its dark canvas before the saved prefe
     assert.deepEqual(pixel, expected, "pending tasks must paint the dark canvas, never white");
     assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "hidden");
     release();
-    await screen.page.evaluate(() => AlethioAppearance.ready);
+    await screen.page.evaluate(() => AppAppearance.ready);
     assert.equal(await screen.page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
-    assert.equal(await screen.page.evaluate(() => AlethioAppearance.current().style), "low-light");
+    assert.equal(await screen.page.evaluate(() => AppAppearance.current().style), "low-light");
     assert.deepEqual(screen.errors, []);
   } finally { release(); await reference.close(); await screen.close(); }
 });

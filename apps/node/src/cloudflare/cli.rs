@@ -47,16 +47,13 @@ fn stdin_secret() -> Result<Zeroizing<String>, String> {
     if t.is_empty() { Err("nothing on stdin".into()) } else { Ok(t) }
 }
 
-fn keys() -> Arc<dyn Keys> {
-    super::keychain::default_keys()
-}
-
 fn wrangler(args: &Args) -> PathBuf {
     args.opt("--wrangler").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("wrangler"))
 }
 
-/// Runs one command; the `Ok` value is the JSON line to print.
-pub async fn main(argv: Vec<String>) -> Result<serde_json::Value, String> {
+/// Runs one command on the key store the node's `main` chose; the `Ok` value is the JSON line to
+/// print.
+pub async fn main(argv: Vec<String>, keys: Arc<dyn Keys>) -> Result<serde_json::Value, String> {
     let mut argv = argv;
     if argv.is_empty() {
         return Err(USAGE.into());
@@ -66,7 +63,7 @@ pub async fn main(argv: Vec<String>) -> Result<serde_json::Value, String> {
     let data = PathBuf::from(args.need("--data")?);
     std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
     let db = data.join("node.sqlite");
-    let store = CfStore::new(&db, keys());
+    let store = CfStore::new(&db, keys);
     match cmd.as_str() {
         "status" => serde_json::to_value(store.status().map_err(|e| e.to_string())?).map_err(|e| e.to_string()),
         "connect" => {

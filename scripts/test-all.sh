@@ -26,7 +26,7 @@ run typecheck pnpm -r --if-present typecheck
 run protocol scripts/protocol-check.sh
 run cargo cargo test --locked -q --features alethio-node/test-auto-allow
 run cargo-fake-upstream cargo test --locked -q --features alethio-node/test-auto-allow,alethio-node/test-fake-upstream
-if pkg-config --exists webkit2gtk-4.1; then
+if [ "$(uname)" = Darwin ] || pkg-config --exists webkit2gtk-4.1; then
   run desktop cargo test -p alethio-desktop --locked -q
 else
   echo "SKIP desktop: webkit2gtk-4.1 missing"

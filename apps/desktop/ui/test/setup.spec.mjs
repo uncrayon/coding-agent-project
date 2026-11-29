@@ -586,7 +586,7 @@ test("bundled Settings applies the complete canonical appearance before revealin
     window.__mock.status.appearance = { style: "quiet", textSize: "largest", spacing: "compact" };
     window.__release("desktop_status", window.__mock.status);
   });
-  await page.evaluate(() => AlethioAppearance.ready);
+  await page.evaluate(() => AppAppearance.ready);
   assert.deepEqual(await page.evaluate(() => ({ hidden: document.documentElement.hidden, preset: document.documentElement.dataset.preset, textSize: document.documentElement.dataset.textSize, spacing: document.documentElement.dataset.spacing })), { hidden: false, preset: "quiet", textSize: "largest", spacing: "compact" });
   assert.equal(await page.locator("#appearance-status").isHidden(), true);
   assert.equal(await page.locator("body").isVisible(), true);
@@ -594,7 +594,7 @@ test("bundled Settings applies the complete canonical appearance before revealin
 
 test("bundled Settings reveals a basic theme after timeout and recovers from the next canonical status", async (ctx) => {
   const page = await ctx.page("?theme=dark#connections", true);
-  await page.evaluate(() => AlethioAppearance.ready);
+  await page.evaluate(() => AppAppearance.ready);
   assert.equal(await page.locator("body").isVisible(), true);
   assert.match(await page.locator("#appearance-status").textContent(), /Showing the basic theme/);
   await page.evaluate(() => {
@@ -603,7 +603,7 @@ test("bundled Settings reveals a basic theme after timeout and recovers from the
     window.__release("desktop_status", window.__mock.status);
   });
   await page.evaluate(() => poll());
-  assert.deepEqual(await page.evaluate(() => AlethioAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
+  assert.deepEqual(await page.evaluate(() => AppAppearance.current()), { style: "quiet", textSize: "largest", spacing: "compact" });
   assert.equal(await page.locator("#appearance-status").isHidden(), true);
   assert.equal(await page.locator("#settings-navigation").isVisible(), true);
 });
@@ -618,7 +618,7 @@ test("pending native Settings paints its dark canvas while keeping content unava
   await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
   await page.evaluate(() => window.__release("desktop_status", window.__mock.status));
-  await page.evaluate(() => AlethioAppearance.ready);
+  await page.evaluate(() => AppAppearance.ready);
   assert.equal(await page.locator("body").isVisible(), true);
   assert.equal(await page.getByRole("button", { name: "Appearance", exact: true }).count(), 1);
 });
@@ -830,7 +830,7 @@ for (const style of ["original", "quiet", "low-light"])
       window.__mock.holds.desktop_status = false;
       window.__release("desktop_status", window.__mock.status);
     }, style);
-    await page.evaluate(() => AlethioAppearance.ready);
+    await page.evaluate(() => AppAppearance.ready);
     await page.evaluate(() => poll());
     assert.equal(await page.evaluate(() => document.documentElement.dataset.preset), style);
     for (const [label, cf] of [["off", cfBase], ["connected", cfConnected], ["deployed", { ...cfDeployed, machines: [{ ...cfDeployed.machines[0], on: true }], live: { bridge: "connected", at: "x", running: [1] } }]]) {

@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
+import { request } from "node:http";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { claimDevice, stack, until, type Stack } from "./lib.ts";
@@ -40,8 +41,8 @@ async function call(t: Target, path: string, o: { method?: string; body?: unknow
 }
 
 /** A delivery as GitHub sends it: the raw body, its event and delivery id, and the HMAC of exactly those bytes. */
-async function deliver(t: Target, payload: unknown, secret: string, o: { event?: string; delivery?: string; signature?: string; raw?: Buffer } = {}) {
-  const raw = o.raw ?? Buffer.from(JSON.stringify(payload));
+async function deliver(t: Target, payload: unknown, secret: string, o: { event?: string; delivery?: string; signature?: string } = {}) {
+  const raw = Buffer.from(JSON.stringify(payload));
   const sig = o.signature ?? `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
   const r = await fetch(`${t.url}/hooks/github/gh`, {
     method: "POST",
@@ -120,8 +121,24 @@ describe("sources on one deployment", () => {
 
   test("sources: body over 1 MiB 413", async () => {
     const n = (await items()).length;
-    const big = Buffer.alloc((1 << 20) + 1, 0x20);
-    assert.equal((await deliver(s, null, secret, { raw: big })).status, 413);
+    const over = (1 << 20) + 1;
+    // The route answers 413 on the declared length before reading the body, then closes the
+    // connection, so uploading the body races that close. Declare it and send none.
+    const declared = await new Promise<number>((resolve, reject) => {
+      const req = request(`${s.url}/hooks/github/gh`, { method: "POST", headers: { "content-type": "application/json", "content-length": over, "x-github-event": "issue_comment", "x-github-delivery": randomUUID(), "x-hub-signature-256": "sha256=00" } });
+      req.on("response", (r) => {
+        r.resume();
+        resolve(r.statusCode ?? 0);
+        req.destroy();
+      });
+      req.on("error", reject);
+      req.flushHeaders();
+    });
+    assert.equal(declared, 413, "a declared length over 1 MiB");
+    const chunked = new ReadableStream({ start: (c) => (c.enqueue(new Uint8Array(over).fill(0x20)), c.close()) });
+    const r = await fetch(`${s.url}/hooks/github/gh`, { method: "POST", headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": randomUUID(), "x-hub-signature-256": "sha256=00" }, body: chunked, duplex: "half" } as RequestInit);
+    await r.text();
+    assert.equal(r.status, 413, "a chunked body over 1 MiB, with no declared length");
     assert.equal((await items()).length, n);
   });
 

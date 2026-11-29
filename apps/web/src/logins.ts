@@ -68,7 +68,7 @@ function reasonFor(p: LoginProvider, offers: Offered[], o: { any: boolean; paire
   const name = top.node.name;
   switch (top.state) {
     case "signed_out":
-      return { code: "signed_out", text: o.paired === 1 ? `Sign in on ${name}'s Alethio window` : o.any ? "Sign in on one of your computers" : `Not signed in on ${name}` };
+      return { code: "signed_out", text: o.paired === 1 ? `Sign in on ${name}'s ${document.title} window` : o.any ? "Sign in on one of your computers" : `Not signed in on ${name}` };
     case "expired":
       return { code: "expired", text: `Sign-in expired on ${name}` };
     case "not_eligible":
@@ -214,7 +214,7 @@ export function refusalWords(p: LoginProvider, why: LoginRefusal, machine: strin
     case "forbidden_by_policy":
       return "Plan usage is turned off for this harness.";
     case "node_too_old":
-      return `Update Alethio on ${machine} to use a plan sign-in.`;
+      return `Update ${document.title} on ${machine} to use a plan sign-in.`;
     case "busy":
       return `Too many plan sessions on ${machine} right now`;
     case "signed_out":
@@ -230,7 +230,7 @@ export function refusalWords(p: LoginProvider, why: LoginRefusal, machine: strin
     case "sandbox_failed":
       return `The sandbox check failed on ${machine}`;
     case "locked":
-      return `${machine}: ${label(p, "locked")} "Sign out anyway" is in that computer's Alethio window.`;
+      return `${machine}: ${label(p, "locked")} "Sign out anyway" is in that computer's ${document.title} window.`;
     case "excludes_other_login":
       return `${machine}: ${label(p, "excludes_other_login")}`;
     case "unsandboxed_sessions_live":

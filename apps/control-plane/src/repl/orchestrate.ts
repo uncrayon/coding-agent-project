@@ -438,7 +438,7 @@ export class Orchestrator {
         lag_entries: lag.entries,
         not_resendable: this.o.notResendable().length,
       },
-      claims_paused: sync && v.role === "primary" && this.o.peer(sync.cp).lastError ? sync.cp : null,
+      claims_paused: sync && v.role === "primary" && this.user.unreachable(sync.cp) ? sync.cp : null,
       reissue: this.reissue(),
     };
   }
@@ -650,6 +650,7 @@ export class Orchestrator {
       case "progress":
         return this.progress(body as unknown as Progress);
       case "status":
+        if (body.watch === true) this.user.watch();
         return this.status();
       case "objects":
         return this.objectStates();

@@ -256,7 +256,7 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    const COMMANDS: [(&str, &str); 21] = [
+    const COMMANDS: &[(&str, &str)] = &[
         ("desktop_status", "{}"),
         ("set_provider_key", r#"{"req":{"provider":"deepseek","key":"sk-test"}}"#),
         ("delete_provider_key", r#"{"req":{"provider":"deepseek"}}"#),
@@ -324,7 +324,7 @@ mod tests {
         let app = mock_builder()
             .invoke_handler(crate::setup_commands!())
             .manage(core.clone())
-            .manage(ProductInfo { name: "Alethio".into(), identifier: "i".into(), version: "0".into() })
+            .manage(ProductInfo { name: "Fixture".into(), identifier: "i".into(), version: "0".into() })
             .build(tauri::generate_context!(test = true)).unwrap();
         let windows = crate::TauriWindows::new(app.handle().clone(), &core);
         windows.open(alethio_desktop::scheme::MAIN_URL, true).unwrap();
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(main.url().unwrap().fragment(), Some("onboarding"));
         assert_eq!(app.webview_windows().len(), 1);
         let status = invoke(&main, "desktop_status", "{}").unwrap();
-        assert_eq!(status["product"]["name"], "Alethio");
+        assert_eq!(status["product"]["name"], "Fixture");
         assert_eq!(status["onboarding"], serde_json::json!({"complete":false,"ready":false}));
         assert_eq!(status["appearance"], serde_json::json!({"style":"original","textSize":"normal","spacing":"comfortable"}));
         assert!(invoke(&main, "login_labels", "{}").unwrap().get("openai").is_some());
@@ -443,7 +443,7 @@ mod tests {
             let appearance = Appearance { style, text_size: TextSize::Largest, spacing: Spacing::Compact };
             core.set_appearance(appearance).unwrap();
             let app = mock_builder().invoke_handler(crate::setup_commands!()).manage(core.clone())
-                .manage(ProductInfo { name: "Alethio".into(), identifier: "i".into(), version: "0".into() })
+                .manage(ProductInfo { name: "Fixture".into(), identifier: "i".into(), version: "0".into() })
                 .build(tauri::generate_context!(test = true)).unwrap();
             let windows = crate::TauriWindows::new(app.handle().clone(), &core);
             windows.open(alethio_desktop::scheme::MAIN_URL, false).unwrap();

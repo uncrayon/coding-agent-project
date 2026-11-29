@@ -26,7 +26,9 @@
 //                phone", harness chips by probe state that a capabilities frame updates,
 //                `#pair=<code>` filled in, and `#view=<code>` claims nothing.
 // --design       the design follow-ups on those screens: cut text has Show all, native controls take
-//                the tokens in both themes, and every sticky or fixed bar clears the safe area.
+//                the tokens in both themes, and every sticky or fixed bar, the rail and the text at
+//                each end of a phone screen clear the safe area, in portrait and in landscape at a phone
+//                width (844) and a desktop-layout width (932), under each Rótulo preset and Classic system.
 // --parity       screen parity (M5.1 §1.6): scripts/e2e/parity.mjs walks every screen at 390x844 and
 //                1280x820 for a phone, a desktop with and without phone-only approvals, a viewer and
 //                a browser with no credential, each claimed outside the page, against seeded data
@@ -40,7 +42,7 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
 import { AGENT_CAPABILITIES, FAKE_CAPABILITIES, FakeNode, loginOffer, withLogins } from "../../control-plane/dev/fake-node.ts";
-import { add, CSP_COUNTER, emptyTotal, openModelPicker, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
+import { add, CSP_COUNTER, DESKTOP_APP_WHEN, emptyTotal, openModelPicker, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
 import { SCREENS } from "../src/screens.ts";
 import { stack } from "./stack.mjs";
 
@@ -799,7 +801,7 @@ async function pendingSession(s, cookie, fake, node, tool, o = {}) {
   };
   await send(ev("status", { state: "starting" }));
   await send(ev("status", { state: "running" }));
-  for (const [type, payload] of o.before ?? []) await send(ev(type, payload));
+  for (const [type, payload] of o.before ?? []) await send(ev(type, typeof payload === "function" ? payload(sid) : payload));
   await send(ev("tool_call", { tool_call_id: "toolu_1", op: "create", title: o.title ?? "Write notes.md", kind: "edit", status: "pending", raw_input: tool, raw: {} }));
   const request = `apr_${ulid()}`;
   await send(ev("approval_request", { request_id: request, tool_call_id: "toolu_1", options: OPTIONS, raw: {} }));
@@ -1053,6 +1055,20 @@ async function parity(browser) {
         ["message_chunk", { channel: "answer", text: `answer ${HOSTILE}`, parts: 1, meta: [null] }],
         ["message_chunk", { channel: "thought", text: `thought ${HOSTILE}`, parts: 1, meta: [null] }],
         ["error", { where: "hub", message: `error ${HOSTILE}`, raw: null }],
+        [
+          "workspace",
+          (sid) => ({
+            op: "checkpoint",
+            node,
+            repo: REMOTE,
+            branch: `alethio/${sid.slice("session:".length)}`,
+            commit: "3f1c2a9d0b7e4c6a8f5d2e1b0c9a8f7e6d5c4b3a",
+            parent: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+            files_changed: 1,
+            agent_commits: 0,
+            trailers: { agent_session: sid, causation_id: `${node}/ev_${ulid()}`, harness: "claude-code", model: "deepseek-flash" },
+          }),
+        ],
       ],
     });
     const { outcome } = await workItem(L, phoneCookie, `/alethio ${HOSTILE}`);
@@ -1064,7 +1080,7 @@ async function parity(browser) {
 
     const total = emptyTotal();
     const params = { session: work.ulid, tree: work.ulid };
-    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login"];
+    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login", "recorded checkpoint"];
     const run = async (label, page, o = {}) => {
       await page.goto("/");
       const me = o.unpaired ? null : await page.evaluate(async () => (await fetch("/api/me")).json());
@@ -1103,8 +1119,9 @@ async function parity(browser) {
     observe("parity_hostile_session", JSON.stringify(inert));
     expect("parity_hostile_session", inert.imgs === 0 && inert.pwned === undefined && inert.shown, JSON.stringify(inert));
 
-    const listed = SCREENS.flatMap((s) => s.actions.map((a) => a.testid));
+    const listed = SCREENS.flatMap((s) => s.actions.filter((a) => !(a.when && DESKTOP_APP_WHEN[a.when])).map((a) => a.testid));
     const unchecked = listed.filter((id) => !total.covered.has(id));
+    observe("parity_desktop_app_only", Object.keys(DESKTOP_APP_WHEN).join(","));
     console.log(
       `OBSERVE parity widths=${WIDTHS.map((w) => `${w.width}x${w.height}`).join(",")} kinds=${Object.keys(PARITY_KINDS).join(",")} screens=${total.screens.size} missing=${total.missing} hidden=${total.hidden} extra=${total.extra} csp_violations=${total.csp} ${unchecked.length ? `uncovered=${unchecked.join(",")}` : "covered"}`,
     );
@@ -1134,6 +1151,79 @@ const barPadding = (page) =>
       const pad = parseFloat(edge === "top" ? cs.paddingTop : cs.paddingBottom);
       return [{ bar: `${e.tagName.toLowerCase()}.${[...e.classList].join(".")}`, edge, pad }];
     }),
+  );
+
+/** Text, icons and form fields drawn inside a safe-area inset: the top and sides with the page at its top, the bottom and sides with every scroller at its end. */
+const insetIntrusions = (page, inset) =>
+  page.evaluate(async (inset) => {
+    const frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const W = innerWidth;
+    const H = innerHeight;
+    const bands = { top: [0, 0, W, inset.top], bottom: [0, H - inset.bottom, W, H], left: [0, 0, inset.left, H], right: [W - inset.right, 0, W, H] };
+    const found = new Map();
+    const scan = (edges) => {
+      const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        let el, rects;
+        if (n.nodeType === Node.TEXT_NODE) {
+          if (!n.textContent.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(n);
+          el = n.parentElement;
+          rects = [...range.getClientRects()];
+        } else if (n.matches("svg, img")) {
+          el = n;
+          rects = [n.getBoundingClientRect()];
+        } else if (n.matches("input:not([type=checkbox]):not([type=radio]), select, textarea")) {
+          const r = n.getBoundingClientRect();
+          const cs = getComputedStyle(n);
+          const [l, t, rt, b] = ["Left", "Top", "Right", "Bottom"].map((k) => parseFloat(cs[`padding${k}`]) + parseFloat(cs[`border${k}Width`]));
+          el = n;
+          rects = [new DOMRect(r.left + l, r.top + t, r.width - l - rt, r.height - t - b)];
+        } else if (n.matches("input")) {
+          el = n;
+          rects = [n.getBoundingClientRect()];
+        } else continue;
+        for (const r of rects)
+          for (const edge of edges) {
+            if (!inset[edge]) continue;
+            const [x0, y0, x1, y1] = bands[edge];
+            const [l, t, rt, b] = [Math.max(r.left, x0), Math.max(r.top, y0), Math.min(r.right, x1), Math.min(r.bottom, y1)];
+            if (rt - l < 1 || b - t < 1) continue;
+            const at = document.elementFromPoint((l + rt) / 2, (t + b) / 2);
+            if (!at || !el.contains(at)) continue;
+            const what = `${edge} ${el.tagName.toLowerCase()}.${[...el.classList].join(".")} "${el.textContent.trim().slice(0, 24)}"`;
+            found.set(what, { what, edge, at: Math.round(edge === "top" ? r.top : edge === "bottom" ? H - r.bottom : edge === "left" ? r.left : W - r.right) });
+          }
+      }
+    };
+    await Promise.all(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished.catch(() => {})));
+    window.scrollTo(0, 0);
+    await frame();
+    scan(["top", "left", "right"]);
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    for (const e of document.querySelectorAll("body *")) if (e.scrollHeight > e.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(e).overflowY)) e.scrollTop = e.scrollHeight;
+    await frame();
+    scan(["bottom", "left", "right"]);
+    return [...found.values()];
+  }, inset);
+
+/** Where the content box of each edge-to-edge bar and screen body starts and ends, against the side insets. */
+const SIDE_PADDED = [".topbar", ".row", ".phone-bottom-nav", ".page-header", ".session-head", ".timeline", ".session-statusbar", ".approval-screen-header", ".approval-screen-scroll", ".events-header", ".events-filters", ".events-scroll", ".new-task-column", ".high-header", ".high-footer", ".settings-navigation", ".settings-content", ".machines-body", ".tabs", ".high-task-aside", "[data-testid=tree-agent]", ".app-sidebar"];
+const sidePadding = (page, inset) =>
+  page.evaluate(
+    ([inset, selectors]) =>
+      selectors.flatMap((sel) =>
+        [...document.querySelectorAll(sel)].flatMap((e) => {
+          const r = e.getBoundingClientRect();
+          if (r.width < 1 || r.height < 1 || r.right <= 0 || r.left >= innerWidth) return [];
+          const cs = getComputedStyle(e);
+          const left = r.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft);
+          const right = innerWidth - (r.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight));
+          return [{ sel, left: Math.round(left), right: Math.round(right), ok: left >= inset.left - 0.5 && right >= inset.right - 0.5 }];
+        }),
+      ),
+    [inset, SIDE_PADDED],
   );
 
 /** Blocks cut by a max-height with hidden overflow whose text is longer than the cut, and whether a Show all is beside each. */
@@ -1223,36 +1313,70 @@ async function design(browser) {
     await page.screenshot({ path: join(shots, "design-new-task-light.png") });
     await page.emulateMedia({ colorScheme: "dark" });
 
-    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
+    const portrait = { top: 47, bottom: 34, left: 0, right: 0 };
+    const landscapes = [
+      { insets: { top: 0, bottom: 21, left: 47, right: 47 }, size: { width: 844, height: 390 } },
+      { insets: { top: 0, bottom: 21, left: 59, right: 59 }, size: { width: 932, height: 430 } },
+    ];
     const bars = [];
+    const intrusions = [];
+    const sideIntrusions = [];
+    const sides = [];
     const screensToCheck = [
       ["sessions", "/", "[data-testid=session-row]"],
       ["new", "/new", "[data-testid=new-task-sheet]"],
       ["session", `/s/${work.ulid}`, "[data-testid=approval-card]"],
+      ["approval", `/s/${work.ulid}/approval/pending`, "[data-testid=approval-option]"],
+      ["events", `/s/${work.ulid}/events`, "[data-testid=events]"],
+      ["high", "/high", "[data-testid=high-start]"],
+      ["high-session", `/high/s/${work.ulid}`, "[data-testid=high-approval-option]"],
       ["tree", `/trees/${work.ulid}`, "[data-testid=tree-agent]"],
       ["machines", "/machines", "[data-testid=machine]"],
       ["settings", "/settings", "[data-testid=harness-row]"],
       ["inbox", "/inbox", "[data-testid=inbox]"],
       ["replication", "/replication", "[data-testid=replication]"],
     ];
-    for (const [name, path, ready] of screensToCheck) {
+    const open = async (style, path, ready) => {
       await page.goto(path);
       await page.locator(ready).first().waitFor();
-      for (const b of await barPadding(page)) bars.push({ screen: name, ...b, ok: b.pad >= (b.edge === "top" ? 47 : 34) });
+      await page.waitForFunction((style) => document.documentElement.dataset.appearance === style, style);
+    };
+    const styles = ["original", "quiet", "low-light", "system"];
+    for (const style of styles) {
+      await page.evaluate((style) => localStorage.setItem("alethio.appearance", JSON.stringify({ style, textSize: "normal", spacing: "comfortable" })), style);
+      for (const { insets, size, found } of [{ insets: portrait, size: { width: 390, height: 844 }, found: intrusions }, ...landscapes.map((l) => ({ ...l, found: sideIntrusions }))]) {
+        const view = `${size.width}x${size.height}`;
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+        await page.setViewportSize(size);
+        for (const [name, path, ready] of screensToCheck) {
+          await open(style, path, ready);
+          if (insets === portrait) for (const b of await barPadding(page)) bars.push({ style, screen: name, ...b, ok: b.pad >= portrait[b.edge] });
+          for (const i of await insetIntrusions(page, insets)) found.push({ style, view, screen: name, ...i });
+          if (insets !== portrait) for (const p of await sidePadding(page, insets)) sides.push({ style, view, screen: name, ...p });
+        }
+        if (size.width >= 900) continue;
+        await open(style, "/", "[data-testid=session-row]");
+        await page.getByRole("button", { name: "Open navigation" }).click();
+        await page.locator(".navigation-open .app-sidebar").waitFor();
+        for (const i of await insetIntrusions(page, insets)) found.push({ style, view, screen: "rail", ...i });
+        if (insets !== portrait) for (const p of await sidePadding(page, insets)) if (p.sel === ".app-sidebar") sides.push({ style, view, screen: "rail", ...p });
+      }
     }
-    await page.goto(`/s/${work.ulid}`);
-    await page.getByTestId("approval-card").waitFor();
-    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
     const padded = bars.filter((b) => b.ok).length;
-    observe("safe_area_bars", `${padded} of ${bars.length} padded`);
-    expect("safe_area_bars", bars.length >= 8 && padded === bars.length, JSON.stringify(bars.filter((b) => !b.ok)));
-    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, bottom: 21, left: 47, right: 47 } });
-    await page.goto("/");
-    await page.getByTestId("session-row").waitFor();
-    const sides = await page.evaluate(() => ["topbar", "row", "thumb", "tabs"].map((c) => [c, parseFloat(getComputedStyle(document.querySelector(`.${c}`)).paddingLeft)]));
-    observe("landscape_insets", sides.map(([c, px]) => `${c}=${px}`).join(" "));
-    expect("landscape_insets", sides.every(([, px]) => px >= 47), JSON.stringify(sides));
-    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
+    const barScreens = styles.flatMap((style) => ["tree", "machines", "inbox", "replication"].filter((n) => !bars.some((b) => b.style === style && b.screen === n && b.edge === "top")).map((n) => `${n} under ${style}`));
+    observe("safe_area_bars", `${padded} of ${bars.length} padded; no top bar on ${barScreens.join(", ") || "none"}`);
+    expect("safe_area_bars", barScreens.length === 0 && padded === bars.length, JSON.stringify({ unpadded: bars.filter((b) => !b.ok), barScreens }));
+    observe("safe_area_content", `${intrusions.length} inside the portrait insets`);
+    expect("safe_area_content", intrusions.length === 0, JSON.stringify(intrusions));
+    const narrow = sides.filter((s) => !s.ok);
+    const unmeasured = landscapes.flatMap(({ size }) => {
+      const view = `${size.width}x${size.height}`;
+      return SIDE_PADDED.filter((sel) => !(size.width >= 900 && sel === ".phone-bottom-nav") && !sides.some((s) => s.view === view && s.sel === sel)).map((sel) => `${sel} at ${view}`);
+    });
+    observe("landscape_insets", `${sides.length - narrow.length} of ${sides.length} side paddings clear; none measured for ${unmeasured.join(", ") || "none"}; ${sideIntrusions.length} inside the landscape insets`);
+    expect("landscape_insets", unmeasured.length === 0 && narrow.length === 0 && sideIntrusions.length === 0, JSON.stringify({ narrow, unmeasured, sideIntrusions }));
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: portrait });
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: join(shots, "design-safe-area.png") });
 
     const viewer = await phone(browser, s);
@@ -1262,7 +1386,10 @@ async function design(browser) {
     const vcdp = await viewer.context.newCDPSession(viewer.page);
     await vcdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
     const vbars = await barPadding(viewer.page);
-    expect("view_banner_safe_area", vbars.length > 0 && vbars.every((b) => b.pad >= (b.edge === "top" ? 47 : 34)), JSON.stringify(vbars));
+    const vbanner = await viewer.page.getByTestId("view-only-banner").evaluate((e) => ({ gap: Math.round(innerHeight - e.getBoundingClientRect().bottom), pad: parseFloat(getComputedStyle(e).paddingBottom) }));
+    const vintrusions = await insetIntrusions(viewer.page, portrait);
+    observe("view_banner_safe_area", `banner ${vbanner.gap}px above the bottom, ${vbanner.pad}px padding; ${vintrusions.length} inside the insets`);
+    expect("view_banner_safe_area", vbanner.gap === 0 && vbanner.pad >= portrait.bottom && vintrusions.length === 0 && vbars.every((b) => b.pad >= portrait[b.edge]), JSON.stringify({ vbanner, vintrusions, vbars }));
 
     fake.close();
     other.fake.close();

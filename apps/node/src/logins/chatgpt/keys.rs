@@ -65,21 +65,54 @@ pub(super) fn open(key: &[u8; 32], host_id: &str, generation: u64, sealed: &[u8]
     std::str::from_utf8(plain).ok().map(|s| Secret::new(s.to_string()))
 }
 
-/// The login keychain, or in tests a keychain file the test made.
+/// One item of the login keychain, or in tests of a keychain file the test made: the grant's key,
+/// or the Cloudflare credential's (docs/CLOUDFLARE-COMPUTE.md §2.3), its own item so signing out
+/// of one never touches the other.
 #[cfg(target_os = "macos")]
-#[derive(Default)]
 pub struct Keychain {
+    service: &'static str,
     file: Option<security_framework::os::macos::keychain::SecKeychain>,
 }
 
 #[cfg(target_os = "macos")]
 impl Keychain {
-    const SERVICE: &str = "Alethio node grant key";
-    const ACCOUNT: &str = "alethio-node";
+    pub const GRANT: &str = "Alethio node grant key";
+    pub const CLOUDFLARE: &str = "Alethio node Cloudflare key";
+    pub const ACCOUNT: &str = "alethio-node";
+
+    pub fn grant() -> Self {
+        Self { service: Self::GRANT, file: None }
+    }
+
+    /// The Cloudflare key's item in the login keychain. Absent from every test build, so no test
+    /// can reach it.
+    #[cfg(not(any(test, feature = "test-auto-allow", feature = "test-fake-upstream")))]
+    pub fn cloudflare() -> Self {
+        Self { service: Self::CLOUDFLARE, file: None }
+    }
 
     #[cfg(test)]
     pub(super) fn in_file(file: security_framework::os::macos::keychain::SecKeychain) -> Self {
-        Self { file: Some(file) }
+        Self { service: Self::GRANT, file: Some(file) }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cloudflare_in_file(file: security_framework::os::macos::keychain::SecKeychain) -> Self {
+        Self { service: Self::CLOUDFLARE, file: Some(file) }
+    }
+
+    /// Deletes the item; a missing item is not an error.
+    pub fn forget(&self) -> Result<(), KeyError> {
+        use security_framework::os::macos::passwords::find_generic_password;
+        const ITEM_NOT_FOUND: i32 = -25300;
+        match find_generic_password(self.file.as_ref().map(std::slice::from_ref), self.service, Self::ACCOUNT) {
+            Ok((_, item)) => {
+                item.delete();
+                Ok(())
+            }
+            Err(e) if e.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(_) => Err(KeyError::Locked),
+        }
     }
 }
 
@@ -90,7 +123,7 @@ impl KeyStore for Keychain {
         use security_framework::os::macos::passwords::find_generic_password;
         const ITEM_NOT_FOUND: i32 = -25300;
         let search = self.file.as_ref().map(std::slice::from_ref);
-        match find_generic_password(search, Self::SERVICE, Self::ACCOUNT) {
+        match find_generic_password(search, self.service, Self::ACCOUNT) {
             Ok((stored, _)) => <[u8; 32]>::try_from(&*stored).map(Zeroizing::new).map_err(|_| KeyError::Gone),
             Err(e) if e.code() == ITEM_NOT_FOUND && create => {
                 let key = Zeroizing::new(super::attempt::random::<32>());
@@ -98,7 +131,7 @@ impl KeyStore for Keychain {
                     Some(file) => file.clone(),
                     None => SecKeychain::default().map_err(|_| KeyError::Locked)?,
                 };
-                keychain.add_generic_password(Self::SERVICE, Self::ACCOUNT, &*key).map_err(|_| KeyError::Locked)?;
+                keychain.add_generic_password(self.service, Self::ACCOUNT, &*key).map_err(|_| KeyError::Locked)?;
                 Ok(key)
             }
             Err(e) if e.code() == ITEM_NOT_FOUND => Err(KeyError::Gone),
@@ -107,10 +140,25 @@ impl KeyStore for Keychain {
     }
 }
 
-/// No keychain off macOS, where sign-in is refused anyway.
+/// No keychain off macOS, where sign-in and Cloudflare connect are refused anyway.
 #[cfg(not(target_os = "macos"))]
-#[derive(Default)]
 pub struct Keychain;
+
+#[cfg(not(target_os = "macos"))]
+impl Keychain {
+    pub fn grant() -> Self {
+        Keychain
+    }
+
+    #[cfg(not(any(test, feature = "test-auto-allow", feature = "test-fake-upstream")))]
+    pub fn cloudflare() -> Self {
+        Keychain
+    }
+
+    pub fn forget(&self) -> Result<(), KeyError> {
+        Ok(())
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 impl KeyStore for Keychain {

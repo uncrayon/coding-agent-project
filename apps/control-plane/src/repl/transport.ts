@@ -29,6 +29,14 @@ export interface Opts {
 }
 
 const MAX_ROUNDS = 64;
+/**
+ * How long a read of the replication status keeps an idle leader probing its sync replica. Every
+ * visible page reads it every 2 s (apps/web/src/poll.ts), so an unwatched leader sleeps within this.
+ */
+export const WATCH_MS = 10_000;
+/** Ticks between probes of the sync replica while watched, and before one that only pulls counts as gone. */
+const PROBE_TICKS = 3;
+const PULL_STALE_TICKS = 5;
 /** The requests of another deployment that `inbound` admits by replication set. */
 const INBOUND = new Set(["ship", "pull", "snapshot", "import", "role", "assume", "release"]);
 const isLeader = (r: { role: string } | null) => r !== null && (r.role === "primary" || r.role === "draining");
@@ -50,11 +58,15 @@ export class Replicator {
   private assuming: { to: CpId; done: Promise<void> } | null = null;
   /** True while no deployment we can reach names a primary (`detached` in status). */
   detached = false;
+  private watchedUntil = 0;
+  private probedAt: number | null = null;
+  private readonly started: number;
 
   constructor(obj: ReplObject, net: Net, opts: Opts) {
     this.obj = obj;
     this.net = net;
     this.opts = opts;
+    this.started = obj.now();
   }
 
   private get self() {
@@ -83,6 +95,28 @@ export class Replicator {
   kick(): void {
     const conf = this.obj.conf();
     if (conf && this.self && conf.members.some((m) => m.cp !== this.self!.cp)) this.opts.schedule(this.obj.now());
+  }
+
+  /**
+   * Someone reads the replication status. Nothing else contacts a pushed-to sync replica while the
+   * leader has nothing to ship, so for `WATCH_MS` the idle leader asks it its role every
+   * `PROBE_TICKS` ticks; unwatched, it sends nothing and can sleep.
+   */
+  watch(): void {
+    const now = this.obj.now();
+    if (now >= this.watchedUntil && isLeader(this.obj.role())) this.opts.schedule(now);
+    this.watchedUntil = now + WATCH_MS;
+  }
+
+  /**
+   * Whether the sync replica `cp` looks unreachable from here (`claims_paused`). One we push to
+   * counts by the last ship or probe; one that only pulls, by how long ago it last pulled.
+   */
+  unreachable(cp: CpId): boolean {
+    const conf = this.obj.conf();
+    const p = this.obj.peer(cp);
+    if (conf && this.outUrl(conf, cp)) return p.lastError !== null;
+    return this.obj.now() - (p.lastOkAt ?? this.started) > PULL_STALE_TICKS * this.opts.tickMs;
   }
 
   tick(): Promise<void> {
@@ -139,6 +173,10 @@ export class Replicator {
       if (after?.role === "draining") await this.drained(conf, after.target);
       const lagging = others.some((m) => this.outUrl(conf, m.cp) && !sameTip(this.obj.peer(m.cp).acked, this.obj.tip()));
       if (this.obj.role()?.role === "draining" || lagging) this.opts.schedule(this.obj.now() + tick);
+      else if (this.obj.now() < this.watchedUntil) {
+        const next = await this.probeSync(conf);
+        if (next !== null) this.opts.schedule(next);
+      }
       return;
     }
     if (r?.role === "deposed") {
@@ -212,6 +250,28 @@ export class Replicator {
       p.lastError = `ship: ${reply.reason}`;
       return;
     }
+  }
+
+  /**
+   * A watched leader that pushes to a sync replica asks it its role, at most once every
+   * `PROBE_TICKS` ticks since it last heard from it or asked. Returns when to probe next, or null
+   * when there is no such replica.
+   */
+  private async probeSync(conf: Conf): Promise<number | null> {
+    const sync = conf.members.find((m) => m.sync && m.cp !== this.self?.cp);
+    const url = sync ? this.outUrl(conf, sync.cp) : null;
+    if (!sync || !url) return null;
+    const p = this.obj.peer(sync.cp);
+    const every = PROBE_TICKS * this.opts.tickMs;
+    const last = Math.max(p.lastOkAt ?? -Infinity, this.probedAt ?? -Infinity);
+    if (this.obj.now() - last < every) return last + every;
+    this.probedAt = this.obj.now();
+    const res = await this.send(url, "role", {});
+    if (res.status === 200 && typeof (res.body as RoleView | null)?.role === "string") {
+      p.lastOkAt = this.obj.now();
+      if (sameTip(p.acked, this.obj.tip())) p.lastError = null;
+    } else p.lastError = `probe: ${res.status} ${brief(res.body)}`;
+    return this.probedAt + every;
   }
 
   /** Pushes snapshot pages (`import`) to `cp`; its ack is the snapshot's `as_of`. */
