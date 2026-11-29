@@ -1674,6 +1674,32 @@ mod storage {
         assert!(deleted.success() && !path.exists());
     }
 
+    /// The Cloudflare key (docs/CLOUDFLARE-COMPUTE.md §2.3) through the same Keychain, in a
+    /// keychain file this test makes and deletes: its own item, so forgetting it leaves the grant's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cloudflare_key_is_its_own_item_made_read_and_forgotten_in_a_keychain_file_the_test_made() {
+        use crate::cloudflare::keychain::Keys;
+        use security_framework::os::macos::keychain::{CreateOptions, SecKeychain};
+        let _no_prompt = SecKeychain::disable_user_interaction().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alethio-cloudflare-test.keychain-db");
+        let file = CreateOptions::new().password(&attempt::random_text()).create(&path).unwrap();
+        let (cf, grant) = (Keychain::cloudflare_in_file(file.clone()), Keychain::in_file(file.clone()));
+        assert_eq!(Keys::key(&cf, false).unwrap_err(), KeyError::Gone);
+        let granted = KeyStore::key(&grant, true).unwrap();
+        let made = Keys::key(&cf, true).unwrap();
+        assert_ne!(*made, *granted, "two items, two keys");
+        assert_eq!(*Keys::key(&cf, false).unwrap(), *made);
+        assert!(file.find_generic_password(Keychain::CLOUDFLARE, Keychain::ACCOUNT).is_ok());
+        Keys::forget(&cf).unwrap();
+        assert_eq!(Keys::key(&cf, false).unwrap_err(), KeyError::Gone);
+        Keys::forget(&cf).unwrap();
+        assert_eq!(*KeyStore::key(&grant, false).unwrap(), *granted, "the grant's item is untouched");
+        let deleted = std::process::Command::new("security").arg("delete-keychain").arg(&path).status().unwrap();
+        assert!(deleted.success() && !path.exists());
+    }
+
     #[tokio::test]
     async fn the_brokers_connection_has_fullfsync_on() {
         let dir = tempfile::tempdir().unwrap();

@@ -244,7 +244,7 @@ async fn serve(args: Args) -> Result<ExitCode> {
             *slot = v.into();
         }
     }
-    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain::default()), plan, store.redactor.clone(), hooks.openai()));
+    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.clone() }, Box::new(Keychain::grant()), plan, store.redactor.clone(), hooks.openai()));
     broker.start().await;
     let sandbox = node_sandbox(&data, &work_root, &paths.harness_dir);
     match &sandbox {
@@ -408,7 +408,9 @@ async fn serve(args: Args) -> Result<ExitCode> {
     }
     if !flags.iter().any(|f| f == "cloudflare_compute") {
         // Optional Cloudflare compute: idle (one status read per tick) until a machine is on.
-        let cf = Arc::new(alethio_node::cloudflare::store::CfStore::new(&data.join("node.sqlite"), alethio_node::cloudflare::keychain::default_keys()));
+        let (keys, kind) = cloudflare_keys();
+        eprintln!("serve: cloudflare key store {kind}");
+        let cf = Arc::new(alethio_node::cloudflare::store::CfStore::new(&data.join("node.sqlite"), keys));
         tokio::spawn(alethio_node::cloudflare::bridge::run(cf, id.cp_url.clone(), alethio_node::connector::proxy::process_env()));
     }
     let link = Link { coord: Some(coord), cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };
@@ -629,7 +631,7 @@ async fn offline_sign_out(args: &Args, data: &Path, o: SignOutOpts) -> Result<Ex
         return Err("a test-only switch is set without the fake OpenAI issuer; refusing to start".into());
     }
     let plan: &'static PlanConfig = Box::leak(Box::new(plan_config(&hooks)?));
-    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.to_path_buf() }, Box::new(Keychain::default()), plan, Arc::default(), hooks.openai()));
+    let broker = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.to_path_buf() }, Box::new(Keychain::grant()), plan, Arc::default(), hooks.openai()));
     broker.start().await;
     let logins = Logins::new(broker, alethio_node::logins::claude::ClaudeLogin::absent(), Sandboxing::Absent, &data.join("node.sqlite"), plan);
     let mut outcome = alethio_node::logins::sign_out_outcome(logins.chatgpt_sign_out(o).await);
@@ -763,6 +765,24 @@ async fn peer_support() -> PeerSupport {
     tokio::task::spawn_blocking(alethio_node::peer::self_test).await.unwrap_or_else(|e| PeerSupport::Unavailable(format!("self-test panicked: {e}")))
 }
 
+/// The Cloudflare key's store (docs/CLOUDFLARE-COMPUTE.md §2.3) and the name `serve` logs: its
+/// own item in the login keychain.
+#[cfg(not(any(test, feature = "test-auto-allow", feature = "test-fake-upstream")))]
+fn cloudflare_keys() -> (Arc<dyn alethio_node::cloudflare::keychain::Keys>, &'static str) {
+    (Arc::new(Keychain::cloudflare()), "keychain")
+}
+
+/// A test build's Cloudflare key store, never the login keychain: the key file a hermetic e2e
+/// names in `ALETHIO_TEST_CF_KEY_FILE`, or else a key in memory.
+#[cfg(any(test, feature = "test-auto-allow", feature = "test-fake-upstream"))]
+fn cloudflare_keys() -> (Arc<dyn alethio_node::cloudflare::keychain::Keys>, &'static str) {
+    #[cfg(any(feature = "test-auto-allow", feature = "test-fake-upstream"))]
+    if let Some(f) = std::env::var_os("ALETHIO_TEST_CF_KEY_FILE") {
+        return (Arc::new(alethio_node::cloudflare::keychain::FileKeys(f.into())), "key file");
+    }
+    (Arc::new(alethio_node::cloudflare::keychain::MemoryKeys::default()), "memory")
+}
+
 /// `serve` until the link stops for good, or SIGTERM: then every live harness group is killed,
 /// waited for up to 2 s, and the node exits 0.
 async fn serve_until_term(args: Args) -> Result<ExitCode> {
@@ -843,7 +863,7 @@ async fn async_main(mut os_argv: Vec<std::ffi::OsString>) -> ExitCode {
         "endpoints" => endpoints_cmd(args).map(|_| ExitCode::SUCCESS),
         "repo" => repo_cmd(args).map(|_| ExitCode::SUCCESS),
         "logins" => logins_cmd(args).await,
-        "cloudflare" => alethio_node::cloudflare::cli::main(args.0).await.map(|v| {
+        "cloudflare" => alethio_node::cloudflare::cli::main(args.0, cloudflare_keys().0).await.map(|v| {
             println!("{v}");
             ExitCode::SUCCESS
         }).map_err(Into::into),

@@ -1425,8 +1425,28 @@ mod storage {
             let tests_start = broker_rs.find("#[cfg(test)]
 mod storage").unwrap();
             assert!(broker_rs.find(concat!("security", "_framework")).unwrap() > tests_start, "chatgpt.rs names it only in the Keychain's own test");
-            assert_eq!(naming(concat!("(Keychain", "::default()")), ["src/main.rs"], "the node itself, never a test");
-            assert_eq!(naming(concat!("Keychain", "::in_file(")), ["src/logins/chatgpt.rs"], "the Keychain's own test, on a keychain file it made");
+            let main_rs = std::fs::read_to_string(node.join("src/main.rs")).unwrap();
+            assert!(!main_rs.contains("#[cfg(test)]"), "main.rs, where the real items are made, has no tests");
+            assert_eq!(naming(concat!("Keychain", "::grant(")), ["src/main.rs"], "the node itself, never a test");
+            for file in [concat!("Keychain", "::in_file("), concat!("Keychain", "::cloudflare_in_file(")] {
+                assert_eq!(naming(file), ["src/logins/chatgpt.rs"], "{file}: the Keychain's own tests, on a keychain file they made");
+                assert!(broker_rs.find(file).unwrap() > tests_start, "{file} only in chatgpt.rs's tests");
+            }
+            let not_a_test_build = r#"#[cfg(not(any(test, feature = "test-auto-allow", feature = "test-fake-upstream")))]"#;
+            let keys_rs = std::fs::read_to_string(node.join("src/logins/chatgpt/keys.rs")).unwrap();
+            let constructors: Vec<usize> = keys_rs.match_indices(concat!("pub fn ", "cloudflare(")).map(|(i, _)| i).collect();
+            assert_eq!(constructors.len(), 2, "the Cloudflare item's constructor, on macOS and off it");
+            for at in constructors {
+                assert!(keys_rs[..at].trim_end().ends_with(not_a_test_build), "every Cloudflare item constructor is compiled out of test builds");
+            }
+            assert_eq!(naming(concat!("Keychain", "::cloudflare(")), ["src/main.rs"], "the node itself, never a test");
+            let items: Vec<&str> = main_rs.split("\n}\n").filter(|f| f.contains(concat!("Keychain", "::cloudflare("))).collect();
+            assert_eq!(items.len(), 1, "one item of main.rs makes the Cloudflare item");
+            let made_in = items[0].find(&format!("{not_a_test_build}\nfn {}() ", "cloudflare_keys")).expect("main.rs's non-test cloudflare_keys makes it");
+            let mut lines = items[0][made_in..].lines().skip(2);
+            assert!(lines.all(|l| l.starts_with("    ")), "the Cloudflare item is made only inside that function's body: {}", items[0]);
+            assert_eq!(items[0][made_in..].matches(concat!("Keychain", "::cloudflare(")).count(), 1);
+            assert_eq!(naming(concat!("cloudflare_keys", "(")), ["src/main.rs"], "only the node's own main picks the Cloudflare key store");
             let brokers = naming(concat!("ChatgptBroker", "::new("));
             assert_eq!(brokers, ["src/logins/chatgpt.rs", "src/main.rs", "tests/broker.rs", "tests/broker_crash.rs", "tests/common/logins.rs", "tests/secret_refresh.rs"]);
             for f in brokers.iter().filter(|f| *f != "src/main.rs") {
