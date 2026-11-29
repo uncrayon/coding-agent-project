@@ -42,7 +42,7 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
 import { AGENT_CAPABILITIES, FAKE_CAPABILITIES, FakeNode, loginOffer, withLogins } from "../../control-plane/dev/fake-node.ts";
-import { add, CSP_COUNTER, emptyTotal, openModelPicker, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
+import { add, CSP_COUNTER, DESKTOP_APP_WHEN, emptyTotal, openModelPicker, playwrightDriver, walk, WIDTHS } from "../../../scripts/e2e/parity.mjs";
 import { SCREENS } from "../src/screens.ts";
 import { stack } from "./stack.mjs";
 
@@ -801,7 +801,7 @@ async function pendingSession(s, cookie, fake, node, tool, o = {}) {
   };
   await send(ev("status", { state: "starting" }));
   await send(ev("status", { state: "running" }));
-  for (const [type, payload] of o.before ?? []) await send(ev(type, payload));
+  for (const [type, payload] of o.before ?? []) await send(ev(type, typeof payload === "function" ? payload(sid) : payload));
   await send(ev("tool_call", { tool_call_id: "toolu_1", op: "create", title: o.title ?? "Write notes.md", kind: "edit", status: "pending", raw_input: tool, raw: {} }));
   const request = `apr_${ulid()}`;
   await send(ev("approval_request", { request_id: request, tool_call_id: "toolu_1", options: OPTIONS, raw: {} }));
@@ -1055,6 +1055,20 @@ async function parity(browser) {
         ["message_chunk", { channel: "answer", text: `answer ${HOSTILE}`, parts: 1, meta: [null] }],
         ["message_chunk", { channel: "thought", text: `thought ${HOSTILE}`, parts: 1, meta: [null] }],
         ["error", { where: "hub", message: `error ${HOSTILE}`, raw: null }],
+        [
+          "workspace",
+          (sid) => ({
+            op: "checkpoint",
+            node,
+            repo: REMOTE,
+            branch: `alethio/${sid.slice("session:".length)}`,
+            commit: "3f1c2a9d0b7e4c6a8f5d2e1b0c9a8f7e6d5c4b3a",
+            parent: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+            files_changed: 1,
+            agent_commits: 0,
+            trailers: { agent_session: sid, causation_id: `${node}/ev_${ulid()}`, harness: "claude-code", model: "deepseek-flash" },
+          }),
+        ],
       ],
     });
     const { outcome } = await workItem(L, phoneCookie, `/alethio ${HOSTILE}`);
@@ -1066,7 +1080,7 @@ async function parity(browser) {
 
     const total = emptyTotal();
     const params = { session: work.ulid, tree: work.ulid };
-    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login"];
+    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login", "recorded checkpoint"];
     const run = async (label, page, o = {}) => {
       await page.goto("/");
       const me = o.unpaired ? null : await page.evaluate(async () => (await fetch("/api/me")).json());
@@ -1105,8 +1119,9 @@ async function parity(browser) {
     observe("parity_hostile_session", JSON.stringify(inert));
     expect("parity_hostile_session", inert.imgs === 0 && inert.pwned === undefined && inert.shown, JSON.stringify(inert));
 
-    const listed = SCREENS.flatMap((s) => s.actions.map((a) => a.testid));
+    const listed = SCREENS.flatMap((s) => s.actions.filter((a) => !(a.when && DESKTOP_APP_WHEN[a.when])).map((a) => a.testid));
     const unchecked = listed.filter((id) => !total.covered.has(id));
+    observe("parity_desktop_app_only", Object.keys(DESKTOP_APP_WHEN).join(","));
     console.log(
       `OBSERVE parity widths=${WIDTHS.map((w) => `${w.width}x${w.height}`).join(",")} kinds=${Object.keys(PARITY_KINDS).join(",")} screens=${total.screens.size} missing=${total.missing} hidden=${total.hidden} extra=${total.extra} csp_violations=${total.csp} ${unchecked.length ? `uncovered=${unchecked.join(",")}` : "covered"}`,
     );

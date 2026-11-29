@@ -110,6 +110,12 @@ export const NOT_IN_DESKTOP_APP: Record<string, string> = {
   pair: "the shell holds the desktop's credential; native Settings claims codes",
 };
 
+/** When conditions only the desktop app's window meets (`transport() === "desktop"`): no browser walk can cover their actions. */
+export const DESKTOP_APP_WHEN: Partial<Record<When, string>> = {
+  "native desktop": "the project picker lists the machine's folders through the desktop shell",
+  "workspace review": "the desktop shell reads the attempt's workspace on its machine",
+};
+
 /** Screens only the desktop app has, outside the PWA. */
 export const DESKTOP_ONLY: Record<string, string> = {
   setup: "bundled first-run guide and Settings in the main window; native keys, logins, recovery and computer health",

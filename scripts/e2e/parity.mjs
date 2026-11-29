@@ -6,7 +6,7 @@
 // A driver is { resize(width, height), goto(path), run(fn, arg) }: `run` evaluates the
 // self-contained `fn` in the page with one JSON argument and returns its JSON result. The page
 // must count CSP violations into `window.__csp` from before its scripts run (CSP_COUNTER).
-import { DESKTOP_ONLY, NOT_IN_DESKTOP_APP, SCREENS } from "../../apps/web/src/screens.ts";
+import { DESKTOP_APP_WHEN, DESKTOP_ONLY, NOT_IN_DESKTOP_APP, SCREENS } from "../../apps/web/src/screens.ts";
 
 export const WIDTHS = [
   { width: 390, height: 844 },
@@ -126,7 +126,7 @@ export function playwrightDriver(page) {
   };
 }
 
-export { DESKTOP_ONLY, NOT_IN_DESKTOP_APP };
+export { DESKTOP_APP_WHEN, DESKTOP_ONLY, NOT_IN_DESKTOP_APP };
 
 export async function openModelPicker(page) {
   const trigger = page.locator("[data-testid=pick-model] .picker-trigger");
