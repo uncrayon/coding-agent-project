@@ -156,7 +156,8 @@ function controlScale(t) {
 
 /** Engrane samples drawn from apps/web/src/engrane.ts with each preset's resolved colours. */
 function engraneSamples(t) {
-  const svg = (name, size) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">${ENGRANE[name]}</svg>`;
+  const paths = (name) => ENGRANE[name].map((attrs) => `<path ${Object.entries(attrs).map(([k, v]) => `${k}="${e(v)}"`).join(" ")}/>`).join("");
+  const svg = (name, size) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">${paths(name)}</svg>`;
   const kits = PRESETS.map((p) => {
     const v = (name) => e(resolve(t[p], t[p][name]));
     const paint = `--icon-keyline:${v("icon-keyline")};--icon-shadow:${v("icon-shadow")}`;
