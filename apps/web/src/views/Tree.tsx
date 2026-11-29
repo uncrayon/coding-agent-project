@@ -31,7 +31,7 @@ function AgentRow({ a, nav, onKill, node, readOnly }: { a: TreeAgent; nav: Navig
   return (
     <li
       class="agent"
-      style={{ paddingLeft: `${16 + a.depth * 18}px` }}
+      style={{ paddingLeft: `calc(max(16px, env(safe-area-inset-left)) + ${a.depth * 18}px)` }}
       data-testid="tree-agent"
       data-name={a.name}
       data-session={a.session}
