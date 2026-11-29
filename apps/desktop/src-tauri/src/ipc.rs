@@ -256,7 +256,7 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    const COMMANDS: [(&str, &str); 21] = [
+    const COMMANDS: &[(&str, &str)] = &[
         ("desktop_status", "{}"),
         ("set_provider_key", r#"{"req":{"provider":"deepseek","key":"sk-test"}}"#),
         ("delete_provider_key", r#"{"req":{"provider":"deepseek"}}"#),
