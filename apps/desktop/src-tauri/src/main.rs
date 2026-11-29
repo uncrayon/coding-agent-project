@@ -73,7 +73,7 @@ impl<R: Runtime> TauriWindows<R> {
     }
 
     fn focus_settings(&self) -> Result<(), String> {
-        let w = self.handle.get_webview_window("main").ok_or("Alethio is still starting. Try again in a moment.")?;
+        let w = self.handle.get_webview_window("main").ok_or_else(|| format!("{} is still starting. Try again in a moment.", self.title))?;
         if w.url().is_ok_and(|current| ipc::allows("main", &current)) {
             return w.show().and_then(|_| w.unminimize()).and_then(|_| w.set_focus()).map_err(|e| e.to_string());
         }
@@ -92,7 +92,7 @@ impl<R: Runtime> TauriWindows<R> {
     }
 
     fn show_page(&self, url: tauri::Url) -> Result<(), String> {
-        let w = self.handle.get_webview_window("main").ok_or("Alethio is still starting. Try again in a moment.")?;
+        let w = self.handle.get_webview_window("main").ok_or_else(|| format!("{} is still starting. Try again in a moment.", self.title))?;
         if w.url().map_err(|e| e.to_string())? != url { w.navigate(url).map_err(|e| e.to_string())?; }
         w.show().and_then(|_| w.unminimize()).and_then(|_| w.set_focus()).map_err(|e| e.to_string())
     }

@@ -15,6 +15,7 @@ import { VIEWS, tests } from "./setup.spec.mjs";
 
 const ui = join(import.meta.dirname, "..");
 const policy = JSON.parse(readFileSync(join(import.meta.dirname, "../../../../packages/protocol/data/login-policy.json"), "utf8"));
+const productName = JSON.parse(readFileSync(join(import.meta.dirname, "../../../../product.json"), "utf8")).name;
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const server = createServer((req, res) => {
   const name = new URL(req.url, "http://x").pathname.replace(/^\/$/, "/index.html");
@@ -46,7 +47,7 @@ for (const [name, fn] of tests) {
       page.on("pageerror", (e) => errors.push(String(e)));
       page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
       page.errors = errors;
-      await page.addInitScript(mockIpc, { labels: { openai: policy.labels.openai, anthropic: policy.labels.anthropic }, holdStatus });
+      await page.addInitScript(mockIpc, { labels: { openai: policy.labels.openai, anthropic: policy.labels.anthropic }, holdStatus, productName });
       await page.goto(`${base}${path}`);
       return page;
     },
@@ -82,7 +83,7 @@ console.log(`test result: ok. ${passed} passed; 0 failed`);
 console.log(`OK setup-ui button_disabled_until_consent=yes states=${VIEWS.join(",")} sandbox_note=yes unsandboxed_stop=yes`);
 
 /** Runs in the page before setup.js: the IPC the shell would provide. */
-function mockIpc({ labels, holdStatus }) {
+function mockIpc({ labels, holdStatus, productName }) {
   const calls = [];
   const releases = {};
   const mock = {
@@ -90,7 +91,7 @@ function mockIpc({ labels, holdStatus }) {
     replies: {},
     holds: { desktop_status: holdStatus },
     status: {
-      product: { name: "Alethio", identifier: "dev.alethio.test", version: "0" },
+      product: { name: productName, identifier: "dev.alethio.test", version: "0" },
       sidecars: [],
       node: { state: "connected", node: null },
       harnesses: [],

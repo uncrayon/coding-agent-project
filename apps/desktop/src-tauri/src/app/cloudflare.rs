@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn only_the_cloudflare_dashboard_is_opened() {
-        assert!(dashboard_url_allowed("https://dash.cloudflare.com/?to=/:account/api-tokens&name=Alethio%20compute"));
+        assert!(dashboard_url_allowed("https://dash.cloudflare.com/?to=/:account/api-tokens&name=Fixture%20compute"));
         for bad in ["http://dash.cloudflare.com/", "https://dash.cloudflare.com.evil.example/", "https://evil.example/https://dash.cloudflare.com/", "https://dash.cloudflare.com:8443/", "https://u@dash.cloudflare.com/", "https://cloudflare.com/", "javascript:alert(1)", ""] {
             assert!(!dashboard_url_allowed(bad), "{bad}");
         }

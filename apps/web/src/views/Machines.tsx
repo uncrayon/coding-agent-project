@@ -46,7 +46,7 @@ function Login({ n, l }: { n: NodeView; l: MachineLogin }) {
         </span>
       </div>
       <span class="muted small">Used by {l.harnesses.map((harness) => HARNESS_NAMES[harness] ?? harness).join(", ")}</span>
-      {(l.state === "signed_out" || l.state === "expired") && <p class="muted small">Sign in from {n.name}'s Alethio window</p>}
+      {(l.state === "signed_out" || l.state === "expired") && <p class="muted small">Sign in from {n.name}'s {document.title} window</p>}
       {acts && (canCheck(l.state) || canSignOut(l.state)) && (
         <div class="chips">
           {canCheck(l.state) && (

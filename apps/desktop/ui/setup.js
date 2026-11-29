@@ -340,7 +340,7 @@ function failureNote(L, f) {
     "exchange:invalid_client": L.reregister,
     timeout: "The sign-in timed out. Try again.",
     denied: "The sign-in was not approved. Try again.",
-    node_not_running: "Alethio is still starting. Try again in a moment.",
+    node_not_running: `${status.product.name} is still starting. Try again in a moment.`,
     unexpected_address: "The sign-in did not start: the address it gave was not one this window opens.",
   };
   const text = quiet.includes(f.why) ? null : (words[f.why] ?? `The sign-in did not finish (${f.why}).`);
@@ -382,9 +382,9 @@ function signOutPanel(l, view) {
   const text = c.forget
     ? "Sign out and forget this account? The entry you approved for this computer stays in the account's settings, Usage, for you to remove."
     : c.locked
-      ? "Alethio still cannot read its key in your login keychain. Unlock the keychain and sign out again, or sign out anyway: the sign-in then stays listed in the account's settings, Usage, until you remove it."
+      ? `${status.product.name} still cannot read its key in your login keychain. Unlock the keychain and sign out again, or sign out anyway: the sign-in then stays listed in the account's settings, Usage, until you remove it.`
       : locked
-        ? "Unlock your login keychain first, so Alethio can disconnect this sign-in. If you cannot, sign out anyway: the sign-in then stays listed in the account's settings, Usage, until you remove it."
+        ? `Unlock your login keychain first, so ${status.product.name} can disconnect this sign-in. If you cannot, sign out anyway: the sign-in then stays listed in the account's settings, Usage, until you remove it.`
         : view === "expired"
           ? "Sign out? That turns the sandbox off on this computer."
           : "Sign out? Sessions on this computer stop using your plan.";
@@ -615,7 +615,8 @@ function renderLayout() {
   $("h-key").textContent = onboarding ? "Use an API key" : "API providers";
   const headings = { connections: "Connections", computer: "This computer", access: "Phone & access", onboarding: "Welcome" };
   $("title").textContent = headings[ui.view];
-  document.title = `${status?.product.name ?? "Alethio"} · ${onboarding ? "Welcome" : "Settings"}`;
+  const section = onboarding ? "Welcome" : "Settings";
+  document.title = status ? `${status.product.name} · ${section}` : section;
   if (!status) $("onboarding-state").textContent = "Checking connections on this computer…";
 }
 
@@ -761,11 +762,11 @@ function render() {
 async function poll() {
   try {
     status = await invoke("desktop_status");
-    AlethioAppearance.receiveNative(status.appearance);
+    AppAppearance.receiveNative(status.appearance);
     renderAppearanceStatus();
     render();
   } catch (e) {
-    AlethioAppearance.receiveNative(null);
+    AppAppearance.receiveNative(null);
     $("key-result").textContent = `${e}`;
   }
 }
@@ -817,8 +818,8 @@ setInterval(() => document.visibilityState === "visible" && poll(), 1000);
 poll();
 
 function renderAppearanceStatus() {
-  const message = AlethioAppearance.issue();
+  const message = AppAppearance.issue();
   $("appearance-status").textContent = message ?? "";
   $("appearance-status").hidden = !message;
 }
-AlethioAppearance.ready.then(renderAppearanceStatus);
+AppAppearance.ready.then(renderAppearanceStatus);

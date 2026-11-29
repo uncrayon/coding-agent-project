@@ -314,7 +314,7 @@ export function Settings({ nav }: { nav: Navigate }) {
   </>;
   return <div class={native ? "settings-shell" : "settings-layout"} data-testid="settings">
     <nav class="settings-navigation" aria-label="Settings">
-      {native && <div class="wordmark">Alethio</div>}
+      {native && <div class="wordmark">{document.title}</div>}
       <button class={native ? "back" : "settings-back"} aria-label={native ? "Back to tasks" : "Back to sessions"} onClick={() => nav("/")}>{native ? "‹ Back to tasks" : "‹ Back to sessions"}</button>
       <p class={native ? "eyebrow" : "settings-eyebrow"}>Settings</p>
       {native && ([['connections', 'Connections'], ['computer', 'This computer'], ['access', 'Phone & access']] satisfies [NativeSettingsPage, string][]).map(([page, title]) => <button class="settings-native-link" data-testid="settings-nav" key={page} onClick={() => void openNative(page)}>{title}</button>)}
@@ -327,7 +327,7 @@ export function Settings({ nav }: { nav: Navigate }) {
     {native ? <main class="settings-main">
       <header class="settings-header"><div><p class="eyebrow">Settings</p><h1>{SECTION_INFO[section].title}</h1></div><p class="header-status" role="status">{nodes === null ? "Checking machines…" : `${nodes.filter((node) => node.online).length} ${nodes.filter((node) => node.online).length === 1 ? "machine" : "machines"} online`}</p></header>
       <div class="settings-scroll"><div class="settings-panel"><p class="page-intro">{SECTION_INFO[section].description}</p><div class="settings-panels">{content}</div></div></div>
-      <footer class="settings-footer"><span>Alethio</span><span>Settings on this computer</span></footer>
+      <footer class="settings-footer"><span>{document.title}</span><span>Settings on this computer</span></footer>
     </main> : <main class="settings-content">{content}</main>}
   </div>;
 }

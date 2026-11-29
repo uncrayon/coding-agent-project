@@ -348,7 +348,7 @@ async function capture() {
         const page = await context.newPage();
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
-        await page.addInitScript({ content: `${mock}\nmockIpc(${JSON.stringify({ labels: { openai: policy.labels.openai }, holdStatus: false })}); Object.assign(window.__mock.status, ${JSON.stringify(NATIVE_STATUS)}); window.__mock.status.appearance.style = ${JSON.stringify(preset)};` });
+        await page.addInitScript({ content: `${mock}\nmockIpc(${JSON.stringify({ labels: { openai: policy.labels.openai }, holdStatus: false, productName: JSON.parse(read(join(repo, "product.json"))).name })}); Object.assign(window.__mock.status, ${JSON.stringify(NATIVE_STATUS)}); window.__mock.status.appearance.style = ${JSON.stringify(preset)};` });
         await page.route("http://native-settings.test/**", (route) => {
           const path = new URL(route.request().url()).pathname.slice(1) || "index.html";
           const type = types[extname(path)];
@@ -356,7 +356,7 @@ async function capture() {
         });
         for (const [key] of NATIVE) {
           await page.goto(`http://native-settings.test/#${key}`);
-          await page.evaluate(() => AlethioAppearance.ready);
+          await page.evaluate(() => AppAppearance.ready);
           await page.locator(`#${key}-page`).waitFor({ state: "visible" });
           await page.evaluate(() => document.fonts.ready);
           assert.equal(await page.locator("html").getAttribute("data-preset"), preset);
