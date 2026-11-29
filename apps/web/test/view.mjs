@@ -27,7 +27,8 @@
 //                `#pair=<code>` filled in, and `#view=<code>` claims nothing.
 // --design       the design follow-ups on those screens: cut text has Show all, native controls take
 //                the tokens in both themes, and every sticky or fixed bar, the rail and the text at
-//                each end of a phone screen clear the safe area.
+//                each end of a phone screen clear the safe area, in portrait and landscape, under each
+//                Rótulo preset and Classic system.
 // --parity       screen parity (M5.1 §1.6): scripts/e2e/parity.mjs walks every screen at 390x844 and
 //                1280x820 for a phone, a desktop with and without phone-only approvals, a viewer and
 //                a browser with no credential, each claimed outside the page, against seeded data
@@ -1181,6 +1182,7 @@ const insetIntrusions = (page, inset) =>
           }
       }
     };
+    await Promise.all(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished.catch(() => {})));
     window.scrollTo(0, 0);
     await frame();
     scan(["top", "left", "right"]);
@@ -1190,6 +1192,24 @@ const insetIntrusions = (page, inset) =>
     scan(["bottom", "left", "right"]);
     return [...found.values()];
   }, inset);
+
+/** Where the content box of each edge-to-edge bar and screen body starts and ends, against the side insets. */
+const SIDE_PADDED = [".topbar", ".row", ".phone-bottom-nav", ".page-header", ".session-head", ".timeline", ".session-statusbar", ".approval-screen-header", ".approval-screen-scroll", ".events-header", ".events-filters", ".events-scroll", ".new-task-column", ".high-header", ".high-footer", ".settings-navigation", ".settings-content", ".machines-body", "[data-testid=tree-agent]", ".navigation-open .app-sidebar"];
+const sidePadding = (page, inset) =>
+  page.evaluate(
+    ([inset, selectors]) =>
+      selectors.flatMap((sel) =>
+        [...document.querySelectorAll(sel)].flatMap((e) => {
+          const r = e.getBoundingClientRect();
+          if (r.width < 1 || r.height < 1 || r.right <= 0 || r.left >= innerWidth) return [];
+          const cs = getComputedStyle(e);
+          const left = r.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft);
+          const right = innerWidth - (r.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight));
+          return [{ sel, left: Math.round(left), right: Math.round(right), ok: left >= inset.left - 0.5 && right >= inset.right - 0.5 }];
+        }),
+      ),
+    [inset, SIDE_PADDED],
+  );
 
 /** Blocks cut by a max-height with hidden overflow whose text is longer than the cut, and whether a Show all is beside each. */
 const cutBlocks = (page) =>
@@ -1278,10 +1298,12 @@ async function design(browser) {
     await page.screenshot({ path: join(shots, "design-new-task-light.png") });
     await page.emulateMedia({ colorScheme: "dark" });
 
-    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
     const portrait = { top: 47, bottom: 34, left: 0, right: 0 };
+    const landscape = { top: 0, bottom: 21, left: 47, right: 47 };
     const bars = [];
     const intrusions = [];
+    const sideIntrusions = [];
+    const sides = [];
     const screensToCheck = [
       ["sessions", "/", "[data-testid=session-row]"],
       ["new", "/new", "[data-testid=new-task-sheet]"],
@@ -1296,32 +1318,41 @@ async function design(browser) {
       ["inbox", "/inbox", "[data-testid=inbox]"],
       ["replication", "/replication", "[data-testid=replication]"],
     ];
-    for (const [name, path, ready] of screensToCheck) {
+    const open = async (style, path, ready) => {
       await page.goto(path);
       await page.locator(ready).first().waitFor();
-      for (const b of await barPadding(page)) bars.push({ screen: name, ...b, ok: b.pad >= portrait[b.edge] });
-      for (const i of await insetIntrusions(page, portrait)) intrusions.push({ screen: name, ...i });
+      await page.waitForFunction((style) => document.documentElement.dataset.appearance === style, style);
+    };
+    for (const style of ["original", "quiet", "low-light", "system"]) {
+      await page.evaluate((style) => localStorage.setItem("alethio.appearance", JSON.stringify({ style, textSize: "normal", spacing: "comfortable" })), style);
+      for (const [insets, found] of [[portrait, intrusions], [landscape, sideIntrusions]]) {
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+        await page.setViewportSize(insets === portrait ? { width: 390, height: 844 } : { width: 844, height: 390 });
+        for (const [name, path, ready] of screensToCheck) {
+          await open(style, path, ready);
+          if (insets === portrait) for (const b of await barPadding(page)) bars.push({ style, screen: name, ...b, ok: b.pad >= portrait[b.edge] });
+          for (const i of await insetIntrusions(page, insets)) found.push({ style, screen: name, ...i });
+          if (insets === landscape) for (const p of await sidePadding(page, landscape)) sides.push({ style, screen: name, ...p });
+        }
+        await open(style, "/", "[data-testid=session-row]");
+        await page.getByRole("button", { name: "Open navigation" }).click();
+        await page.locator(".navigation-open .app-sidebar").waitFor();
+        for (const i of await insetIntrusions(page, insets)) found.push({ style, screen: "rail", ...i });
+        if (insets === landscape) for (const p of await sidePadding(page, landscape)) if (p.sel.includes("app-sidebar")) sides.push({ style, screen: "rail", ...p });
+      }
     }
-    await page.goto("/");
-    await page.getByTestId("session-row").waitFor();
-    await page.getByRole("button", { name: "Open navigation" }).click();
-    await page.locator(".navigation-open .app-sidebar").waitFor();
-    for (const i of await insetIntrusions(page, portrait)) intrusions.push({ screen: "rail", ...i });
     const padded = bars.filter((b) => b.ok).length;
     const barScreens = ["tree", "machines", "inbox", "replication"].filter((n) => !bars.some((b) => b.screen === n && b.edge === "top"));
     observe("safe_area_bars", `${padded} of ${bars.length} padded; no top bar on ${barScreens.join(", ") || "none"}`);
     expect("safe_area_bars", barScreens.length === 0 && padded === bars.length, JSON.stringify({ unpadded: bars.filter((b) => !b.ok), barScreens }));
     observe("safe_area_content", `${intrusions.length} inside the portrait insets`);
     expect("safe_area_content", intrusions.length === 0, JSON.stringify(intrusions));
-    const landscape = { top: 0, bottom: 21, left: 47, right: 47 };
-    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: landscape });
-    await page.goto("/");
-    await page.getByTestId("session-row").waitFor();
-    const sideIntrusions = await insetIntrusions(page, landscape);
-    const sides = await page.evaluate(() => ["topbar", "row", "phone-bottom-nav"].map((c) => [c, parseFloat(getComputedStyle(document.querySelector(`.${c}`)).paddingLeft)]));
-    observe("landscape_insets", `${sides.map(([c, px]) => `${c}=${px}`).join(" ")}; ${sideIntrusions.length} inside the landscape insets`);
-    expect("landscape_insets", sides.every(([, px]) => px >= 47) && sideIntrusions.length === 0, JSON.stringify({ sides, sideIntrusions }));
-    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47, bottom: 34, left: 0, right: 0 } });
+    const narrow = sides.filter((s) => !s.ok);
+    const unmeasured = SIDE_PADDED.filter((sel) => !sides.some((s) => s.sel === sel));
+    observe("landscape_insets", `${sides.length - narrow.length} of ${sides.length} side paddings clear; none measured for ${unmeasured.join(", ") || "none"}; ${sideIntrusions.length} inside the landscape insets`);
+    expect("landscape_insets", unmeasured.length === 0 && narrow.length === 0 && sideIntrusions.length === 0, JSON.stringify({ narrow, unmeasured, sideIntrusions }));
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: portrait });
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: join(shots, "design-safe-area.png") });
 
     const viewer = await phone(browser, s);
