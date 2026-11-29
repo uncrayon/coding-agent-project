@@ -174,8 +174,8 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   .pending-banner>span:last-child { margin-left: 0; }
   .designed-session, .approval-screen, .high-task, .high-start { height: auto; min-height: 100dvh; overflow: visible; }
   .session-statusbar { overflow-wrap: anywhere; }
-  .approval-screen-scroll { overflow: visible; padding-bottom: 24px; }
-  .approval-screen .approval-actions { position: static; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); margin: 4px 0 0; padding: 16px 0 calc(16px + env(safe-area-inset-bottom)); }
+  .approval-screen-scroll { overflow: visible; padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+  .approval-screen .approval-actions { position: static; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); margin: 4px 0 0; padding: 16px 0; }
   .approval-screen .approval-actions .btn:last-child:nth-child(even) { grid-column: 1 / -1; }
   .approval-screen .approval-actions .btn { width: 100%; min-width: 0; padding: 10px; white-space: normal; }
   .high-task.has-decision { padding-bottom: 0; }
@@ -187,7 +187,7 @@ html[data-text-size="largest"] { --reading-scale: 2; }
   [data-preset=quiet] :is(.approval-screen .approval-actions, .high-decision-actions, .designed-session .approval-actions)>.btn.primary:active:not(:disabled) { transform: none; }
   .appearance-preset-options { grid-template-columns: minmax(0,1fr); }
   .settings-layout { display: flex; flex-direction: column; }
-  .settings-layout .settings-navigation { position: static; display: flex; flex-wrap: wrap; gap: 4px; padding: 12px; max-height: none; }
+  .settings-layout .settings-navigation { position: static; display: flex; flex-wrap: wrap; gap: 4px; padding: calc(12px + env(safe-area-inset-top)) 12px 12px; max-height: none; }
   .settings-layout .settings-navigation :is(a,button) { min-height: 44px; }
   .settings-layout .settings-content { min-width: 0; }
   .task-budget-explanation { min-width: 0; }
