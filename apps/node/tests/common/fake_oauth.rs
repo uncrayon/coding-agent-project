@@ -216,14 +216,16 @@ fn key() -> &'static Key {
     static KEY: OnceLock<Key> = OnceLock::new();
     KEY.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("k.der");
-        let out = std::process::Command::new("openssl")
-            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-outform", "DER", "-out"])
-            .arg(&path)
-            .output()
-            .expect("openssl runs");
-        assert!(out.status.success(), "openssl genpkey: {}", String::from_utf8_lossy(&out.stderr));
-        let pair = RsaKeyPair::from_der(&std::fs::read(&path).unwrap()).unwrap();
+        let (pem, der) = (dir.path().join("k.pem"), dir.path().join("k.der"));
+        let openssl = |args: &[&str], out: &std::path::Path| {
+            let run = std::process::Command::new("openssl").args(args).arg(out).output().expect("openssl runs");
+            assert!(run.status.success(), "openssl {}: {}", args[0], String::from_utf8_lossy(&run.stderr));
+        };
+        // `genpkey -outform DER` writes PKCS#1 on OpenSSL 3 and LibreSSL but PKCS#8 on OpenSSL 4,
+        // so the key is converted to PKCS#8 by name.
+        openssl(&["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out"], &pem);
+        openssl(&["pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in", pem.to_str().unwrap(), "-out"], &der);
+        let pair = RsaKeyPair::from_pkcs8(&std::fs::read(&der).unwrap()).unwrap();
         let (n, e) = rsa_public(pair.public().as_ref());
         Key { pair, n: URL_SAFE_NO_PAD.encode(n), e: URL_SAFE_NO_PAD.encode(e) }
     })
