@@ -126,7 +126,7 @@ export async function replicationApi(req: Request, env: Env, path: string): Prom
   const route = `${req.method} ${path}`;
   switch (route) {
     case "GET /api/replication":
-      return reply(await userRpc(env, "status"));
+      return reply(await userRpc(env, "status", { watch: true }));
     case "GET /api/replication/objects":
       return reply(await userRpc(env, "objects"));
     case "POST /api/replication/deployments":

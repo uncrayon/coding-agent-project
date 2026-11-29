@@ -33,6 +33,7 @@ function testable(C: Any): Any {
     }
     __query(q: string) { return (this as Any).ctx.storage.sql.exec(q).toArray(); }
     __install() { (this as Any).repl.obj.install(); return true; }
+    __alarm() { return (this as Any).ctx.storage.getAlarm(); }
   };
 }
 export const UserDO = testable(app.UserDO);
