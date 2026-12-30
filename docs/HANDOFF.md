@@ -35,7 +35,8 @@ Merged after M5.2 Phase 1, outside the milestone list:
 outside the milestone list. Its goal: an agent can send part of its work to
 another computer that holds no model key and no login, and the work comes back.
 
-Step 1 is built on `feat/remote-return`, not on `main`:
+Step 1 is done. `scripts/e2e-remote.sh` passes on two machines, with the scripted
+model and with DeepSeek (`--live`):
 
 - A repo-backed child's work is pushed before its result reaches the parent.
   The parent reads the branch and commit, or `work not returned: <reason>`.
@@ -127,9 +128,6 @@ key.
   container: `scripts/linux-box/run.sh -- scripts/e2e-m5.1.sh` with
   `DOCKER_HOST` pointing at the Evo's forwarded Docker socket (the top of
   `run.sh` has the `ssh -L` line). Rosetta cannot run the desktop runs.
-- **Known failure:** `e2e-remote.sh` ends `VERDICT: FAIL 1` on row g until
-  the New task screen shows "Let agents use my other machines" at 900 px and
-  wider (`apps/web/src/shell.css` hides it). Remove this line when it is fixed.
 
 ### Actions budget
 
