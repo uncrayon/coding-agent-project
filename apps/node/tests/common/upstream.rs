@@ -1,5 +1,6 @@
 //! A model upstream for budget tests: each answer's usage is the most its request could cost
-//! (input at two bytes a token, output at `max_tokens`), so spend equals the reservation.
+//! (input at two bytes a token, output at `max_tokens`), so spend equals the reservation unless the
+//! test caps the output.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// `statuses` answer the first requests in order; then every answer is 200.
-pub async fn upstream(delay: Duration, statuses: Vec<u16>) -> (String, Arc<Mutex<usize>>) {
+pub async fn upstream(delay: Duration, statuses: Vec<u16>, most_output: u64) -> (String, Arc<Mutex<usize>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(0usize));
@@ -45,7 +46,7 @@ pub async fn upstream(delay: Duration, statuses: Vec<u16>) -> (String, Arc<Mutex
                 let status = { let mut s = statuses.lock().unwrap(); if s.is_empty() { 200 } else { s.remove(0) } };
                 tokio::time::sleep(delay).await;
                 let input = alethio_node::gateway::limits::reserved_input(len);
-                let body = json!({"id": "m", "type": "message", "role": "assistant", "model": "deepseek-flash", "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": input, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": req["max_tokens"].as_u64().unwrap_or(0)}}).to_string();
+                let body = json!({"id": "m", "type": "message", "role": "assistant", "model": "deepseek-flash", "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": input, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": req["max_tokens"].as_u64().unwrap_or(0).min(most_output)}}).to_string();
                 let head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 let _ = sock.write_all(head.as_bytes()).await;
                 let _ = sock.write_all(body.as_bytes()).await;
@@ -62,6 +63,7 @@ pub struct Budgeted {
     pub session: SessionId,
     pub token: String,
     pub upstream_seen: Arc<Mutex<usize>>,
+    tokens: Arc<Tokens>,
     _dir: tempfile::TempDir,
 }
 
@@ -75,7 +77,12 @@ pub fn one_call() -> u64 {
 }
 
 pub async fn gateway(delay: Duration, statuses: Vec<u16>) -> Budgeted {
-    let (up, upstream_seen) = upstream(delay, statuses).await;
+    gateway_spending(delay, statuses, u64::MAX).await
+}
+
+/// [`gateway`] whose upstream spends at most `most_output` of the output a call reserved.
+pub async fn gateway_spending(delay: Duration, statuses: Vec<u16>, most_output: u64) -> Budgeted {
+    let (up, upstream_seen) = upstream(delay, statuses, most_output).await;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("node.sqlite");
     let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
@@ -96,17 +103,28 @@ pub async fn gateway(delay: Duration, statuses: Vec<u16>) -> Budgeted {
     let server = local_http::bind(0, tokens.clone(), gateway.clone(), hub, None).await.unwrap();
     let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
     let token = tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("claude-code").unwrap(), "deepseek-flash".into())).expose().to_string();
-    Budgeted { url: format!("http://{}", server.addr), store, gateway, session, token, upstream_seen, _dir: dir }
+    Budgeted { url: format!("http://{}", server.addr), store, gateway, session, token, upstream_seen, tokens, _dir: dir }
 }
 
 impl Budgeted {
+    /// Another session of the node, with its token.
+    pub fn other(&self) -> (SessionId, String) {
+        let session = SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap();
+        let token = self.tokens.mint(Grant::gateway(session.clone(), HarnessId::parse("claude-code").unwrap(), "deepseek-flash".into())).expose().to_string();
+        (session, token)
+    }
+
     pub async fn call(&self) -> u16 {
         self.send(&request()).await
     }
 
     pub async fn send(&self, body: &Value) -> u16 {
+        self.send_as(&self.token, body).await
+    }
+
+    pub async fn send_as(&self, token: &str, body: &Value) -> u16 {
         let c = reqwest::Client::builder().no_proxy().build().unwrap();
-        let resp = c.post(format!("{}/anthropic/v1/messages", self.url)).bearer_auth(&self.token).json(body).send().await.unwrap();
+        let resp = c.post(format!("{}/anthropic/v1/messages", self.url)).bearer_auth(token).json(body).send().await.unwrap();
         let status = resp.status().as_u16();
         let _ = resp.bytes().await;
         status

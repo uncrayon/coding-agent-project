@@ -963,8 +963,8 @@ impl Gateway {
             };
             let in_session = || self.room(&grant.session).map_or(asked, |(t, n)| fitting(t, n));
             let least = limits::MIN_OUTPUT.min(asked);
-            let lowered = |lease_room: Option<(u64, u64)>| {
-                let mut fit = in_session();
+            let lowered = |session_room: u64, lease_room: Option<(u64, u64)>| {
+                let mut fit = session_room;
                 if let Some((t, n)) = lease_room {
                     fit = fit.min(fitting(Some(t), Some(n)).max(limits::DEFAULT_RESERVED_OUTPUT));
                 }
@@ -974,18 +974,22 @@ impl Gateway {
             // A call its session has no room for is refused below without asking for a lease.
             let fit = match root.as_ref().filter(|_| !required && in_session() >= least) {
                 Some(root) => {
-                    let size = |room| {
-                        let fit = lowered(room);
-                        (input + fit, cost(fit))
+                    // Read again at each sizing: another call of the session may have taken its room.
+                    let size = |lease_room| {
+                        let session_room = in_session();
+                        (session_room >= least).then(|| {
+                            let fit = lowered(session_room, lease_room);
+                            (input + fit, cost(fit))
+                        })
                     };
-                    let (check, (tokens, _)) = self.leases.reserve_lowered(root, self.leases.refill_wait(), size).await;
+                    let (check, call) = self.leases.reserve_lowered(root, self.leases.refill_wait(), size).await;
                     if check != leases::LeaseCheck::Fits {
                         return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, "tree_budget_reached");
                     }
-                    leased = true;
-                    tokens - input
+                    leased = call.is_some();
+                    call.map_or(asked, |(tokens, _)| tokens - input)
                 }
-                None => lowered(None),
+                None => lowered(in_session(), None),
             };
             if fit < asked {
                 out[field] = json!(fit);

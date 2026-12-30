@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alethio_protocol::*;
-use common::upstream::{Budgeted, gateway, one_call};
+use common::upstream::{Budgeted, gateway, gateway_spending, one_call};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -178,6 +178,128 @@ async fn overlapping_calls_with_cap_to_spare_keep_the_harnesses_max_tokens() {
         let (statuses, _, output) = overlapping(4_000_000, 60_000, 40_000, Duration::from_millis(ms)).await;
         assert_eq!((statuses, output), ([200, 200], vec![40_000; 2]), "{ms} ms apart");
     }
+}
+
+/// A request with `bytes` of prompt that names `max_tokens` of output.
+fn big(max_tokens: u64, bytes: usize) -> Value {
+    let (mut body, _) = asking_for(max_tokens);
+    body["messages"][0]["content"] = "x".repeat(bytes).into();
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_capped_under_its_max_tokens_never_leases_more_than_its_cap_covers() {
+    let (own_cap, cap) = (50_000, 300_000);
+    for ms in [0, 5, 20] {
+        let g = Arc::new(gateway_spending(Duration::from_millis(300), vec![], 500).await);
+        let r = root();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let leases = g.gateway.leases();
+        leases.attach(tx, true);
+        leases.set_refill_wait(Duration::from_secs(3));
+        g.gateway.set_tree(&g.session, &r);
+        g.gateway.set_limits(&g.session, SessionLimits { tokens: Some(own_cap), nanousd: None });
+        leases.session_started(&r, LeaseAmount { tokens: own_cap, nanousd: 0 });
+        let (body, _) = asking_for(384_000);
+        let send = |wait: u64| {
+            let (g, body) = (g.clone(), body.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                g.send(&body).await
+            })
+        };
+        // Both calls wait for the first grant.
+        let calls = [send(0), send(ms)];
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asks = control_plane(leases.clone(), r.clone(), rx, cap, 0, Duration::from_millis(50));
+        for call in calls {
+            call.await.unwrap();
+        }
+        let asks = asks.lock().unwrap().clone();
+        assert!(asks.iter().all(|a| *a <= own_cap), "{ms} ms apart, asks {asks:?}");
+        let granted = leases.held(&r).unwrap().granted_tokens;
+        assert!(granted <= 2 * own_cap, "{ms} ms apart: the node holds {granted} for a helper that may spend {own_cap}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_the_tree_cannot_hold_yet_waits_for_a_running_call_to_settle() {
+    let cap = 357_000;
+    let g = gateway_spending(Duration::from_millis(1000), vec![], 500).await;
+    let (g, r, rx) = leased_on(g, cap / 2).await;
+    let g = Arc::new(g);
+    let leases = g.gateway.leases();
+    control_plane(leases.clone(), r.clone(), rx, cap, cap / 2, Duration::from_millis(50));
+    let body = big(384_000, 90_000);
+    let calls: Vec<_> = (0..4u64)
+        .map(|i| {
+            let (session, token) = g.other();
+            g.gateway.set_tree(&session, &r);
+            let (g, body) = (g.clone(), body.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(i * 20)).await;
+                g.send_as(&token, &body).await
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for call in calls {
+        statuses.push(call.await.unwrap());
+    }
+    let granted = leases.held(&r).unwrap().granted_tokens;
+    assert_eq!(statuses, [200; 4], "node granted {granted}");
+    assert!(granted < cap, "the node took all of it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_can_never_fit_is_refused_without_taking_the_rest_of_the_cap() {
+    let cap = 200_000;
+    let (g, r, rx) = leased(cap / 2).await;
+    let leases = g.gateway.leases();
+    let asks = control_plane(leases.clone(), r.clone(), rx, cap, cap / 2, Duration::ZERO);
+    let (body, _) = asking_for(150_000);
+    assert_eq!(g.send(&body).await, 200);
+    assert_eq!(g.send(&big(150_000, 150_000)).await, 429);
+    let asks = asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 2, "one ask each: {asks:?}");
+    let granted = leases.held(&r).unwrap().granted_tokens;
+    assert!(granted < cap * 9 / 10, "the refused call left the node holding {granted} of {cap}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_api_helper_that_can_never_fit_does_not_take_the_rest_of_the_cap() {
+    let leases = Arc::new(alethio_node::gateway::leases::TreeLeases::default());
+    let root = root();
+    let (tx, rx) = mpsc::unbounded_channel();
+    leases.attach(tx, true);
+    let asks = control_plane(leases.clone(), root.clone(), rx, 100_000, 0, Duration::ZERO);
+    let check = leases.reserve_required(&root, 200_000, 0, Duration::from_secs(5)).await;
+    assert_eq!(check, alethio_node::gateway::leases::LeaseCheck::Exhausted);
+    assert_eq!((asks.lock().unwrap().len(), leases.held(&root).unwrap().granted_tokens), (1, 50_000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_tree_asks_for_whole_calls_again_once_a_lowered_ask_is_granted_in_full() {
+    let (g, r, mut rx) = leased(100_000).await;
+    let g = Arc::new(g);
+    let leases = g.gateway.leases();
+    let (body, input) = asking_for(150_000);
+    let (mut total, mut wanted) = (100_000, Vec::new());
+    // Short on the first ask; the other machines give their lease back before the second.
+    for partly in [true, false, false] {
+        let call = tokio::spawn({
+            let (g, body) = (g.clone(), body.clone());
+            async move { g.send(&body).await }
+        });
+        let want = frame(&mut rx).await["want"]["tokens"].as_u64().unwrap();
+        wanted.push(want);
+        let n = if partly { 10_000 } else { want };
+        total += n;
+        leases.on_grant(&r, &grant(n, total));
+        assert_eq!(call.await.unwrap(), 200);
+    }
+    let useful = input + alethio_node::gateway::limits::DEFAULT_RESERVED_OUTPUT;
+    assert_eq!(wanted, [input + 150_000, useful, input + 150_000]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
