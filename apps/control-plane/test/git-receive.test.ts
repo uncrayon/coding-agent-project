@@ -176,11 +176,13 @@ describe("git-receive", () => {
     for (let i = 0; i < 3; i++) writeFileSync(join(big, "blobs", `r${i}`), randomBytes((PACK_MAX_BYTES + MIB) / 3 + 1024));
     await s.git(big, ["add", "-A"]);
     await s.git(big, ["commit", "-q", "-m", "random"]);
-    const chunks = s.sql("SELECT 1 FROM pack_chunks").length;
+    // Not the covers: compaction of the earlier pushes can run while this one is refused.
+    const stored = () => s.sql("SELECT 1 FROM pack_chunks WHERE pack NOT IN (SELECT id FROM packs WHERE level > 0)").length;
+    const chunks = stored();
     const r = await s.git(big, ["push", trunkUrl("big"), "HEAD:main"], { ok: false });
     assert.notEqual(r.code, 0);
     assert.match(r.out, new RegExp(`remote unpack failed: error pack over ${PACK_MAX_BYTES / MIB} MiB; import with alethio-node repo push`));
-    assert.equal(s.sql("SELECT 1 FROM pack_chunks").length, chunks, "no chunk stored");
+    assert.equal(stored(), chunks, "no chunk stored");
     assert.equal(s.sql("SELECT 1 FROM settings WHERE value = 'big'").length, 0, "the repo was not even created");
   });
 });
