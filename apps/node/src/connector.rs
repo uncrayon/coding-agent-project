@@ -69,6 +69,7 @@ pub struct Opts {
     pub env: proxy::Env,
     /// Told of every `moved`, before the node reconnects (the repo provider re-pushes on `force`).
     pub on_moved: Option<Arc<dyn Fn(MovedReason) + Send + Sync>>,
+    pub on_welcome: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The URL of the deployment the link is on now, for jobs that call it.
     pub current: Arc<Mutex<String>>,
     /// The harnesses' current states (§1.4), replacing `Link::capabilities.harnesses` in each
@@ -94,7 +95,7 @@ const NOT_YET_RETRY: Duration = Duration::from_millis(250);
 
 impl Opts {
     pub fn new(cps: Option<Arc<CpUrls>>) -> Self {
-        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, current: Arc::default(), harnesses: None, models: None, logins: None }
+        Opts { cps, failover: FAILOVER_DEFAULT, handoff_timeout: HANDOFF_TIMEOUT, env: proxy::process_env(), on_moved: None, on_welcome: None, current: Arc::default(), harnesses: None, models: None, logins: None }
     }
 }
 
@@ -323,6 +324,9 @@ async fn connect_once(store: &Store, link: &Link, jobs: &JobHandler, cp_url: &st
                         if let Some(c) = &link.coord {
                             c.attach(coord_tx.clone());
                             c.attach_leases(coord_tx.clone(), budget_leases.unwrap_or(cp.is_some()));
+                        }
+                        if let Some(f) = &opts.on_welcome {
+                            f();
                         }
                     }
                     CpToNode::CoordReply { call, reply } => {

@@ -815,7 +815,7 @@ impl Supervisor {
                     None if stop == "cancelled" => StatusState::Cancelled,
                     None => StatusState::Done,
                 };
-                self.finish_turn(&session, &start, state, Some(stop), unchanged, prepared.share, report)
+                self.finish_turn(&session, &start, state, Some(stop), unchanged, prepared.share, report).await
             }
             Err(e) => {
                 self.error(&session, "acp", e.clone());
@@ -854,19 +854,27 @@ impl Supervisor {
 
     fn finish_failed_login(&self, session: &SessionId, mut report: TurnReport, detail: &str, login: Option<LoginFailure>) -> TurnReport {
         let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None, login });
-        self.log_one(session, self.node_actor(), body);
-        let _ = self.store.set_session_state(session, "failed");
+        // `finish` also drops a pending checkpoint, so the next node start does not end the
+        // session a second time.
+        if let Err(e) = workspace::finish(&self.store, session, vec![], self.store.mint_eid(), fit(body), "failed", None) {
+            eprintln!("supervisor: outbox append failed for {session}: {e}");
+        }
         report.state = "failed".into();
         report
     }
 
-    /// The end of a turn (§1.8 step 5): a checkpoint commit and `workspace` event when the tree
-    /// is dirty, then the terminal `status`, whose `eid` the commit names as `Causation-Id`.
+    /// The end of a turn (§1.8 step 5): a checkpoint commit and `workspace` event when there is
+    /// work to record, then the terminal `status`, whose `eid` the commit names as `Causation-Id`.
     #[allow(clippy::too_many_arguments)]
-    fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, unchanged_generated: Vec<String>, share: bool, mut report: TurnReport) -> TurnReport {
+    async fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, unchanged_generated: Vec<String>, share: bool, mut report: TurnReport) -> TurnReport {
         let (model, models) = self.served_models(session, &start.model);
         let end = workspace::TurnEnd { session: session.clone(), harness: start.harness.clone(), model, repo: start.repo.clone(), state, stop_reason, models, unchanged_generated, share };
-        let checkpointed = self.providers().for_ref(&start.repo).and_then(|p| p.checkpoint(&self.store, end));
+        // Git, and a push that can wait on a slow network, stay off the async workers: the node
+        // link and every other session run on those.
+        let (providers, store, repo) = (self.providers(), self.store.clone(), start.repo.clone());
+        let checkpointed = tokio::task::spawn_blocking(move || providers.for_ref(&repo).and_then(|p| p.checkpoint(&store, end)).map_err(|e| e.to_string()))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = checkpointed {
             eprintln!("supervisor: end of turn for {session} failed: {e}");
             return self.finish_failed(session, report, &format!("end of turn: {e}"));

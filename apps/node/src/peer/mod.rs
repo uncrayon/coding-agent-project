@@ -1,7 +1,8 @@
 //! Peer binding (M3 §1.12, §3). A loopback connection is attributed to a session when a live
 //! member of that session's process group holds the connecting socket. How a socket and its
 //! holder are found is the OS module's (`linux.rs` or `macos.rs`); `self_test` proves it works
-//! here before the node advertises anything that relies on it (§1.7).
+//! here before the node advertises anything that relies on it (§1.7). Git alone also takes a holder
+//! that the session's harness started in another group (`started_by`).
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
@@ -11,6 +12,8 @@ use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use alethio_protocol::SessionId;
+
+use crate::outbox::SessionRow;
 
 /// A container harness's binding (M4 §1.12): its init's pid namespace and, when known, the
 /// container id its cgroup path names.
@@ -61,6 +64,18 @@ pub enum Peer {
     Unknown,
 }
 
+/// The sessions whose recorded leader is still that process, as `resolve` takes them.
+pub fn live_leaders(rows: Vec<SessionRow>) -> Vec<(SessionId, i32)> {
+    rows.into_iter()
+        .filter_map(|r| {
+            let (leader, start) = (r.adapter_pgid? as i32, r.adapter_start_time?);
+            // A reused pid is never the root of a session's process tree.
+            (crate::process::proc_start_time(leader) == Some(start)).then_some(())?;
+            Some((SessionId::parse(r.session).ok()?, leader))
+        })
+        .collect()
+}
+
 /// `peer` is the connecting socket's address and `local` ours, as `accept` reports them.
 /// `groups` are the live sessions' process groups. Only their members are searched.
 pub fn resolve(peer: SocketAddr, local: SocketAddr, groups: &[(SessionId, i32)]) -> Peer {
@@ -71,6 +86,17 @@ pub fn resolve(peer: SocketAddr, local: SocketAddr, groups: &[(SessionId, i32)])
         .map(|(session, _)| session.clone())
         .or_else(|| container_holder(&sock))
         .map_or(Peer::Unknown, Peer::Session)
+}
+
+/// Whether a process that `leader`'s harness started holds the connecting socket, in whatever
+/// group it runs: agents' shells call `setsid`. For git only; the gateway and the hub take
+/// `resolve`. The start time read on both sides of the fd check proves one process passed both.
+pub fn started_by(peer: SocketAddr, local: SocketAddr, leader: i32) -> bool {
+    let Some(sock) = sys::socket(peer, local) else { return false };
+    sys::all_pids().into_iter().any(|pid| {
+        let start = crate::process::proc_start_time(pid);
+        start.is_some() && crate::process::started_by(pid, leader) && sys::holds(pid, &sock) && crate::process::proc_start_time(pid) == start
+    })
 }
 
 /// The pid holding the connecting socket, from every process the node can inspect. For logs and

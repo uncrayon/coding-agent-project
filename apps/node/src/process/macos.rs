@@ -20,7 +20,7 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
     }
     // SAFETY: the kernel filled all `size` bytes.
     let bsd = unsafe { bsd.assume_init() };
-    Some(ProcInfo { pgid: bsd.pbi_pgid as i32, start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec, zombie: bsd.pbi_status == libc::SZOMB })
+    Some(ProcInfo { ppid: bsd.pbi_ppid as i32, pgid: bsd.pbi_pgid as i32, start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec, zombie: bsd.pbi_status == libc::SZOMB })
 }
 
 /// The kernel's list of the group's pids, then each one's facts.

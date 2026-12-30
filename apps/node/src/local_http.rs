@@ -29,7 +29,8 @@ use crate::peer::{self, Peer};
 use crate::tokens::{TokenState, Tokens};
 
 /// Peer binding (M3 §3): a token is accepted only from a process in its own session's process
-/// group. `groups` lists the live sessions' groups; `trusted_pid` is `--unsafe-trust-peer-pid`.
+/// group, and git's also from any process that group's leader started. `groups` lists the live
+/// sessions' groups; `trusted_pid` is `--unsafe-trust-peer-pid`.
 #[derive(Clone)]
 pub struct PeerCheck {
     pub groups: Arc<dyn Fn() -> Vec<(alethio_protocol::SessionId, i32)> + Send + Sync>,
@@ -171,6 +172,16 @@ async fn read(body: Incoming, limit: usize) -> Result<Bytes, Response<Body>> {
     }
 }
 
+/// Git is also taken from a process the session's harness started outside its own group: every
+/// harness runs shell commands in a session of their own. The gateway and the hub are not, so a
+/// shell command cannot spend or act past the harness's own approvals.
+async fn started_by_session(ctx: &Ctx, c: &ConnPeer, session: &alethio_protocol::SessionId) -> bool {
+    let Some(check) = &ctx.peers else { return false };
+    let leaders: Vec<i32> = (check.groups)().into_iter().filter(|(s, _)| s == session).map(|(_, leader)| leader).collect();
+    let (remote, local) = (c.remote, c.local);
+    tokio::task::spawn_blocking(move || leaders.into_iter().any(|leader| peer::started_by(remote, local, leader))).await.unwrap_or(false)
+}
+
 async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) -> Response<Body> {
     let (parts, body) = req.into_parts();
     if !loopback_host(&parts.headers, ctx.port) || parts.headers.contains_key("origin") {
@@ -194,6 +205,7 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
     if let Some(c) = &conn
         && !revoked
         && c.peer != Peer::Session(state.grant().session.clone())
+        && !(is_git && started_by_session(&ctx, c, &state.grant().session).await)
     {
         let pid = peer::peer_pid(c.remote, c.local);
         if c.trusted_pid.is_none() || pid != c.trusted_pid {
@@ -207,7 +219,14 @@ async fn serve(ctx: Arc<Ctx>, conn: Option<ConnPeer>, req: Request<Incoming>) ->
                 Route::Mcp => ctx.hub.refuse_peer(&grant.session, pid),
                 _ => {}
             }
-            return full(StatusCode::FORBIDDEN, "peer_mismatch");
+            if !is_git {
+                return full(StatusCode::FORBIDDEN, "peer_mismatch");
+            }
+            // git prints a text/plain body to whoever ran it, so the agent can tell this from a
+            // missing branch.
+            let mut r = full(StatusCode::FORBIDDEN, "peer_mismatch: run git in the foreground of your own shell");
+            r.headers_mut().insert("content-type", "text/plain".parse().expect("valid"));
+            return r;
         }
     }
     match route(&parts.method, parts.uri.path()) {

@@ -173,12 +173,8 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: G
             if !peer_ok {
                 return vec![];
             }
-            groups_store
-                .sessions_in_states(&["starting", "running", "idle"])
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|r| Some((SessionId::parse(r.session).ok()?, r.adapter_pgid? as i32)))
-                .collect()
+            let rows = groups_store.sessions_in_states(&["starting", "running", "idle"]).unwrap_or_default();
+            alethio_node::peer::live_leaders(rows)
         }),
         trusted_pid,
     };
@@ -389,19 +385,25 @@ async fn serve(args: Args) -> Result<ExitCode> {
     opts.harnesses = harness_updates;
     opts.models = Some(models_rx);
     opts.logins = Some(logins);
-    let repush_store = store.clone();
+    let report_repush = |pushed: Vec<(String, std::result::Result<PushedRef, String>)>| {
+        for (ulid, r) in pushed {
+            match r {
+                Ok(p) => eprintln!("serve: re-pushed {} at {}", p.git_ref, p.commit),
+                Err(e) => eprintln!("serve: re-push of alethio/{ulid} failed: {e}"),
+            }
+        }
+    };
+    let (moved_repo, repush_store) = (repo.clone(), store.clone());
     opts.on_moved = Some(Arc::new(move |reason| {
         if reason == MovedReason::Force {
-            let (repo, store) = (repo.clone(), repush_store.clone());
-            tokio::task::spawn_blocking(move || {
-                for (ulid, r) in repo.repush_live(&store) {
-                    match r {
-                        Ok(p) => eprintln!("serve: re-pushed {} at {}", p.git_ref, p.commit),
-                        Err(e) => eprintln!("serve: re-push of alethio/{ulid} failed: {e}"),
-                    }
-                }
-            });
+            let (repo, store) = (moved_repo.clone(), repush_store.clone());
+            tokio::task::spawn_blocking(move || report_repush(repo.repush_live(&store)));
         }
+    }));
+    let repush_store = store.clone();
+    opts.on_welcome = Some(Arc::new(move || {
+        let (repo, store) = (repo.clone(), repush_store.clone());
+        tokio::task::spawn_blocking(move || report_repush(repo.repush_failed(&store)));
     }));
     if let Some(ms) = args.opt("--cp-failover-ms") {
         opts.failover = Duration::from_millis(ms.parse()?);

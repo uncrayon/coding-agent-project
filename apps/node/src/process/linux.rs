@@ -15,7 +15,7 @@ fn stat_fields(pid: i32) -> Option<Vec<String>> {
 }
 
 fn parse(fields: &[String]) -> Option<ProcInfo> {
-    Some(ProcInfo { pgid: fields.get(2)?.parse().ok()?, start: fields.get(19)?.parse().ok()?, zombie: fields.first()? == "Z" })
+    Some(ProcInfo { ppid: fields.get(1)?.parse().ok()?, pgid: fields.get(2)?.parse().ok()?, start: fields.get(19)?.parse().ok()?, zombie: fields.first()? == "Z" })
 }
 
 /// `start` is field 22 of `/proc/<pid>/stat`: clock ticks since boot.

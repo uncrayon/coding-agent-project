@@ -2,10 +2,15 @@
 //! every git call hardened against the repo's own config and hooks, and the end-of-turn
 //! checkpoint whose `Causation-Id` trailer is the `eid` of the turn's terminal `status`.
 
+use std::io::Read as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use alethio_protocol::*;
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 
 use crate::outbox::{Draft, Store};
 
@@ -189,11 +194,15 @@ impl Git {
         Ok(c)
     }
 
+    fn failure(cmd: &Command, why: &str) -> String {
+        let args: Vec<_> = cmd.get_args().skip(OVERRIDES.len() * 2).map(|a| a.to_string_lossy().into_owned()).collect();
+        format!("git {} failed: {}", args.join(" "), why.trim())
+    }
+
     fn output(&self, mut cmd: Command) -> Result<String, String> {
         let out = cmd.output().map_err(|e| format!("git: {e}"))?;
         if !out.status.success() {
-            let args: Vec<_> = cmd.get_args().skip(OVERRIDES.len() * 2).map(|a| a.to_string_lossy().into_owned()).collect();
-            return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(Git::failure(&cmd, &String::from_utf8_lossy(&out.stderr)));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     }
@@ -206,6 +215,37 @@ impl Git {
         let mut cmd = self.command(dir, args)?;
         cmd.envs(extra.iter().copied());
         self.output(cmd)
+    }
+
+    /// [`Self::run_env`] for a call that talks to a remote: at `deadline` its whole process group
+    /// is killed, so the transport helper git started goes with it. Stdout is discarded.
+    pub fn run_deadline(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)], deadline: Instant) -> Result<(), String> {
+        let mut cmd = self.command(dir, args)?;
+        cmd.envs(extra.iter().copied()).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
+        let mut pipe = child.stderr.take().expect("piped");
+        let reader = std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let _ = pipe.read_to_end(&mut err);
+            err
+        });
+        let status = loop {
+            match child.try_wait().map_err(|e| format!("git: {e}"))? {
+                Some(status) => break Some(status),
+                None if Instant::now() >= deadline => break None,
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        if status.is_none() {
+            let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+            let _ = child.wait();
+        }
+        let err = reader.join().unwrap_or_default();
+        match status {
+            Some(s) if s.success() => Ok(()),
+            Some(_) => Err(Git::failure(&cmd, &String::from_utf8_lossy(&err))),
+            None => Err(Git::failure(&cmd, "it did not finish in time and was stopped")),
+        }
     }
 
     /// The first key in `dir`'s repo or worktree config that is not one the node itself writes.
@@ -236,7 +276,7 @@ impl Git {
                 _ => return Ok(Some(key)),
             }
         }
-        if helpers.is_empty() || helpers == ["", repo::HELPER] {
+        if helpers.is_empty() || helpers == ["", repo::HELPER] || helpers == ["", repo::HELPER_BEFORE_RENAME] {
             return Ok(None);
         }
         Ok(helper_key)
