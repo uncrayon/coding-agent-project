@@ -473,13 +473,16 @@ async function checkSession(page, t, registry) {
 
   const token = nodeToken();
   // Each rule a process's environment breaks, by name; no value is printed.
-  const broken = ({ env }) =>
-    [
+  const broken = ({ env, cmd }) => {
+    // Codex starts a command through its own short-lived helper with no variables at all.
+    const setupHelper = Object.keys(env).length === 0 && cmd.includes(" --codex-run-as-process-setup ");
+    return [
       JSON.stringify(env).includes(SENTINEL) && "holds the provider key",
       JSON.stringify(env).includes(token) && "holds the node token",
       Object.keys(env).some((k) => /^(https?|all)_proxy$/i.test(k)) && "has a proxy variable",
-      env.HOME !== home && `HOME is ${env.HOME === undefined ? "unset" : env.HOME}`,
+      env.HOME !== home && !setupHelper && `HOME is ${env.HOME === undefined ? "unset" : env.HOME}`,
     ].filter(Boolean);
+  };
   const envBad = t.environ.filter((e) => broken(e).length > 0);
   const sessionToken = t.environ.map(({ env }) => env[TOKEN_VAR[h]]).find(Boolean);
   expect(p("adapter_environ"), t.environ.length > 0 && envBad.length === 0 && !!sessionToken, `${t.environ.length} pids, bad ${envBad.map((e) => `${e.pid} (${e.cmd}; ${Object.keys(e.env).length} variables): ${broken(e).join(", ")}`).join(" | ")}`);
