@@ -169,10 +169,10 @@ async function tapApprovals(roots) {
   const list = (await sessions()).filter((s) => roots.includes(s.tree?.root ?? s.session) && s.pending_approvals > 0);
   for (const s of list) {
     await page.goto(`/s/${ulidOf(s.session)}`);
-    const option = page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const option = page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     const shown = await option.waitFor({ timeout: 8000 }).then(() => true).catch(() => false);
     if (!shown) continue;
-    const always = page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind=allow_always]").first();
+    const always = page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind=allow_always]").first();
     const target = (await always.isVisible().catch(() => false)) ? always : option;
     await target.click({ timeout: 3000 }).then(() => taps.set(s.session, (taps.get(s.session) ?? 0) + 1)).catch(() => {});
     await sleep(500);
@@ -624,7 +624,7 @@ async function scenarioA() {
     const bodies = [await x.json(), await y.json()];
     expect("a.live_tree_cap", statuses[0] === 200 && statuses[1] === 429 && bodies.some((b) => b.error?.message === "busy"), JSON.stringify(statuses));
     await page.goto(`/s/${ulidOf(held.session)}`);
-    await page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=reject]").first().click({ timeout: 15_000 });
+    await page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=reject]").first().click({ timeout: 15_000 });
     await shot("a-inbound-rejected-approval");
     const hl = await events(held.session);
     expect("a.inbound_asks_the_phone", hl.some((e) => e.type === "approval" && e.actor.kind === "user") && !hl.some((e) => e.type === "tool_result" && e.payload.status === "completed" && JSON.stringify(e.payload).includes(w2)));

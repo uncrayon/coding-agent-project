@@ -334,7 +334,7 @@ async function drive(page, t, onRunning) {
       }
     }
     if (["done", "failed", "cancelled"].includes(state)) return state;
-    const option = page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const option = page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     if (await option.isVisible().catch(() => false)) {
       await option.click({ timeout: 3000 }).then(() => t.taps++).catch(() => {});
       await sleep(300);

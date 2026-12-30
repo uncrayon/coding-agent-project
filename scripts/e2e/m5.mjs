@@ -397,7 +397,7 @@ async function claudeSession() {
   await until("approve-on-phone in the desktop's window, no approval option", 20_000, async () => (await wd.has("[data-testid=approve-on-phone]")) && !(await wd.has("[data-testid=approval-option]")));
   await wd.shot("s-desktop-approval");
   await phone.goto(`${lanUrl()}/s/${ulidOf(s)}`);
-  const option = phone.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+  const option = phone.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
   await option.waitFor({ timeout: 20_000 });
   await pshot(phone, dirs.screens, "s-phone-approval");
   await option.click();
@@ -405,7 +405,7 @@ async function claudeSession() {
     const sm = await summary(s);
     if (!sm || sm.pending_approvals === 0 || ["done", "idle", "failed"].includes(sm.state)) break;
     await sleep(4000);
-    const more = phone.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const more = phone.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     if (await more.isVisible().catch(() => false)) await more.click().catch(() => {});
   }
   const end = await settle(s, 240_000);

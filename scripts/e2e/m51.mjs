@@ -564,7 +564,7 @@ async function claudeConversation() {
   await wd.shot("s-desktop-approval");
   // 3. the phone taps Allow.
   await phone.goto(`${lanUrl()}/s/${ulid}`);
-  const option = phone.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+  const option = phone.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
   await option.waitFor({ timeout: 20_000 });
   await pshot(phone, dirs.screens, "s-phone-approval");
   await option.click();
@@ -572,7 +572,7 @@ async function claudeConversation() {
     const sm = await summaryOf(s);
     if (!sm || sm.pending_approvals === 0 || ["done", "idle", "failed"].includes(sm.state)) break;
     await sleep(4000);
-    const more = phone.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const more = phone.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     if (await more.isVisible().catch(() => false)) await more.click().catch(() => {});
   }
   const approval = await until("an approval event by the phone", 60_000, () => eventsByType(ulid, "approval").at(-1));

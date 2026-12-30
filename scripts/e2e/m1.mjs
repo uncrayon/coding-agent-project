@@ -146,7 +146,7 @@ async function turn(ph, answer, hooks = {}) {
       t.terminal = state;
       break;
     }
-    const pending = await page.locator("[data-testid=approval-tray] [data-testid=approval-card][data-pending=true]").evaluateAll((cards) => cards.map((c) => c.dataset.requestId));
+    const pending = await page.locator("[data-testid=approval-card][data-pending=true]").evaluateAll((cards) => cards.map((c) => c.dataset.requestId));
     const fresh = pending.filter((id) => !t.decisions.some((d) => d.request_id === id));
     if (fresh.length && answer === "stop" && t.decisions.length) {
       await sleep(100);
@@ -158,7 +158,7 @@ async function turn(ph, answer, hooks = {}) {
       if (pgid) t.pgids.push(pgid);
       const overflow_px = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       t.decisions.push({ request_id, hello_absent: !helloPresent(ulid), overflow_px, at: Date.now() });
-      const card = page.locator(`[data-testid=approval-tray] [data-testid=approval-card][data-request-id="${request_id}"]`);
+      const card = page.locator(`[data-testid=approval-card][data-request-id="${request_id}"]`);
       if (answer === "stop") await page.getByTestId("stop").click();
       else await card.locator(`[data-testid=approval-option][data-option-kind=${answer === "allow" ? "allow_once" : "reject_once"}]`).click({ timeout: 10_000 });
       lastAction = Date.now();
@@ -302,7 +302,7 @@ async function evidence(tag, page = device.page) {
   try {
     await page.screenshot({ path: join(RUN, `${tag}.png`) });
     const facts = await page.evaluate(() => {
-      const btn = document.querySelector("[data-testid=approval-tray] [data-testid=approval-option]");
+      const btn = document.querySelector("[data-testid=approval-card][data-pending=true] [data-testid=approval-option]");
       const r = btn?.getBoundingClientRect();
       const hit = r && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
       return {

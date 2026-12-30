@@ -349,7 +349,7 @@ async function tapApprovals(pg, base, roots, taps) {
   const list = (await sessionsOn(base)).filter((s) => (roots.includes(s.tree?.root ?? s.session) || roots.includes(s.session)) && s.pending_approvals > 0);
   for (const s of list) {
     await pg.goto(`/s/${ulidOf(s.session)}`);
-    const option = pg.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const option = pg.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     if (!(await option.waitFor({ timeout: 8000 }).then(() => true).catch(() => false))) continue;
     await option.click({ timeout: 3000 }).then(() => taps.set(s.session, (taps.get(s.session) ?? 0) + 1)).catch(() => {});
     await sleep(500);
