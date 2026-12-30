@@ -1249,7 +1249,8 @@ export class SwarmDO extends DurableObject<Env> {
     for (const v of victims) {
       this.sql.exec("UPDATE agents SET killing = 1, last_progress_at = ? WHERE name = ?", Date.now(), v.name);
       if (v.state === "queued") this.queue(v.session, { kind: "end_unstarted", state: "cancelled", detail: `killed: ${reason}` });
-      else this.emit(v, `kill/${seq}`, [{ type: "close_request", payload: { reason, by } }]);
+      // Unstarted ones too: a machine may hold the start and have lost its ack.
+      this.emit(v, `kill/${seq}`, [{ type: "close_request", payload: { reason, by } }]);
     }
     const notice = { type: "swarm", payload: { kind: "killed", by, subtree: victims.map((v) => v.session), reason } };
     this.emit(t.root, `${tag}/killed/${seq}`, [notice]);
@@ -1695,6 +1696,7 @@ export class SwarmDO extends DurableObject<Env> {
         this.ctx.storage.transactionSync(() => {
           this.sql.exec("UPDATE agents SET killing = 1, last_progress_at = ? WHERE name = ?", now, a.name);
           this.queue(a.session, { kind: "end_unstarted", state: "failed", detail: "node_offline" });
+          this.emit(a, "node-offline", [{ type: "close_request", payload: { reason: "failed", by: SWARM } }]);
         });
       }
       await this.flush();

@@ -84,7 +84,4 @@ and the key are there. Moving them to an always-on machine is separate work.
 - A child on a compromised machine can start agents on the other machines the
   user allowed for that task.
 - The checkpoint push has no secret scan, as today.
-- A child stopped by its parent or by a limit while still queued gets no
-  command, so a machine that had started it and lost the `job_ack` is not told.
-  A person's Stop on that child is.
 - Dolt checkpoints have the clean-tree gap. They never leave their machine.
