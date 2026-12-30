@@ -689,6 +689,8 @@ export class SwarmDO extends DurableObject<Env> {
     let repo: RepoRef | null = null;
     if (remote && a.workspace === "fork") {
       if (!fork) return err("unavailable", "your node sent no snapshot of your worktree, so a fork cannot leave your machine");
+      // `fork` is the node's word, and the child's machine gets to use git on whatever it names.
+      if (fork.repo !== myRepo.repo) return err("invalid", "a fork must stay on your own repo");
       repo = { provider: "remote", repo: fork.repo, base: fork.base };
     }
     const name = rows.find((r) => r.node === placed.node)!.name;

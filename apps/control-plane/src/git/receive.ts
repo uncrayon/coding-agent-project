@@ -66,11 +66,14 @@ export function conflict(ref: string, existing: string[]): string | null {
   return hit ? `cannot lock ref '${ref}': '${hit}' exists` : null;
 }
 
-/** What a pusher may do to each class of ref. Every advertised ref also needs `old` equal to its tip. */
+/**
+ * What a pusher may do to each class of ref, and only `import` may move trunk at all. Every
+ * advertised ref also needs `old` equal to its tip.
+ */
 const RULES: Record<RefClass, { may: true; delete: boolean; force: boolean } | { may: false; why: string }> = {
   trunk: { may: true, delete: false, force: false },
   own: { may: true, delete: true, force: true },
-  foreign: { may: false, why: "outside your namespace: push trunk or alethio/<you>/..." },
+  foreign: { may: false, why: "outside your namespace: push alethio/<you>/..." },
   invalid: { may: false, why: "not a branch name" },
 };
 
@@ -78,9 +81,10 @@ const RULES: Record<RefClass, { may: true; delete: boolean; force: boolean } | {
  * Null when `c` may land on a ref now at `tip`; otherwise the reason git prints. `isAncestor`
  * answers from every commit the remote knows, the pushed pack's included.
  */
-export function refuse(c: Command, cls: RefClass, tip: string, isAncestor: (anc: string, desc: string) => boolean): string | null {
+export function refuse(c: Command, cls: RefClass, pusher: string, tip: string, isAncestor: (anc: string, desc: string) => boolean): string | null {
   const rule = RULES[cls];
   if (!rule.may) return rule.why;
+  if (cls === "trunk" && pusher !== "import") return "trunk moves only by an import from your home machine; push alethio/<you>/...";
   const short = (s: string) => s.slice(0, 7);
   if (c.old !== tip) {
     const kind = c.new !== ZERO && tip !== ZERO && !isAncestor(tip, c.new) ? "non-fast-forward" : "stale old value";

@@ -483,6 +483,8 @@ small service on a node (with the same DO metadata), and loses only the
 
 **M4 decision.** Agents reach git only through their node: `/git/<repo>/a/<pusher>` with the node's bearer, the pusher segment fixed by the session token, so an agent pushes only `alethio/<its ulid>` and `alethio/snap/<its ulid>/...` and sees trunk plus its own refs. Refs move by compare-and-swap with the pack in the same transaction; a compaction alarm splices packs.
 
+**Remote machines decision (docs/REMOTE-MACHINES-PLAN.md §1.3).** The control plane checks every git request: a session pusher is served only to the node that session is on, only for its repo, and until 24 h after its first terminal status. Such a node reads the whole repo. `import` (whole-repo push and clone, and the mirror job) is for the home node: the first one enrolled, or the first one enrolled after the last home was removed. Only `import` moves trunk, and a cross-node fork stays on the spawner's repo.
+
 **Remote machines decision (docs/REMOTE-MACHINES-PLAN.md §1.1).** The checkpoint stays at session end. In a `repo` clone a clean tree whose HEAD moved gets an empty checkpoint commit, so commits the agent made itself are pushed, and `alethio/<ulid>` is moved to the agent's HEAD when that loses nothing. A push that still fails is an `error` event (`where: "workspace"`). Sessions in the user's own repository keep the M1 rule: a clean tree gives only `status`.
 
 **M4 decision.** TLA+ stays open: M4 checks the M0-4 invariants with a seeded simulation over the pure role machine (2000 seeds, nine invariants) instead.

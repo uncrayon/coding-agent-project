@@ -8,12 +8,12 @@ import { FakeNode, FAKE_CAPABILITIES } from "../dev/fake-node.ts";
 import { gitStack, seedRepo, type GitStack } from "./git-stack.ts";
 import { until } from "./lib.ts";
 
-const P1 = "01JB4TWKCRQRP9P82N4BENY100";
 const MIRROR = "https://github.com/alethio-test/demo.git";
 
 describe("repo-routes", () => {
   let s: GitStack;
   let work: string;
+  let P1: string;
   const jobs = () => s.sql<{ node: string | null; state: string; commit_sha: string; url: string; ref: string }>("SELECT node, state, commit_sha, url, ref FROM mirror_jobs ORDER BY id");
   const push = async (text: string) => {
     writeFileSync(join(work, "f.txt"), text);
@@ -27,7 +27,8 @@ describe("repo-routes", () => {
     s = await gitStack();
     work = join(s.tmp, "work");
     seedRepo(work, [{ "README.md": "routes\n" }]);
-    await s.git(work, ["remote", "add", "origin", s.remote("demo", P1)]);
+    await s.git(work, ["remote", "add", "origin", s.remote("demo", "import")]);
+    P1 = await s.session("demo");
   });
   after(() => s.stop());
 
@@ -47,7 +48,7 @@ describe("repo-routes", () => {
   test("a repo created by a push is registered by the alarm", async () => {
     const d = join(s.tmp, "pushed");
     seedRepo(d, [{ "a.txt": "a\n" }]);
-    await s.git(d, ["push", "-q", s.remote("pushed", P1), "HEAD:main"]);
+    await s.git(d, ["push", "-q", s.remote("pushed", "import"), "HEAD:main"]);
     // RepoDO marks itself registered only after UserDO has its row.
     await until("both repos registered", () => s.sql("SELECT 1 FROM settings WHERE key = 'registered' AND value = '1'").length === 2);
     assert.equal(s.sql("SELECT 1 FROM objects WHERE name = 'repo:default:pushed'", "UserDO").length, 1);
@@ -91,6 +92,19 @@ describe("repo-routes", () => {
     assert.equal(list.body[0].mirror.state, "pending_credentials");
   });
 
+  test("a node that is not the home machine is never handed a mirror job", async () => {
+    const other = await s.enroll("other");
+    const fake = await FakeNode.connect(s.url, other.token, other.node as NodeId);
+    try {
+      await fake.hello("other", { ...FAKE_CAPABILITIES, features: ["mirror"] });
+      await push("not mirrored by a second machine");
+      await until("the alarm reads the new job", () => jobs().at(-1)?.state !== "pending");
+      assert.deepEqual([jobs().at(-1)?.state, jobs().at(-1)?.node], ["pending_credentials", null]);
+    } finally {
+      fake.close();
+    }
+  });
+
   test("trunk move enqueues one mirror_push for the mirror node", async () => {
     const fake = await FakeNode.connect(s.url, s.token, s.node as NodeId);
     try {
@@ -101,7 +115,7 @@ describe("repo-routes", () => {
       assert.deepEqual(all.at(-1), { node: s.node, state: "queued", commit_sha: tip, url: MIRROR, ref: "refs/heads/main" });
       assert.equal(all.filter((j) => ["pending", "pending_credentials", "queued"].includes(j.state)).length, 1, "one open job");
       assert.ok(all.slice(0, -1).every((j) => j.state === "superseded"), "older jobs are superseded");
-      await s.git(work, ["push", "-q", "origin", `HEAD:alethio/${P1}`]);
+      await s.git(work, ["push", "-q", s.remote("demo", P1), `HEAD:alethio/${P1}`]);
       assert.equal(jobs().length, all.length, "a branch push enqueues nothing");
     } finally {
       fake.close();

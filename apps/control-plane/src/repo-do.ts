@@ -173,7 +173,7 @@ export class RepoDO extends DurableObject<Env> {
         const outcomes = commands.map((c): Outcome => {
           const tip = this.tip(c.ref);
           const reason =
-            refuse(c, classify(c.ref, trunk, pusher), tip, (a, d) => isAncestor(this.sql, a, d)) ??
+            refuse(c, classify(c.ref, trunk, pusher), pusher, tip, (a, d) => isAncestor(this.sql, a, d)) ??
             (tip === ZERO && c.new !== ZERO ? conflict(c.ref, this.sql.exec<{ name: string }>("SELECT name FROM refs").toArray().map((r) => r.name)) : null);
           if (reason) return { ref: c.ref, ok: false, reason };
           if (pack && c.new !== ZERO && stored === null) {
@@ -281,10 +281,11 @@ export class RepoDO extends DurableObject<Env> {
     return this.sql.exec<MirrorJob>("SELECT id, ref, commit_sha AS 'commit', url, node, state, at FROM mirror_jobs WHERE state = ? ORDER BY id DESC LIMIT 1", state).toArray()[0] ?? null;
   }
 
-  /** The first online node whose hello advertised `mirror`. */
+  /** The home machine, if it is online and its hello advertised `mirror`: the job fetches as `import`. */
   private async mirrorNode(): Promise<NodeId | null> {
     const nodes = (await user(this.env).listNodes()).map((n) => n.node).sort();
     for (const id of nodes) {
+      if (!(await user(this.env).isHome(id))) continue;
       const s = await node(this.env, id).status();
       if (s.online && s.capabilities?.features?.includes("mirror")) return id;
     }

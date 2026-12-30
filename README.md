@@ -370,14 +370,22 @@ phone or with `PUT /api/repos/<name> {"trunk":"main"}`, then import an
 existing history with `alethio-node repo push <name> --dir <git dir> --data
 <node dir>`; it pushes in batches under the 32 MiB pack limit P0 measured on
 Cloudflare (objects up to 16 MiB). Agents reach the remote only through their
-node, with the node's bearer and a pusher fixed by the session token: an agent
-sees trunk plus its own `alethio/<ulid>` refs, can push only those, and cannot
-move trunk. A forked child starts from its parent's snapshot ref
-`alethio/snap/<parent ulid>/<call>`. `alethio-node repo clone <name> <dest>`
-clones through the node. Mirroring trunk to GitHub is configured with
-`settings.mirror` and a node started with `--features mirror` and a
-`github/token` secret; it is tested only against a local bare repository,
-because there are no GitHub credentials here.
+node, with the node's bearer and a pusher fixed by the session token. The
+control plane serves a request only when that session is on the calling
+machine, is on that repo, and ended less than 24 h ago or not at all. Such a
+machine can read every branch of the repo; the agent can push only
+`alethio/<ulid>` and `alethio/snap/<ulid>/...`, and cannot move trunk. A forked
+child starts from its parent's snapshot ref
+`alethio/snap/<parent ulid>/<call>`.
+
+`alethio-node repo push` and `alethio-node repo clone <name> <dest>` work only
+from the home machine: the first one enrolled, or the first one enrolled after
+the home machine was removed. Only `repo push` moves trunk.
+
+Mirroring trunk to GitHub is configured with `settings.mirror`; the home
+machine runs it, started with `--features mirror` and a `github/token` secret.
+It is tested only against a local bare repository, because there are no GitHub
+credentials here.
 
 Packs are stored as chunks in `RepoDO`'s own SQLite on every target. R2 is not
 used: the account answers `GET r2/buckets` with code 10042 "Please enable R2

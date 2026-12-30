@@ -576,6 +576,19 @@ export class UserDO extends DurableObject<Env> {
     return { device, name: String(row?.name ?? ""), scope: scopeOf(kind), kind, permissions: permissionsOf(kind, this.settings()) };
   }
 
+  /**
+   * The one machine that may import and clone whole repos: the first enrolled, then whichever
+   * enrolls first after it was removed. Never one that was already there.
+   */
+  isHome(node: NodeId): boolean {
+    type Row = { device_id: string; created_at: string; revoked_at: string | null };
+    let home: Row | undefined;
+    for (const d of this.sql.exec<Row>("SELECT device_id, created_at, revoked_at FROM devices WHERE kind = 'node' ORDER BY device_id").toArray()) {
+      if (!home || (home.revoked_at && home.revoked_at <= d.created_at)) home = d;
+    }
+    return home?.device_id === node && !home.revoked_at;
+  }
+
   listNodes(): { node: NodeId; name: string; last_seen: string }[] {
     return this.sql
       .exec<{ device_id: string; name: string; last_seen: string }>(

@@ -231,6 +231,19 @@ describe("placement and nodes on workerd", () => {
     assert.deepEqual([reply.ok, reply.code], [false, "not_allowed"], reply.text);
   });
 
+  test("placement: a fork stays on the spawner's own repo, and the child's machine may then use git on it", async () => {
+    const lead = await root({ node: nodes.n1, nodes: "any", repo: { provider: "remote", repo: "app", base: "refs/heads/main" } }, "n1");
+    const elsewhere = { ...FORK, repo: "secrets" } as ForkRef;
+    const refused = await fake("n1").coord(lead, "agents__spawn", spawnArgs("elsewhere", { node: "n2" }), undefined, 30_000, elsewhere);
+    assert.deepEqual([refused.ok, refused.code], [false, "invalid"], refused.text);
+    assert.match(refused.text, /your own repo/);
+    const reply = await fake("n1").coord(lead, "agents__spawn", spawnArgs("elsewhere", { node: "n2" }), undefined, 30_000, FORK);
+    assert.equal(reply.ok, true, `the refused spawn left no child behind: ${reply.text}`);
+    const child = (reply.data as { session: SessionId }).session.slice("session:".length);
+    const git = async (repo: string) => (await fetch(`${s.url}/git/${repo}/a/${child}/info/refs?service=git-receive-pack`, { headers: { authorization: `Bearer ${n2Token}` } })).status;
+    assert.deepEqual([await git("app"), await git("secrets")], [200, 403]);
+  });
+
   test("placement: cross-node spawn from a node_local spawner is not_allowed", async () => {
     const lead = await root({ node: nodes.n1, nodes: "any", repo: { provider: "node_local", node: nodes.n1, name: "scratch" } }, "n1");
     const reply = await fake("n1").coord(lead, "agents__spawn", spawnArgs("far", { node: "n2" }));

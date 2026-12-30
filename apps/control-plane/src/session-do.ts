@@ -65,6 +65,8 @@ const FRAME_BUDGET = 512 << 10;
 const MAX_PAGE = 1000;
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 60_000;
+/** How long after a session ends its machine may still use git as it: a late push. */
+const GIT_AFTER_END_MS = 24 * 60 * 60_000;
 
 export interface InitArgs {
   session: SessionId;
@@ -390,6 +392,18 @@ export class SessionDO extends DurableObject<Env> {
   tree(): { tree: TreeRef; node: NodeId } | null {
     const info = this.info();
     return info?.tree ? { tree: info.tree, node: info.node } : null;
+  }
+
+  /**
+   * The machine and repo git requests under this session's ulid must match; null when it has no
+   * repo remote, and 24 h after it first ended. Not `updated_at`: an ended session still takes appends.
+   */
+  gitRepo(): { node: NodeId; repo: string } | null {
+    const info = this.info();
+    if (info?.repo.provider !== "remote") return null;
+    const ended = this.sql.exec<{ ts: string }>("SELECT ts FROM events WHERE type = 'status' AND json_extract(payload, '$.state') IN ('done','failed','cancelled') ORDER BY seq LIMIT 1").toArray()[0];
+    if (ended && !(Date.now() - Date.parse(ended.ts) < GIT_AFTER_END_MS)) return null;
+    return { node: info.node, repo: info.repo.repo };
   }
 
   /**
