@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
 import { place, type Need, type NodeRow } from "../src/placement.ts";
+import { ulid } from "../src/util.ts";
 import { claimNode, events, paired, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
 const LIMITS = {
@@ -310,6 +311,33 @@ describe("placement and nodes on workerd", () => {
     } as Draft;
   };
 
+  const overspend = (nanousd: number) => ({
+    type: "model_call",
+    payload: {
+      call_id: `mc_${ulid()}`,
+      wire: "anthropic_messages",
+      provider: "deepseek",
+      requested_model: "deepseek-flash",
+      upstream_model: "deepseek-flash",
+      served_model: "deepseek-flash",
+      stream: true,
+      request_effort: null,
+      request_tools: [],
+      status: 200,
+      outcome: "ok",
+      partial: false,
+      tokens: { input_total: 100, input_cache_hit: 0, input_cache_miss: 100, input_cache_write: 0, output: 10, reasoning: null },
+      cost: { nanousd, price_id: "deepseek-flash", tier: "off_peak" },
+      usage_raw: null,
+      started_at: new Date().toISOString(),
+      ttfb_ms: 1,
+      duration_ms: 2,
+      request_bytes: 1,
+      response_bytes: 1,
+      error: null,
+    },
+  }) satisfies Draft;
+
   const lead = () => root({ node: nodes.n1, nodes: "any", repo: { provider: "remote", repo: "app", base: "refs/heads/main" } }, "n1");
 
   /** A repo-backed child of `parent` on n2, started. */
@@ -467,18 +495,39 @@ describe("placement and nodes on workerd", () => {
     assert.match(w.text, /still pending: slow/);
   });
 
-  test("return: an upgraded tree reads its finished children as finished", async () => {
+  test("return: an upgrade does not invent what became of an already judged child's work", async () => {
     const r = await lead();
-    const kid = await child(r, "old");
-    await accepted(kid.session);
+    const gone = await child(r, "old");
+    await accepted(gone.session);
+    await fake("n2").emit(gone.session, [checkpoint(gone.session, true), status("done")]);
+    await wait(r, "old");
+    const closing = await child(r, "closing");
+    await accepted(closing.session);
     await s.wd.kill();
     const version = s.sql("SwarmDO" as never, "SELECT value FROM meta WHERE key = 'schema_version'")[0] as { value: string };
     writeSqlite(s.data, "SwarmDO", ["ALTER TABLE agents DROP COLUMN work", "ALTER TABLE agents DROP COLUMN returned", `UPDATE meta SET value = '${Number(version.value) - 1}' WHERE key = 'schema_version'`], `SELECT 1 FROM agents WHERE session = '${r}'`);
     await s.restart();
     await connect(nodes.n1!, p.token, "laptop", caps(["claude-code", "dsh"]));
+    await connect(nodes.n2!, n2Token, "n2", caps(["claude-code", "codex"]));
     const w = await wait(r, "old", 2_000);
-    assert.match(w.text, /verdict accept/);
-    assert.doesNotMatch(w.text, /still pending/);
+    assert.ok(w.text.includes(`verdict accept_unchecked after 0 send-back(s)\nwork: not recorded before the upgrade; check branch alethio/${ulidOf(gone.session)}\nresult:\nKDONE`), w.text);
+    assert.equal((w.data as { finished: { work: unknown }[] }).finished[0]!.work, null);
+    // The one still closing is heard out: its push arrives after the upgrade.
+    const held = wait(r, "closing");
+    await fake("n2").emit(closing.session, [checkpoint(closing.session, true), status("done")]);
+    const late = await held;
+    assert.ok(late.text.includes(`work returned: branch alethio/${ulidOf(closing.session)}, commit ${COMMIT}.`), late.text);
+  });
+
+  test("return: a child that ends over its cap is reported before its idle parent can close", async () => {
+    const r = await lead();
+    const kid = await child(r, "over", "n1", { budget: { nanousd: 1_000_000 } });
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    await accepted(kid.session);
+    await fake("n2").emit(kid.session, [overspend(2_000_000), checkpoint(kid.session, true), status("done")]);
+    const next = await fake("n1").job(r);
+    fake("n1").ack(next);
+    assert.ok(next.body.kind === "prompt" && next.body.text.includes("work returned: branch alethio/"), JSON.stringify(next.body));
   });
 
 });

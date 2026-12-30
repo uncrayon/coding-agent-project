@@ -98,7 +98,9 @@ const SCHEMA = [
   [
     "ALTER TABLE agents ADD COLUMN work TEXT",
     "ALTER TABLE agents ADD COLUMN returned INTEGER NOT NULL DEFAULT 0",
-    "UPDATE agents SET returned = 1 WHERE verdict IS NOT NULL",
+    // What an already judged child's machine said was never folded. One still closing is heard out.
+    `UPDATE agents SET work = '{"commit":null,"pushed":false,"reason":null,"unrecorded":true}' WHERE verdict IS NOT NULL`,
+    "UPDATE agents SET returned = 1 WHERE verdict IS NOT NULL AND state IN ('done', 'failed', 'cancelled')",
   ],
 ];
 
@@ -188,7 +190,8 @@ type Row = {
   returned: number;
 };
 
-type Work = { commit: string | null; pushed: boolean; reason: string | null };
+/** `unrecorded`: judged before an upgrade, so silence from its machine proves nothing. */
+type Work = { commit: string | null; pushed: boolean; reason: string | null; unrecorded?: true };
 
 const branchOf = (session: SessionId) => `alethio/${session.slice("session:".length)}`;
 const workOf = (a: Row): Work => (a.work ? (JSON.parse(a.work) as Work) : { commit: null, pushed: false, reason: null });
@@ -288,8 +291,8 @@ export class SwarmDO extends DurableObject<Env> {
   private terminal = (a: Row) => TERMINAL.has(a.state);
   /** A child in its own clone: its work reaches the parent only through the repo remote. */
   private returns = (a: Row) => a.parent !== null && a.repo !== null && (JSON.parse(a.repo) as RepoRef).provider === "remote";
-  /** Finished for everything SwarmDO decides: a terminal state, a kill underway, or a verdict (held, for a repo-backed child, until its work is settled). */
-  private finished = (a: Row) => this.terminal(a) || a.killing === 1 || (a.verdict !== null && (!this.returns(a) || a.returned !== 0));
+  /** Finished for everything SwarmDO decides: a kill underway, a terminal state or a verdict; a repo-backed child instead of those two once its parent has been told. */
+  private finished = (a: Row) => a.killing === 1 || (this.returns(a) ? a.returned !== 0 : this.terminal(a) || a.verdict !== null);
   private live = (a: Row) => !this.terminal(a) && a.killing === 0;
 
   private liveDescendants(a: Row): Row[] {
@@ -728,6 +731,7 @@ export class SwarmDO extends DurableObject<Env> {
     }
     const w = workOf(a);
     if (w.pushed) return `work returned: branch ${branch}, commit ${w.commit}. Get it with: git fetch origin ${branch} && git merge ${w.commit}${w.reason ? `\nnote: ${w.reason}` : ""}`;
+    if (w.unrecorded && !w.commit) return `work: not recorded before the upgrade; check branch ${branch}${w.reason ? `\nnote: ${w.reason}` : ""}`;
     if (a.state !== "failed" && !w.commit && !w.reason) return "no work returned: its machine reported no changes";
     const why = w.reason ?? (a.state === "failed" ? "the session failed" : "its machine did not push it");
     return `work not returned: ${why}${w.commit ? `. Commit ${w.commit} is only on machine ${a.node}` : ""}`;
@@ -737,6 +741,7 @@ export class SwarmDO extends DurableObject<Env> {
   private workData(a: Row): { branch: string; commit: string | null; returned: boolean; note: string | null } | null {
     if (!this.returns(a)) return null;
     const w = workOf(a);
+    if (w.unrecorded && !w.commit) return null;
     return { branch: branchOf(a.session), commit: w.commit, returned: w.pushed, note: w.reason };
   }
 
