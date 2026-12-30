@@ -7,7 +7,7 @@ use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,8 @@ use common::{detached, temp_dir};
 struct Stack {
     url: String,
     token: String,
-    _child: Mutex<std::process::Child>,
+    /// The fixture, asked for sessions over its stdin and answering on its stdout.
+    child: Mutex<(std::process::Child, ChildStdin, std::io::BufReader<ChildStdout>)>,
 }
 
 /// A workerd serving the repos named in `repos`. It stops when its `Stack` drops or this process
@@ -39,10 +40,12 @@ fn start_stack(repos: &[&str]) -> Stack {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("node");
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let stdin = child.stdin.take().unwrap();
     let mut line = String::new();
-    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    out.read_line(&mut line).unwrap();
     let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("repo stack: {e}: {line:?}"));
-    Stack { url: v["url"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), _child: Mutex::new(child) }
+    Stack { url: v["url"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), child: Mutex::new((child, stdin, out)) }
 }
 
 /// One workerd for this file's tests, with repos `app`, `big` and `huge`, `app` seeded with a
@@ -63,6 +66,17 @@ fn stack() -> &'static Stack {
 }
 
 impl Stack {
+    /// The ulid of a new session on `repo`, placed on the node whose bearer is `token`: the only
+    /// pusher besides `import` the control plane serves that node on `repo`.
+    fn session(&self, repo: &str) -> String {
+        let mut child = self.child.lock().unwrap();
+        writeln!(child.1, "{repo}").unwrap();
+        let mut ulid = String::new();
+        child.2.read_line(&mut ulid).unwrap();
+        assert!(!ulid.is_empty(), "the repo stack made no session on {repo}");
+        ulid.trim().to_string()
+    }
+
     fn up(&self) -> GitUpstream {
         GitUpstream { current: Arc::new(Mutex::new(self.url.clone())), node_token: self.token.clone() }
     }
@@ -136,7 +150,7 @@ struct Session {
 
 impl Node {
     fn session(&self) -> Session {
-        let ulid = ulid::Ulid::generate().to_string();
+        let ulid = stack().session("app");
         let id = SessionId::parse(format!("session:{ulid}")).unwrap();
         let token = self.tokens.mint(Grant::gateway(id.clone(), HarnessId::parse("codex").unwrap(), "deepseek-flash".into()));
         let prepared = self.provider.prepare(&PrepareReq { repo: main_ref(), ulid: ulid.clone(), spawner: None }).unwrap();
@@ -253,6 +267,16 @@ async fn git_from_a_detached_shell_of_the_session_is_accepted() {
     let (ok, out) = n.agent(&s, &s.token, &detached(&format!("git -c user.name=a -c user.email=a@a commit -q --allow-empty -m agent && git push -q origin HEAD:{r}")));
     assert!(ok, "{out}");
     assert_eq!(stack().tip("app", &r), Some(git(&s.prepared.worktree, &["rev-parse", "HEAD"])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_from_a_detached_shell_of_a_session_on_app_is_refused_on_another_repo() {
+    let n = node("repo-detached-other").await;
+    let s = n.session();
+    // The clone's helper answers only for its own origin, so this names it for `big`.
+    let helper = r#"!f() { test "$1" = get && printf "username=alethio\npassword=%s\n" "$ALETHIO_GIT_AUTH"; }; f"#;
+    let (ok, out) = n.agent(&s, &s.token, &detached(&format!("git -c credential.helper='{helper}' ls-remote {}/git/big", n.local)));
+    assert!(!ok && out.contains(&format!("this machine runs no session {} on repo big", s.ulid)), "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
