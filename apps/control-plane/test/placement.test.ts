@@ -480,6 +480,58 @@ describe("placement and nodes on workerd", () => {
     assert.equal((await events(s, p, r)).filter((e) => e.type === "prompt" && e.payload.origin?.kind === "wake").length, 1);
   });
 
+  const wakes = async (session: SessionId) => (await events(s, p, session)).filter((e) => e.type === "prompt" && e.payload.origin?.kind === "wake").length;
+
+  test("return: two remote children that return at different moments both reach their idle parent", async () => {
+    const r = await lead();
+    const early = await child(r, "early");
+    const late = await child(r, "late");
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    for (const kid of [early, late]) await accepted(kid.session);
+    await fake("n2").emit(early.session, [checkpoint(early.session, true), status("done")]);
+    const first = await fake("n1").job(r);
+    fake("n1").ack(first);
+    await fake("n2").emit(late.session, [checkpoint(late.session, true), status("done")]);
+    await sleep(500);
+    // The node is in turn 2 now: a prompt that reaches it is refused (supervisor.rs).
+    if (fake("n1").frames.some((f) => f.t === "job" && f.session === r && f.seq > first.seq)) fake("n1").ack(await fake("n1").job(r), false);
+    await fake("n1").emit(r, [status("running", { turn: 2 }), answer("read one"), status("idle", { turn: 2 })]);
+    const next = await fake("n1").job(r);
+    fake("n1").ack(next);
+    assert.ok(next.body.kind === "prompt" && next.body.turn === 3 && next.body.text.includes(`work returned: branch alethio/${ulidOf(late.session)}`), JSON.stringify(next.body));
+  });
+
+  test("return: a wake that the parent's machine refuses is sent again after 120 s, as the turn the machine expects", async () => {
+    const r = await lead();
+    const kid = await child(r, "shy");
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    await accepted(kid.session);
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done")]);
+    const refused = await fake("n1").job(r);
+    fake("n1").ack(refused, false);
+    await until("the refusal is logged", async () => (await events(s, p, r)).some((e) => e.type === "error" && e.payload.where === "node.job"));
+    await age(["root"], r, 121_000, "prompted_at");
+    const again = await fake("n1").job(r);
+    fake("n1").ack(again);
+    assert.ok(again.body.kind === "prompt" && again.body.turn === 2 && again.body.text.includes(`work returned: branch alethio/${ulidOf(kid.session)}`), JSON.stringify(again.body));
+  });
+
+  test("return: a wake its parent's offline machine has not started is not sent twice", async () => {
+    const r = await lead();
+    const kid = await child(r, "patient");
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    fake("n1").close();
+    await accepted(kid.session);
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done")]);
+    await until("the wake is stored", async () => (await wakes(r)) === 1);
+    await age(["root"], r, 121_000, "prompted_at");
+    const job = await fake("n1").job(r);
+    fake("n1").ack(job);
+    assert.equal(job.body.kind, "prompt");
+    await sleep(6_000);
+    assert.equal(await wakes(r), 1, "the alarm saw the log still waiting for this turn");
+  });
+
   test("return: cancelling an accepted remote child that is still closing finishes it at once", async () => {
     const r = await lead();
     const kid = await child(r, "hung");
@@ -511,10 +563,10 @@ describe("placement and nodes on workerd", () => {
     assert.deepEqual(close.body, { kind: "close", reason: "accepted" });
   });
 
-  /** Ages an agent's last event, as a long quiet stretch would, across a restart of the control plane. */
-  async function age(names: string[], root: SessionId, ms: number): Promise<void> {
+  /** Ages one of an agent's clocks, as a long quiet stretch would, across a restart of the control plane. */
+  async function age(names: string[], root: SessionId, ms: number, clock = "last_progress_at"): Promise<void> {
     await s.wd.kill();
-    writeSqlite(s.data, "SwarmDO", [`UPDATE agents SET last_progress_at = last_progress_at - ${ms} WHERE name IN (${names.map((n) => `'${n}'`).join(", ")})`], `SELECT 1 FROM agents WHERE session = '${root}'`);
+    writeSqlite(s.data, "SwarmDO", [`UPDATE agents SET ${clock} = ${clock} - ${ms} WHERE name IN (${names.map((n) => `'${n}'`).join(", ")})`], `SELECT 1 FROM agents WHERE session = '${root}'`);
     await s.restart();
     await connect(nodes.n1!, p.token, "laptop", caps(["claude-code", "dsh"]));
     await connect(nodes.n2!, n2Token, "n2", caps(["claude-code", "codex"]));
@@ -565,7 +617,7 @@ describe("placement and nodes on workerd", () => {
     await accepted(closing.session);
     await s.wd.kill();
     const version = s.sql("SwarmDO" as never, "SELECT value FROM meta WHERE key = 'schema_version'")[0] as { value: string };
-    writeSqlite(s.data, "SwarmDO", ["ALTER TABLE agents DROP COLUMN work", "ALTER TABLE agents DROP COLUMN returned", `UPDATE meta SET value = '${Number(version.value) - 1}' WHERE key = 'schema_version'`], `SELECT 1 FROM agents WHERE session = '${r}'`);
+    writeSqlite(s.data, "SwarmDO", ["work", "returned", "prompted", "prompted_at", "prompt"].map((c) => `ALTER TABLE agents DROP COLUMN ${c}`).concat(`UPDATE meta SET value = '${Number(version.value) - 2}' WHERE key = 'schema_version'`), `SELECT 1 FROM agents WHERE session = '${r}'`);
     await s.restart();
     await connect(nodes.n1!, p.token, "laptop", caps(["claude-code", "dsh"]));
     await connect(nodes.n2!, n2Token, "n2", caps(["claude-code", "codex"]));

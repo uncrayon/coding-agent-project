@@ -339,14 +339,28 @@ export class SessionDO extends DurableObject<Env> {
     return this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt'").one().n;
   }
 
-  /** A prompt the node has not yet answered with `idle`: the turn it starts is under way. */
-  private promptPending(): boolean {
+  /** A prompt the node has neither answered with `idle` nor refused: the turn it starts is under way or still to come. */
+  promptPending(): boolean {
     const r = this.sql
-      .exec<{ p: number | null; i: number | null }>(
-        "SELECT (SELECT max(seq) FROM events WHERE type = 'prompt') AS p, (SELECT max(seq) FROM events WHERE type = 'status' AND json_extract(payload, '$.state') = 'idle') AS i",
+      .exec<{ p: number | null; i: number | null; x: number | null }>(
+        `SELECT (SELECT max(seq) FROM events WHERE type = 'prompt') AS p,
+           (SELECT max(seq) FROM events WHERE type = 'status' AND json_extract(payload, '$.state') = 'idle') AS i,
+           (SELECT max(json_extract(payload, '$.raw.seq')) FROM events WHERE type = 'error' AND json_extract(payload, '$.where') = 'node.job') AS x`,
       )
       .one();
-    return (r.p ?? 0) > (r.i ?? 0);
+    return (r.p ?? 0) > Math.max(r.i ?? 0, r.x ?? 0);
+  }
+
+  /** The node refused the job at `seq`. A first prompt that never ran ends its session by other means. */
+  async jobRefused(seq: number, reason: string): Promise<void> {
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      if (this.sql.exec("SELECT 1 FROM events WHERE seq = ? AND type = 'prompt' AND seq > (SELECT min(seq) FROM events WHERE type = 'prompt')", seq).toArray().length === 0) return;
+      await this.appendCp([{ rest: `refused/${seq}`, type: "error", payload: { where: "node.job", message: `the machine refused this turn: ${reason}`, raw: { seq } } }]);
+    } finally {
+      this.repl.commit(null);
+    }
   }
 
   private closeRequested(): boolean {
@@ -408,18 +422,27 @@ export class SessionDO extends DurableObject<Env> {
 
   /**
    * Appends control-plane events (M3: spawn, messages, pings, validations, board ops, swarm
-   * notices, close requests, prompts of later turns). Idempotent by `rest`.
+   * notices, close requests, prompts of later turns). Idempotent by `rest`. A prompt is left out
+   * while another is pending, because a node refuses one during a turn; false says so.
    */
-  async appendCp(drafts: CpDraft[]): Promise<Seq[]> {
+  async appendCp(drafts: CpDraft[]): Promise<boolean> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
       const info = this.info();
-      if (!info) return [];
+      if (!info) return true;
       const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
-      const { seqs, fresh } = this.ctx.storage.transactionSync(() => this.write(info.session, built));
+      let held = false;
+      const { fresh } = this.ctx.storage.transactionSync(() => {
+        const pending = this.promptPending();
+        return this.write(info.session, built.filter((e, i) => {
+          if (drafts[i]!.type !== "prompt" || !pending || this.seqOf(e.eid)) return true;
+          held = true;
+          return false;
+        }));
+      });
       await this.published(fresh);
-      return seqs;
+      return !held;
     } finally {
       this.repl.commit(resend("appendCp", { drafts }, drafts.map((d) => d.rest).join(" ")));
     }
@@ -507,11 +530,13 @@ export class SessionDO extends DurableObject<Env> {
       const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, from).toArray()[0];
       if (!r) return null;
       const payload = JSON.parse(r.payload);
-      const turn = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
-      if (blocked && r.type === "prompt" && turn === 1) return null;
+      const nth = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
+      if (blocked && r.type === "prompt" && nth === 1) return null;
+      // The node counts the turns it ran, so a prompt it refused takes no number.
+      const ran = this.sql.exec<{ t: number | null }>("SELECT json_extract(payload, '$.turn') AS t FROM events WHERE seq < ? AND type = 'status' AND json_extract(payload, '$.state') = 'idle' ORDER BY seq DESC LIMIT 1", r.seq).toArray()[0]?.t;
       const jobs: Record<string, () => Promise<Job | null>> = {
         prompt: async () =>
-          turn === 1
+          nth === 1
             ? {
                 kind: "start_session",
                 prompt: payload.text,
@@ -524,7 +549,7 @@ export class SessionDO extends DurableObject<Env> {
                 ...(info.source ? { source: info.source } : {}),
               }
             : agents
-              ? { kind: "prompt", text: payload.text, turn }
+              ? { kind: "prompt", text: payload.text, turn: ran == null ? nth : ran + 1 }
               : null,
         approval: async () => ({ kind: "approval_decision", decision: payload }),
         cancel_request: async () => ({ kind: "cancel" }),

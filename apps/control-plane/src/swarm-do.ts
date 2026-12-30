@@ -102,6 +102,8 @@ const SCHEMA = [
     `UPDATE agents SET work = '{"commit":null,"pushed":false,"reason":null,"unrecorded":true}' WHERE verdict IS NOT NULL`,
     "UPDATE agents SET returned = 1 WHERE verdict IS NOT NULL AND state IN ('done', 'failed', 'cancelled')",
   ],
+  // The engine's prompt not yet seen as a turn: the turn it starts, when it was sent, and its payload.
+  ["ALTER TABLE agents ADD COLUMN prompted INTEGER NOT NULL DEFAULT 0", "ALTER TABLE agents ADD COLUMN prompted_at INTEGER", "ALTER TABLE agents ADD COLUMN prompt TEXT"],
 ];
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
@@ -188,7 +190,12 @@ type Row = {
   budget_refusal: string | null;
   work: string | null;
   returned: number;
+  prompted: number;
+  prompted_at: number | null;
+  prompt: string | null;
 };
+
+type EnginePrompt = { text: string; origin: PromptOrigin; notices?: { pings: number[]; messages: string[] } };
 
 /** `unrecorded`: judged before an upgrade, so silence from its machine proves nothing. */
 type Work = { commit: string | null; pushed: boolean; reason: string | null; unrecorded?: true };
@@ -359,7 +366,10 @@ export class SwarmDO extends DurableObject<Env> {
         if (!row) return;
         const out = JSON.parse(row.body) as Out;
         try {
-          if (out.kind === "events") await session(this.env, row.session).appendCp(out.drafts);
+          if (out.kind === "events") {
+            // Held: another prompt got there first, so what this one carried is owed again.
+            if (!(await session(this.env, row.session).appendCp(out.drafts))) this.unsend(this.bySession(row.session)!.name);
+          }
           else if (out.kind === "create") await user(this.env).createChild(out.args);
           else await session(this.env, row.session).endUnstarted(out.state, out.detail);
         } catch (e) {
@@ -1460,7 +1470,8 @@ export class SwarmDO extends DurableObject<Env> {
       if (a && this.terminal(a) && a.parent && (this.returns(a) ? a.returned !== 1 : a.verdict === null)) await this.reportEnd(a);
       return;
     }
-    if (a.state !== "idle") return;
+    // One prompt at a time: until its turn is seen, what arrives waits and nothing is judged.
+    if (a.state !== "idle" || a.turn < a.prompted) return;
     const live = this.liveDescendants(a);
     let parentToWake: string | null = null;
     this.ctx.storage.transactionSync(() => {
@@ -1479,9 +1490,8 @@ export class SwarmDO extends DurableObject<Env> {
           this.sql.exec("UPDATE agents SET send_backs = ? WHERE name = ?", round, a.name);
           const failed = r.failed.map((c) => ({ c, detail: r.checks.find((k) => k.name === `criterion:${c.id}`)?.detail ?? null }));
           const d = this.digestFor(a);
-          this.emit(a, tag, [
+          this.sendPrompt(a, tag, { text: sendBackPrompt(d?.text ?? null, round, t.limits.send_back_rounds, failed), origin: { kind: "send_back", round }, ...(d ? { notices: d.notices } : {}) }, [
             { type: "validation", payload: { validator: "response", subject: { turn: result.turn }, verdict: "send_back", round, checks: r.checks } },
-            { type: "prompt", payload: { text: sendBackPrompt(d?.text ?? null, round, t.limits.send_back_rounds, failed), origin: { kind: "send_back", round } satisfies PromptOrigin, ...(d ? { notices: d.notices } : {}) } },
           ]);
           parentToWake = null;
           return;
@@ -1492,7 +1502,7 @@ export class SwarmDO extends DurableObject<Env> {
       const pings = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM pings WHERE target = ? AND delivered = 0", a.name).one().n;
       if ((unread || pings) && a.turn < t.limits.max_turns) {
         const d = this.digestFor(a)!;
-        this.emit(a, tag, [{ type: "prompt", payload: { text: wakePrompt(d.text), origin: { kind: "wake", reason: unread ? "message" : "ping" } satisfies PromptOrigin, notices: d.notices } }]);
+        this.sendPrompt(a, tag, { text: wakePrompt(d.text), origin: { kind: "wake", reason: unread ? "message" : "ping" }, notices: d.notices });
         return;
       }
       if ((unread || pings || live.length) && a.turn >= t.limits.max_turns) {
@@ -1513,6 +1523,21 @@ export class SwarmDO extends DurableObject<Env> {
     this.settleWaiters();
     await this.flush();
     if (parentToWake) await this.wakeIfIdle(this.agent(parentToWake));
+  }
+
+  private sendPrompt(a: Row, tag: string, prompt: EnginePrompt, before: { type: string; payload: unknown }[] = []): void {
+    this.sql.exec("UPDATE agents SET prompted = ?, prompted_at = ?, prompt = ? WHERE name = ?", a.turn + 1, Date.now(), JSON.stringify(prompt), a.name);
+    this.emit(a, tag, [...before, { type: "prompt", payload: prompt }]);
+  }
+
+  /** The last prompt will run no turn: its messages and pings are unread again, and its send-back uncounted. */
+  private unsend(name: string): void {
+    const raw = this.agent(name)!.prompt;
+    if (!raw) return;
+    const p = JSON.parse(raw) as EnginePrompt;
+    for (const id of p.notices?.messages ?? []) this.sql.exec("UPDATE messages SET read_at = NULL WHERE id = ?", id);
+    for (const id of p.notices?.pings ?? []) this.sql.exec("UPDATE pings SET delivered = 0 WHERE id = ?", id);
+    this.sql.exec("UPDATE agents SET send_backs = send_backs - ?, prompt = NULL WHERE name = ?", p.origin.kind === "send_back" ? 1 : 0, name);
   }
 
   /** A child's final verdict: the validation, the result message to its parent (a repo-backed child's waits for reportEnd), and its close. */
@@ -1595,6 +1620,7 @@ export class SwarmDO extends DurableObject<Env> {
       const stuck: Row[] = [];
       const walls: { at: Row; spent: number; cap: number }[] = [];
       const unstarted: Row[] = [];
+      const unseen: Row[] = [];
       // Woken once each, after every report and ping: a node refuses a second prompt during a turn.
       const wake = new Set<string>();
       for (const a of this.all()) {
@@ -1610,6 +1636,7 @@ export class SwarmDO extends DurableObject<Env> {
         const cap = (JSON.parse(a.budget) as Budget).wall_ms;
         if (cap !== null && a.started_at !== null && now - a.started_at >= cap) walls.push({ at: a, spent: now - a.started_at, cap });
         if (a.state === "queued" && now - a.created_at >= START_TIMEOUT_MS) unstarted.push(a);
+        if (a.state === "idle" && a.turn < a.prompted && now - a.prompted_at! >= START_TIMEOUT_MS) unseen.push(a);
         const waiting = this.sql.exec("SELECT 1 FROM waits WHERE waiter = ?", a.name).toArray().length > 0;
         if (a.state === "running" && !waiting && a.pending_approvals === 0 && a.stuck_since === null && a.last_progress_at !== null && now - a.last_progress_at >= t.limits.stuck_after_ms) stuck.push(a);
       }
@@ -1624,6 +1651,18 @@ export class SwarmDO extends DurableObject<Env> {
           if (parent) this.pingInTx(parent, SWARM, `${a.name} has made no progress for ${Math.round((now - a.last_progress_at!) / 1000)} s. Check on it, or cancel it.`, "stuck", `stuck/${seq}`);
         });
         if (a.parent) wake.add(a.parent);
+      }
+      // A prompt the log still waits on (its machine is offline) stays; one it does not, refused or lost in a promotion, is sent again.
+      for (const a of unseen) {
+        if (await session(this.env, a.session).promptPending().catch(() => true)) {
+          this.sql.exec("UPDATE agents SET prompted_at = ? WHERE name = ?", now, a.name);
+          continue;
+        }
+        this.ctx.storage.transactionSync(() => {
+          this.unsend(a.name);
+          this.sql.exec("UPDATE agents SET prompted = 0 WHERE name = ?", a.name);
+        });
+        wake.add(a.name);
       }
       for (const name of wake) await this.wakeIfIdle(this.agent(name));
       for (const w of walls) if (!this.agent(w.at.name)!.killing) await this.limitKill({ at: w.at, dim: "wall_ms", spent: w.spent, cap: w.cap });

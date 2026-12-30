@@ -207,6 +207,8 @@ const FIXTURES: Record<string, { name: string; calls: Record<string, unknown[]> 
       tree: [],
       gitRepo: [],
       appendCp: [[]],
+      promptPending: [],
+      jobRefused: [1, "fixture"],
       endUnstarted: ["fixture"],
       append: ["node:00000000000000000000000001", []],
       nextCommand: [],

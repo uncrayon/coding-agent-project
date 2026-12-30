@@ -209,7 +209,10 @@ export class NodeDO extends DurableObject<Env> {
   }
 
   private async jobAck(f: Frame<"job_ack">): Promise<void> {
-    if (!f.result.ok) console.log(`node ${this.meta.get("node")} job ${f.session}#${f.seq} not ok: ${f.result.reason}`);
+    if (!f.result.ok) {
+      console.log(`node ${this.meta.get("node")} job ${f.session}#${f.seq} not ok: ${f.result.reason}`);
+      await session(this.env, f.session).jobRefused(f.seq, f.result.reason);
+    }
     this.sql.exec(
       "UPDATE delivery SET acked_seq = max(acked_seq, ?), in_flight_seq = NULL WHERE session = ? AND in_flight_seq = ?",
       f.seq,
