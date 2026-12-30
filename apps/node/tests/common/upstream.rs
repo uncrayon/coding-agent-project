@@ -82,6 +82,11 @@ pub async fn gateway(delay: Duration, statuses: Vec<u16>) -> Budgeted {
 
 /// [`gateway`] whose upstream spends at most `most_output` of the output a call reserved.
 pub async fn gateway_spending(delay: Duration, statuses: Vec<u16>, most_output: u64) -> Budgeted {
+    gateway_priced(delay, statuses, most_output, None).await
+}
+
+/// [`gateway_spending`] with the model priced as `price`, for dollar caps.
+pub async fn gateway_priced(delay: Duration, statuses: Vec<u16>, most_output: u64, price: Option<&str>) -> Budgeted {
     let (up, upstream_seen) = upstream(delay, statuses, most_output).await;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("node.sqlite");
@@ -94,7 +99,7 @@ pub async fn gateway_spending(delay: Duration, statuses: Vec<u16>, most_output: 
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let profile = GatewayProfile {
         providers: vec![ProviderRoute { id: deepseek.clone(), base, auth: ProviderAuth::Key(KeyHeader::Bearer) }],
-        models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), display_name: None, price_id: None, context_window: None, max_output_tokens: None }],
+        models: vec![ModelRoute { id: "deepseek-flash".into(), provider: deepseek, upstream_model: "deepseek-flash".into(), display_name: None, price_id: price.map(Into::into), context_window: None, max_output_tokens: None }],
         helper_models: vec![],
     };
     let tokens = Arc::new(Tokens::default());

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alethio_protocol::*;
-use common::upstream::{Budgeted, gateway, gateway_spending, one_call};
+use alethio_node::gateway::leases::{LeaseCheck, TreeLeases};
+use common::upstream::{Budgeted, gateway, gateway_priced, gateway_spending, one_call};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -454,4 +455,156 @@ async fn a_failed_durable_return_never_releases_credit_to_other_nodes() {
     leases.session_ended(&root);
     assert!(rx.try_recv().is_err(), "no return is sent without a durable reduced grant");
     assert_eq!(leases.reserve_required(&root, 1, 1, Duration::ZERO).await, LeaseCheck::Exhausted);
+}
+
+/// `SwarmDO.lease` for several nodes of one tree. A dimension with no cap is granted as asked.
+struct ControlPlane {
+    cap: LeaseAmount,
+    /// Each node's `(tokens, nanousd)`: granted less returned, and spent.
+    nodes: std::sync::Mutex<Vec<((u64, u64), (u64, u64))>>,
+}
+
+const NO_CAP: u64 = u64::MAX;
+
+impl ControlPlane {
+    fn new(tokens: u64, nanousd: u64) -> Arc<Self> {
+        Arc::new(Self { cap: LeaseAmount { tokens, nanousd }, nodes: Default::default() })
+    }
+
+    /// Links a node: its asks are answered 50 ms later.
+    fn join(self: &Arc<Self>, leases: Arc<TreeLeases>, root: &SessionId) {
+        let i = {
+            let mut nodes = self.nodes.lock().unwrap();
+            nodes.push(Default::default());
+            nodes.len() - 1
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        leases.attach(tx, true);
+        let (cp, root) = (self.clone(), root.clone());
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                let v: Value = serde_json::from_str(&f).unwrap();
+                let pair = |k: &str| (v[k]["tokens"].as_u64().unwrap(), v[k]["nanousd"].as_u64().unwrap());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                leases.on_grant(&root, &cp.lease(i, pair("want"), pair("spent")));
+            }
+        });
+    }
+
+    fn lease(&self, i: usize, want: (u64, u64), spent: (u64, u64)) -> BudgetLease {
+        let mut nodes = self.nodes.lock().unwrap();
+        nodes[i].1 = (nodes[i].1.0.max(spent.0), nodes[i].1.1.max(spent.1));
+        if want == (0, 0) {
+            nodes[i].0 = nodes[i].1;
+        }
+        let held = nodes.iter().fold((0, 0), |a, n| (a.0 + n.0.0, a.1 + n.0.1));
+        let grant = |cap: u64, held: u64, want: u64| if cap == NO_CAP { want } else { want.min(cap.saturating_sub(held) / 2) };
+        let g = (grant(self.cap.tokens, held.0, want.0), grant(self.cap.nanousd, held.1, want.1));
+        nodes[i].0 = (nodes[i].0.0 + g.0, nodes[i].0.1 + g.1);
+        BudgetLease { grant: LeaseAmount { tokens: g.0, nanousd: g.1 }, total_granted: LeaseAmount { tokens: nodes[i].0.0, nanousd: nodes[i].0.1 }, lease_id: format!("lease-{}", ulid::Ulid::generate()) }
+    }
+}
+
+/// A machine with one session of the tree, its first lease answered.
+async fn machine(cp: &Arc<ControlPlane>, root: &SessionId, g: Budgeted, want: LeaseAmount) -> Arc<Budgeted> {
+    let leases = g.gateway.leases();
+    leases.set_refill_wait(Duration::from_secs(4));
+    cp.join(leases.clone(), root);
+    g.gateway.set_tree(&g.session, root);
+    leases.session_started(root, want);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    Arc::new(g)
+}
+
+/// Two sessions of machine A each make `rounds` calls in a row, overlapping each other, that name
+/// far more output than they use; then machine B calls.
+async fn two_loops_then_another_machine(cap: LeaseAmount, price: Option<&str>, rounds: usize) {
+    let (cp, r) = (ControlPlane::new(cap.tokens, cap.nanousd), root());
+    let want = LeaseAmount { tokens: cap.tokens.min(1_000_000), nanousd: cap.nanousd.min(1_000_000_000) };
+    let a = machine(&cp, &r, gateway_priced(Duration::from_millis(100), vec![], 500, price).await, want).await;
+    let body = big(384_000, 3000);
+    let loops: Vec<_> = (0..2u64)
+        .map(|i| {
+            let (session, token) = a.other();
+            a.gateway.set_tree(&session, &r);
+            let (a, body) = (a.clone(), body.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(i * 30)).await;
+                let mut statuses = Vec::new();
+                for _ in 0..rounds {
+                    statuses.push(a.send_as(&token, &body).await);
+                }
+                statuses
+            })
+        })
+        .collect();
+    for l in loops {
+        assert_eq!(l.await.unwrap(), vec![200; rounds]);
+    }
+    let held = a.gateway.leases().held(&r).unwrap();
+    let b = machine(&cp, &r, gateway_priced(Duration::from_millis(100), vec![], 500, price).await, want).await;
+    for _ in 0..3 {
+        assert_eq!(b.send(&body).await, 200, "A holds {held:?} of {cap:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_loops_on_one_machine_leave_a_token_cap_for_another() {
+    two_loops_then_another_machine(LeaseAmount { tokens: 357_000, nanousd: NO_CAP }, None, 12).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_loops_on_one_machine_leave_a_dollar_cap_for_another() {
+    two_loops_then_another_machine(LeaseAmount { tokens: NO_CAP, nanousd: 50_000_000 }, Some("deepseek-flash"), 8).await;
+}
+
+/// Machine B, with a lease it has not spent from.
+async fn idle_machine(cp: &Arc<ControlPlane>, root: &SessionId, want: u64) -> Arc<TreeLeases> {
+    let leases = Arc::new(TreeLeases::default());
+    cp.join(leases.clone(), root);
+    leases.session_started(root, LeaseAmount { tokens: want, nanousd: 0 });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    leases
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_call_runs_on_what_another_machine_returns_meanwhile() {
+    let (cp, r) = (ControlPlane::new(24_000, NO_CAP), root());
+    let want = LeaseAmount { tokens: 24_000, nanousd: 0 };
+    let a = machine(&cp, &r, gateway_spending(Duration::from_secs(6), vec![], 500).await, want).await;
+    let b = idle_machine(&cp, &r, 24_000).await;
+    let (body, _) = asking_for(384_000);
+    let send = |token: String| {
+        let (a, body) = (a.clone(), body.clone());
+        tokio::spawn(async move { a.send_as(&token, &body).await })
+    };
+    // The first call takes the whole lease, so the second waits for it.
+    let first = send(a.token.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (session, token) = a.other();
+    a.gateway.set_tree(&session, &r);
+    let second = send(token);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(*a.upstream_seen.lock().unwrap(), 1, "the second call waits");
+    b.session_ended(&r);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(*a.upstream_seen.lock().unwrap(), 2, "it ran while the first was still running");
+    assert_eq!((first.await.unwrap(), second.await.unwrap()), (200, 200));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_api_helper_runs_on_what_another_machine_returns_meanwhile() {
+    let (cp, r) = (ControlPlane::new(100_000, NO_CAP), root());
+    let a = idle_machine(&cp, &r, 100_000).await;
+    let b = idle_machine(&cp, &r, 100_000).await;
+    let wait = Duration::from_secs(4);
+    assert_eq!(a.reserve_required(&r, 40_000, 0, wait).await, LeaseCheck::Fits);
+    let second = tokio::spawn({
+        let (a, r) = (a.clone(), r.clone());
+        async move { a.reserve_required(&r, 40_000, 0, wait).await }
+    });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!second.is_finished(), "the second call waits for the first");
+    b.session_ended(&r);
+    assert_eq!(second.await.unwrap(), LeaseCheck::Fits);
 }
