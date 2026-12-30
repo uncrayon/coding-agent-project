@@ -201,18 +201,18 @@ impl Setup<'_> {
         for (i, code) in input.codes.iter().enumerate() {
             let n = u8::try_from(i + 1).expect("at most four");
             let name = format!("Cloudflare {n}");
-            let (node, node_token) = claim(self.cp_url, code, &name).await?;
+            let (node, node_token) = claim(self.cp_url, code, &name).await.map_err(|e| if machines.is_empty() { e } else { leftover(e) })?;
             machines.push((Machine { n, node, name, on: false, off_reason: None, token_sha256: token_sha256(&node_token) }, node_token));
         }
         let secret = Zeroizing::new(base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, random::<32>()));
         let dir = self.scratch.join(format!("cloudflare-{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, random::<6>())));
-        std::fs::create_dir_all(dir.join("home")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir.join("home")).map_err(leftover)?;
         let result = self.deploy(&dir, &account, &token, &limits, &secret, &machines, &keys);
         let _ = std::fs::remove_dir_all(&dir);
-        result?;
+        result.map_err(leftover)?;
         let relay = Relay { worker: self.worker.to_string(), url: format!("https://{}.{sub}.workers.dev", self.worker), image: format!("{}-nodecontainer", self.worker) };
         let plain: Vec<Machine> = machines.into_iter().map(|(m, _)| m).collect();
-        self.store.set_relay(&relay, &secret, &plain).map_err(|e| e.to_string())?;
+        self.store.set_relay(&relay, &secret, &plain).map_err(leftover)?;
         Ok(SetupDone { worker: relay.worker, url: relay.url, machines: plain })
     }
 
@@ -237,6 +237,12 @@ impl Setup<'_> {
         }
         Ok(())
     }
+}
+
+/// A setup error from after a machine was enrolled. One line: the desktop shows only the last.
+fn leftover(e: impl std::fmt::Display) -> String {
+    let e = e.to_string();
+    format!("{}. Any \"Cloudflare\" machine this left behind can be removed in Machines.", e.trim_end().trim_end_matches('.'))
 }
 
 /// The providers whose keys may go to Cloudflare: the relay's `PROVIDER_HOSTS`.
@@ -348,6 +354,39 @@ mod tests {
         assert!(c.get("credsStore").is_none() && c.get("credHelpers").is_none());
         assert!(c["auths"].as_object().is_some_and(|a| !a.is_empty()), "a non-empty auths keeps Docker off its default helper");
         assert_eq!(c["cliPluginsExtraDirs"][0], "/Users/ada/.docker/cli-plugins");
+    }
+
+    /// A control plane that enrolls one machine.
+    fn claiming() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+            let body = r#"{"kind":"node","node":"node:01JB4TWKCRQRP9P82N4BENY100","token":"ntok"}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_setup_failure_names_leftover_machines_only_once_one_was_enrolled() {
+        let account = "0123456789abcdef0123456789abcdef";
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("node.sqlite");
+        let store = CfStore::new(&db, std::sync::Arc::new(crate::cloudflare::keychain::MemoryKeys::default()));
+        store.connect(&Account { id: account.into(), name: "x".into(), connected_at: String::new() }, "tok").unwrap();
+        let api = crate::cloudflare::api::fake::Fake::good(account, "tok");
+        let cp_url = claiming();
+        let src = Sources { worker_js: tmp.path().join("no-worker.js"), image_dir: tmp.path().into(), wrangler: "wrangler".into() };
+        let setup = Setup { store: &store, api: &api, db: &db, cp_url: &cp_url, scratch: tmp.path(), src: &src, worker: DEFAULT_WORKER, logs: false };
+
+        let early = setup.run(SetupInput { codes: vec!["c".into()], providers: vec!["deepseek".into()] }).await.unwrap_err();
+        assert_eq!(early, "no deepseek key is stored on this computer");
+
+        let late = setup.run(SetupInput { codes: vec!["c".into()], providers: vec![] }).await.unwrap_err();
+        assert!(late.starts_with("the relay bundle ") && late.ends_with(". Any \"Cloudflare\" machine this left behind can be removed in Machines."), "{late}");
+        assert_eq!(leftover("wrangler deploy failed."), "wrangler deploy failed. Any \"Cloudflare\" machine this left behind can be removed in Machines.");
     }
 
     #[test]

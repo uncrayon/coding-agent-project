@@ -839,8 +839,9 @@ test("a machine removed from Alethio says so, and teardown and setup name what s
   });
   await page.locator(id("cf-send-deepseek")).check();
   await page.locator(id("cf-setup")).click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="cloudflare-error"]').textContent.includes("Machines"));
-  assert.equal(await text(page, "cloudflare-error"), 'wrangler deploy failed. Any "Cloudflare" machine this left behind can be removed in Machines.');
+  await page.waitForFunction(() => document.querySelector('[data-testid="cloudflare-error"]').textContent.includes("failed"));
+  // The node knows whether a machine was enrolled before the failure and says so itself.
+  assert.equal(await text(page, "cloudflare-error"), "wrangler deploy failed");
 });
 
 for (const style of ["original", "quiet", "low-light"])

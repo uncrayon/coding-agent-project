@@ -107,10 +107,6 @@ async function cfSetup() {
   }
   const r = await cfCall({ action: "setup", machines: 1, providers }, "setup");
   if (r?.url) cf.notice = "Cloudflare machine ready. Turn it on to use it.";
-  else if (!r && cf.error) {
-    cf.error += `. Any "Cloudflare" machine this left behind can be removed in Machines.`;
-    cfRender();
-  }
 }
 
 function cfMachineRow(s, m) {
