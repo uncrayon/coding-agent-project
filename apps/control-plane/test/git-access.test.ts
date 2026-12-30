@@ -96,6 +96,7 @@ describe("git-access", () => {
       { type: "status", payload: { state: "running", turn: 1 } },
       { type: "status", payload: { state: "done" } },
       { type: "error", payload: { where: "workspace", message: "a later event" } },
+      { type: "status", payload: { state: "failed" } },
     ]);
     node.close();
     const endedAgo = (hours: number) =>
