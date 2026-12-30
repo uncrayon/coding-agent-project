@@ -114,6 +114,7 @@ export const RESEND: Record<ReplClass, Record<string, readonly string[] | "*">> 
     putDeployment: "*",
     putSettings: ["s", "writeId"],
     revokeSelf: ["device"],
+    removeNode: ["target"],
   },
   RegistryDO: { put: ["item", "device", "writeId"], remove: ["kind", "name", "device", "writeId"] },
   SessionDO: { append: ["from", "events"], appendCp: ["drafts"], decide: ["device", "d"], cancel: ["device", "clientRequestId"], closeRequest: "*", message: ["device", "req"] },

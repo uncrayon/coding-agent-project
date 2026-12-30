@@ -11,4 +11,8 @@ export type NodeView = { node: NodeId, name: string, online: boolean, last_seen:
 /**
  * The deployment the node is linked to.
  */
-cp: CpId | null, live_sessions: number, max_live_sessions: number | null, agents: Array<NodeAgent>, };
+cp: CpId | null, live_sessions: number, max_live_sessions: number | null, agents: Array<NodeAgent>, 
+/**
+ * The one machine that may import and clone whole repos.
+ */
+home?: boolean, };

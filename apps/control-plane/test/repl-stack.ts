@@ -17,7 +17,7 @@ import base, * as app from "./index.ts";
 import { replRoute } from "./repl/routes.ts";
 type Any = any;
 const CLASSES: Record<string, Any> = { UserDO: app.UserDO, RegistryDO: app.RegistryDO, SessionDO: app.SessionDO, SwarmDO: app.SwarmDO, TaskBoardDO: app.TaskBoardDO, TopicDO: app.TopicDO, RepoDO: app.RepoDO };
-const NS: Record<string, string> = { UserDO: "USER", RegistryDO: "REGISTRY", SessionDO: "SESSION", SwarmDO: "SWARM", TaskBoardDO: "BOARD", TopicDO: "TOPIC", RepoDO: "REPO" };
+const NS: Record<string, string> = { UserDO: "USER", RegistryDO: "REGISTRY", SessionDO: "SESSION", SwarmDO: "SWARM", TaskBoardDO: "BOARD", TopicDO: "TOPIC", RepoDO: "REPO", NodeDO: "NODE" };
 function testable(C: Any): Any {
   return class extends C {
     __pending() { return (this as Any).ctx.storage.sql.exec("SELECT count(*) AS n FROM repl_pending").one().n; }
@@ -33,6 +33,12 @@ function testable(C: Any): Any {
     }
     __query(q: string) { return (this as Any).ctx.storage.sql.exec(q).toArray(); }
     __install() { (this as Any).repl.obj.install(); return true; }
+    // The second call starts while the first is at its first await.
+    async __interleave(a: string, aArgs: Any[], b: string, bArgs: Any[]) {
+      const first = (this as Any)[a](...aArgs);
+      const second = (this as Any)[b](...bArgs);
+      return [await first, await second];
+    }
     __alarm() { return (this as Any).ctx.storage.getAlarm(); }
   };
 }

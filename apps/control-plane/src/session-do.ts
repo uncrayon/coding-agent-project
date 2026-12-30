@@ -58,9 +58,10 @@ const SCHEMA = [
 ];
 
 const EPOCH = 16 as Epoch;
+const END_REMOVED = "end/node_removed";
 const COMMANDS = "('prompt','approval','cancel_request','close_request')";
 /** Event types SwarmDO folds into a tree (spend, turns, results, approvals, what came of the work). */
-const PROGRESS = "('model_call','status','result','approval_request','approval','tool_call','workspace','error')";
+const PROGRESS = "('model_call','status','result','approval_request','approval','tool_call','workspace','error','placement')";
 const FRAME_BUDGET = 512 << 10;
 const MAX_PAGE = 1000;
 const BACKOFF_MIN_MS = 1_000;
@@ -473,6 +474,18 @@ export class SessionDO extends DurableObject<Env> {
     }
   }
 
+  /** The machine was removed: the session fails, queued or running, unless it already ended or left it. */
+  async nodeRemoved(gone: NodeId): Promise<void> {
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      if (this.info()?.node !== gone || isTerminal(this.fold().state)) return;
+      await this.appendCp([{ rest: END_REMOVED, type: "status", payload: { state: "failed", detail: "node_removed" } }]);
+    } finally {
+      this.repl.commit(null);
+    }
+  }
+
   async append(from: NodeId, events: NodeEvent[]): Promise<AppendResult> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
@@ -487,6 +500,8 @@ export class SessionDO extends DurableObject<Env> {
         | { kind: "reject"; reject: RejectReason }
         | { kind: "conflict"; conflict: Draft; existing: string };
       const outcome = this.ctx.storage.transactionSync((): Outcome => {
+        // Batches already on their way, or re-sent, when the session was ended for the machine's removal.
+        if (this.seqOf(`cp/${info.session.slice("session:".length)}/${END_REMOVED}`)) return { kind: "reject", reject: { reason: "forbidden", eid: null } };
         const last = this.sql.exec<{ n: number | null }>("SELECT max(node_seq) AS n FROM events WHERE origin = ?", from).one().n ?? 0;
         let expected = last + 1;
         const fresh: Draft[] = [];
@@ -537,7 +552,8 @@ export class SessionDO extends DurableObject<Env> {
       if (!r) return null;
       const payload = JSON.parse(r.payload);
       const nth = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
-      if (blocked && r.type === "prompt" && nth === 1) return null;
+      // Nor does a session that ended before its first turn.
+      if ((blocked || isTerminal(this.fold().state)) && r.type === "prompt" && nth === 1) return null;
       // The node counts the turns it ran, so a prompt it refused takes no number.
       const ran = this.sql.exec<{ t: number | null }>("SELECT json_extract(payload, '$.turn') AS t FROM events WHERE seq < ? AND type = 'status' AND json_extract(payload, '$.state') = 'idle' ORDER BY seq DESC LIMIT 1", r.seq).toArray()[0]?.t;
       const jobs: Record<string, () => Promise<Job | null>> = {
@@ -794,6 +810,8 @@ export class SessionDO extends DurableObject<Env> {
     const payload: PlacementPayload = { node: placed.node, previous: info.node, reason: "moved_offline", need: needOf(need), candidates: placed.candidates };
     const event = await cpEvent(info.session, `placement/${moves + 1}`, { kind: "control_plane" }, { type: "placement", payload } as Pick<Event, "type" | "payload">);
     const { fresh } = this.ctx.storage.transactionSync(() => {
+      // Ended, started or moved during the awaits above.
+      if (this.movable()?.node !== info.node) return { fresh: [] };
       this.meta.set("info", JSON.stringify({ ...info, node: placed.node }));
       this.meta.set("placed_at", Date.now());
       this.local.set("kicked_seq", 0);

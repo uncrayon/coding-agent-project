@@ -67,6 +67,7 @@ const EXPECTED: Record<string, Row> = {
   "POST /api/me/revoke": { needs: "read", valid: () => ({}) },
   "GET /api/nodes": { needs: "read" },
   "POST /api/nodes/:id/login": { needs: "act", valid: () => ({ provider: "openai", action: { kind: "check" } }), parses: true },
+  "DELETE /api/nodes/:id": { needs: "act" },
   "GET /api/sessions": { needs: "read" },
   "POST /api/sessions": { needs: "act", parses: true },
   "GET /api/sessions/:id/events": { needs: "read" },

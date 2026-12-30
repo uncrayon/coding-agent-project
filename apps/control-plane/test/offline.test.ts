@@ -81,6 +81,13 @@ describe("offline queue and move", () => {
     await until("the summary names the new node", async () => (await nodeOf(sessions.move)) === n3.node);
   });
 
+  test("offline: the tree follows the move, so the new node may lease its budget", async () => {
+    const granted = n3.next((f) => f.t === "budget_grant", 5_000);
+    const want = { tokens: 0, nanousd: 1_000 };
+    n3.send({ t: "budget_lease", root: sessions.move, want, held: { tokens: 0, nanousd: 0 }, spent: { tokens: 0, nanousd: 0 } });
+    await granted;
+  });
+
   test("offline: a node-bound workspace never moves", async () => {
     await sleep(2_000);
     assert.equal(await nodeOf(sessions.bound), n2.node);

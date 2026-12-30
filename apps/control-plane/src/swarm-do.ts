@@ -107,6 +107,8 @@ const SCHEMA = [
 ];
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
+/** The work line's words for the `node_removed` status detail. */
+const MACHINE_REMOVED = "its machine was removed from Alethio";
 const WAIT_CEILING_MS = 25_000;
 const DEADLOCK_COOLDOWN_MS = 60_000;
 const START_TIMEOUT_MS = 120_000;
@@ -628,7 +630,10 @@ export class SwarmDO extends DurableObject<Env> {
       ...(t.on_offline ? { on_offline: t.on_offline } : {}),
       ...(t.move_after_ms ? { move_after_ms: t.move_after_ms } : {}),
     };
-    this.ctx.storage.transactionSync(() => {
+    const stopped = this.ctx.storage.transactionSync(() => {
+      // Stopped during the awaits above: a child created now would run with no reader.
+      const caller = this.agent(me.name)!;
+      if (this.terminal(caller) || caller.killing) return true;
       this.sql.exec(
         `INSERT INTO agents(name, session, parent, depth, harness, model, effort, profile, workspace, owner, budget, criteria, roster, deny, created_at, node, repo, source, session_limits)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -660,7 +665,9 @@ export class SwarmDO extends DurableObject<Env> {
           payload: { call_id: call, child, name: a.name, profile: profile?.name ?? null, harness, model, effort, workspace: a.workspace, budget: want, depth: me.depth + 1, floor: t.floor, brief_sha256: sha },
         },
       ]);
+      return false;
     });
+    if (stopped) return err("killed", "you are being stopped, so no child was created");
     const { branch } = briefCtx;
     return ok(`spawned ${a.name} (${harness}, ${model}, ${source.kind === "gateway" ? "API key" : "subscription"}, ${a.workspace}) on ${where.name} as session ${child}.${branch ? ` Its work will be on branch ${branch}.` : ""} Wait for it with agents__wait.`, { session: child, name: a.name, node: where.node, branch, source, budget: want, effective: limits });
   }
@@ -1318,6 +1325,7 @@ export class SwarmDO extends DurableObject<Env> {
       let treeRefused = false;
       let blocked: "session" | "tree" | null = null;
       let ended = false;
+      let removedAt: number | null = null;
       let limit: { at: Row; dim: Dim; spent: number; cap: number } | null = null;
       this.ctx.storage.transactionSync(() => {
         const a = this.bySession(sessionId)!;
@@ -1357,9 +1365,15 @@ export class SwarmDO extends DurableObject<Env> {
               this.sql.exec("UPDATE agents SET state = ?, turn = coalesce(?, turn), stop_reason = coalesce(?, stop_reason) WHERE name = ?", state, (p.turn as number | undefined) ?? null, (p.stop_reason as string | undefined) ?? null, a.name);
               if (state === "idle" || TERMINAL.has(state)) this.sql.exec("DELETE FROM waits WHERE waiter = ?", a.name);
               const detail = p.detail as string | undefined;
-              if (state === "failed" && detail) this.noteWork(a.name, (w) => (w.reason ??= detail.slice(0, 500)));
+              if (state === "failed" && detail === "node_removed") {
+                removedAt = it.seq;
+                this.noteWork(a.name, (w) => (w.reason = [MACHINE_REMOVED, w.reason].filter(Boolean).join("; ").slice(0, 500)));
+              } else if (state === "failed" && detail) this.noteWork(a.name, (w) => (w.reason ??= detail.slice(0, 500)));
               break;
             }
+            case "placement":
+              this.sql.exec("UPDATE agents SET node = ? WHERE name = ?", p.node as string, a.name);
+              break;
             case "workspace": {
               const commit = p.commit as string;
               const pushed = p.pushed as { ref: string; commit: string } | null | undefined;
@@ -1393,6 +1407,11 @@ export class SwarmDO extends DurableObject<Env> {
         }
         this.sql.exec("UPDATE agents SET charged_seq = ? WHERE name = ?", charged, a.name);
         const fresh = this.bySession(sessionId)!;
+        // Nobody will read its children now. One on the removed machine ends as failed by itself.
+        if (removedAt !== null) {
+          const root = this.init_()!.node;
+          for (const c of this.children(a.name)) if (this.live(c) && c.verdict === null && (c.node ?? root) !== (fresh.node ?? root)) this.killInTx(c, "killed", SWARM, `node-removed/${removedAt}/${c.name}`);
+        }
         const chain = this.chain(fresh);
         const hit = capReached(this.fundingChain(fresh));
         if (hit && !chain[hit.at]!.killing) limit = { at: chain[hit.at]!, dim: hit.dim, spent: hit.spent, cap: hit.cap };

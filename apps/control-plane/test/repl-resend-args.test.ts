@@ -53,7 +53,7 @@ test("repl-resend-args: every adapter names the parameters its call site stores,
       checked.push(`${cls}.${m[1]}`);
     }
   }
-  assert.ok(checked.includes("RepoDO.createRepo") && checked.includes("TopicDO.subscribe"), checked.join(" "));
+  assert.ok(checked.includes("RepoDO.createRepo") && checked.includes("TopicDO.subscribe") && checked.includes("UserDO.removeNode"), checked.join(" "));
 });
 
 test("repl-resend-args: a re-sent createRepo preserves its write identity", () => {

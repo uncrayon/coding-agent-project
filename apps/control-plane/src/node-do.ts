@@ -16,7 +16,7 @@ import {
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { config, session, swarm, user, type Env } from "./env.ts";
-import { fail, iso, Meta, migrate, ulid, type Failure } from "./util.ts";
+import { closedSocket, fail, iso, Meta, migrate, ulid, type Failure } from "./util.ts";
 import { loginsOffFor, speaksLogin } from "./logins.ts";
 import { Alarms } from "./repl/hooks.ts";
 
@@ -74,6 +74,8 @@ export class NodeDO extends DurableObject<Env> {
 
   /** The node link upgrade. The Worker has already authenticated the node token. */
   async fetch(req: Request): Promise<Response> {
+    // A connect authenticated just before the removal.
+    if (this.meta.get("revoked")) return closedSocket(CLOSE.badToken, "machine removed");
     const nodeId = req.headers.get("x-alethio-node")!;
     for (const old of this.ctx.getWebSockets()) old.close(CLOSE.replaced, "replaced by a newer socket");
     this.meta.set("node", nodeId);
@@ -200,6 +202,8 @@ export class NodeDO extends DurableObject<Env> {
   private forward(ws: CfWebSocket, f: Frame<"events">): Promise<void> {
     const from = this.meta.get("node") as NodeId;
     const run = async () => {
+      // Queued before the removal.
+      if (this.meta.get("revoked")) return;
       try {
         const r = await session(this.env, f.session).append(from, f.events as NodeEvent[]);
         this.send(ws, r.ok ? { t: "ack", session: f.session, acks: r.acks } : { t: "reject", session: f.session, ...r.reject });
@@ -314,6 +318,14 @@ export class NodeDO extends DurableObject<Env> {
     if (row?.sent) return false;
     this.sql.exec("DELETE FROM delivery WHERE session = ?", sessionId);
     return true;
+  }
+
+  /** The machine was removed: this link and every later one is closed, and no frame is taken. */
+  revoke(): void {
+    this.meta.set("revoked", "1");
+    this.meta.set("socket", "");
+    for (const ws of this.ctx.getWebSockets()) ws.close(CLOSE.badToken, "machine removed");
+    for (const waiting of this.calls.values()) waiting.settle(fail(503, { error: "node_offline" }));
   }
 
   /**
