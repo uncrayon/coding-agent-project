@@ -723,7 +723,13 @@ export class SwarmDO extends DurableObject<Env> {
   private workText(a: Row): string | null {
     if (a.parent === null || !(this.terminal(a) || a.killing || a.verdict !== null)) return null;
     const branch = branchOf(a.session);
-    if (!this.returns(a)) return a.workspace === "fork" ? `work: branch ${branch} in your own repository; its last changes are committed when agents__status shows it done` : null;
+    if (!this.returns(a)) {
+      if (a.state === "failed") {
+        const why = workOf(a).reason;
+        return why ? `${a.name} ended failed: ${why}` : null;
+      }
+      return a.workspace === "fork" ? `work: branch ${branch} in your own repository; its last changes are committed when agents__status shows it done` : null;
+    }
     if (!this.terminal(a)) {
       return a.returned === 2
         ? "work not returned: its machine has not confirmed the end of the session. Check again with agents__status"
@@ -1218,6 +1224,9 @@ export class SwarmDO extends DurableObject<Env> {
     const t = this.init_()!;
     const victims = this.subtree(top).filter((x) => !this.terminal(x) && !x.killing && x.closing === 0);
     const seq = this.logOp("kill", { top: top.name, reason, by, victims: victims.map((v) => v.name) });
+    // Already told to close, so no second request; a cancel also stops the wait for its push. A limit
+    // does not: an idle parent would close before the report reached it.
+    if (reason === "cancelled") for (const x of this.subtree(top)) if (x.closing && !this.terminal(x) && this.returns(x) && x.returned === 0) this.sql.exec("UPDATE agents SET killing = 1 WHERE name = ?", x.name);
     for (const v of victims) {
       this.sql.exec("UPDATE agents SET killing = 1, last_progress_at = ? WHERE name = ?", Date.now(), v.name);
       if (v.state === "queued") this.queue(v.session, { kind: "end_unstarted", state: "cancelled", detail: `killed: ${reason}` });
@@ -1485,6 +1494,8 @@ export class SwarmDO extends DurableObject<Env> {
         return;
       }
       if ((unread || pings || live.length) && a.turn >= t.limits.max_turns) {
+        // Unfinished with a verdict is a remote child only closing: its report runs this again.
+        if (live.length && live.every((x) => x.verdict !== null)) return;
         const notice = { type: "swarm", payload: { kind: "limit", limit: "turns", scope: a.session, spent: a.turn, cap: t.limits.max_turns, action: "killed" } };
         this.emit(a, tag, [notice]);
         this.killInTx(a, "limit", SWARM, tag);
@@ -1541,8 +1552,8 @@ export class SwarmDO extends DurableObject<Env> {
       const seq = this.logOp("ended", { agent: a.name, verdict });
       const result = (fresh.result ? JSON.parse(fresh.result) : { text: "" }) as TurnResult;
       const refusal = fresh.budget_refusal ? (JSON.parse(fresh.budget_refusal) as BudgetRefusal) : null;
-      const answer = refusal ? [budgetRefusalText(refusal), result.text].filter(Boolean).join("\n\n") : result.text || (this.terminal(fresh) ? `${a.name} ended ${fresh.state}` : "");
-      const work = held ? this.workText(this.agent(a.name)!) : null;
+      const work = held || fresh.state === "failed" ? this.workText(this.agent(a.name)!) : null;
+      const answer = refusal ? [budgetRefusalText(refusal), result.text].filter(Boolean).join("\n\n") : result.text || (this.terminal(fresh) && (held || !work) ? `${a.name} ended ${fresh.state}` : "");
       this.deliver({ from: agentParty(fresh), sender: held ? fresh : null, log: false, to: "parent", receivers: [this.agent(a.parent)!], kind: "result", text: [work, answer].filter(Boolean).join("\n"), files: [], data: { verdict, rounds: fresh.send_backs, ...(result.turn ? { turn: result.turn } : {}), ...(refusal ? { budget_refusal: refusal } : {}) }, label: null, call: null, ttl_s: null, causation: null, tag: `ended/${seq}` });
     });
     this.settleWaiters();
@@ -1582,13 +1593,15 @@ export class SwarmDO extends DurableObject<Env> {
       const stuck: Row[] = [];
       const walls: { at: Row; spent: number; cap: number }[] = [];
       const unstarted: Row[] = [];
+      // Woken once each, after every report and ping: a node refuses a second prompt during a turn.
+      const wake = new Set<string>();
       for (const a of this.all()) {
         if (!this.returns(a) || a.returned !== 0) continue;
         const silent = (a.closing || a.killing) && now - (a.last_progress_at ?? a.created_at) >= RETURN_TIMEOUT_MS;
         // A terminal one still unreported: a crash fell between the fold and the engine.
         if (!this.terminal(a) && !silent) continue;
         await this.reportEnd(a);
-        await this.wakeIfIdle(this.agent(a.parent));
+        wake.add(a.parent!);
       }
       for (const a of this.all()) {
         if (!this.live(a)) continue;
@@ -1608,8 +1621,9 @@ export class SwarmDO extends DurableObject<Env> {
           if (a.session !== t.root) this.emit(t.root, `stuck/${seq}`, [notice]);
           if (parent) this.pingInTx(parent, SWARM, `${a.name} has made no progress for ${Math.round((now - a.last_progress_at!) / 1000)} s. Check on it, or cancel it.`, "stuck", `stuck/${seq}`);
         });
-        await this.wakeIfIdle(this.agent(a.parent));
+        if (a.parent) wake.add(a.parent);
       }
+      for (const name of wake) await this.wakeIfIdle(this.agent(name));
       for (const w of walls) if (!this.agent(w.at.name)!.killing) await this.limitKill({ at: w.at, dim: "wall_ms", spent: w.spent, cap: w.cap });
       for (const a of unstarted) {
         this.ctx.storage.transactionSync(() => {

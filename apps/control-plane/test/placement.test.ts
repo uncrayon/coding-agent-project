@@ -451,10 +451,57 @@ describe("placement and nodes on workerd", () => {
     assert.ok(next.body.kind === "prompt" && next.body.text.includes(`work returned: branch alethio/${ulidOf(leaf.session)}`), JSON.stringify(next.body));
   });
 
+  test("return: one alarm that reports two silent children wakes their idle parent once, with both reports", async () => {
+    const r = await lead();
+    const qa = await child(r, "qa");
+    const qb = await child(r, "qb");
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    await accepted(qa.session);
+    await accepted(qb.session);
+    await age(["qa", "qb"], r, 121_000);
+    const wake = await fake("n1").job(r);
+    fake("n1").ack(wake);
+    const text = wake.body.kind === "prompt" ? wake.body.text : "";
+    assert.equal(text.match(/has not confirmed the end/g)?.length, 2, JSON.stringify(wake.body));
+    await sleep(300);
+    assert.equal((await events(s, p, r)).filter((e) => e.type === "prompt" && e.payload.origin?.kind === "wake").length, 1);
+  });
+
+  test("return: cancelling an accepted remote child that is still closing finishes it at once", async () => {
+    const r = await lead();
+    const kid = await child(r, "hung");
+    await accepted(kid.session);
+    assert.equal((await fake("n1").coord(r, "agents__cancel", { agent: "hung" })).ok, true);
+    const now = await wait(r, "hung", 1_500);
+    assert.match(now.text, /work not returned yet: the session is still closing/);
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done")]);
+    const inbox = await until("the work line", async () => {
+      const x = await fake("n1").coord(r, "agents__inbox", {});
+      return x.text.includes("work returned: branch alethio/") ? x : null;
+    });
+    assert.ok(inbox);
+    assert.equal((await events(s, p, kid.session)).filter((e) => e.type === "close_request").length, 1);
+  });
+
+  test("return: an agent out of turns is judged, not killed, while its accepted remote child is still closing", async () => {
+    const r = await root({ node: nodes.n1, nodes: "any", repo: { provider: "remote", repo: "app", base: "refs/heads/main" }, limits: { ...LIMITS, max_turns: 1 } }, "n1");
+    const mid = await child(r, "last");
+    const leaf = await child(mid.session, "tail", "n2");
+    await accepted(leaf.session, "LEAF");
+    await fake("n2").emit(mid.session, [answer("finished"), status("idle", { turn: 1 })]);
+    await until("last idle", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === "last")?.state === "idle");
+    await sleep(300);
+    assert.equal((await events(s, p, mid.session)).filter((e) => e.type === "close_request").length, 0, "it waits for the child");
+    await fake("n2").emit(leaf.session, [checkpoint(leaf.session, true), status("done")]);
+    const close = await fake("n2").job(mid.session);
+    fake("n2").ack(close);
+    assert.deepEqual(close.body, { kind: "close", reason: "accepted" });
+  });
+
   /** Ages an agent's last event, as a long quiet stretch would, across a restart of the control plane. */
-  async function age(name: string, root: SessionId, ms: number): Promise<void> {
+  async function age(names: string[], root: SessionId, ms: number): Promise<void> {
     await s.wd.kill();
-    writeSqlite(s.data, "SwarmDO", [`UPDATE agents SET last_progress_at = last_progress_at - ${ms} WHERE name = '${name}'`], `SELECT 1 FROM agents WHERE session = '${root}'`);
+    writeSqlite(s.data, "SwarmDO", [`UPDATE agents SET last_progress_at = last_progress_at - ${ms} WHERE name IN (${names.map((n) => `'${n}'`).join(", ")})`], `SELECT 1 FROM agents WHERE session = '${root}'`);
     await s.restart();
     await connect(nodes.n1!, p.token, "laptop", caps(["claude-code", "dsh"]));
     await connect(nodes.n2!, n2Token, "n2", caps(["claude-code", "codex"]));
@@ -464,7 +511,7 @@ describe("placement and nodes on workerd", () => {
     const r = await lead();
     const kid = await child(r, "quiet");
     await accepted(kid.session);
-    await age("quiet", r, 121_000);
+    await age(["quiet"], r, 121_000);
     const w = await wait(r, "quiet");
     assert.match(w.text, /work not returned: its machine has not confirmed the end of the session\. Check again with agents__status/);
     await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done")]);
@@ -486,7 +533,7 @@ describe("placement and nodes on workerd", () => {
     await fake("n2").emit(helper, [status("starting"), status("running", { turn: 1 })]);
     await fake("n2").emit(mid.session, [answer("done"), status("idle", { turn: 1 })]);
     await until("slow idle", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === "slow")?.state === "idle");
-    await age("slow", r, 600_000);
+    await age(["slow"], r, 600_000);
     // The helper's end is what concludes `slow`: none of its own events arrive.
     await fake("n2").emit(helper, [answer("done"), status("idle", { turn: 1 })]);
     const next = await fake("n2").job(mid.session);

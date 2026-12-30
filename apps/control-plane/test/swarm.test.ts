@@ -229,7 +229,7 @@ describe("swarm", () => {
     const held = fake.coord(r, "agents__wait", { agents: ["f"], timeout_ms: 20_000 });
     await fake.emit(child, [status("failed", { detail: "boom" })]);
     const w = await held;
-    assert.match(w.text, /verdict failed/);
+    assert.match(w.text, /verdict failed[^\n]*\nf ended failed: boom\nresult:/);
   });
 
   test("an idle one-turn root is woken once when its child fails, not closed", async () => {
@@ -241,7 +241,7 @@ describe("swarm", () => {
     await fake.emit(child, [status("failed", { detail: "boom" })]);
     const wake = await fake.job(r);
     fake.ack(wake);
-    assert.equal(wake.body.kind, "prompt");
+    assert.ok(wake.body.kind === "prompt" && wake.body.text.includes("f ended failed: boom"), JSON.stringify(wake.body));
     await sleep(300);
     assert.deepEqual((await types(r)).filter((t) => t === "close_request"), []);
   });
