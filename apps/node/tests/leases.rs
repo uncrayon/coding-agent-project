@@ -569,6 +569,20 @@ async fn overlapping_loops_on_one_machine_leave_a_dollar_cap_for_another() {
     two_loops_then_another_machine(LeaseAmount { tokens: NO_CAP, nanousd: 50_000_000 }, Some("deepseek-flash"), 8).await;
 }
 
+#[tokio::test]
+async fn a_machine_alone_keeps_the_harnesses_max_tokens_while_the_tree_has_plenty() {
+    let (cp, r) = (ControlPlane::new(1_000_000, NO_CAP), root());
+    let want = LeaseAmount { tokens: 1_000_000, nanousd: 1_000_000_000 };
+    let a = machine(&cp, &r, gateway_priced(Duration::ZERO, vec![], u64::MAX, None).await, want).await;
+    // Each call spends its whole output, so the first lease, half the cap, runs out along the way.
+    for _ in 0..45 {
+        assert_eq!(a.send(&big(16_000, 3000)).await, 200);
+    }
+    let spent = a.gateway.leases().held(&r).unwrap().spent_tokens;
+    assert!((600_000..900_000).contains(&spent), "spent {spent}");
+    assert_eq!(outputs(&a.calls(45).await), [16_000; 45]);
+}
+
 /// Machine B, with a lease it has not spent from.
 async fn idle_machine(cp: &Arc<ControlPlane>, root: &SessionId, want: u64) -> Arc<TreeLeases> {
     let leases = Arc::new(TreeLeases::default());

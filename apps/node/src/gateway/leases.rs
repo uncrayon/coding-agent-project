@@ -59,12 +59,11 @@ struct Tree {
     asking: Option<LeaseAmount>,
     /// When the newest ask went out.
     asked: Option<Instant>,
-    /// The newest ask was not granted in full: calls are lowered to what is held, since asking
-    /// on until they fit would take the cap from the tree's other machines.
-    short: bool,
     /// The most the control plane could still grant, as far as the newest answer told: a grant
     /// under its ask is half of what was free, so no more than that is left. `None` unknown.
     free: Option<LeaseAmount>,
+    /// What the control plane still had after the newest grant, as far as its answers told.
+    left: Option<LeaseAmount>,
     /// This node's live sessions of the tree.
     sessions: u32,
     storage_failed: bool,
@@ -77,6 +76,11 @@ impl Tree {
     fn out_of_reach(&self, tokens: u64, nanousd: u64) -> bool {
         let room = self.held.room();
         self.free.is_some_and(|f| room.0.saturating_add(f.tokens) < tokens || room.1.saturating_add(f.nanousd) < nanousd)
+    }
+
+    /// Asking for the whole call would be answered with half of what is left.
+    fn short(&self, call: (u64, u64)) -> bool {
+        self.left.is_some_and(|l| l.tokens / 2 < call.0 || l.nanousd / 2 < call.1)
     }
 
     fn ask_due(&self) -> bool {
@@ -243,7 +247,10 @@ impl TreeLeases {
         t.leased = true;
         if let Some(want) = t.asking.take() {
             let free = |granted: u64, wanted: u64| if granted < wanted { granted } else { u64::MAX };
-            t.short = lease.grant.tokens < want.tokens || lease.grant.nanousd < want.nanousd;
+            // A full grant of more than half of what was known shows that a machine gave some back.
+            let left = |granted: u64, wanted: u64, known: u64| if granted < wanted { granted } else if wanted > known / 2 { u64::MAX } else { known.saturating_sub(granted) };
+            let known = t.left.unwrap_or(LeaseAmount { tokens: u64::MAX, nanousd: u64::MAX });
+            t.left = Some(LeaseAmount { tokens: left(lease.grant.tokens, want.tokens, known.tokens), nanousd: left(lease.grant.nanousd, want.nanousd, known.nanousd) });
             t.free = Some(LeaseAmount { tokens: free(lease.grant.tokens, want.tokens), nanousd: free(lease.grant.nanousd, want.nanousd) });
         }
         t.held.granted_tokens = t.held.granted_tokens.max(lease.total_granted.tokens);
@@ -274,7 +281,7 @@ impl TreeLeases {
                 if t.leased {
                     let Some(mut call) = size(None) else { return (LeaseCheck::Fits, None) };
                     // Once lowered, a call stays so: the mark may clear for the calls after it.
-                    let lower = !t.held.fits(call.0, call.1) && (t.short || late || !first);
+                    let lower = !t.held.fits(call.0, call.1) && (t.short(call) || late || !first);
                     if lower {
                         // Half the room, and all of it in a dimension where half is too little.
                         let room = t.held.room();
