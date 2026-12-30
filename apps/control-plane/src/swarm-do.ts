@@ -755,7 +755,7 @@ export class SwarmDO extends DurableObject<Env> {
         : "work not returned yet: the session is still closing";
     }
     const w = workOf(a);
-    if (w.pushed) return `work returned: branch ${branch}, commit ${w.commit}. Get it with: git fetch origin ${branch} && git merge ${w.commit}${w.reason ? `\nnote: ${w.reason}` : ""}`;
+    if (w.pushed) return `work returned: branch ${branch}, commit ${w.commit}. Commit your own uncommitted files first, then get it with: git fetch origin ${branch} && git merge ${w.commit}${w.reason ? `\nnote: ${w.reason}` : ""}`;
     if (w.unrecorded && !w.commit) return `work: not recorded before the upgrade; check branch ${branch}${w.reason ? `\nnote: ${w.reason}` : ""}`;
     if (a.state !== "failed" && !w.commit && !w.reason) return "no work returned: its machine reported no changes";
     const why = w.reason ?? (a.state === "failed" ? "the session failed" : "its machine did not push it");
