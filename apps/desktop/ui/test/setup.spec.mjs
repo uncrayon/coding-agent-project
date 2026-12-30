@@ -821,7 +821,7 @@ test("a deployed machine: the switch, its states, the hours, teardown and discon
   assert.equal(await page.locator(id("cf-confirm-disconnect")).count(), 0);
 });
 
-test("a machine removed from Alethio says so, and teardown and setup name what stays in Machines", async (ctx) => {
+test("a removed machine says so, and teardown and setup name what stays in Machines", async (ctx) => {
   const page = await ctx.page();
   await cfShow(page, { ...cfDeployed, machines: [{ ...cfDeployed.machines[0], off_reason: "removed" }] }, { teardown: { not_removed: ["Cloudflare 1"] } });
   assert.match(await page.locator(id("cf-machine-1")).innerText(), /Off: removed from your machines; run Remove and set up again to use it/);
