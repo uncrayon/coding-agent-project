@@ -209,8 +209,8 @@ describe("remove machine", () => {
     const m = await machine("moving");
     m.fake.close();
     const s = await create({ node: m.node, on_offline: "move", move_after_ms: 60_000 });
-    await call(d, "SessionDO", s, "__sql", [["INSERT INTO meta(key, value) VALUES ('placed_at', '0') ON CONFLICT(key) DO UPDATE SET value = excluded.value"], null, false]);
-    const r = await call(d, "SessionDO", s, "__interleave", ["moveIfOffline", [], "nodeRemoved", [m.node]]);
+    const overdue = "INSERT INTO meta(key, value) VALUES ('placed_at', '0') ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+    const r = await call(d, "SessionDO", s, "__interleave", ["moveIfOffline", [], "nodeRemoved", [m.node], [overdue]]);
     assert.equal(r.error, null);
     assert.equal((await events(s)).filter((e) => e.type === "placement").length, 0);
     await until("the summary", async () => (await summary(s))?.state === "failed");
@@ -228,6 +228,37 @@ describe("remove machine", () => {
     assert.deepEqual(r.result, { ok: false, reject: { reason: "forbidden", eid: null } });
     await sleep(300);
     assert.equal((await agents(root)).find((a) => a.name === "kid").state, "failed");
+  });
+
+  test("a session its machine finishes while it is being ended gets no second terminal status", async () => {
+    const m = await machine("finishing");
+    const root = await lead();
+    const kid = await child(home, root, "kid", m);
+    await accepted(m, kid);
+    const r = await call(d, "SessionDO", kid, "__interleave", ["append", [m.node, [m.fake.event(kid, status("done"))]], "nodeRemoved", [m.node]]);
+    assert.equal(r.error, null);
+    assert.deepEqual((await events(kid)).filter((e) => e.type === "status" && ["done", "failed", "cancelled"].includes(e.payload.state)).map((e) => e.payload.state), ["done"]);
+  });
+
+  test("a session ended for the removal while its stop is under way is not ended twice", async () => {
+    const m = await machine("stopping");
+    m.fake.close();
+    const s = await create({ node: m.node });
+    const r = await call(d, "SessionDO", s, "__interleave", ["endUnstarted", ["cancelled", "stopped"], "nodeRemoved", [m.node]]);
+    assert.equal(r.error, null);
+    assert.equal((await events(s)).filter((e) => e.type === "status" && ["done", "failed", "cancelled"].includes(e.payload.state)).length, 1);
+  });
+
+  test("a removal whose link could not be closed still ends the sessions, and the close is retried", async () => {
+    const busy = await machine("stuck");
+    const session = await lead(busy);
+    const bare = await machine("stuck-bare");
+    for (const m of [busy, bare]) {
+      await call(d, "NodeDO", m.node, "__failRevoke", []);
+      await remove(m.node);
+    }
+    assert.deepEqual(await endOf(session), { state: "failed", detail: "node_removed" });
+    for (const m of [busy, bare]) assert.equal((await Promise.race([m.fake.closed, sleep(10_000).then(() => ({ code: 0 }))])).code, 4001);
   });
 
   test("a parent held in agents__wait is told a working child's machine was removed", async () => {

@@ -435,13 +435,35 @@ export class UserDO extends DurableObject<Env> {
       if (!this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node'", target)) return fail(404, { error: "not_found" });
       if (config(this.env).cp === null && this.isHome(target)) return fail(409, { error: "not_allowed", message: "this is the machine Alethio itself runs on" });
       this.sql.exec("UPDATE devices SET revoked_at = ? WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", iso(), target);
+      this.sql.exec("INSERT OR IGNORE INTO local_meta(key, value) VALUES (?, '')", `revoke/${target}`);
     } finally {
       this.repl.commit(resend("removeNode", { target }, `remove-node/${target}`));
     }
-    await node(this.env, target).revoke();
+    // Armed before the first await that can fail: once removed, the machine is no longer listed to remove again.
+    await this.scheduleAlarm();
+    await this.revokeLinks();
     await this.endRemoved();
     await this.scheduleAlarm();
     return { removed: true };
+  }
+
+  /** Removed machines whose NodeDO has not yet confirmed that their link is closed. */
+  private unrevoked(): NodeId[] {
+    return this.sql
+      .exec<{ key: string }>("SELECT key FROM local_meta WHERE key LIKE 'revoke/%'")
+      .toArray()
+      .map((r) => r.key.slice("revoke/".length) as NodeId);
+  }
+
+  private async revokeLinks(): Promise<void> {
+    for (const target of this.unrevoked()) {
+      try {
+        await node(this.env, target).revoke();
+        this.sql.exec("DELETE FROM local_meta WHERE key = ?", `revoke/${target}`);
+      } catch (e) {
+        console.log(`link of removed ${target} not closed: ${e}`);
+      }
+    }
   }
 
   /** Sessions the list still shows live on a removed machine. */
@@ -1058,7 +1080,7 @@ export class UserDO extends DurableObject<Env> {
     const codes = this.one("SELECT min(expires_at) AS at FROM pairing_codes WHERE created_by != 'bootstrap'")?.at;
     const nonces = this.one("SELECT min(exp) AS at FROM login_nonces")?.at;
     const nextExpiry = codes === null || codes === undefined ? nonces : nonces === null || nonces === undefined ? codes : Math.min(Number(codes), Number(nonces));
-    const want = Math.min(pendingInit || this.removedLive().length ? Date.now() + INIT_RETRY_MS : Infinity, nextExpiry === null || nextExpiry === undefined ? Infinity : Number(nextExpiry));
+    const want = Math.min(pendingInit || this.unrevoked().length || this.removedLive().length ? Date.now() + INIT_RETRY_MS : Infinity, nextExpiry === null || nextExpiry === undefined ? Infinity : Number(nextExpiry));
     if (want === Infinity) return;
     const current = this.alarms.at("own");
     if (current === null || current > want) this.alarms.set("own", want);
@@ -1085,6 +1107,7 @@ export class UserDO extends DurableObject<Env> {
           // initSession re-armed the alarm.
         }
       }
+      await this.revokeLinks();
       await this.endRemoved();
       await this.scheduleAlarm();
     } finally {

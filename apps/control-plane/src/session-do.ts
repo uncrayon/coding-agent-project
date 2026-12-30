@@ -430,9 +430,10 @@ export class SessionDO extends DurableObject<Env> {
   /**
    * Appends control-plane events (M3: spawn, messages, pings, validations, board ops, swarm
    * notices, close requests, prompts of later turns). Idempotent by `rest`. A prompt is left out
-   * while another is pending, because a node refuses one during a turn; false says so.
+   * while another is pending, because a node refuses one during a turn; false says so. Nothing is
+   * written when `only` is false in the writing transaction.
    */
-  async appendCp(drafts: CpDraft[]): Promise<boolean> {
+  async appendCp(drafts: CpDraft[], only?: () => boolean): Promise<boolean> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
@@ -441,6 +442,7 @@ export class SessionDO extends DurableObject<Env> {
       const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
       let held = false;
       const { fresh } = this.ctx.storage.transactionSync(() => {
+        if (only && !only()) return { fresh: [] };
         const pending = this.promptPending();
         return this.write(info.session, built.filter((e, i) => {
           if (drafts[i]!.type !== "prompt" || !pending || this.seqOf(e.eid)) return true;
@@ -465,10 +467,13 @@ export class SessionDO extends DurableObject<Env> {
     try {
       const info = this.info();
       if (!info) return false;
-      const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
-      if (started || isTerminal(this.fold().state)) return false;
-      await this.appendCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }]);
-      return true;
+      let ended = false;
+      // Asked in the writing transaction: a node or a removal can end or start it during the digest.
+      await this.appendCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }], () => {
+        const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
+        return (ended = !started && !isTerminal(this.fold().state));
+      });
+      return ended;
     } finally {
       this.repl.commit(null);
     }
@@ -479,8 +484,7 @@ export class SessionDO extends DurableObject<Env> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
-      if (this.info()?.node !== gone || isTerminal(this.fold().state)) return;
-      await this.appendCp([{ rest: END_REMOVED, type: "status", payload: { state: "failed", detail: "node_removed" } }]);
+      await this.appendCp([{ rest: END_REMOVED, type: "status", payload: { state: "failed", detail: "node_removed" } }], () => this.info()?.node === gone && !isTerminal(this.fold().state));
     } finally {
       this.repl.commit(null);
     }

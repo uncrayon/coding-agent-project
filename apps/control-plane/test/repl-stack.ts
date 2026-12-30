@@ -33,8 +33,10 @@ function testable(C: Any): Any {
     }
     __query(q: string) { return (this as Any).ctx.storage.sql.exec(q).toArray(); }
     __install() { (this as Any).repl.obj.install(); return true; }
-    // The second call starts while the first is at its first await.
-    async __interleave(a: string, aArgs: Any[], b: string, bArgs: Any[]) {
+    // The second call starts while the first is at its first await. \`before\` runs ahead of both with
+    // nothing between, so this object's own alarm cannot act on it first.
+    async __interleave(a: string, aArgs: Any[], b: string, bArgs: Any[], before: string[] = []) {
+      for (const s of before) (this as Any).ctx.storage.sql.exec(s);
       const first = (this as Any)[a](...aArgs);
       const second = (this as Any)[b](...bArgs);
       return [await first, await second];
@@ -49,7 +51,14 @@ export const SwarmDO = testable(app.SwarmDO);
 export const TaskBoardDO = testable(app.TaskBoardDO);
 export const TopicDO = testable(app.TopicDO);
 export const RepoDO = testable(app.RepoDO);
-export const NodeDO = app.NodeDO;
+export class NodeDO extends (app.NodeDO as Any) {
+  // The next revoke() throws, as an unreachable NodeDO would.
+  __failRevoke() { (this as Any).failRevoke = true; }
+  revoke() {
+    if ((this as Any).failRevoke) { (this as Any).failRevoke = false; throw new Error("revoke failed"); }
+    return super.revoke();
+  }
+}
 export default {
   async fetch(req: Request, env: Any): Promise<Response> {
     const url = new URL(req.url);
