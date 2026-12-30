@@ -116,6 +116,8 @@ let laptop;
 let gateway;
 let browser;
 let server;
+/** The server's container exists, so there is a disk to search. */
+let boxed = false;
 const servers = [];
 
 // ---------- the server machine ----------
@@ -797,6 +799,7 @@ async function main() {
   await until("the laptop's harness probes", 90_000, async () => (await nodesNow()).find((n) => n.node === laptop)?.capabilities.harnesses.filter((h) => SERVER_HARNESSES.includes(h.id)).every((h) => h.state === "ready"));
   await setupRepos();
   await docker(["run", "-d", "--init", "--name", BOX, "--label", LABEL, "--hostname", HOSTNAME, "--network", NET, "-u", "node", "-w", "/home/node", "-v", `${SERVER_BIN}:/usr/local/bin/alethio-node:ro`, ...SERVER_HARNESSES.flatMap((h) => ["-v", `${join(HARNESS_TREES, h)}:/opt/alethio/harness/${h}:ro`]), ...(SCRIPTED ? ["-v", `${gateway.ca}:/ca.pem:ro`] : []), "--entrypoint", "sleep", IMAGE, "infinity"]);
+  boxed = true;
   await joinServer("setup");
   observe("setup.machines", `laptop ${laptop} (this host), server ${server.node} (container ${HOSTNAME})`);
   observe("setup.model", SCRIPTED ? "scripted, at api.deepseek.com through the run's proxy" : "DeepSeek, key on stdin to secrets set on both machines");
@@ -820,7 +823,10 @@ try {
   if (KEY) {
     const local = filesWithKey(RUN);
     // The server's disk is searched in place; the key goes in on stdin.
-    const remote = (await inServer(KEY_SCAN, ["/home/node", "/tmp"], `${KEY}\n`)).out;
+    const scan = boxed ? await inServer(KEY_SCAN, ["/home/node", "/tmp"], `${KEY}\n`) : { status: 0, out: "" };
+    // KEY_SCAN itself exits 0: anything else is Docker's error, not a file holding the key.
+    const remote = scan.status === 0 ? scan.out : "";
+    if (scan.status !== 0) crashed ??= `key scan: could not search the server: ${scan.out.slice(-300)}`;
     expect("key_not_in_logs_or_work_files", !local.length && !remote, [...local, remote].filter(Boolean));
   }
 } catch (e) {

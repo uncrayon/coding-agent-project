@@ -42,7 +42,11 @@ fi
 trap 'echo "VERDICT: FAIL e2e-remote.sh line $LINENO: $BASH_COMMAND"' ERR
 # Before the preflight: remote.mjs imports packages.
 [ "$build" = 0 ] || pnpm install --frozen-lockfile --silent
-node scripts/e2e/remote.mjs --preflight ${args[@]+"${args[@]}"} || exit $?
+node scripts/e2e/remote.mjs --preflight ${args[@]+"${args[@]}"} | tee .e2e/preflight.log || {
+  code=$?
+  grep -q '^VERDICT' .e2e/preflight.log || echo "VERDICT: FAIL the preflight crashed (exit $code)"
+  exit "$code"
+}
 
 image=$(node -e 'console.log(require("./scripts/e2e/images.json").images.find((i) => i.id === "node").ref)')
 if [ "$build" = 1 ]; then
@@ -76,13 +80,17 @@ ours() {
   done
 }
 docker_clean() {
-  docker ps -aq --filter "label=alethio.e2e-remote=$root" | xargs -r docker rm -f >/dev/null
-  docker network ls -q --filter "label=alethio.e2e-remote=$root" | xargs -r docker network rm >/dev/null
+  docker ps -aq --filter "label=alethio.e2e-remote=$root" | xargs -r docker rm -f >/dev/null &&
+    docker network ls -q --filter "label=alethio.e2e-remote=$root" | xargs -r docker network rm >/dev/null
 }
 
 left=$(ours "$root/.e2e/remote-")
 [ -n "$left" ] && kill -9 $left 2>/dev/null || true
-docker_clean
+# The ERR trap does not reach into a function.
+docker_clean || {
+  echo "VERDICT: FAIL docker did not answer (is DOCKER_HOST the local daemon?)"
+  exit 1
+}
 kept=0
 for d in $(find .e2e -maxdepth 1 -name 'remote-*' -type d | sort -r); do
   if grep -qE '^VERDICT: PASS' "$d/e2e.log" 2>/dev/null || [ "$kept" -ge "${E2E_REMOTE_KEEP_FAILED:-3}" ]; then
