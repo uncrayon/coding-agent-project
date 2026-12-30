@@ -245,7 +245,7 @@ const credentialBlock = () => wd.exec("const e = document.querySelector('[data-t
 /** The setup window's credential block once it leaves `checking`, matching `want`. */
 async function settledCredential(what, wantState, ms = 40_000) {
   return until(what, ms, async () => {
-    if (!(await wd.setup())) return null;
+    await wd.setup("access");
     const c = await credentialBlock();
     return c && c.state === wantState && c;
   });
@@ -260,7 +260,7 @@ async function mainScreen() {
 }
 /** Types a phone-minted desktop code into the setup window's claim field. */
 async function claimDesktopCode(code) {
-  await wd.setup();
+  await wd.setup("access");
   await wd.type(await wd.find("[data-testid=claim-code-input]"), code);
   await wd.clickOn("[data-testid=claim-code-submit]");
 }
@@ -325,7 +325,8 @@ async function scenarioB() {
   observe("b.listener", "held");
   const cred = await settledCredential("the credential block settles full", "full");
   expect("the setup window shows full control from the Secret Service", cred.store === "secret_service", JSON.stringify(cred));
-  expect("approvals default to phone only", cred.approvals === "phone_only", JSON.stringify(cred));
+  // Phone-only approvals are the default only once a phone is paired (07f49f7); P checks that half.
+  expect("with no phone paired, approvals are made here", cred.approvals === "here", JSON.stringify(cred));
   observe("b.credential", cred.state);
   observe("b.store", cred.store);
   observe("b.approvals", cred.approvals);
@@ -333,7 +334,7 @@ async function scenarioB() {
   expect("no viewer row", devices("viewer").length === 0, JSON.stringify(devices("viewer").map((d) => d.device_id)));
   observe("b.desktop_rows", live("desktop").length);
   observe("b.viewer_rows", devices("viewer").length);
-  expect("no settings row yet (absent is phone-only on)", settingsRow("approvals_from_phone_only") === null);
+  expect("no settings row yet (absent is phone-only once a phone is paired)", settingsRow("approvals_from_phone_only") === null);
   const items = productItems(app.busAddr);
   observe("b.keyring_item_while_running", items.length ? "present" : "absent");
   expect("the keyring holds no item for the product while the app runs", items.length === 0, JSON.stringify(items.map((i) => i.attrs)));
@@ -348,16 +349,17 @@ async function scenarioB() {
 
 /** Sets a provider key through the setup window. In a cloud session the proxy swaps the placeholder for the real key. */
 async function saveProviderKey(provider, key) {
-  await wd.setup();
-  await wd.exec("const s = document.querySelector('[data-testid=key-provider]'); s.value = arguments[0]; s.dispatchEvent(new Event('change'))", [provider]);
+  await wd.setup("connections");
+  const card = `[data-testid=provider-card][data-provider=${provider}]`;
+  await wd.clickOn(`${card} [data-testid=key-edit]`);
   await wd.type(await wd.find("[data-testid=key-input]"), key);
   await wd.clickOn("[data-testid=key-save]");
-  await until(`key saved for ${provider}`, 20_000, () => wd.has(`[data-testid=key-saved][data-provider=${provider}]`));
+  await until(`key saved for ${provider}`, 20_000, async () => (await wd.text("#key-result")) === `Key saved for ${provider}.` && (await wd.has(`${card} [data-testid=key-saved]`)));
 }
 
 /** Pair a phone in the setup window: the LAN socket opens on the click, and the QR decodes to the URL shown. */
 async function pairPhone(label) {
-  await wd.setup();
+  await wd.setup("access");
   const workerd = () => {
     const g = healthy("workerd");
     return g && guarded(g.pid);
@@ -395,15 +397,18 @@ async function scenarioP() {
   await phone.getByTestId("pair-submit").waitFor({ timeout: 30_000 });
   const filled = await phone.getByTestId("pair-code").inputValue();
   expect("the Pair screen has the code filled in", filled.replace(/\D/g, "") === url.split("#pair=")[1].replace(/\D/g, ""), "differs");
-  await phone.getByTestId("pair-name").fill("phone").catch(() => {});
   await phone.getByTestId("pair-submit").click();
   await until("one phone device and one desktop, no viewer", 20_000, () => live("device").length === 1 && live("desktop").length === 1 && devices("viewer").length === 0);
-  await until("phone-paired in the setup window", 10_000, async () => (await wd.setup()) && wd.has("[data-testid=phone-paired]"));
+  await until("phone-paired in the setup window", 10_000, async () => (await wd.setup("access")) && wd.has("[data-testid=phone-paired]"));
   literals.phoneCookie = (await phoneCookie()).split("=")[1];
   const me = await asPhone("/api/me");
   const perms = [...(me.body?.permissions ?? [])].sort().join(",");
   expect("the phone lists all five permissions", me.status === 200 && perms === "act,approve,grant,read,settings", JSON.stringify(me.body));
   observe("p.phone_permissions", perms);
+  const mine = (await mainFetch("/api/me")).body;
+  expect("pairing a phone takes approve from the desktop, with no settings row written", settingsRow("approvals_from_phone_only") === null && JSON.stringify([...(mine?.permissions ?? [])].sort()) === '["act","read"]', JSON.stringify(mine));
+  await until("Settings says approvals are phone only", 30_000, async () => (await wd.setup("access")) && (await credentialBlock())?.approvals === "phone_only");
+  observe("p.approvals_default", "phone_only");
   // a machine enrolled with a Machine code from the phone's Settings.
   const code = await phoneMint("node");
   mkdirSync(dirs.n2, { recursive: true });
@@ -498,9 +503,14 @@ async function desktopCreateInWindow(harness, prompt, floor) {
   await wd.clickOn("[data-testid=new-task]");
   await until("the new-task sheet", 10_000, () => wd.has("[data-testid=new-task-sheet]"));
   await wd.type(await wd.find("[data-testid=prompt]"), prompt);
+  // A desktop task starts in a chosen project or, as here, in the practice workspace (the node's "scratch").
+  await until("the project choice", 30_000, () => wd.has("[data-testid=choose-project]:not([disabled])"));
+  await wd.clickOn("[data-testid=choose-project] option[value=practice]");
   const pick = async (group, value) => {
     const css = `[data-testid=${group}] [data-value="${value}"]`;
     await until(`${group} offers ${value}`, 30_000, () => wd.has(`${css}:not([disabled])`));
+    // At the desktop's width each picker's choices are a popover behind its trigger.
+    await wd.clickOn(group === "pick-model" ? "[data-testid=pick-model] > .picker-trigger" : `.task-picker:has(> [data-testid=${group}]) > .picker-trigger`);
     await wd.clickOn(css);
     await until(`${group} is ${value}`, 5_000, async () => (await wd.attr(css, "aria-checked")) === "true");
   };
@@ -745,7 +755,7 @@ async function scenarioA() {
 async function scenarioV() {
   // 1. shared screen: view only.
   const desktop1 = live("desktop")[0];
-  await wd.setup();
+  await wd.setup("access");
   await wd.clickOn("[data-testid=view-only-toggle]");
   await wd.clickOn("[data-testid=view-only-confirm]");
   await until("within 10 s the desktop row revoked and one viewer", 10_000, () => !live("desktop").length && devices("desktop").find((d) => d.device_id === desktop1.device_id)?.revoked_at && live("viewer").length === 1);
@@ -760,7 +770,7 @@ async function scenarioV() {
   observe("v.chosen", chosen.state);
   expect("the main window has no new-task in view only", !(await mainScreen()).newTask);
   // leaving it: NeedsCode, a desktop code from the phone's Settings, Full with a new desktop row.
-  await wd.setup();
+  await wd.setup("access");
   await wd.clickOn("[data-testid=view-only-toggle]");
   await settledCredential("NeedsCode after view only off", "needs_code", 15_000);
   await claimDesktopCode(await phoneMint("desktop"));
@@ -846,7 +856,8 @@ async function scenarioW() {
   const dr = {
     resize: (w, h) => wd.req("POST", wd.s("/window/rect"), { width: w, height: h, x: 0, y: 0 }),
     goto: async (path) => {
-      await wd.goto(path);
+      // Without a section the desktop's /settings goes straight on to native Settings (checked below).
+      await wd.goto(path === "/settings" ? "/settings#permissions" : path);
       await wd.exec(CSP_COUNTER);
     },
     run: (fn, arg) => wd.exec(`return (${fn.toString()})(arguments[0])`, [arg]),
@@ -861,7 +872,8 @@ async function scenarioW() {
   await until("the desktop's root screen", 10_000, () => wd.has("[data-testid=sessions]"));
   expect("the desktop app shows no Pair screen", !(await wd.has("[data-testid=pair]")));
   observe("w.not_in_desktop_app", Object.keys(NOT_IN_DESKTOP_APP).join(","));
-  expect("the desktop has its setup window", !!(await wd.setup()));
+  await wd.goto("/settings");
+  await until("the app's Settings link opens native Settings", 15_000, () => wd.has("[data-testid=setup][data-view=connections]"));
   observe("w.desktop_only", Object.keys(DESKTOP_ONLY).join(","));
   observe("w.skipped_by_data", ptotal.skipped + dtotal.skipped);
   // the window's limits.
@@ -941,7 +953,7 @@ async function scenarioR() {
   const epoch0 = desktopJson().pairing_epoch ?? 0;
   const phones = devices("device").map((d) => d.device_id);
   const desktops = devices("desktop").map((d) => d.device_id);
-  await wd.setup();
+  await wd.setup("access");
   await wd.clickOn("[data-testid=reset-pairing]");
   await wd.clickOn("[data-testid=reset-confirm]");
   await until("the epoch rose", 15_000, () => (desktopJson().pairing_epoch ?? 0) === epoch0 + 1);
@@ -956,7 +968,7 @@ async function scenarioR() {
   expect("the phone's next request is 401", me.status === 401, `${me.status}`);
   observe("r.phone_revoked", true);
   // "Revoke and make a new code": the setup window shows a fresh phone code and QR, or the Pair a phone button.
-  await until("the setup window offers Pair a phone again", 15_000, async () => (await wd.setup()) && !(await wd.has("[data-testid=phone-paired]")) && ((await wd.has("[data-testid=pair-phone]")) || ((await wd.has("[data-testid=phone-code]")) && (await wd.has("[data-testid=phone-qr] svg")))));
+  await until("the setup window offers Pair a phone again", 15_000, async () => (await wd.setup("access")) && !(await wd.has("[data-testid=phone-paired]")) && ((await wd.has("[data-testid=pair-phone]")) || ((await wd.has("[data-testid=phone-code]")) && (await wd.has("[data-testid=phone-qr] svg")))));
   observe("r.pair_offered", true);
 }
 

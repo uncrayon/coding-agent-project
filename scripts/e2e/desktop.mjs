@@ -281,11 +281,44 @@ export class WebDriver {
     }
     return null;
   }
-  setup() {
-    return this.window((u) => u.startsWith("tauri://") || u.includes("tauri.localhost"));
+  /**
+   * Since 07f49f7 the app has one window, which shows either the task app (`cp://`) or the bundled
+   * Settings page (`tauri://`). `setup` leaves it on Settings' `page` ("connections", "computer" or
+   * "access"), opened from the task app the way the PWA opens it.
+   */
+  setup(page) {
+    return this.show(`Settings ${page}`, async (at) => {
+      if (at.bundled) {
+        if (at.view === page) return true;
+        await this.exec("location.hash = arguments[0]", [page]);
+      } else if (at.task && at.ready) {
+        await this.pageFetch("/desktop/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ page }) });
+      }
+      return false;
+    });
   }
+  /** Leaves the window on the task app, left from Settings by its own "Back to tasks". */
   main() {
-    return this.window((u) => u.startsWith("cp://localhost"));
+    return this.show("the task app", async (at) => {
+      if (at.task) return at.ready;
+      // First run has no navigation; it is a view of the same page.
+      if (at.view === "onboarding") await this.exec("location.hash = 'connections'");
+      else if (at.bundled && at.view) await this.clickOn("[data-testid=open-main]");
+      return false;
+    });
+  }
+  /** Runs `step` on where the window is until it returns true. A script or click lost to a navigation is retried. */
+  async show(what, step) {
+    await this.window(() => true);
+    return until(what, 30_000, async () =>
+      step(
+        await this.exec(
+          "const bundled = location.protocol === 'tauri:' || location.hostname === 'tauri.localhost';" +
+            "return { bundled, task: location.protocol === 'cp:', view: document.querySelector('[data-testid=setup]')?.dataset.view ?? null," +
+            "ready: document.readyState === 'complete' && !!document.querySelector('#app > *') }",
+        ),
+      ),
+    );
   }
   /** In-app navigation of the PWA: a pushState and the popstate its router listens for. */
   async goto(path) {
@@ -492,10 +525,19 @@ export function desktopApp({ run, port, display, screen, nativePort, lan, env: e
       await wd.end();
       return left;
     },
-    /** Files under the app's home outside its own directories and those of the e2e's own keyring and desktop session. */
+    /**
+     * Files under the app's home outside its own directories, those of the e2e's own keyring and
+     * desktop session, the libraries' caches, and the two files the user's own Claude Code writes
+     * when the node asks it `claude auth status` (docs/CLAUDE-PLAN-LOGIN.md §7). Anything else
+     * under ~/.claude still counts.
+     */
     filesOutsideAppData(allowed = []) {
-      const ok = [DATA, join(HOME, ".cache", IDENT), join(HOME, ".cache/mesa_shader_cache"), join(HOME, ".cache/dconf"), join(HOME, ".local/share/mime"), ...allowed];
-      return sh("find", [HOME, "-type", "f"]).split("\n").filter(Boolean).filter((f) => !ok.some((a) => f.startsWith(`${a}/`)));
+      const ok = [DATA, join(HOME, ".cache", IDENT), join(HOME, ".cache/mesa_shader_cache"), join(HOME, ".cache/dconf"), join(HOME, ".cache/gstreamer-1.0"), join(HOME, ".local/share/mime"), ...allowed];
+      const claudeCli = [/^\.claude\.json$/, /^\.claude\/backups\/\.claude\.json\.backup\.\d+$/];
+      return sh("find", [HOME, "-type", "f"])
+        .split("\n")
+        .filter(Boolean)
+        .filter((f) => !ok.some((a) => f.startsWith(`${a}/`)) && !claudeCli.some((re) => re.test(f.slice(HOME.length + 1))));
     },
     /**
      * Files the app's user created in /tmp since `since`. The user's own Claude Code CLI keeps its

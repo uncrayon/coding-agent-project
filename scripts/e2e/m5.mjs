@@ -113,7 +113,7 @@ async function scenarioF() {
   const atHello = ["codex", "pi", "dsh"].filter((x) => firstHarnessSeen?.[x]?.state === "ready");
   observe("f.ready_at_hello", atHello.join(","));
   expect("warm start: codex, pi, dsh ready in the first projection row", atHello.length === 3, JSON.stringify(firstHarnessSeen));
-  await until("the setup window", 30_000, () => wd.setup());
+  await until("Settings, This computer", 30_000, () => wd.setup("computer"));
   await until("claude-missing with the install line and claude-code not_installed", 30_000, async () => (await wd.has("[data-testid=claude-missing]")) && (await wd.has("[data-testid=harness][data-id=claude-code][data-view=not_installed]")));
   observe("f.claude", "missing");
   await wd.shot("f-setup");
@@ -136,8 +136,9 @@ async function scenarioF() {
 
 let OR_KEY = process.env.OPENROUTER_API_KEY ?? "";
 async function saveKey(provider, key) {
-  await wd.setup();
-  await wd.exec("const s = document.querySelector('[data-testid=key-provider]'); s.value = arguments[0]; s.dispatchEvent(new Event('change'))", [provider]);
+  await wd.setup("connections");
+  const card = `[data-testid=provider-card][data-provider=${provider}]`;
+  await wd.click(await wd.find(`${card} [data-testid=key-edit]`));
   const seen = [];
   const poll = setInterval(() => {
     for (const p of pids()) {
@@ -147,7 +148,7 @@ async function saveKey(provider, key) {
   }, 5);
   await wd.type(await wd.find("[data-testid=key-input]"), key);
   await wd.click(await wd.find("[data-testid=key-save]"));
-  await until(`key saved for ${provider}`, 20_000, () => wd.has(`[data-testid=key-saved][data-provider=${provider}]`));
+  await until(`key saved for ${provider}`, 20_000, async () => (await wd.text("#key-result")) === `Key saved for ${provider}.` && (await wd.has(`${card} [data-testid=key-saved]`)));
   clearInterval(poll);
   for (const s of seen) expect("the secrets set child's environ and cmdline hold no key", ![...s.env, ...s.cmd].join("\n").includes(key));
   expect("the key field is empty after Save", (await wd.exec("return document.querySelector('[data-testid=key-input]').value")) === "");
@@ -195,7 +196,7 @@ async function scenarioK() {
 }
 
 async function pairPhone(label) {
-  await wd.setup();
+  await wd.setup("access");
   const before = healthy("workerd").pid;
   const clicked = await wd.has("[data-testid=pair-phone]");
   if (clicked) await wd.click(await wd.find("[data-testid=pair-phone]"));
@@ -225,7 +226,6 @@ async function scenarioP() {
   await phone.getByTestId("pair-submit").waitFor({ timeout: 30_000 });
   const filled = await phone.getByTestId("pair-code").inputValue();
   expect("the Pair screen has the code filled in", filled.replace(/\D/g, "") === url.split("#pair=")[1].replace(/\D/g, ""), filled);
-  await phone.getByTestId("pair-name").fill("phone").catch(() => {});
   await phone.getByTestId("pair-submit").click();
   await until("one phone and one viewer in UserDO", 20_000, () => live("device").length === 1 && live("viewer").length === 1);
   observe("p.phone_via", "lan");
@@ -234,7 +234,7 @@ async function scenarioP() {
   observe("p.viewer", 1);
   const st = await http(cpUrl(), "/api/pair/state");
   expect("pair state on loopback says paired", st.body?.phone === "paired", JSON.stringify(st.body));
-  await until("phone-paired in the setup window", 8_000, async () => (await wd.setup()) && wd.has("[data-testid=phone-paired]"));
+  await until("phone-paired in the setup window", 8_000, async () => (await wd.setup("access")) && wd.has("[data-testid=phone-paired]"));
   await until("the main window is in view mode", 15_000, async () => (await wd.main()) && wd.has("[data-scope=view]"));
   await wd.shot("p-main-view");
   await pshot(phone, dirs.screens, "p-phone");
@@ -337,7 +337,7 @@ async function scenarioS() {
   expect("the same node identity", identity(join(DATA, "node")).split(" ")[1] === ids.node);
   expect("no new node device", live("node").length === 1);
   await until("the same viewer (its cookie survived)", 30_000, () => live("viewer").length === viewers && wd.main().then(() => wd.has("[data-scope=view]")));
-  await wd.setup();
+  await wd.setup("computer");
   await until("claude-found and the SDK ready", 90_000, async () => (await wd.has("[data-testid=claude-found]")) && (await wd.has("[data-testid=claude-sdk][data-state=ready]")));
   const sdkPkg = JSON.parse(readFileSync(join(DATA, "harness/claude-code/node_modules/@anthropic-ai/claude-agent-sdk/package.json"), "utf8"));
   const bundle = JSON.parse(readFileSync(join(root, "apps/desktop/bundle.json"), "utf8"));
@@ -502,7 +502,7 @@ async function scenarioR() {
   const epoch0 = JSON.parse(readFileSync(join(DATA, "desktop.json"), "utf8")).pairing_epoch ?? 0;
   const sessions0 = sqlite(userDb(), "SELECT count(*) AS n FROM sessions")[0].n;
   const viewers0 = devices("viewer").map((d) => d.device_id);
-  await wd.setup();
+  await wd.setup("access");
   await wd.click(await wd.find("[data-testid=reset-pairing]"));
   await wd.click(await wd.find("[data-testid=reset-confirm]"));
   await until("desktop.json's epoch one higher", 10_000, () => JSON.parse(readFileSync(join(DATA, "desktop.json"), "utf8")).pairing_epoch === epoch0 + 1);
@@ -525,7 +525,6 @@ async function scenarioR() {
   await old.close();
   await phone.goto(url);
   await phone.getByTestId("pair-submit").waitFor({ timeout: 30_000 });
-  await phone.getByTestId("pair-name").fill("phone").catch(() => {});
   await phone.getByTestId("pair-submit").click();
   await until("the phone paired again", 20_000, () => live("device").length === 1);
   const list = (await asPhone("/api/sessions")).body ?? [];
