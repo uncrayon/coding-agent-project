@@ -418,8 +418,15 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let link = Link { coord: Some(coord), cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };
     eprintln!("serve: node {} connecting", store.node());
     let connector::Stop::Fatal(code) = connector::run_with(store, link, jobs, opts).await;
-    eprintln!("serve: stopped, control plane closed with {code}");
-    Ok(ExitCode::from(2))
+    // Only macOS has a guard to stop the harness groups once this process is gone.
+    tokio::task::spawn_blocking(|| alethio_node::process::kill_all(Duration::from_secs(2))).await?;
+    match code {
+        4001 => eprintln!("serve: the control plane refused this machine's token (it was probably removed). To add it again, run alethio-node enroll with a new code."),
+        _ => eprintln!("serve: stopped, control plane closed with {code}"),
+    }
+    // Returning would drop the runtime, which waits for a push that is still retrying, after
+    // `node.lock` is released.
+    std::process::exit(2)
 }
 
 fn identity_cmd(args: Args) -> Result<()> {

@@ -22,6 +22,8 @@ use crate::tokens::lock_recover;
 const PUSH_DEADLINE: Duration = Duration::from_secs(90);
 /// The waits between a checkpoint push's attempts, in seconds.
 const PUSH_BACKOFF: [u64; 4] = [2, 5, 15, 30];
+/// One stalled attempt must leave room for others inside [`PUSH_DEADLINE`].
+const PUSH_STALL: Duration = Duration::from_secs(25);
 
 /// Runs `attempt` until it succeeds, is refused, or the next wait would pass `deadline`.
 fn retrying<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
@@ -77,16 +79,24 @@ pub struct RepoProvider {
     /// Held while a session's branch is pushed, by ulid.
     pushing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     push_deadline: Duration,
+    /// How long one attempt of a push may take to connect, or move no byte, before it is given up.
+    push_stall: Duration,
 }
 
 impl RepoProvider {
     pub fn new(work_root: &Path, node: NodeId, up: GitUpstream, local: &str, redactor: Arc<Redactor>) -> Self {
-        RepoProvider { ws: Workspace::new(work_root, node), up, local: local.trim_end_matches('/').to_string(), redactor, sessions: Mutex::default(), unpushed: Mutex::default(), pushing: Mutex::default(), push_deadline: PUSH_DEADLINE }
+        RepoProvider { ws: Workspace::new(work_root, node), up, local: local.trim_end_matches('/').to_string(), redactor, sessions: Mutex::default(), unpushed: Mutex::default(), pushing: Mutex::default(), push_deadline: PUSH_DEADLINE, push_stall: PUSH_STALL }
     }
 
     /// Replaces the 90 s a push may take.
     pub fn with_push_deadline(mut self, deadline: Duration) -> Self {
         self.push_deadline = deadline;
+        self
+    }
+
+    /// Replaces the 25 s an attempt may stall, in whole seconds.
+    pub fn with_push_stall(mut self, stall: Duration) -> Self {
+        self.push_stall = stall;
         self
     }
 
@@ -127,9 +137,12 @@ impl RepoProvider {
         if let Some(key) = self.git().audit(wt)? {
             return Err(format!("git config sets {key}; refusing to push"));
         }
-        let env = self.up.env();
+        let mut env = self.up.env();
+        // A request below 1 byte/s for this long fails the attempt, as does (in `run_deadline`)
+        // a connection that takes this long to send one. A slow push that moves is not cut.
+        env.extend([("GIT_HTTP_LOW_SPEED_LIMIT".into(), "1".into()), ("GIT_HTTP_LOW_SPEED_TIME".into(), self.push_stall.as_secs().to_string())]);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        self.git().run_deadline(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("+{commit}:{git_ref}")], &env, deadline)?;
+        self.git().run_deadline(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("+{commit}:{git_ref}")], &env, deadline, self.push_stall)?;
         Ok(PushedRef { repo: repo.clone(), git_ref: GitRef::parse(git_ref)?, commit: Sha1::parse(commit)? })
     }
 

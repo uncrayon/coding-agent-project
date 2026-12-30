@@ -7,7 +7,7 @@ use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,8 @@ use common::{detached, temp_dir};
 struct Stack {
     url: String,
     token: String,
-    _child: Mutex<std::process::Child>,
+    /// The fixture, asked for sessions over its stdin and answering on its stdout.
+    child: Mutex<(std::process::Child, ChildStdin, std::io::BufReader<ChildStdout>)>,
 }
 
 /// A workerd serving the repos named in `repos`. It stops when its `Stack` drops or this process
@@ -39,10 +40,12 @@ fn start_stack(repos: &[&str]) -> Stack {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("node");
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let stdin = child.stdin.take().unwrap();
     let mut line = String::new();
-    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    out.read_line(&mut line).unwrap();
     let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("repo stack: {e}: {line:?}"));
-    Stack { url: v["url"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), _child: Mutex::new(child) }
+    Stack { url: v["url"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), child: Mutex::new((child, stdin, out)) }
 }
 
 /// One workerd for this file's tests, with repos `app`, `big` and `huge`, `app` seeded with a
@@ -63,6 +66,17 @@ fn stack() -> &'static Stack {
 }
 
 impl Stack {
+    /// The ulid of a new session on `repo`, placed on the node whose bearer is `token`: the only
+    /// pusher besides `import` the control plane serves that node on `repo`.
+    fn session(&self, repo: &str) -> String {
+        let mut child = self.child.lock().unwrap();
+        writeln!(child.1, "{repo}").unwrap();
+        let mut ulid = String::new();
+        child.2.read_line(&mut ulid).unwrap();
+        assert!(!ulid.is_empty(), "the repo stack made no session on {repo}");
+        ulid.trim().to_string()
+    }
+
     fn up(&self) -> GitUpstream {
         GitUpstream { current: Arc::new(Mutex::new(self.url.clone())), node_token: self.token.clone() }
     }
@@ -136,7 +150,7 @@ struct Session {
 
 impl Node {
     fn session(&self) -> Session {
-        let ulid = ulid::Ulid::generate().to_string();
+        let ulid = stack().session("app");
         let id = SessionId::parse(format!("session:{ulid}")).unwrap();
         let token = self.tokens.mint(Grant::gateway(id.clone(), HarnessId::parse("codex").unwrap(), "deepseek-flash".into()));
         let prepared = self.provider.prepare(&PrepareReq { repo: main_ref(), ulid: ulid.clone(), spawner: None }).unwrap();
@@ -169,7 +183,7 @@ impl Node {
     }
 
     fn end(&self, s: &Session) -> Option<Checkpoint> {
-        let end = TurnEnd { session: s.id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: main_ref(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec![], share: false };
+        let end = TurnEnd { session: s.id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: main_ref(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, generated: vec![], share: false };
         self.provider.checkpoint(&self.store, end).unwrap()
     }
 }
@@ -253,6 +267,16 @@ async fn git_from_a_detached_shell_of_the_session_is_accepted() {
     let (ok, out) = n.agent(&s, &s.token, &detached(&format!("git -c user.name=a -c user.email=a@a commit -q --allow-empty -m agent && git push -q origin HEAD:{r}")));
     assert!(ok, "{out}");
     assert_eq!(stack().tip("app", &r), Some(git(&s.prepared.worktree, &["rev-parse", "HEAD"])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_from_a_detached_shell_of_a_session_on_app_is_refused_on_another_repo() {
+    let n = node("repo-detached-other").await;
+    let s = n.session();
+    // The clone's helper answers only for its own origin, so this names it for `big`.
+    let helper = r#"!f() { test "$1" = get && printf "username=alethio\npassword=%s\n" "$ALETHIO_GIT_AUTH"; }; f"#;
+    let (ok, out) = n.agent(&s, &s.token, &detached(&format!("git -c credential.helper='{helper}' ls-remote {}/git/big", n.local)));
+    assert!(!ok && out.contains(&format!("this machine runs no session {} on repo big", s.ulid)), "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -764,6 +788,11 @@ async fn a_branch_amended_after_the_agent_pushed_it_is_still_pushed_at_the_end()
     assert_eq!(stack().tip("app", &branch_ref(&s)), Some(cp.commit));
 }
 
+/// The record of an `AGENTS.md` the compiler wrote as "generated".
+fn compiled_agents_md() -> Vec<(String, String)> {
+    vec![("AGENTS.md".into(), alethio_node::hub::trust::sha256_hex(b"generated"))]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_files_the_agent_committed_itself_do_not_return() {
     let n = node("return-generated").await;
@@ -772,7 +801,23 @@ async fn generated_files_the_agent_committed_itself_do_not_return() {
     n.commit_file(&s, "real.txt");
     n.work(&s, &["add", "AGENTS.md"]);
     n.work(&s, &["commit", "-q", "--no-verify", "-m", "swept in"]);
-    let end = TurnEnd { session: s.id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: main_ref(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec!["AGENTS.md".into()], share: false };
+    let end = TurnEnd { session: s.id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: main_ref(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, generated: compiled_agents_md(), share: false };
+    n.provider.checkpoint(&n.store, end).unwrap().expect("a checkpoint");
+    let files = pushed_files(&s);
+    assert!(files.contains(&"real.txt".into()) && !files.contains(&"AGENTS.md".into()), "{files:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generated_files_committed_and_then_left_behind_on_the_session_branch_do_not_return() {
+    let n = node("return-generated-switched").await;
+    let s = n.session();
+    std::fs::write(s.prepared.worktree.join("AGENTS.md"), "generated").unwrap();
+    n.work(&s, &["add", "AGENTS.md"]);
+    n.work(&s, &["commit", "-q", "--no-verify", "-m", "swept in"]);
+    n.commit_file(&s, "real.txt");
+    // main has neither file, so AGENTS.md is not there to be read until the node switches back.
+    n.work(&s, &["checkout", "-q", "main"]);
+    let end = TurnEnd { session: s.id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: main_ref(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, generated: compiled_agents_md(), share: false };
     n.provider.checkpoint(&n.store, end).unwrap().expect("a checkpoint");
     let files = pushed_files(&s);
     assert!(files.contains(&"real.txt".into()) && !files.contains(&"AGENTS.md".into()), "{files:?}");
@@ -847,6 +892,78 @@ async fn a_push_to_a_remote_that_never_answers_is_stopped_at_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert_eq!(cp.pushed, None);
     assert!(n.errors(&s)[0].contains("did not finish in time and was stopped"), "{:?}", n.errors(&s));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_whose_first_connection_is_never_answered_is_given_up_early_and_retried() {
+    first_connection_never_answered("http", "return-push-stalls").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_whose_first_tls_handshake_is_never_answered_is_given_up_early_and_retried() {
+    first_connection_never_answered("https", "return-push-tls-stalls").await;
+}
+
+async fn first_connection_never_answered(scheme: &str, name: &str) {
+    let mut n = node(name).await;
+    n.provider = n.provider.with_push_deadline(Duration::from_secs(30)).with_push_stall(Duration::from_secs(2));
+    let s = n.session();
+    std::fs::write(s.prepared.worktree.join("x.txt"), "x\n").unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    *n.up.current.lock().unwrap() = format!("{scheme}://{}", silent.local_addr().unwrap());
+    let (current, url) = (n.up.current.clone(), stack().url.clone());
+    // Holds the first connection open, unanswered, while the remote comes back at its own URL.
+    let held = std::thread::spawn(move || {
+        let (conn, _) = silent.accept().unwrap();
+        *current.lock().unwrap() = url;
+        conn
+    });
+    let started = Instant::now();
+    let cp = n.end(&s).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert_eq!(cp.pushed.map(|p| p.commit.to_string()), Some(cp.commit.clone()), "{:?}", n.errors(&s));
+    drop(held.join().unwrap());
+}
+
+/// A forwarder to the remote that hands its answers back a few bytes at a time.
+fn trickle(chunk: usize, pause: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let target = stack().url.strip_prefix("http://").unwrap().trim_end_matches('/');
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, mut server) = (client.unwrap(), TcpStream::connect(target).unwrap());
+            let (mut up_from, mut up_to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut up_from, &mut up_to);
+                let _ = up_to.shutdown(Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let mut buf = vec![0; chunk];
+                while let Ok(n @ 1..) = server.read(&mut buf) {
+                    if client.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(pause);
+                }
+                let _ = client.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_push_that_keeps_moving_outlasts_the_stall_limit() {
+    let mut n = node("return-push-slow").await;
+    n.provider = n.provider.with_push_stall(Duration::from_secs(2));
+    let s = n.session();
+    let tip = n.commit_file(&s, "a.txt");
+    *n.up.current.lock().unwrap() = trickle(16, Duration::from_millis(250));
+    let started = Instant::now();
+    assert_eq!(repush(&n, &s.ulid), None);
+    assert!(started.elapsed() > Duration::from_secs(4), "the push was not slow: {:?}", started.elapsed());
+    assert_eq!(stack().tip("app", &branch_ref(&s)), Some(tip));
 }
 
 #[tokio::test(flavor = "multi_thread")]

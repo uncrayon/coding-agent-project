@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::App;
 use crate::credential::Held;
@@ -54,6 +55,21 @@ fn sources(resources: &std::path::Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     (worker.is_file() && image.join("Dockerfile").is_file()).then_some((worker, image, wrangler))
 }
 
+/// Removes the node of each machine in `status` (read before the teardown, which forgets them),
+/// whether or not the teardown worked: a machine the user removed keeps no token. The ones
+/// `remove` could not remove are named in the answer.
+fn remove_machines(status: &Value, torn_down: Result<Value, String>, remove: impl Fn(&str) -> Result<(), String>) -> Result<Value, String> {
+    let left: Vec<&str> = status["machines"].as_array().into_iter().flatten().filter(|m| m["node"].as_str().is_some_and(|node| remove(node).is_err())).filter_map(|m| m["name"].as_str()).collect();
+    match torn_down {
+        Ok(mut v) => {
+            v["not_removed"] = left.into();
+            Ok(v)
+        }
+        Err(e) if left.is_empty() => Err(e),
+        Err(e) => Err(format!("{e}\nCould not remove {} from your machines; remove it in Machines.", left.join(", "))),
+    }
+}
+
 impl App {
     fn cf(&self, args: &[&str], stdin: Option<&str>, tools: bool) -> Result<serde_json::Value, String> {
         let mut c = Command::new(&self.paths.alethio_node);
@@ -77,6 +93,12 @@ impl App {
             (true, Some(l)) => serde_json::from_str(&l).map_err(|e| e.to_string()),
             _ => Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("the node gave no answer").trim_start_matches("alethio-node: ").chars().take(400).collect()),
         }
+    }
+
+    /// Removes one of this control plane's machines, with this computer's credential.
+    fn remove_node(&self, node: &str) -> Result<(), String> {
+        let Held::Desktop(credential) = self.held() else { return Err("Full control is needed on this computer to remove a machine.".into()) };
+        crate::cp::remove_node(&self.http, &self.target(), &credential, node)
     }
 
     /// One node pairing code from the control plane, minted with this computer's credential.
@@ -136,8 +158,10 @@ impl App {
             }
             CloudflareRequest::Machine { n, on } => self.cf(&["machine", if on { "on" } else { "off" }, &n.to_string()], None, false),
             CloudflareRequest::Teardown {} => {
+                let status = self.cf(&["status"], None, false)?;
                 let wrangler = sources(&self.opts.resources).map(|s| s.2).unwrap_or_else(|| PathBuf::from("wrangler"));
-                self.cf(&["teardown", "--wrangler", &wrangler.display().to_string()], None, true)
+                let torn_down = self.cf(&["teardown", "--wrangler", &wrangler.display().to_string()], None, true);
+                remove_machines(&status, torn_down, |node| self.remove_node(node))
             }
         }
     }
@@ -152,6 +176,29 @@ mod tests {
         assert!(dashboard_url_allowed("https://dash.cloudflare.com/?to=/:account/api-tokens&name=Fixture%20compute"));
         for bad in ["http://dash.cloudflare.com/", "https://dash.cloudflare.com.evil.example/", "https://evil.example/https://dash.cloudflare.com/", "https://dash.cloudflare.com:8443/", "https://u@dash.cloudflare.com/", "https://cloudflare.com/", "javascript:alert(1)", ""] {
             assert!(!dashboard_url_allowed(bad), "{bad}");
+        }
+    }
+
+    fn two_machines() -> Value {
+        serde_json::json!({ "machines": [{ "n": 1, "node": "node:A", "name": "Cloudflare 1" }, { "n": 2, "node": "node:B", "name": "Cloudflare 2" }] })
+    }
+
+    #[test]
+    fn a_teardown_removes_every_machine_even_when_the_cli_failed_and_names_the_ones_left() {
+        for cli in [Ok(serde_json::json!({ "removed": [] })), Err("wrangler delete failed".to_string())] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let all = remove_machines(&two_machines(), cli.clone(), |node| {
+                asked.borrow_mut().push(node.to_string());
+                Ok(())
+            });
+            assert_eq!(*asked.borrow(), ["node:A", "node:B"], "{cli:?}");
+            assert_eq!(all, cli.clone().map(|_| serde_json::json!({ "removed": [], "not_removed": [] })));
+
+            let one = remove_machines(&two_machines(), cli.clone(), |node| if node == "node:A" { Err("refused".into()) } else { Ok(()) });
+            match cli {
+                Ok(_) => assert_eq!(one.unwrap()["not_removed"], serde_json::json!(["Cloudflare 1"])),
+                Err(e) => assert_eq!(one.unwrap_err(), format!("{e}\nCould not remove Cloudflare 1 from your machines; remove it in Machines.")),
+            }
         }
     }
 

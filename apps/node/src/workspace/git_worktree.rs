@@ -6,6 +6,7 @@ use std::process::Command;
 
 use alethio_protocol::*;
 
+use crate::hub::trust::sha256_hex;
 use super::{Git, Prepared, TurnEnd, branch_name, finish, state_name, trailer_args, trailer_value};
 use crate::outbox::{Draft, PendingCheckpoint, Store};
 
@@ -197,12 +198,6 @@ impl Workspace {
         if publish.is_some() && !wt.exists() {
             return give_up("the working copy is gone; nothing was returned".into());
         }
-        let dirty = wt.exists()
-            && self
-                .git
-                .run(&wt, &["status", "--porcelain", "-uall", "--ignore-submodules=all"])?
-                .lines()
-                .any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
         let branch = branch_name(ulid);
         let last = store.session(&end.session).map_err(|e| e.to_string())?.and_then(|r| r.last_checkpoint);
         let mut moved = false;
@@ -212,6 +207,14 @@ impl Workspace {
             }
             moved = last.as_deref().is_some_and(|l| self.git.run(&wt, &["rev-parse", "HEAD"]).is_ok_and(|head| head != l));
         }
+        // Read on the HEAD that is returned: a switch of branches can bring generated files back.
+        let unchanged: Vec<&str> = end.generated.iter().filter(|(p, sha)| std::fs::read(wt.join(p)).is_ok_and(|b| &sha256_hex(&b) == sha)).map(|(p, _)| p.as_str()).collect();
+        let dirty = wt.exists()
+            && self
+                .git
+                .run(&wt, &["status", "--porcelain", "-uall", "--ignore-submodules=all"])?
+                .lines()
+                .any(|l| !unchanged.iter().any(|g| l.get(3..) == Some(g)));
         // Read against the HEAD that is returned: a merge the agent left open is completed by the
         // checkpoint commit, which then holds the merged branch.
         let stray_notes = || -> Result<Vec<String>, String> {
@@ -242,9 +245,9 @@ impl Workspace {
         let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
         add.extend(self.gitlink_excludes(&wt, &[])?);
         self.git.run(&wt, &add.iter().map(String::as_str).collect::<Vec<_>>())?;
-        if !end.unchanged_generated.is_empty() {
+        if !unchanged.is_empty() {
             let mut args = vec!["rm", "-q", "--cached", "--ignore-unmatch", "--"];
-            args.extend(end.unchanged_generated.iter().map(String::as_str));
+            args.extend(&unchanged);
             self.git.run(&wt, &args)?;
         }
         let message = format!("Checkpoint {}", end.session);
@@ -502,7 +505,7 @@ mod tests {
             self.dir.join("work/repos/scratch")
         }
         fn end(&self) {
-            let end = TurnEnd { session: self.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec![], share: false };
+            let end = TurnEnd { session: self.session.clone(), harness: HarnessId::parse("claude-code").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, generated: vec![], share: false };
             self.ws.end_turn(&self.store, end).unwrap();
         }
         fn events(&self) -> Vec<NodeEvent> {
@@ -1008,7 +1011,7 @@ mod tests {
                 stop_reason: Some("end_turn".into()),
                 models: None,
                 share: false,
-                unchanged_generated: vec![],
+                generated: vec![],
             };
             t.ws.end_turn(&t.store, end).unwrap();
             let events = t.events();
@@ -1085,7 +1088,7 @@ mod tests {
 mod generated_tests {
     use super::*;
 
-    fn end(session: &SessionId, repo: RepoRef, models: Option<&str>, unchanged: Vec<String>) -> TurnEnd {
+    fn end(session: &SessionId, repo: RepoRef, models: Option<&str>, generated: &[(&str, &str)]) -> TurnEnd {
         TurnEnd {
             session: session.clone(),
             harness: HarnessId::parse("codex").unwrap(),
@@ -1094,7 +1097,7 @@ mod generated_tests {
             state: StatusState::Done,
             stop_reason: Some("end_turn".into()),
             models: models.map(str::to_string),
-            unchanged_generated: unchanged,
+            generated: generated.iter().map(|(p, content)| (p.to_string(), sha256_hex(content.as_bytes()))).collect(),
             share: false,
         }
     }
@@ -1119,7 +1122,7 @@ mod generated_tests {
         let (_d, ws, store, session, repo, wt) = setup();
         std::fs::create_dir_all(wt.join(".agents/skills/stamp")).unwrap();
         std::fs::write(wt.join(".agents/skills/stamp/SKILL.md"), "gen").unwrap();
-        ws.end_turn(&store, end(&session, repo.clone(), None, vec![".agents/skills/stamp/SKILL.md".into()])).unwrap();
+        ws.end_turn(&store, end(&session, repo.clone(), None, &[(".agents/skills/stamp/SKILL.md", "gen")])).unwrap();
         let events = store.events(&session).unwrap();
         assert!(matches!(events[0].body, EventBody::Status(_)), "only generated files: not dirty, no checkpoint");
         std::fs::write(wt.join("stamped.txt"), "T-1 word").unwrap();
@@ -1127,7 +1130,7 @@ mod generated_tests {
         std::fs::create_dir_all(wt2.join(".agents/skills/stamp")).unwrap();
         std::fs::write(wt2.join(".agents/skills/stamp/SKILL.md"), "gen").unwrap();
         std::fs::write(wt2.join("stamped.txt"), "T-1 word").unwrap();
-        ws2.end_turn(&store2, end(&session2, repo2, Some("deepseek-flash,deepseek\nx"), vec![".agents/skills/stamp/SKILL.md".into()])).unwrap();
+        ws2.end_turn(&store2, end(&session2, repo2, Some("deepseek-flash,deepseek\nx"), &[(".agents/skills/stamp/SKILL.md", "gen")])).unwrap();
         let files = ws2.git().run(&wt2, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
         assert_eq!(files, "stamped.txt");
         let models = ws2.git().run(&wt2, &["log", "-1", "--format=%(trailers:key=Models,valueonly)", "HEAD"]).unwrap();
@@ -1140,7 +1143,7 @@ mod generated_tests {
         let (_d, ws, store, session, repo, wt) = setup();
         std::fs::create_dir_all(wt.join(".agents/skills/stamp")).unwrap();
         std::fs::write(wt.join(".agents/skills/stamp/SKILL.md"), "edited by the agent").unwrap();
-        ws.end_turn(&store, end(&session, repo, None, vec![])).unwrap();
+        ws.end_turn(&store, end(&session, repo, None, &[(".agents/skills/stamp/SKILL.md", "gen")])).unwrap();
         let files = ws.git().run(&wt, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
         assert_eq!(files, ".agents/skills/stamp/SKILL.md");
     }

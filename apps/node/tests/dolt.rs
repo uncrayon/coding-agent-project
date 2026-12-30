@@ -91,7 +91,7 @@ impl Rig {
     }
 
     fn end(&self, session: &SessionId) -> Option<Checkpoint> {
-        let end = TurnEnd { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, unchanged_generated: vec![], share: false };
+        let end = TurnEnd { session: session.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: self.repo(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, generated: vec![], share: false };
         self.provider.checkpoint(&self.store, end).unwrap()
     }
 }

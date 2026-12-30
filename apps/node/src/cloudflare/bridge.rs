@@ -341,16 +341,24 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         self.streams.insert(id, Stream::Ws(tx));
         let url = format!("{}{}", ws_url(self.cp_url.trim_end_matches('/')), open.path);
-        tokio::spawn(pump(url, token, self.env.clone(), id, machine, rx, out.clone(), self.activity.clone()));
+        tokio::spawn(pump(self.store.clone(), url, token, self.env.clone(), id, machine, rx, out.clone(), self.activity.clone()));
     }
+}
+
+/// The control plane refused the machine's token, so it was removed there. Left on, the bridge
+/// would restart its container, and bill for it, for as long as `serve` runs.
+fn removed(store: &CfStore, machine: u8) {
+    eprintln!("cloudflare bridge: machine {machine} off (removed)");
+    let _ = store.set_machine(machine, false, Some("removed"));
 }
 
 /// One container socket ↔ one local control plane socket.
 #[allow(clippy::too_many_arguments)]
-async fn pump(url: String, token: String, env: proxy::Env, id: u32, machine: u8, mut from_relay: mpsc::UnboundedReceiver<Message>, out: mpsc::UnboundedSender<Vec<u8>>, activity: Arc<Mutex<HashMap<u8, Instant>>>) {
+async fn pump(store: Arc<CfStore>, url: String, token: String, env: proxy::Env, id: u32, machine: u8, mut from_relay: mpsc::UnboundedReceiver<Message>, out: mpsc::UnboundedSender<Vec<u8>>, activity: Arc<Mutex<HashMap<u8, Instant>>>) {
     let ws = match proxy::dial(&url, &token, &env).await {
         Ok(ws) => ws,
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401 => {
+            removed(&store, machine);
             let _ = out.send(frames::close(id, 4001, "unauthorized"));
             return;
         }
@@ -376,7 +384,7 @@ async fn pump(url: String, token: String, env: proxy::Env, id: u32, machine: u8,
             m = source.next() => match m {
                 Some(Ok(m @ Message::Text(_))) => { touch(&m); let _ = out.send(frames::encode(frames::WS_TEXT, id, m.into_text().unwrap_or_default().as_bytes())); }
                 Some(Ok(Message::Binary(b))) => { activity.lock().unwrap().insert(machine, Instant::now()); let _ = out.send(frames::encode(frames::WS_BINARY, id, &b)); }
-                Some(Ok(Message::Close(c))) => { let (code, reason) = c.map_or((1000, String::new()), |c| (u16::from(c.code), c.reason.to_string())); let _ = out.send(frames::close(id, code, &reason)); return; }
+                Some(Ok(Message::Close(c))) => { let (code, reason) = c.map_or((1000, String::new()), |c| (u16::from(c.code), c.reason.to_string())); if code == 4001 { removed(&store, machine); } let _ = out.send(frames::close(id, code, &reason)); return; }
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => break,
             },
@@ -428,6 +436,45 @@ mod tests {
 
     fn seen(running: bool, activity_min: u64, renew_s: u64) -> Seen {
         Seen { running, since_activity: Duration::from_secs(activity_min * 60), since_renew: Duration::from_secs(renew_s) }
+    }
+
+    /// A control plane that answers the machine's dial with 401, or takes it and closes 4001.
+    async fn refusing_cp(at_dial: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/node/connect", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if at_dial {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let _ = stream.read(&mut [0; 4096]).await;
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+            } else {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.close(Some(CloseFrame { code: CloseCode::from(4001), reason: "machine removed".into() })).await;
+                while ws.next().await.is_some() {}
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_machine_the_control_plane_refuses_is_turned_off_as_removed_and_never_started_again() {
+        for at_dial in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(CfStore::new(&dir.path().join("node.sqlite"), Arc::new(super::super::keychain::MemoryKeys::default())));
+            store.connect(&super::super::store::Account { id: "0".repeat(32), name: "T".into(), connected_at: "2026-11-28T00:00:00Z".into() }, "token").unwrap();
+            store.set_relay(&super::super::store::Relay { worker: "w".into(), url: "http://127.0.0.1:1".into(), image: "i".into() }, "secret", &[m(1, true)]).unwrap();
+            let url = refusing_cp(at_dial).await;
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let (out, mut sent) = mpsc::unbounded_channel();
+            pump(store.clone(), url, "t1".into(), Arc::new(|_| None), 7, 1, rx, out, Arc::default()).await;
+
+            let st = store.status().unwrap();
+            assert_eq!((st.machines[0].on, st.machines[0].off_reason.as_deref()), (false, Some("removed")), "at_dial: {at_dial}");
+            assert_eq!(decide(&st.machines, &st.limits, 0, &HashMap::new()), vec![], "at_dial: {at_dial}");
+            let closes: Vec<u16> = std::iter::from_fn(|| sent.try_recv().ok()).filter_map(|b| frames::decode(&b).filter(|f| f.kind == frames::WS_CLOSE).map(|f| frames::close_of(&f).0)).collect();
+            assert_eq!(closes, [4001], "the container's node is still told, at_dial: {at_dial}");
+        }
     }
 
     #[test]
