@@ -4,9 +4,9 @@
 import type { ForkRef, HarnessId, NodeCapabilities, NodeId, SessionId, WorkspaceInfo } from "@alethio/protocol";
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
+import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
 import { place, type Need, type NodeRow } from "../src/placement.ts";
-import { claimNode, events, paired, stack, until, type Paired, type Stack } from "./lib.ts";
+import { claimNode, events, paired, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
 
 const LIMITS = {
   budget: { tokens: null, nanousd: 50_000_000, wall_ms: 3_600_000 },
@@ -101,6 +101,7 @@ describe("placement and nodes on workerd", () => {
   let s: Stack;
   let p: Paired;
   const fakes: FakeNode[] = [];
+  let n2Token: string;
   const nodes: Record<string, NodeId> = {};
 
   async function enroll(name: string): Promise<{ node: NodeId; token: string }> {
@@ -113,12 +114,15 @@ describe("placement and nodes on workerd", () => {
 
   async function connect(node: NodeId, token: string, name: string, c: NodeCapabilities): Promise<FakeNode> {
     const f = await FakeNode.connect(s.url, token, node);
+    // A node that reconnects after a control-plane restart goes on from its own sequence numbers.
+    const before = fakes.findLast((x) => x.node === node);
+    if (before) f["nodeSeq"] = before["nodeSeq"];
     await f.hello(name, c);
     fakes.push(f);
     return f;
   }
 
-  const fake = (name: string) => fakes.find((f) => f.node === nodes[name])!;
+  const fake = (name: string) => fakes.findLast((f) => f.node === nodes[name])!;
 
   async function create(body: Record<string, unknown>) {
     return s.api("/api/sessions", {
@@ -154,6 +158,7 @@ describe("placement and nodes on workerd", () => {
     const n2 = await enroll("n2");
     const n3 = await enroll("n3");
     nodes.n2 = n2.node;
+    n2Token = n2.token;
     nodes.n3 = n3.node;
     await connect(nodes.n1, p.token, "laptop", caps(["claude-code", "dsh"]));
     await connect(n2.node, n2.token, "n2", caps(["claude-code", "codex"]));
@@ -278,4 +283,202 @@ describe("placement and nodes on workerd", () => {
     const n4 = view.find((n) => n.name === "n4")!;
     assert.deepEqual([n4.online, n4.cp, n4.agents], [false, null, []]);
   });
+
+  // ---------- returning work (docs/REMOTE-MACHINES-PLAN.md §1.1) ----------
+
+  const COMMIT = "89abcdef0123456789abcdef0123456789abcdef";
+  const ulidOf = (x: string) => x.slice(x.indexOf(":") + 1);
+  const status = (state: string, extra: object = {}): Draft => ({ type: "status", payload: { state, ...extra } });
+  const answer = (text: string): Draft => ({ type: "result", payload: { turn: 1, text, stop_reason: "end_turn", checks: [] } });
+  const failure = (message: string): Draft => ({ type: "error", payload: { where: "workspace", message, raw: null } });
+  const checkpoint = (child: SessionId, pushed: boolean): Draft => {
+    const branch = `alethio/${ulidOf(child)}`;
+    return {
+      type: "workspace",
+      payload: {
+        op: "checkpoint",
+        node: nodes.n2,
+        repo: { provider: "remote", repo: "app", base: BASE },
+        branch,
+        commit: COMMIT,
+        parent: BASE,
+        files_changed: 1,
+        agent_commits: 0,
+        trailers: { agent_session: child, causation_id: "cp/x", harness: "codex", model: "deepseek-flash" },
+        ...(pushed ? { pushed: { repo: "app", ref: `refs/heads/${branch}`, commit: COMMIT } } : {}),
+      },
+    } as Draft;
+  };
+
+  const lead = () => root({ node: nodes.n1, nodes: "any", repo: { provider: "remote", repo: "app", base: "refs/heads/main" } }, "n1");
+
+  /** A repo-backed child of `parent` on n2, started. */
+  async function child(parent: SessionId, name: string, on = "n1", extra: Record<string, unknown> = {}) {
+    const reply = await fake(on).coord(parent, "agents__spawn", spawnArgs(name, { node: "n2", ...extra }), undefined, 30_000, FORK);
+    assert.equal(reply.ok, true, reply.text);
+    const session = (reply.data as { session: SessionId }).session;
+    const job = await fake("n2").job(session);
+    fake("n2").ack(job);
+    await fake("n2").emit(session, [status("starting"), status("running", { turn: 1 })]);
+    return { session, reply, start: job.body as { kind: "start_session"; prompt: string } };
+  }
+
+  /** The child answers and idles; the close job shows SwarmDO has given its verdict. */
+  async function accepted(session: SessionId, text = "KDONE") {
+    await fake("n2").emit(session, [answer(text), status("idle", { turn: 1 })]);
+    const close = await fake("n2").job(session);
+    fake("n2").ack(close);
+    assert.equal(close.body.kind, "close");
+  }
+
+  const wait = (parent: SessionId, name: string, timeout_ms = 20_000, on = "n1") => fake(on).coord(parent, "agents__wait", { agents: [name], timeout_ms });
+
+  test("return: a remote child's result waits for its session to end, then names the branch, commit and command", async () => {
+    const r = await lead();
+    const kid = await child(r, "kid");
+    const branch = `alethio/${ulidOf(kid.session)}`;
+    assert.ok(kid.reply.text.includes(`on n2 as session ${kid.session}. Its work will be on branch ${branch}.`), kid.reply.text);
+    assert.deepEqual([(kid.reply.data as { node: string }).node, (kid.reply.data as { branch: string }).branch], [nodes.n2, branch]);
+    assert.ok(kid.start.prompt.includes(`Alethio commits it on branch ${branch}`), kid.start.prompt);
+    await accepted(kid.session);
+    const early = await wait(r, "kid", 300);
+    assert.match(early.text, /still pending: kid/);
+    const held = wait(r, "kid");
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done", { stop_reason: "end_turn" })]);
+    const w = await held;
+    assert.ok(w.text.includes(`verdict accept_unchecked after 0 send-back(s)\nwork returned: branch ${branch}, commit ${COMMIT}. Get it with: git fetch origin ${branch} && git merge ${COMMIT}\nresult:\nKDONE`), w.text);
+    assert.deepEqual((w.data as { finished: { work: unknown }[] }).finished[0]!.work, { branch, commit: COMMIT, returned: true, note: null });
+    await fake("n2").emit(kid.session, [failure("a late recovery report"), checkpoint(kid.session, false)]);
+    await until("the late events are folded", async () => (await events(s, p, kid.session)).some((e) => e.type === "workspace" && !e.payload.pushed));
+    await sleep(300);
+    const after = await fake("n1").coord(r, "agents__status", { agents: ["kid"] });
+    assert.ok(after.text.includes("work returned:") && !after.text.includes("late recovery"), after.text);
+  });
+
+  const outcomes: [string, (c: SessionId) => Draft[], RegExp, RegExp?][] = [
+    ["a failed push", (c) => [failure("push of alethio/x failed: refused"), checkpoint(c, false), status("done")], /work not returned: push of alethio\/x failed: refused\. Commit 89abcdef0123456789abcdef0123456789abcdef is only on machine node:/],
+    ["a commit nobody pushed", (c) => [checkpoint(c, false), status("done")], /work not returned: its machine did not push it\. Commit 89abcdef/],
+    ["a note beside pushed work", (c) => [failure("branch feature also has commits that are not on alethio/x; they stayed on its machine"), checkpoint(c, true), status("done")], /work returned: [^\n]*\nnote: branch feature also has commits/],
+    ["nothing reported", () => [status("done")], /no work returned: its machine reported no changes/, /work not returned/],
+    ["a crashed session", () => [status("failed", { detail: "node restarted before checkpoint" })], /verdict failed[^\n]*\nwork not returned: node restarted before checkpoint/, /no work returned/],
+    ["a failure without a detail", () => [status("failed")], /verdict failed[^\n]*\nwork not returned: the session failed/, /no work returned/],
+  ];
+  for (const [i, [what, ending, expected, never]] of outcomes.entries()) {
+    test(`return: the reply of a held wait states ${what}`, async () => {
+      const r = await lead();
+      const kid = await child(r, `out${i}`);
+      const held = wait(r, `out${i}`);
+      await fake("n2").emit(kid.session, [answer("KDONE"), ...ending(kid.session)]);
+      const w = await held;
+      assert.match(w.text, expected);
+      if (never) assert.doesNotMatch(w.text, never);
+    });
+  }
+
+  test("return: an idle parent is woken only after the child ends, with the work line, and a later wait does not repeat it", async () => {
+    const r = await lead();
+    const kid = await child(r, "solo");
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    await accepted(kid.session);
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done")]);
+    const wake = await fake("n1").job(r);
+    fake("n1").ack(wake);
+    assert.ok(wake.body.kind === "prompt" && wake.body.text.includes("work returned: branch alethio/"), JSON.stringify(wake.body));
+    await sleep(300);
+    const log = await events(s, p, r);
+    assert.deepEqual([log.filter((e) => e.type === "prompt" && e.payload.origin?.kind === "wake").length, log.filter((e) => e.type === "close_request").length], [1, 0]);
+    await fake("n1").emit(r, [status("running", { turn: 2 })]);
+    await wait(r, "solo");
+    const inbox = await fake("n1").coord(r, "agents__inbox", {});
+    assert.equal(inbox.text, "no messages");
+  });
+
+  test("return: a cancelled remote child counts as finished at once, and its work line follows", async () => {
+    const r = await lead();
+    const kid = await child(r, "stopped");
+    assert.equal((await fake("n1").coord(r, "agents__cancel", { agent: "stopped" })).ok, true);
+    const now = await wait(r, "stopped");
+    assert.match(now.text, /work not returned yet: the session is still closing/);
+    const close = await fake("n2").job(kid.session);
+    fake("n2").ack(close);
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("cancelled")]);
+    await until("the final report", async () => (await events(s, p, r)).some((e) => e.type === "spawn"));
+    const inbox = await until("the work line", async () => {
+      const x = await fake("n1").coord(r, "agents__inbox", {});
+      return x.text.includes("work returned: branch alethio/") ? x : null;
+    });
+    assert.ok(inbox);
+  });
+
+  test("return: a mid-level agent that did not wait reads its remote child's report before it is judged", async () => {
+    const r = await lead();
+    const mid = await child(r, "mid");
+    const leaf = await child(mid.session, "leaf", "n2");
+    await fake("n2").emit(mid.session, [answer("started leaf"), status("idle", { turn: 1 })]);
+    await until("mid idle", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === "mid")?.state === "idle");
+    await accepted(leaf.session, "LEAF");
+    await fake("n2").emit(leaf.session, [checkpoint(leaf.session, true), status("done")]);
+    const next = await fake("n2").job(mid.session);
+    fake("n2").ack(next);
+    assert.ok(next.body.kind === "prompt" && next.body.text.includes(`work returned: branch alethio/${ulidOf(leaf.session)}`), JSON.stringify(next.body));
+  });
+
+  /** Ages an agent's last event, as a long quiet stretch would, across a restart of the control plane. */
+  async function age(name: string, root: SessionId, ms: number): Promise<void> {
+    await s.wd.kill();
+    writeSqlite(s.data, "SwarmDO", [`UPDATE agents SET last_progress_at = last_progress_at - ${ms} WHERE name = '${name}'`], `SELECT 1 FROM agents WHERE session = '${root}'`);
+    await s.restart();
+    await connect(nodes.n1!, p.token, "laptop", caps(["claude-code", "dsh"]));
+    await connect(nodes.n2!, n2Token, "n2", caps(["claude-code", "codex"]));
+  }
+
+  test("return: a silent machine is reported after 120 s, and its late work is reported again", async () => {
+    const r = await lead();
+    const kid = await child(r, "quiet");
+    await accepted(kid.session);
+    await age("quiet", r, 121_000);
+    const w = await wait(r, "quiet");
+    assert.match(w.text, /work not returned: its machine has not confirmed the end of the session\. Check again with agents__status/);
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done")]);
+    const inbox = await until("the second report", async () => {
+      const x = await fake("n1").coord(r, "agents__inbox", {});
+      return x.text.includes("work returned: branch alethio/") ? x : null;
+    });
+    assert.ok(inbox);
+  });
+
+  test("return: the 120 s are counted from the close, not from the child's last event", async () => {
+    const r = await lead();
+    const mid = await child(r, "slow");
+    const reply = await fake("n2").coord(mid.session, "agents__spawn", spawnArgs("helper", { workspace: "share" }));
+    assert.equal(reply.ok, true, reply.text);
+    const helper = (reply.data as { session: SessionId }).session;
+    const job = await fake("n2").job(helper);
+    fake("n2").ack(job);
+    await fake("n2").emit(helper, [status("starting"), status("running", { turn: 1 })]);
+    await fake("n2").emit(mid.session, [answer("done"), status("idle", { turn: 1 })]);
+    await until("slow idle", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === "slow")?.state === "idle");
+    await age("slow", r, 600_000);
+    // The helper's end is what concludes `slow`: none of its own events arrive.
+    await fake("n2").emit(helper, [answer("done"), status("idle", { turn: 1 })]);
+    const next = await fake("n2").job(mid.session);
+    fake("n2").ack(next);
+    const w = await wait(r, "slow", 8_000);
+    assert.match(w.text, /still pending: slow/);
+  });
+
+  test("return: an upgraded tree reads its finished children as finished", async () => {
+    const r = await lead();
+    const kid = await child(r, "old");
+    await accepted(kid.session);
+    await s.wd.kill();
+    const version = s.sql("SwarmDO" as never, "SELECT value FROM meta WHERE key = 'schema_version'")[0] as { value: string };
+    writeSqlite(s.data, "SwarmDO", ["ALTER TABLE agents DROP COLUMN work", "ALTER TABLE agents DROP COLUMN returned", `UPDATE meta SET value = '${Number(version.value) - 1}' WHERE key = 'schema_version'`], `SELECT 1 FROM agents WHERE session = '${r}'`);
+    await s.restart();
+    await connect(nodes.n1!, p.token, "laptop", caps(["claude-code", "dsh"]));
+    const w = await wait(r, "old", 2_000);
+    assert.match(w.text, /verdict accept/);
+    assert.doesNotMatch(w.text, /still pending/);
+  });
+
 });

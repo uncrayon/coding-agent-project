@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
 import { ulid } from "../src/util.ts";
-import { events, paired, stack, until, type Paired, type Stack } from "./lib.ts";
+import { events, paired, sleep, stack, until, type Paired, type Stack } from "./lib.ts";
 
 const LIMITS: TreeLimits = {
   budget: { tokens: null, nanousd: 50_000_000, wall_ms: 3_600_000 },
@@ -133,6 +133,7 @@ describe("swarm", () => {
     const w = await wait;
     assert.equal(w.ok, true, w.text);
     assert.ok(w.text.includes("verdict accept") && w.text.includes("ROUND-2 NA"), w.text);
+    assert.ok(w.text.includes(`\nwork: branch alethio/${ulidOf(child)} in your own repository; its last changes are committed when agents__status shows it done\nresult:`), w.text);
     const after = await events(s, p, child);
     assert.deepEqual(after.filter((e) => e.type === "validation").map((e) => e.payload.verdict), ["send_back", "accept"]);
     await fake.emit(child, [status("done", { stop_reason: "end_turn" })]);
@@ -216,6 +217,51 @@ describe("swarm", () => {
     assert.equal(grand.code, "killed");
     const pi = await fake.coord(r, "agents__spawn", { name: "pi1", harness: "pi", model: "deepseek-flash", workspace: "share", brief: brief([{ id: "c", text: "x", check: { kind: "file_exists", path: "x" } }]) });
     assert.equal(pi.code, "invalid", "file criteria need fork");
+  });
+
+  const idle = (root: SessionId, name: string) =>
+    until(`${name} idle`, async () => (await s.api(`/api/trees/${ulidOf(root)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === name)?.state === "idle");
+
+  test("a parent held in agents__wait gets a failed child's verdict in that reply", async () => {
+    const r = await root();
+    const child = ((await spawn(r, "f")).data as { session: SessionId }).session;
+    await startChild(child);
+    const held = fake.coord(r, "agents__wait", { agents: ["f"], timeout_ms: 20_000 });
+    await fake.emit(child, [status("failed", { detail: "boom" })]);
+    const w = await held;
+    assert.match(w.text, /verdict failed/);
+  });
+
+  test("an idle one-turn root is woken once when its child fails, not closed", async () => {
+    const r = await root();
+    const child = ((await spawn(r, "f")).data as { session: SessionId }).session;
+    await startChild(child);
+    await fake.emit(r, [result(1, "waiting"), status("idle", { turn: 1 })]);
+    await idle(r, "root");
+    await fake.emit(child, [status("failed", { detail: "boom" })]);
+    const wake = await fake.job(r);
+    fake.ack(wake);
+    assert.equal(wake.body.kind, "prompt");
+    await sleep(300);
+    assert.deepEqual((await types(r)).filter((t) => t === "close_request"), []);
+  });
+
+  test("an idle mid-level agent is sent back once when its child fails, not escalated", async () => {
+    const r = await root();
+    const mid = ((await spawn(r, "mid")).data as { session: SessionId }).session;
+    await startChild(mid);
+    const leaf = ((await spawn(mid, "leaf")).data as { session: SessionId }).session;
+    await startChild(leaf);
+    await fake.emit(mid, [result(1, "waiting"), status("idle", { turn: 1 })]);
+    await idle(r, "mid");
+    await fake.emit(leaf, [status("failed", { detail: "boom" })]);
+    const next = await fake.job(mid);
+    fake.ack(next);
+    assert.equal(next.body.kind, "prompt");
+    await sleep(300);
+    const log = await events(s, p, mid);
+    assert.deepEqual(log.filter((e) => e.type === "validation").map((e) => e.payload.verdict), ["send_back"]);
+    assert.equal(log.filter((e) => e.type === "close_request").length, 0);
   });
 
   for (const dimension of ["tokens", "nanousd"] as const) {

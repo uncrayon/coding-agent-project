@@ -483,6 +483,8 @@ small service on a node (with the same DO metadata), and loses only the
 
 **M4 decision.** Agents reach git only through their node: `/git/<repo>/a/<pusher>` with the node's bearer, the pusher segment fixed by the session token, so an agent pushes only `alethio/<its ulid>` and `alethio/snap/<its ulid>/...` and sees trunk plus its own refs. Refs move by compare-and-swap with the pack in the same transaction; a compaction alarm splices packs.
 
+**Remote machines decision (docs/REMOTE-MACHINES-PLAN.md §1.1).** The checkpoint stays at session end. In a `repo` clone a clean tree whose HEAD moved gets an empty checkpoint commit, so commits the agent made itself are pushed, and `alethio/<ulid>` is moved to the agent's HEAD when that loses nothing. A push that still fails is an `error` event (`where: "workspace"`). Sessions in the user's own repository keep the M1 rule: a clean tree gives only `status`.
+
 **M4 decision.** TLA+ stays open: M4 checks the M0-4 invariants with a seeded simulation over the pure role machine (2000 seeds, nine invariants) instead.
 
 ---
@@ -576,6 +578,8 @@ and money run out before CPU.
 agents.send(to: name | role, msg) · agents.inbox(since?)
 board.claim / release / update / list · topic.publish / subscribe
 ```
+
+**Remote machines decision (docs/REMOTE-MACHINES-PLAN.md §1.1).** A `repo`-backed child's result reaches its parent when the child's session ends, or 120 s after its close with no news from its machine (and again if the machine then reports). It carries the branch, the commit and the command that gets them, or why the work was not returned. The verdict judges the brief; this line judges delivery. A cancelled child still counts as finished at once.
 
 ### 8.5 Ping: soft steering
 

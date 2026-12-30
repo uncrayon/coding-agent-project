@@ -807,6 +807,12 @@ descendants" means descendants that are neither terminal nor killing.
 A `result` message never expires (§1.4), so a parent that is busy when its
 child finishes still reads the result at its next wake.
 
+Added by docs/REMOTE-MACHINES-PLAN.md §1.1, for a child in its own clone (the
+`repo` provider): the `accept`, `escalate` and `failed` rows deliver its result
+when its session ends, not when the row matches, and until then it counts as a
+live descendant unless it is killing. A child with an unread `result` from such
+a child, and turns left, takes the `wake` row before any row that judges it.
+
 Every row appends its events in the affected `SessionDO` through one method,
 `SessionDO.appendCp(drafts)`, whose `eid`s are derived from the `SwarmDO` log
 seq, so a retried step appends nothing twice.

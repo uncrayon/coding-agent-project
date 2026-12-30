@@ -59,8 +59,8 @@ const SCHEMA = [
 
 const EPOCH = 16 as Epoch;
 const COMMANDS = "('prompt','approval','cancel_request','close_request')";
-/** Event types SwarmDO folds into a tree (spend, turns, results, approvals). */
-const PROGRESS = "('model_call','status','result','approval_request','approval','tool_call')";
+/** Event types SwarmDO folds into a tree (spend, turns, results, approvals, what came of the work). */
+const PROGRESS = "('model_call','status','result','approval_request','approval','tool_call','workspace','error')";
 const FRAME_BUDGET = 512 << 10;
 const MAX_PAGE = 1000;
 const BACKOFF_MIN_MS = 1_000;

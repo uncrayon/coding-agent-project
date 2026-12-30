@@ -196,8 +196,8 @@ export type ArgsOf<T extends ToolName> = ReturnType<(typeof ARGS)[T]["parse"]>;
 
 const DESCRIPTIONS: Record<Exclude<ToolName, "a2a__reply">, string> = {
   agents__catalog: "List exact harness/model/funding combinations on allowed machines, their availability and the authorized API helper allowance. Call this before spawning; use these names exactly.",
-  agents__spawn: "Start a child agent on any harness with a brief. The brief needs a goal, acceptance criteria and a report format; its result is checked against the criteria.",
-  agents__wait: "Wait until the named children finish, for at most timeout_ms. Returns each finished child's result and verdict, and the names still pending; call again until none are.",
+  agents__spawn: "Start a child agent on any harness with a brief. The brief needs a goal, acceptance criteria and a report format; its result is checked against the criteria. node names another machine to run it on.",
+  agents__wait: "Wait until the named children finish, for at most timeout_ms. Returns each finished child's result and verdict, the branch and commit that hold its work (or why the work was not returned), and the names still pending; call again until none are.",
   agents__status: "The state, spend and result of the named agents, or of your children.",
   agents__cancel: "Stop a descendant and its whole subtree.",
   agents__send: "Send a small message (request or inform) to your parent, a child, a roster agent, all children or a topic.",
