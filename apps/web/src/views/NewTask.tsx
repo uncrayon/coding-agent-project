@@ -367,17 +367,6 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           </span>
           <span class="chip mono">{project?.label ?? "Practice workspace"}</span>
         </div>
-        {nodes && nodes.length > 1 && (
-          <>
-            <label class="small check">
-              <input type="checkbox" data-testid="new-task-allow-machines" checked={allowOthers} onChange={(e) => setAllowOthers(e.currentTarget.checked)} /> Let agents use my other machines
-            </label>
-            <p class="muted small" data-testid="new-task-machines-note">If one machine in a task is compromised, it can start agents on the other machines you allow.</p>
-          </>
-        )}
-        {allowOthers && nodes?.some((n) => (n.capabilities.features ?? []).includes("cloudflare_compute")) && (
-          <p class="muted small" data-testid="new-task-cloudflare-note">Includes your Cloudflare machines, for helpers when this computer is busy. Cloudflare bills container hours past your plan's included usage.</p>
-        )}
         {pick?.node && (
           <>
             <Picker
@@ -448,6 +437,17 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
         <label class="small check">
           <input type="checkbox" data-testid="new-task-follow-ups" checked={followUps} onChange={(e) => setFollowUps(e.currentTarget.checked)} /> Keep it open for follow-ups
         </label>
+        {nodes && nodes.length > 1 && (
+          <>
+            <label class="small check">
+              <input type="checkbox" data-testid="new-task-allow-machines" checked={allowOthers} onChange={(e) => setAllowOthers(e.currentTarget.checked)} /> Let agents use my other machines
+            </label>
+            <p class="muted small" data-testid="new-task-machines-note">If one machine in a task is compromised, it can start agents on the other machines you allow.</p>
+          </>
+        )}
+        {allowOthers && nodes?.some((n) => (n.capabilities.features ?? []).includes("cloudflare_compute")) && (
+          <p class="muted small" data-testid="new-task-cloudflare-note">Includes your Cloudflare machines, for helpers when this computer is busy. Cloudflare bills container hours past your plan's included usage.</p>
+        )}
         {sandboxed && <p class="muted small sandbox-scope">Project access is limited to the session working copy. Choose a project before starting to work with your files.</p>}
         </details>
         {hint && <p class="muted small task-feedback">{hint}</p>}

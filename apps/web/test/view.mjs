@@ -1273,6 +1273,13 @@ async function design(browser) {
     await page.goto("/new");
     const box = page.getByTestId("new-task-allow-machines");
     await box.waitFor();
+    for (const width of [900, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      const shown = (await box.isVisible()) && (await page.getByTestId("new-task-machines-note").isVisible());
+      observe(`allow_machines_at_${width}`, shown);
+      expect(`allow_machines_at_${width}`, shown);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
     const native = await page.evaluate(() => {
       const root = getComputedStyle(document.documentElement);
       const probe = document.createElement("span");

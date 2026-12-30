@@ -113,3 +113,22 @@ test("the short desktop keeps the task composer reachable and sidebar search fil
     if (shots) await screen.page.screenshot({ path: join(shots, "short-desktop-new-task.png") });
   } finally { await screen.close(); }
 });
+
+test("at desktop width a task can be allowed onto other machines from either New task layout, with the keyboard", async () => {
+  for (const width of [1280, 900]) for (const path of ["/new", "/high"]) {
+    const view = await open(browser, built, fixture(), path, { width, height: 800 });
+    try {
+      const at = `${path} at ${width}`;
+      await view.page.getByTestId("pick-model").waitFor({ state: "attached" });
+      if (path === "/high") await view.page.getByRole("button", { name: /^Show details/ }).click();
+      const box = view.page.getByRole("checkbox", { name: "Let agents use my other machines" });
+      assert.ok(await box.isVisible(), `${at}: the checkbox is hidden`);
+      assert.ok(await view.page.getByTestId("new-task-machines-note").isVisible(), `${at}: its note is hidden`);
+      await view.page.getByTestId("prompt").focus();
+      for (let tabs = 0; tabs < 40 && !await box.evaluate((element) => element === document.activeElement); tabs++) await view.page.keyboard.press("Tab");
+      await view.page.keyboard.press("Space");
+      assert.ok(await box.isChecked(), `${at}: Tab and Space do not reach it`);
+      await noHorizontalOverflow(view.page, at);
+    } finally { await view.close(); }
+  }
+});
