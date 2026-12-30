@@ -97,6 +97,24 @@ pub struct TurnEnd {
     pub share: bool,
 }
 
+/// A generated file that changed stays in the checkpoint, and is reported: read in `wt` as it is
+/// returned.
+pub fn report_changed_generated(store: &Store, session: &SessionId, wt: &Path, generated: &[(String, String)]) {
+    let changed: Vec<Draft> = generated
+        .iter()
+        .filter(|(path, sha)| std::fs::read(wt.join(path)).is_ok_and(|bytes| &crate::hub::trust::sha256_hex(&bytes) != sha))
+        .map(|(path, _)| Draft {
+            eid: store.mint_eid(),
+            actor: Actor::Node { node: store.node().clone() },
+            causation_id: None,
+            body: EventBody::Error(ErrorPayload { location: "compiler".into(), message: format!("generated_file_changed {path}"), raw: None }),
+        })
+        .collect();
+    if !changed.is_empty() && let Err(e) = store.append(session, changed) {
+        eprintln!("workspace: outbox append failed for {session}: {e}");
+    }
+}
+
 /// What a session's workspace is, once prepared.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prepared {

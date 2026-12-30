@@ -11,7 +11,7 @@ use alethio_protocol::*;
 use sha2::Digest as _;
 
 use super::provider::{Launch, LaunchCmd, PeerGroup, PrepareReq, WorkspaceProvider, WsError};
-use super::{AUTHOR_EMAIL, AUTHOR_NAME, Prepared, TurnEnd, branch_name, finish, state_name, trailer_value};
+use super::{AUTHOR_EMAIL, AUTHOR_NAME, Prepared, TurnEnd, branch_name, finish, report_changed_generated, state_name, trailer_value};
 use crate::outbox::{Draft, PendingCheckpoint, Store};
 
 /// Where `dolt install` copies the binary from, inside the pinned image.
@@ -273,6 +273,7 @@ impl WorkspaceProvider for DoltProvider {
         let status_eid = store.mint_eid();
         let status = EventBody::Status(StatusChange { state: end.state, stop_reason: end.stop_reason.clone(), detail: None, turn: None, login: None });
         let state = state_name(end.state);
+        report_changed_generated(store, &end.session, &clone, &end.generated);
         let dirty = clone.join(".dolt").exists() && self.dolt.value(&clone, "select count(*) from dolt_status")? != "0";
         if !dirty {
             return Ok(finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None)?);

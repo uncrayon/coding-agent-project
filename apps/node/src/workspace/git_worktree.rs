@@ -7,7 +7,7 @@ use std::process::Command;
 use alethio_protocol::*;
 
 use crate::hub::trust::sha256_hex;
-use super::{Git, Prepared, TurnEnd, branch_name, finish, state_name, trailer_args, trailer_value};
+use super::{Git, Prepared, TurnEnd, branch_name, finish, report_changed_generated, state_name, trailer_args, trailer_value};
 use crate::outbox::{Draft, PendingCheckpoint, Store};
 
 /// Sends the checkpoint of a private clone to where the parent can reach it, run after the commit
@@ -192,7 +192,9 @@ impl Workspace {
             finish(store, &end.session, vec![e], status_eid.clone(), status.clone(), state, None).map(|_| None)
         };
         let refused = |key: String| give_up(format!("git config sets {key}; no checkpoint committed"));
+        let report_changed = || report_changed_generated(store, &end.session, &wt, &end.generated);
         if wt.exists() && let Some(key) = self.git.audit(&wt)? {
+            report_changed();
             return refused(key);
         }
         if publish.is_some() && !wt.exists() {
@@ -203,11 +205,13 @@ impl Workspace {
         let mut moved = false;
         if publish.is_some() {
             if let Err(why) = self.return_to_branch(&wt, &branch) {
+                report_changed();
                 return give_up(why);
             }
             moved = last.as_deref().is_some_and(|l| self.git.run(&wt, &["rev-parse", "HEAD"]).is_ok_and(|head| head != l));
         }
         // Read on the HEAD that is returned: a switch of branches can bring generated files back.
+        report_changed();
         let unchanged: Vec<&str> = end.generated.iter().filter(|(p, sha)| std::fs::read(wt.join(p)).is_ok_and(|b| &sha256_hex(&b) == sha)).map(|(p, _)| p.as_str()).collect();
         let dirty = wt.exists()
             && self

@@ -824,6 +824,21 @@ async fn generated_files_committed_and_then_left_behind_on_the_session_branch_do
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_edited_generated_file_left_behind_on_the_session_branch_is_reported() {
+    let n = node("return-generated-edited").await;
+    let s = n.session();
+    std::fs::write(s.prepared.worktree.join("AGENTS.md"), "edited by the agent").unwrap();
+    n.work(&s, &["add", "AGENTS.md"]);
+    n.work(&s, &["commit", "-q", "--no-verify", "-m", "edited"]);
+    // main has no AGENTS.md, so the edit is not there to be read until the node switches back.
+    n.work(&s, &["checkout", "-q", "main"]);
+    let end = TurnEnd { session: s.id.clone(), harness: HarnessId::parse("codex").unwrap(), model: "deepseek-flash".into(), repo: main_ref(), state: StatusState::Done, stop_reason: Some("end_turn".into()), models: None, generated: compiled_agents_md(), share: false };
+    n.provider.checkpoint(&n.store, end).unwrap().expect("a checkpoint");
+    assert!(pushed_files(&s).contains(&"AGENTS.md".into()));
+    assert_eq!(n.errors(&s), ["generated_file_changed AGENTS.md"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_working_copy_that_is_gone_is_reported() {
     let n = node("return-gone").await;
     let s = n.session();

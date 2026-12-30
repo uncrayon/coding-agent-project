@@ -800,10 +800,11 @@ impl Supervisor {
             cmd.reply(JobResult::Failed { reason: "session ended".into() });
         }
         self.bypass_check(&session);
-        self.report_changed_generated(&session, &report.worktree, &generated);
+        // A checkpoint reports the generated files itself, on the tree it returns.
         match result {
             Ok(Ended { login: Some(why), mode, .. }) => {
                 report.mode = mode;
+                workspace::report_changed_generated(&self.store, &session, &report.worktree, &generated);
                 let detail = format!("login {}", serde_json::to_value(&why).ok().and_then(|v| v["kind"].as_str().map(str::to_string)).unwrap_or_default());
                 self.finish_failed_login(&session, report, &detail, Some(why))
             }
@@ -818,6 +819,7 @@ impl Supervisor {
                 self.finish_turn(&session, &start, state, Some(stop), generated, prepared.share, report).await
             }
             Err(e) => {
+                workspace::report_changed_generated(&self.store, &session, &report.worktree, &generated);
                 self.error(&session, "acp", e.clone());
                 self.finish_failed(&session, report, &e)
             }
@@ -831,15 +833,6 @@ impl Supervisor {
         let ok_call = events.iter().any(|e| matches!(&e.body, EventBody::ModelCall(c) if c.outcome == ModelCallOutcome::Ok));
         if used && !ok_call {
             self.error(session, "gateway", "gateway_bypass_suspected".into());
-        }
-    }
-
-    /// A generated file that changed stays in the checkpoint, and is reported.
-    fn report_changed_generated(&self, session: &SessionId, worktree: &Path, generated: &[(String, String)]) {
-        for (path, sha) in generated {
-            if std::fs::read(worktree.join(path)).is_ok_and(|bytes| &sha256_hex(&bytes) != sha) {
-                self.error(session, "compiler", format!("generated_file_changed {path}"));
-            }
         }
     }
 
