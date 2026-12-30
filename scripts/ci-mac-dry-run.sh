@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runs the macOS jobs' own steps on Linux before a push spends a macOS run (a ci-mac.sh gate): for
 # each of the arm64 and x64 jobs of desktop.yml and release.yml, the `run:` lines of its paths, Pack
-# the DMG and Check steps as the workflow has them (and release.yml's signing steps, with a stub
-# identity), against a stand-in app named from product.json, with hdiutil,
-# ditto, codesign, xattr, sudo, corepack and pnpm replaced by stubs that check the arguments they
+# the DMG and Check steps as the workflow has them (and release.yml's signing steps, with stub
+# secrets), against a stand-in app named from product.json, with hdiutil,
+# ditto, codesign, xattr, security, curl, sudo, corepack and pnpm replaced by stubs that check or record the arguments they
 # get, and node's check-bundle and smoke-app calls recorded instead of run. It catches wrong paths,
 # names and arguments, which is what runs 3 and 4 failed on; not macOS behavior.
 # Prints `OK ci-mac dry run: …` or the first failure.
@@ -66,7 +66,22 @@ case "\$1" in
   *) exec "$real_node" "\$@" ;;
 esac
 STUB
-for stub in security xcrun spctl; do
+# find-identity answers with STUB_IDENTITIES Developer ID identities beside one other.
+cat >"$bin/security" <<STUB
+#!/usr/bin/env bash
+echo "security \$*" >>"$calls"
+[ "\$1" = find-identity ] || exit 0
+echo '  1) 0000000000000000000000000000000000000000 "Apple Development: Stub (STUB)"'
+for ((i = 1; i <= \${STUB_IDENTITIES:-1}; i++)); do
+  echo "  \$((i + 1))) \$(printf '%040d' "\$i") \\"Developer ID Application: Stub (STUB)\\""
+done
+STUB
+cat >"$bin/curl" <<STUB
+#!/usr/bin/env bash
+echo "curl \$*" >>"$calls"
+: >"\${@: -1}"
+STUB
+for stub in xcrun spctl; do
   printf '#!/usr/bin/env bash\necho "%s $*" >>"%s"\n' "$stub" "$calls" >"$bin/$stub"
 done
 chmod +x "$bin"/*
@@ -147,14 +162,26 @@ for job in arm64 x64; do
   grep -q '^codesign: valid on disk, Signature=adhoc$' "$work/check.log" || { cat "$work/check.log"; echo "FAIL dry run: $job: no codesign line"; exit 1; }
   if [ "$workflow" = release.yml ]; then
     : >"$calls"
-    export APPLE_CERTIFICATE=c3R1Yg== APPLE_CERTIFICATE_PASSWORD=stub APPLE_SIGNING_IDENTITY=stub-identity APPLE_ID=stub-id APPLE_PASSWORD=stub APPLE_TEAM_ID=STUB
-    in_ws keychain
+    export APPLE_CERTIFICATE=c3R1Yg== APPLE_CERTIFICATE_PASSWORD=stub APPLE_API_KEY_P8=stub-p8 APPLE_API_KEY=STUBKEY APPLE_API_ISSUER=stub-issuer
+    for n in 0 2; do
+      if (export STUB_IDENTITIES=$n; in_ws keychain) >"$work/signing.log" 2>&1; then echo "FAIL dry run: $job: $n identities were accepted"; exit 1; fi
+      grep -q "has $n valid Developer ID Application identities" "$work/signing.log" || { cat "$work/signing.log"; echo "FAIL dry run: $job: $n identities: wrong error"; exit 1; }
+    done
+    : >"$out.signing"
+    (export GITHUB_OUTPUT="$out.signing"; in_ws keychain) >"$work/signing.log" 2>&1 || { cat "$work/signing.log"; echo "FAIL dry run: $job: signing setup"; exit 1; }
+    identity=$(sed -n 's/^identity=//p' "$out.signing")
+    key=$(sed -n 's/^key_path=//p' "$out.signing")
+    [ "$identity" = 0000000000000000000000000000000000000001 ] || { echo "FAIL dry run: $job: identity is $identity"; exit 1; }
+    [ "$(cat "$key")" = stub-p8 ] && [ -n "$(find "$key" -perm 600)" ] || { echo "FAIL dry run: $job: the .p8 is not written with mode 600"; exit 1; }
+    export APPLE_SIGNING_IDENTITY=$identity APPLE_API_KEY_PATH=$key
     in_ws notarize
     (export ALETHIO_EXPECT_SIGNED=1; in_ws check) >"$work/check.log" 2>&1 || { cat "$work/check.log"; echo "FAIL dry run: $job: the signed Check step"; exit 1; }
     : >"$RUNNER_TEMP/signing.keychain-db"
+    : >"$RUNNER_TEMP/certificate.p12"
     in_ws unkeychain
-    unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
-    want_calls "security create-keychain " "security import .*-f pkcs12" "security delete-keychain " "codesign --force --sign stub-identity --timestamp $(get dmg)\$" "xcrun notarytool submit $(get dmg) .*--wait" "xcrun stapler staple $(get dmg)\$" "xcrun stapler validate .*/$name.app\$" "spctl --assess --type execute -v .*/$name.app\$"
+    [ ! -e "$key" ] && [ ! -e "$RUNNER_TEMP/certificate.p12" ] || { echo "FAIL dry run: $job: cleanup left a key file"; exit 1; }
+    unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 APPLE_API_KEY APPLE_API_ISSUER APPLE_SIGNING_IDENTITY APPLE_API_KEY_PATH
+    want_calls "security create-keychain " "security import .*-f pkcs12" "sudo security add-certificates .*DeveloperIDG2CA.cer" "security find-identity -v -p codesigning $RUNNER_TEMP/signing.keychain-db\$" "security delete-keychain " "codesign --force --sign $identity --timestamp $(get dmg)\$" "xcrun notarytool submit $(get dmg) --key $key --key-id STUBKEY --issuer stub-issuer --wait\$" "xcrun stapler staple $(get dmg)\$" "xcrun stapler validate .*/$name.app\$" "spctl --assess --type execute -v .*/$name.app\$"
     if grep -q "^xattr " "$calls"; then echo "FAIL dry run: $job: the signed check removed an attribute"; exit 1; fi
   fi
   rm -rf "$ws/target"

@@ -22,7 +22,7 @@ const MAX = tools.ci.timeout_minutes_max;
 
 export const RULES = {
   "desktop.yml": { on: "push: branches: [wip/m5]", trigger: "push to wip/m5", cancel: true, max: { "*": MAX }, jobs: ["arm64", "x64"] },
-  "release.yml": { on: 'push: tags: ["v*"]', trigger: "a push of a v* tag", max: { "*": 45, x64: 75 }, jobs: ["arm64", "x64", "linux", "publish"], publisher: "publish", gate: "tag" },
+  "release.yml": { on: 'push: tags: ["v*"]', trigger: "a push of a v* tag", max: { "*": 45, arm64: 90, x64: 120 }, jobs: ["arm64", "x64", "linux", "publish"], publisher: "publish", gate: "tag" },
 };
 const rulesFor = (file) => RULES[basename(file)] ?? RULES["desktop.yml"];
 

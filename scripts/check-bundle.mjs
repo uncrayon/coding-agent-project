@@ -31,10 +31,15 @@ export function binaryKind(p) {
   const m = b.readUInt32BE(0);
   if (m === 0xcffaedfe || m === 0xcefaedfe) return { fmt: "macho", archs: [b.readInt32LE(4)] };
   if (m === 0xfeedfacf || m === 0xfeedface) return { fmt: "macho", archs: [b.readInt32BE(4)] };
-  if (m === 0xcafebabe) {
-    const n = b.readUInt32BE(4);
-    if (n === 0 || n > 8) return null;
-    return { fmt: "macho", archs: [...Array(n).keys()].map((i) => b.readInt32BE(8 + i * 20)) };
+  // A fat file in either byte order, with 32-bit (cafebabe) or 64-bit (cafebabf) entries. A Java
+  // class file also starts with cafebabe; its version number reads as more than 8 slices.
+  const le = m === 0xbebafeca || m === 0xbfbafeca;
+  if (le || m === 0xcafebabe || m === 0xcafebabf) {
+    const u32 = (at) => (le ? b.readUInt32LE(at) : b.readUInt32BE(at));
+    const size = m === 0xcafebabf || m === 0xbfbafeca ? 32 : 20;
+    const n = u32(4);
+    if (n === 0 || n > 8 || b.length < 8 + n * size) return null;
+    return { fmt: "macho", archs: [...Array(n).keys()].map((i) => u32(8 + i * size) | 0) };
   }
   return null;
 }
@@ -109,6 +114,14 @@ function selfTest() {
     b.writeUInt16LE(machine, 18);
     return b;
   };
+  // One arm64 slice, which this linux-x64 bundle must see as a foreign Mach-O.
+  const fat = (magic) => {
+    const b = Buffer.alloc(64);
+    b.writeUInt32BE(magic, 0);
+    const le = magic === 0xbebafeca || magic === 0xbfbafeca;
+    for (const [at, v] of [[4, 1], [8, 0x0100000c]]) le ? b.writeUInt32LE(v, at) : b.writeUInt32BE(v, at);
+    return b;
+  };
   const stage = (extra) => {
     const d = mkdtempSync(join(root, "r-"));
     const files = { "bin/alethio-node": elf(62), "cp/worker.js": Buffer.from("export default {}"), ...extra };
@@ -129,6 +142,7 @@ function selfTest() {
     ["copied SDK LICENSE.md", { "harness/pi/node_modules/y/LICENSE.md": licence }, "forbidden"],
     ["claude by name", { "harness/pi/node_modules/.bin/claude": Buffer.from("#!/bin/sh\n") }, "forbidden"],
     ["foreign arch", { "bin/workerd": elf(183) }, "foreign_arch"],
+    ...[0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca].map((magic) => [`fat ${magic.toString(16)}`, { "harness/pi/node_modules/y/a.node": fat(magic) }, "foreign_arch"]),
   ];
   const out = [];
   for (const [name, extra, expect] of cases) {

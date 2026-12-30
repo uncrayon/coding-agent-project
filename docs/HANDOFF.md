@@ -52,9 +52,9 @@ two macOS DMGs and the Linux `.deb`, checks them, and creates a **draft**
 prerelease. A person publishes the draft. `apps/desktop/README.md` has the
 steps.
 
-The macOS app is not signed by Apple. The workflow signs and notarizes it once
-six repository secrets exist, and builds it ad hoc until then. The signing path
-has never run with a real certificate.
+With the five Apple repository secrets set (they were added on 2026-12-29), the
+workflow signs the macOS app and DMG with a Developer ID and notarizes them.
+With none set it builds ad hoc. `apps/desktop/README.md` names the secrets.
 
 ## 2. Open acceptance work
 

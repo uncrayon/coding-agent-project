@@ -2,8 +2,10 @@ name: release
 
 # A pushed tag v<version> builds the two DMGs and the .deb and puts them on a DRAFT GitHub
 # prerelease; a person publishes it (apps/desktop/README.md, "Releasing"). The macOS jobs run
-# desktop.yml's build steps without its caches, so a release is a clean build. With the six Apple
+# desktop.yml's build steps without its caches, so a release is a clean build. With the five Apple
 # secrets set the apps and DMGs are signed and notarized; with none they are signed ad hoc.
+# Signed, the app's Mach-O files each need a timestamp from Apple and the 1 GB app is uploaded twice
+# (by Tauri, then in the DMG), so the macOS time limits are far above an unsigned run.
 on:
   push:
     tags: ["v*"]
@@ -40,24 +42,23 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           set_names=() missing=()
-          for n in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for n in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8; do
             if [ -n "${!n}" ]; then set_names+=("$n"); else missing+=("$n"); fi
           done
           if [ ${#set_names[@]} -eq 0 ]; then echo "signed=false" >> "$GITHUB_OUTPUT"
           elif [ ${#missing[@]} -eq 0 ]; then echo "signed=true" >> "$GITHUB_OUTPUT"
-          else echo "Apple signing needs all six secrets; missing: ${missing[*]}"; exit 1
+          else echo "Apple signing needs all five secrets; missing: ${missing[*]}"; exit 1
           fi
 
   arm64:
     needs: tag
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       ARCH: arm64
     steps:
@@ -98,31 +99,22 @@ jobs:
         timeout-minutes: 12
         run: cargo build --release --locked -p alethio-node
       - id: keychain
-        name: Import the signing certificate into a temporary keychain
+        name: Set up signing in a temporary keychain
         if: needs.tag.outputs.signed == 'true'
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          kc="$RUNNER_TEMP/signing.keychain-db"
-          pw=$(openssl rand -hex 24)
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
-          security create-keychain -p "$pw" "$kc"
-          security set-keychain-settings -lut 21600 "$kc"
-          security unlock-keychain -p "$pw" "$kc"
-          security import "$RUNNER_TEMP/certificate.p12" -f pkcs12 -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/certificate.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" > /dev/null
-          security list-keychains -d user -s "$kc" login.keychain-db
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: scripts/ci-mac-signing.sh setup
       - id: app
         name: Build the app
-        timeout-minutes: 25
+        timeout-minutes: 60
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ steps.keychain.outputs.key_path }}
         run: node apps/desktop/build.mjs --bundle app
       - id: dmg
         name: Pack the DMG
@@ -131,15 +123,15 @@ jobs:
       - id: notarize
         name: Sign, notarize and staple the DMG
         if: needs.tag.outputs.signed == 'true'
-        timeout-minutes: 12
+        timeout-minutes: 35
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ steps.keychain.outputs.key_path }}
         run: |
           codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "${{ steps.paths.outputs.dmg }}"
-          xcrun notarytool submit "${{ steps.paths.outputs.dmg }}" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun notarytool submit "${{ steps.paths.outputs.dmg }}" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
           # A rejected submission has no ticket, so this fails even where notarytool exited 0.
           xcrun stapler staple "${{ steps.paths.outputs.dmg }}"
       - id: check
@@ -149,11 +141,9 @@ jobs:
           ALETHIO_EXPECT_SIGNED: ${{ needs.tag.outputs.signed == 'true' && '1' || '0' }}
         run: scripts/ci-mac-check.sh "${{ steps.paths.outputs.dmg }}" "darwin-$ARCH" "$RUNNER_TEMP/smoke-logs"
       - id: unkeychain
-        name: Delete the temporary keychain
+        name: Delete the temporary keychain and key files
         if: always() && needs.tag.outputs.signed == 'true'
-        run: |
-          rm -f "$RUNNER_TEMP/certificate.p12"
-          if [ -e "$RUNNER_TEMP/signing.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/signing.keychain-db"; fi
+        run: scripts/ci-mac-signing.sh cleanup
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.paths.outputs.artifact }}
@@ -174,7 +164,7 @@ jobs:
   x64:
     needs: tag
     runs-on: macos-15-intel
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       ARCH: x64
     steps:
@@ -215,31 +205,22 @@ jobs:
         timeout-minutes: 20
         run: cargo build --release --locked -p alethio-node
       - id: keychain
-        name: Import the signing certificate into a temporary keychain
+        name: Set up signing in a temporary keychain
         if: needs.tag.outputs.signed == 'true'
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          kc="$RUNNER_TEMP/signing.keychain-db"
-          pw=$(openssl rand -hex 24)
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
-          security create-keychain -p "$pw" "$kc"
-          security set-keychain-settings -lut 21600 "$kc"
-          security unlock-keychain -p "$pw" "$kc"
-          security import "$RUNNER_TEMP/certificate.p12" -f pkcs12 -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/certificate.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" > /dev/null
-          security list-keychains -d user -s "$kc" login.keychain-db
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: scripts/ci-mac-signing.sh setup
       - id: app
         name: Build the app
-        timeout-minutes: 40
+        timeout-minutes: 75
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ steps.keychain.outputs.key_path }}
         run: node apps/desktop/build.mjs --bundle app
       - id: dmg
         name: Pack the DMG
@@ -248,15 +229,15 @@ jobs:
       - id: notarize
         name: Sign, notarize and staple the DMG
         if: needs.tag.outputs.signed == 'true'
-        timeout-minutes: 20
+        timeout-minutes: 45
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ steps.keychain.outputs.key_path }}
         run: |
           codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "${{ steps.paths.outputs.dmg }}"
-          xcrun notarytool submit "${{ steps.paths.outputs.dmg }}" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun notarytool submit "${{ steps.paths.outputs.dmg }}" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
           # A rejected submission has no ticket, so this fails even where notarytool exited 0.
           xcrun stapler staple "${{ steps.paths.outputs.dmg }}"
       - id: check
@@ -266,11 +247,9 @@ jobs:
           ALETHIO_EXPECT_SIGNED: ${{ needs.tag.outputs.signed == 'true' && '1' || '0' }}
         run: scripts/ci-mac-check.sh "${{ steps.paths.outputs.dmg }}" "darwin-$ARCH" "$RUNNER_TEMP/smoke-logs"
       - id: unkeychain
-        name: Delete the temporary keychain
+        name: Delete the temporary keychain and key files
         if: always() && needs.tag.outputs.signed == 'true'
-        run: |
-          rm -f "$RUNNER_TEMP/certificate.p12"
-          if [ -e "$RUNNER_TEMP/signing.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/signing.keychain-db"; fi
+        run: scripts/ci-mac-signing.sh cleanup
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.paths.outputs.artifact }}

@@ -138,21 +138,33 @@ function notices() {
   sh(process.execPath, [join(repo, "scripts/third-party-notices.mjs"), "--out", join(res, "THIRD-PARTY-NOTICES.txt"), "--target", triple, "--resources", res], { cwd: repo });
 }
 
+/** codesign, again after a failed timestamp request: each Developer ID signature asks Apple's
+ * timestamp server, which now and then does not answer. Any other failure is thrown at once. */
+async function codesign(args) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return sh("codesign", args);
+    } catch (e) {
+      if (attempt === 5 || !/timestamp service is not available|timestamp was expected but was not found/i.test(e.stderr ?? "")) throw e;
+      console.log(`codesign: no timestamp on attempt ${attempt}, retrying`);
+      await new Promise((done) => setTimeout(done, attempt * 5000));
+    }
+  }
+}
+
 /** Signs every Mach-O file, deepest paths first, before Tauri signs the app. A Developer ID
  * signature has what notarization asks of each one: hardened runtime and a secure timestamp. */
-function signMachO() {
+async function signMachO() {
   const files = [];
   walk(res, (p, st) => {
-    if (!st.isFile() || st.size < 4) return;
-    const head = readFileSync(p).subarray(0, 4).readUInt32BE(0);
-    if ([0xcffaedfe, 0xcefaedfe, 0xcafebabe, 0xfeedfacf].includes(head)) files.push(p);
+    if (st.isFile() && binaryKind(p)?.fmt === "macho") files.push(p);
   });
   files.sort((a, b) => b.split("/").length - a.split("/").length);
   const identity = process.env.APPLE_SIGNING_IDENTITY;
   const how = identity
     ? ["--sign", identity, "--options", "runtime", "--timestamp", "--entitlements", join(import.meta.dirname, "entitlements.plist")]
     : ["--sign", "-", "--timestamp=none"];
-  for (const f of files) sh("codesign", ["--force", ...how, f]);
+  for (const f of files) await codesign(["--force", ...how, f]);
   return files.length;
 }
 
@@ -193,7 +205,7 @@ for (const id of bundle.harnesses) deploy(id, join(res, "harness", id));
 opencodeVariants(join(res, "harness/opencode"));
 claudeBase(join(res, bundle.claude_code_base));
 notices();
-const signed = platform.startsWith("darwin") ? signMachO() : 0;
+const signed = platform.startsWith("darwin") ? await signMachO() : 0;
 const n = manifest();
 let bytes = 0;
 walk(res, (p, st) => (bytes += st.size));

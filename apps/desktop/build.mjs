@@ -5,7 +5,8 @@
 // repo's product.json (P0 row 1: a --config file reaches both the binary and the bundler), and runs
 // `tauri build`. A dmg is the macOS app packed by pack-dmg.sh, not Tauri's DMG bundler. With
 // APPLE_SIGNING_IDENTITY set the app is signed with it, and Tauri notarizes and staples it when
-// APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID are set too. Prints `OK build: <bundle path>`.
+// APPLE_API_ISSUER, APPLE_API_KEY (the key id) and APPLE_API_KEY_PATH (the .p8 file) are set too.
+// Prints `OK build: <bundle path>`.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";

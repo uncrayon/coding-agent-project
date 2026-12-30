@@ -96,7 +96,7 @@ lock and paths, but the node uses Unix process APIs.
 4. Check the files on the draft, then publish it on GitHub. Nothing publishes
    it for you.
 
-The macOS apps are signed ad hoc unless the repository has all six of these
+The macOS apps are signed ad hoc unless the repository has all five of these
 Actions secrets, in which case they and the DMGs are signed and notarized (some
 but not all of them fails the run):
 
@@ -104,7 +104,9 @@ but not all of them fails the run):
 |---|---|
 | `APPLE_CERTIFICATE` | the Developer ID Application certificate and key, a `.p12`, base64 |
 | `APPLE_CERTIFICATE_PASSWORD` | the password of that `.p12` |
-| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: <name> (<team id>)` |
-| `APPLE_ID` | the Apple account that notarizes |
-| `APPLE_PASSWORD` | an app-specific password for that account |
-| `APPLE_TEAM_ID` | the team id |
+| `APPLE_API_ISSUER` | the issuer id of the App Store Connect API key that notarizes |
+| `APPLE_API_KEY` | the key id of that key |
+| `APPLE_API_KEY_P8` | the text of its `.p8` file |
+
+The signing identity is read from the certificate, which must hold exactly one
+Developer ID Application identity (`scripts/ci-mac-signing.sh`).
