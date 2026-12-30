@@ -318,7 +318,9 @@ fn s(p: &Path) -> String {
 fn claude_code(i: &LaunchInput, effort: Option<&str>) -> Built {
     let h = |p: &str| s(&i.home.join(p));
     let m = i.model.to_string();
-    let mut options = json!({ "strictMcpConfig": true });
+    // The adapter asks for a prompt suggestion after each turn unless told not to: one more paid
+    // model call, whose answer no client here reads.
+    let mut options = json!({ "strictMcpConfig": true, "promptSuggestions": false });
     if let Some(e) = effort {
         options["effort"] = json!(e);
     }
@@ -365,7 +367,7 @@ pub const HIDE_CLAUDE_AUTH: &str = "--hide-claude-auth";
 /// SDK's inline settings, which rank above the user's.
 fn claude_code_plan(i: &LaunchInput, _slugs: &[PlanSlug], effort: Option<&str>) -> Built {
     let h = |p: &str| s(&i.home.join(p));
-    let mut options = json!({ "strictMcpConfig": true, "settingSources": ["user"] });
+    let mut options = json!({ "strictMcpConfig": true, "promptSuggestions": false, "settingSources": ["user"] });
     if let Some(e) = effort {
         options["effort"] = json!(e);
     }
