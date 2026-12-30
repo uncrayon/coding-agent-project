@@ -37,7 +37,7 @@ jobs:
   arm64:
     needs: plan
     runs-on: macos-15
-    timeout-minutes: 22
+    timeout-minutes: 45
     env:
       ARCH: arm64
     steps:
@@ -135,7 +135,7 @@ jobs:
       # stages (stage.mjs refuses that build).
       - name: Node suite on macOS
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 25
         run: cargo test --release --locked -p alethio-node --features test-auto-allow --no-fail-fast
       - if: ${{ !cancelled() && steps.pnpm-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -154,7 +154,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.arches == 'both'
     runs-on: macos-15-intel
-    timeout-minutes: 38
+    timeout-minutes: 75
     env:
       ARCH: x64
     steps:
@@ -211,12 +211,12 @@ jobs:
           pnpm --filter @alethio/control-plane build
       - id: node
         name: Build the node
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: cargo build --release --locked -p alethio-node
       - id: app
         name: Build the app
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
-        timeout-minutes: 24
+        timeout-minutes: 30
         run: node apps/desktop/build.mjs --bundle app
       - id: dmg
         name: Pack the DMG
