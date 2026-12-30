@@ -6,7 +6,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::SessionId;
-use alethio_node::peer::{Peer, PeerSupport, peer_pid, resolve, self_test, started_by};
+use alethio_node::outbox::SessionRow;
+use alethio_node::peer::{Peer, PeerSupport, live_leaders, peer_pid, resolve, self_test, started_by};
 
 fn session() -> SessionId {
     SessionId::parse(format!("session:{}", ulid::Ulid::generate())).unwrap()
@@ -32,6 +33,43 @@ fn stop(mut c: Child) {
 /// A process in its own group that holds no socket.
 fn idle_group() -> Child {
     Command::new("sleep").arg("30").process_group(0).spawn().unwrap()
+}
+
+fn row(session: &SessionId, pid: u32, start: Option<String>) -> SessionRow {
+    SessionRow {
+        session: session.as_str().into(),
+        acp_session_id: None,
+        worktree: String::new(),
+        branch: String::new(),
+        harness: String::new(),
+        model: String::new(),
+        state: "running".into(),
+        adapter_pgid: Some(pid.into()),
+        adapter_start_time: start,
+        last_checkpoint: None,
+    }
+}
+
+#[test]
+fn only_a_leader_that_is_still_the_recorded_process_is_listed() {
+    let leader = idle_group();
+    let pid = leader.id();
+    let start = alethio_node::process::proc_start_time(pid as i32).unwrap();
+    let mut gone = idle_group();
+    let gone_pid = gone.id();
+    let gone_start = alethio_node::process::proc_start_time(gone_pid as i32);
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+
+    let ours = session();
+    let rows = vec![
+        row(&ours, pid, Some(start.clone())),
+        row(&session(), pid, Some(format!("{start}0"))),
+        row(&session(), gone_pid, gone_start),
+        row(&session(), gone_pid, None),
+    ];
+    assert_eq!(live_leaders(rows), [(ours, pid as i32)]);
+    stop(leader);
 }
 
 #[test]

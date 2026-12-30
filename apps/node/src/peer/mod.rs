@@ -13,6 +13,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use alethio_protocol::SessionId;
 
+use crate::outbox::SessionRow;
+
 /// A container harness's binding (M4 §1.12): its init's pid namespace and, when known, the
 /// container id its cgroup path names.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +62,18 @@ fn container_holder(sock: &sys::Socket) -> Option<SessionId> {
 pub enum Peer {
     Session(SessionId),
     Unknown,
+}
+
+/// The sessions whose recorded leader is still that process, as `resolve` takes them.
+pub fn live_leaders(rows: Vec<SessionRow>) -> Vec<(SessionId, i32)> {
+    rows.into_iter()
+        .filter_map(|r| {
+            let (leader, start) = (r.adapter_pgid? as i32, r.adapter_start_time?);
+            // A reused pid is never the root of a session's process tree.
+            (crate::process::proc_start_time(leader) == Some(start)).then_some(())?;
+            Some((SessionId::parse(r.session).ok()?, leader))
+        })
+        .collect()
 }
 
 /// `peer` is the connecting socket's address and `local` ours, as `accept` reports them.
