@@ -2,6 +2,8 @@
 # Fails on drift between the Rust protocol crate and the committed TypeScript, and on any
 # disagreement between the Rust and TS parsers over packages/protocol/fixtures.
 set -euo pipefail
+# comm needs its inputs in the order it compares in; a locale's collation can differ (uutils on Ubuntu 26.04).
+export LC_ALL=C
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 proto=packages/protocol

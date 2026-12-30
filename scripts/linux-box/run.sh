@@ -48,6 +48,8 @@
 # box's network with ALETHIO_BOX_SUBNET; it must not overlap 172.17.0.0/16, which the nested
 # dockerd's bridge uses (e2e-m4 needs 172.17.0.1).
 set -euo pipefail
+# comm needs its inputs in the order it compares in (see protocol-check.sh).
+export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 image=alethio-linux-box:ubuntu24.04

@@ -16,7 +16,9 @@ use alethio_node::local_http::{Admin, PeerCheck, bind_node};
 use alethio_node::tokens::Tokens;
 use alethio_node::logins::chatgpt::{BrokerStore, ChatgptBroker, KeyError, KeyStore, StorageKind};
 use alethio_node::logins::{Consent, LoginSessions, Logins, Sandboxing, SignInError, SignInStep};
-use alethio_node::process::sandbox::{NodeDirs, Sandbox, SandboxData, SandboxHealth};
+#[cfg(target_os = "macos")]
+use alethio_node::process::sandbox::{NodeDirs, SandboxData, SandboxHealth};
+use alethio_node::process::sandbox::Sandbox;
 use alethio_node::test_hooks::TestOpenai;
 use alethio_protocol::{LoginFailure, LoginProvider, LoginRefusal, LoginState, NodeId};
 use futures::future::BoxFuture;
@@ -96,7 +98,8 @@ impl LoginSessions for Sessions {
 pub enum Host {
     /// No sandbox on this OS, as on Linux.
     NoSandbox,
-    /// The real sandbox, self-tested before `Logins` reads it (macOS only).
+    /// The real sandbox, self-tested before `Logins` reads it.
+    #[cfg(target_os = "macos")]
     Sandboxed,
 }
 
@@ -123,6 +126,7 @@ pub fn wrapped() -> &'static PlanConfig {
 }
 
 /// `sandbox-exec`, or a program that fails, as the node's sandbox runs it.
+#[cfg(target_os = "macos")]
 fn write_exec(path: &Path, works: bool) {
     use std::os::unix::fs::PermissionsExt as _;
     let body = if works { "#!/bin/sh\nexec /usr/bin/sandbox-exec \"$@\"\n" } else { "#!/bin/sh\nexit 1\n" };
@@ -140,6 +144,7 @@ impl LoginsRig {
     }
 
     /// A sandboxed rig whose `Logins` is left for a real supervisor to attach.
+    #[cfg(target_os = "macos")]
     pub async fn unattached(name: &str) -> LoginsRig {
         Self::build(name, Host::Sandboxed, config(|_| {}), false).await
     }
@@ -148,18 +153,11 @@ impl LoginsRig {
         let root = std::fs::canonicalize(super::temp_dir(name)).unwrap();
         let data = root.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        let sandbox = (host == Host::Sandboxed).then(|| {
-            let exec = root.join("sandbox-exec");
-            write_exec(&exec, true);
-            let sandbox_data = SandboxData::bundled();
-            let node_dirs = NodeDirs::from_env(&sandbox_data, &data, &root.join("work"), &root.join("harness"), None).unwrap();
-            let mut s = Sandbox::new(sandbox_data, node_dirs, PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")));
-            s.exec = exec;
-            Arc::new(s)
-        });
-        if let Some(s) = &sandbox {
-            assert_eq!(s.self_test().await, SandboxHealth::Ok, "the rig's sandbox passes its self-test");
-        }
+        let sandbox = match host {
+            Host::NoSandbox => None,
+            #[cfg(target_os = "macos")]
+            Host::Sandboxed => Some(sandbox(&root, &data).await),
+        };
         let fake = FakeOauth::start().await;
         let keys = Arc::<Keys>::default();
         let sessions = Arc::<Sessions>::default();
@@ -176,6 +174,7 @@ impl LoginsRig {
     }
 
     /// The next self-test fails (`sandbox-exec` exits 1) or passes again.
+    #[cfg(target_os = "macos")]
     pub fn sandbox_works(&self, works: bool) {
         write_exec(&self.sandbox.as_ref().expect("a sandboxed rig").exec, works);
     }
@@ -216,6 +215,20 @@ impl LoginsRig {
     }
 }
 
+/// The real sandbox over a `sandbox-exec` the test can break, its self-test passed.
+#[cfg(target_os = "macos")]
+async fn sandbox(root: &Path, data: &Path) -> Arc<Sandbox> {
+    let exec = root.join("sandbox-exec");
+    write_exec(&exec, true);
+    let sandbox_data = SandboxData::bundled();
+    let node_dirs = NodeDirs::from_env(&sandbox_data, data, &root.join("work"), &root.join("harness"), None).unwrap();
+    let mut s = Sandbox::new(sandbox_data, node_dirs, PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")));
+    s.exec = exec;
+    let s = Arc::new(s);
+    assert_eq!(s.self_test().await, SandboxHealth::Ok, "the rig's sandbox passes its self-test");
+    s
+}
+
 async fn broker(data: &Path, openai: &str, cfg: &'static PlanConfig, keys: &Arc<Keys>) -> Arc<ChatgptBroker> {
     let test = TestOpenai { openai: Some(openai.to_string()), registration: None };
     let b = Arc::new(ChatgptBroker::new(BrokerStore { dir: data.into() }, Box::new(KeysRef(keys.clone())), cfg, Arc::default(), Some(test)));
@@ -224,9 +237,10 @@ async fn broker(data: &Path, openai: &str, cfg: &'static PlanConfig, keys: &Arc<
 }
 
 fn logins(broker: &Arc<ChatgptBroker>, host: Host, sandbox: &Option<Arc<Sandbox>>, data: &Path, cfg: &'static PlanConfig, sessions: Option<&Arc<Sessions>>) -> Arc<Logins> {
-    let sandboxing = match host {
-        Host::NoSandbox => Sandboxing::Absent,
-        Host::Sandboxed => Sandboxing::Present(Ok(sandbox.clone().unwrap())),
+    let sandboxing = match (host, sandbox) {
+        (Host::NoSandbox, _) => Sandboxing::Absent,
+        #[cfg(target_os = "macos")]
+        (Host::Sandboxed, sandbox) => Sandboxing::Present(Ok(sandbox.clone().unwrap())),
     };
     let logins = Logins::new(broker.clone(), alethio_node::logins::claude::ClaudeLogin::absent(), sandboxing, &data.join("node.sqlite"), cfg);
     if let Some(sessions) = sessions {

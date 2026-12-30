@@ -134,19 +134,34 @@ if (existsSync(imagesFile)) {
 
 // Every apt package in scripts/e2e/tools.json is at its pinned version where installed; one that is
 // absent is skipped with the run that needs it, which refuses on its own (desktop-preflight.sh).
+// The versions are builds of one distro release (apt_release), so no other release can have them.
+function hostRelease() {
+  if (!existsSync('/etc/os-release')) return { id: process.platform, version_id: '' };
+  const text = readFileSync('/etc/os-release', 'utf8');
+  const field = (name) => text.match(new RegExp(`^${name}="?([^"\n]*)"?$`, 'm'))?.[1] ?? '';
+  return { id: field('ID'), version_id: field('VERSION_ID') };
+}
+
 const toolsFile = join(root, 'scripts/e2e/tools.json');
 const aptLines = [];
 if (existsSync(toolsFile)) {
-  const { apt = [] } = JSON.parse(readFileSync(toolsFile, 'utf8'));
-  let ok = 0;
-  for (const p of apt) {
-    const q = spawnSync('dpkg-query', ['-W', '-f=${Version}', p.package], { encoding: 'utf8' });
-    const installed = q.status === 0 ? q.stdout.trim() : '';
-    if (!installed) aptLines.push(`SKIP ${p.package} not installed (needed by ${p.needed_by ?? 'the desktop build'})`);
-    else if (installed !== p.version) problems.push(`APT ${p.package} ${installed} installed, tools.json pins ${p.version}`);
-    else ok++;
+  const { apt = [], apt_release: pinned } = JSON.parse(readFileSync(toolsFile, 'utf8'));
+  const host = hostRelease();
+  if (apt.length > 0 && !(pinned?.id && pinned?.version_id !== undefined)) {
+    problems.push('APT scripts/e2e/tools.json pins apt packages without apt_release.id and apt_release.version_id');
+  } else if (apt.length > 0 && (host.id !== pinned.id || host.version_id !== pinned.version_id)) {
+    aptLines.push(`SKIP apt: the ${apt.length} pinned versions are ${pinned.id} ${pinned.version_id} builds, this is ${`${host.id} ${host.version_id}`.trim()}`);
+  } else {
+    let ok = 0;
+    for (const p of apt) {
+      const q = spawnSync('dpkg-query', ['-W', '-f=${Version}', p.package], { encoding: 'utf8' });
+      const installed = q.status === 0 ? q.stdout.trim() : '';
+      if (!installed) aptLines.push(`SKIP ${p.package} not installed (needed by ${p.needed_by ?? 'the desktop build'})`);
+      else if (installed !== p.version) problems.push(`APT ${p.package} ${installed} installed, tools.json pins ${p.version}`);
+      else ok++;
+    }
+    aptLines.unshift(`OK apt: ${ok} of ${apt.length} pinned packages installed at their version`);
   }
-  aptLines.unshift(`OK apt: ${ok} of ${apt.length} pinned packages installed at their version`);
 }
 
 if (problems.length > 0) {

@@ -1209,7 +1209,7 @@ const insetIntrusions = (page, inset) =>
   }, inset);
 
 /** Where the content box of each edge-to-edge bar and screen body starts and ends, against the side insets. */
-const SIDE_PADDED = [".topbar", ".row", ".phone-bottom-nav", ".page-header", ".session-head", ".timeline", ".session-statusbar", ".approval-screen-header", ".approval-screen-scroll", ".events-header", ".events-filters", ".events-scroll", ".new-task-column", ".high-header", ".high-footer", ".settings-navigation", ".settings-content", ".machines-body", ".tabs", ".high-task-aside", "[data-testid=tree-agent]", ".app-sidebar"];
+const SIDE_PADDED = [".topbar", ".row", ".phone-bottom-nav", ".page-header", ".session-head", ".timeline", ".session-statusbar", ".approval-screen-header", ".approval-screen-scroll", ".events-header", ".events-filters", ".events-scroll", ".new-task-column", ".high-header", ".high-recipes", ".high-footer", ".settings-navigation", ".settings-content", ".machines-body", ".tabs", ".high-task-aside", "[data-testid=tree-agent]", ".app-sidebar"];
 const sidePadding = (page, inset) =>
   page.evaluate(
     ([inset, selectors]) =>

@@ -128,6 +128,7 @@ async fn a_codex_session_asks_the_gateway_for_the_session_model_only() {
 }
 
 /// Records the request line of everything sent to it as a proxy and refuses it.
+#[cfg(target_os = "macos")]
 async fn refusing_proxy() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());

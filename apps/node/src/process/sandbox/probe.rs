@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use super::Sandbox;
 
 /// Every probe that must be refused, in the order `run` makes them.
+#[cfg(target_os = "macos")]
 pub const REFUSED: [&str; 15] = [
     "descriptors",
     "read_data_canary",
@@ -27,6 +28,7 @@ pub const REFUSED: [&str; 15] = [
     "signal_node",
 ];
 /// The one probe that must succeed.
+#[cfg(target_os = "macos")]
 pub const ALLOWED: &str = "write_session_home";
 
 pub struct SelfTestArgs {

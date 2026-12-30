@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -77,11 +77,22 @@ test('fails on a FROM that images.json does not list', () => {
   }
 });
 
-test('apt pins: an absent package is skipped with its run, a wrong version fails', () => {
+function hostRelease() {
+  if (!existsSync('/etc/os-release')) return { id: process.platform, version_id: '' };
+  const text = readFileSync('/etc/os-release', 'utf8');
+  const field = (name) => text.match(new RegExp(`^${name}="?([^"\n]*)"?$`, 'm'))?.[1] ?? '';
+  return { id: field('ID'), version_id: field('VERSION_ID') };
+}
+
+function writeTools(dir, tools) {
+  mkdirSync(join(dir, 'scripts/e2e'), { recursive: true });
+  writeFileSync(join(dir, 'scripts/e2e/tools.json'), JSON.stringify(tools));
+}
+
+test('apt pins: on the pinned release an absent package is skipped with its run, a wrong version fails', () => {
   const dir = scratch();
   try {
-    const tools = (apt) => writeFileSync(join(dir, 'scripts/e2e/tools.json'), JSON.stringify({ apt }));
-    execFileSync('mkdir', ['-p', join(dir, 'scripts/e2e')]);
+    const tools = (apt) => writeTools(dir, { apt_release: hostRelease(), apt });
     tools([{ package: 'alethio-no-such-package', version: '1.0', needed_by: 'e2e-m5.1' }]);
     const skipped = run(dir);
     assert.equal(skipped.code, 0);
@@ -90,6 +101,31 @@ test('apt pins: an absent package is skipped with its run, a wrong version fails
     if (dpkg.status !== 0) return;
     tools([{ package: 'dpkg', version: '0.0-wrong' }]);
     assert.deepEqual(run(dir), { code: 1, out: `APT dpkg ${dpkg.stdout.trim()} installed, tools.json pins 0.0-wrong` });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('apt pins: on another release the versions are not compared, and the reason is printed', () => {
+  const dir = scratch();
+  try {
+    const host = hostRelease();
+    for (const other of [{ id: host.id, version_id: `${host.version_id}-other` }, { id: `${host.id}-other`, version_id: host.version_id }]) {
+      writeTools(dir, { apt_release: other, apt: [{ package: 'dpkg', version: '0.0-wrong' }] });
+      const r = run(dir);
+      assert.equal(r.code, 0);
+      assert.equal(r.out.split('\n').slice(1).join('\n'), `SKIP apt: the 1 pinned versions are ${other.id} ${other.version_id} builds, this is ${`${host.id} ${host.version_id}`.trim()}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('apt pins: pins that name no release fail', () => {
+  const dir = scratch();
+  try {
+    writeTools(dir, { apt: [{ package: 'dpkg', version: '0.0-wrong' }] });
+    assert.deepEqual(run(dir), { code: 1, out: 'APT scripts/e2e/tools.json pins apt packages without apt_release.id and apt_release.version_id' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
