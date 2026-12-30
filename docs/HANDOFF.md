@@ -219,6 +219,10 @@ question 6)?
   one up. Sign-in is a pasted token until a domain allows a public OAuth client.
 - A Cloudflare machine stops a session that waits for an approval longer than
   the idle limit, and work placed on an off machine waits until it is turned on.
+- A machine keeps its share of a task's budget while any session of the task is
+  open on it. Four or more busy agents on one machine can hold most of a small
+  budget unspent, and an agent on another machine is then refused. The fix is to
+  return an idle machine's share; it changes what a machine may spend offline.
 - At 932x430 the Rótulo rail has no room for its session list.
 - `Keychain::grant()` is still reachable in test-feature builds; no test does.
 
