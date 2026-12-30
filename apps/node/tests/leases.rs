@@ -29,7 +29,10 @@ async fn frame(rx: &mut mpsc::UnboundedReceiver<String>) -> Value {
 
 /// A tree session on a node linked to an M4 control plane, holding a lease of `tokens`.
 async fn leased(tokens: u64) -> (Budgeted, SessionId, mpsc::UnboundedReceiver<String>) {
-    let g = gateway(Duration::ZERO, vec![]).await;
+    leased_on(gateway(Duration::ZERO, vec![]).await, tokens).await
+}
+
+async fn leased_on(g: Budgeted, tokens: u64) -> (Budgeted, SessionId, mpsc::UnboundedReceiver<String>) {
     let r = root();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let leases = g.gateway.leases();
@@ -85,13 +88,14 @@ fn asking_for(max_tokens: u64) -> (serde_json::Value, u64) {
 }
 
 /// `SwarmDO`'s rule: a grant is the ask, or half of what no node holds when that is less.
-fn control_plane(leases: Arc<alethio_node::gateway::leases::TreeLeases>, root: SessionId, mut rx: mpsc::UnboundedReceiver<String>, cap: u64, mut granted: u64) -> Arc<std::sync::Mutex<Vec<u64>>> {
+fn control_plane(leases: Arc<alethio_node::gateway::leases::TreeLeases>, root: SessionId, mut rx: mpsc::UnboundedReceiver<String>, cap: u64, mut granted: u64, after: Duration) -> Arc<std::sync::Mutex<Vec<u64>>> {
     let asks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = asks.clone();
     tokio::spawn(async move {
         while let Some(f) = rx.recv().await {
             let want = serde_json::from_str::<Value>(&f).unwrap()["want"]["tokens"].as_u64().unwrap();
             seen.lock().unwrap().push(want);
+            tokio::time::sleep(after).await;
             let n = want.min((cap - granted) / 2);
             granted += n;
             leases.on_grant(&root, &grant(n, granted));
@@ -111,7 +115,7 @@ async fn a_tree_that_cannot_give_a_whole_call_is_asked_once_and_the_call_fits_wh
     let cap = 200_000;
     let (g, r, rx) = leased(cap / 2).await;
     let leases = g.gateway.leases();
-    let asks = control_plane(leases.clone(), r.clone(), rx, cap, cap / 2);
+    let asks = control_plane(leases.clone(), r.clone(), rx, cap, cap / 2, Duration::ZERO);
     let (body, input) = asking_for(150_000);
     assert_eq!(g.send(&body).await, 200);
     assert_eq!(*asks.lock().unwrap(), [input + 150_000], "one ask, for the whole call");
@@ -127,12 +131,53 @@ async fn a_tree_that_cannot_give_a_whole_call_is_asked_once_and_the_call_fits_wh
 async fn a_tree_with_cap_to_spare_keeps_the_harnesses_max_tokens_after_its_lease_is_spent() {
     let (body, input) = asking_for(32_000);
     let (g, r, rx) = leased(input + 32_000).await;
-    let asks = control_plane(g.gateway.leases(), r.clone(), rx, 4_000_000, input + 32_000);
+    let asks = control_plane(g.gateway.leases(), r.clone(), rx, 4_000_000, input + 32_000, Duration::ZERO);
     for _ in 0..3 {
         assert_eq!(g.send(&body).await, 200);
     }
     assert_eq!(outputs(&g.calls(3).await), [32_000; 3]);
     assert_eq!(*asks.lock().unwrap(), [input + 32_000; 2]);
+}
+
+/// Two calls of one tree, the second `stagger` after the first and both in flight at once,
+/// against a control plane that takes 50 ms to answer. Returns their statuses, the tokens the
+/// node was granted and each call's output.
+async fn overlapping(cap: u64, lease: u64, max_tokens: u64, stagger: Duration) -> ([u16; 2], u64, Vec<u64>) {
+    let (g, r, rx) = leased_on(gateway(Duration::from_millis(300), vec![]).await, lease).await;
+    let g = Arc::new(g);
+    let leases = g.gateway.leases();
+    control_plane(leases.clone(), r.clone(), rx, cap, lease, Duration::from_millis(50));
+    let (body, _) = asking_for(max_tokens);
+    let send = |wait: Duration| {
+        let (g, body) = (g.clone(), body.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            g.send(&body).await
+        })
+    };
+    let (first, second) = (send(Duration::ZERO), send(stagger));
+    let statuses = [first.await.unwrap(), second.await.unwrap()];
+    (statuses, leases.held(&r).unwrap().granted_tokens, outputs(&g.calls(2).await))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_calls_on_a_short_tree_both_run_and_leave_the_other_machines_a_share() {
+    for (cap, max_tokens) in [(357_000, 384_000), (200_000, 150_000)] {
+        for ms in [0, 5, 20, 40, 80] {
+            let (statuses, granted, _) = overlapping(cap, cap / 2, max_tokens, Duration::from_millis(ms)).await;
+            assert_eq!(statuses, [200, 200], "cap {cap}, {ms} ms apart, node granted {granted}");
+            assert!(granted < cap, "cap {cap}, {ms} ms apart: the node took all of it");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_calls_with_cap_to_spare_keep_the_harnesses_max_tokens() {
+    for ms in [0, 20, 80] {
+        // The first lease holds one call, not both.
+        let (statuses, _, output) = overlapping(4_000_000, 60_000, 40_000, Duration::from_millis(ms)).await;
+        assert_eq!((statuses, output), ([200, 200], vec![40_000; 2]), "{ms} ms apart");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
