@@ -23,9 +23,14 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
     parse(&stat_fields(pid)?)
 }
 
-pub fn group_members(pgid: i32) -> Vec<(i32, u64)> {
+/// Every process's pid.
+pub fn pids() -> Vec<i32> {
     let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok()).collect()
+}
+
+pub fn group_members(pgid: i32) -> Vec<(i32, u64)> {
+    pids().into_iter()
         .filter_map(|pid| {
             let i = info(pid)?;
             (!i.zombie && i.pgid == pgid).then_some((pid, i.start))
