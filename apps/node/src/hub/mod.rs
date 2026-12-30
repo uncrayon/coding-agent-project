@@ -468,9 +468,16 @@ impl Hub {
             }
         };
         let reply = if exposed == "a2a__call" && reply.ok { self.a2a_out(session, &coord, &reply, &args).await } else { reply };
+        // Codex shows its model this in place of `content`, so the text has to be in it too.
+        let mut structured = match reply.data {
+            Value::Object(data) => data,
+            Value::Null => Default::default(),
+            data => [("value".to_string(), data)].into_iter().collect(),
+        };
+        structured.insert("reply".into(), reply.text.clone().into());
         let result = json!({
             "content": [{ "type": "text", "text": reply.text }],
-            "structuredContent": if reply.data.is_object() { reply.data.clone() } else { json!({ "value": reply.data }) },
+            "structuredContent": structured,
             "isError": !reply.ok,
         });
         record.result = truncate(result.clone());
