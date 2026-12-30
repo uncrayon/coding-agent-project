@@ -1,6 +1,7 @@
 {
   "name": "@alethio/harness-claude-code",
   "private": true,
+  "license": "Apache-2.0",
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "catalog:"
   }

@@ -7,6 +7,10 @@ it runs on your laptop over ACP. Every event streams to the phone, and you
 answer approvals there. Each version of the workspace is a git commit with
 `Agent-Session`, `Causation-Id`, `Harness` and `Model` trailers.
 
+This is early software, and "Alethio" is a working name that may change. Agents
+run commands on your machine as your user, so read
+[First run](#first-run) before you give one a key.
+
 Since M2 the node also runs, on loopback, a model gateway and an MCP hub. Every
 model call goes through the gateway, which holds the provider key and records
 the call's cost. Every MCP tool call goes through the hub, which enforces your
@@ -221,23 +225,17 @@ is signed ad hoc, so after an update macOS asks once whether the new build
 may use it: choose Always Allow. A Developer ID signature would end that
 prompt.
 
-### Get the DMG
+### Get the app
 
-The DMGs are built by the `desktop` workflow on GitHub's macOS runners, one per
-arch, on each push to `wip/m5`, and kept for 7 days as run artifacts. In the
-repository's Actions tab, open the latest green `desktop` run and download
-`Alethio-<version>-arm64.dmg` (Apple Silicon) or `Alethio-<version>-x64.dmg`
-(Intel) under Artifacts; the browser saves it as a `.zip` holding the DMG. From
-a terminal, `gh` unpacks it for you:
+Download it from the repository's
+[Releases](https://github.com/uncrayon/coding-agent-project/releases) page:
+`Alethio-<version>-arm64.dmg` (Apple Silicon), `Alethio-<version>-x64.dmg`
+(Intel Mac) or the `.deb` (Linux x64). `SHA256SUMS` lists their checksums. The
+releases are built by `.github/workflows/release.yml` from a version tag.
 
-```sh
-gh run list -R uncrayon/coding-agent-project -w desktop -b wip/m5 -s success -L 5
-gh run download <run id> -R uncrayon/coding-agent-project -n Alethio-0.1.0-arm64.dmg
-```
-
-Open the DMG and drag Alethio onto the Applications link next to it. The app is
-not signed by Apple (ad hoc only), so macOS refuses to open it the first time.
-Either run
+On a Mac, open the DMG and drag Alethio onto the Applications link next to it.
+Unless the release notes say it is signed, the app is not signed by Apple (ad
+hoc only), so macOS refuses to open it the first time. Either run
 `xattr -dr com.apple.quarantine /Applications/Alethio.app`, or right-click it
 and choose Open (macOS 14 and earlier), or open it once and allow it in System
 Settings, Privacy & Security, Open Anyway (macOS 15). To build it yourself on
@@ -509,3 +507,10 @@ the e2e user `alethio-e2e` cannot reach (any clone under the mode-700
 `/usr/bin/WebKitWebDriver`), and installs `tauri-driver` 2.1.0 into the
 git-ignored tool root `.tools/` with `cargo install --locked`, checking the
 crate's SHA-256 against `tools.json`. It also needs Xvfb.
+
+## License
+
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE). Third-party components keep
+their own licenses; each release bundle lists them in `THIRD-PARTY-NOTICES.txt`.
+Claude Code and the Claude Agent SDK are not part of this project or its
+bundles.

@@ -82,3 +82,31 @@ The crate is a workspace member but not a default member, so `cargo test
 --locked` at the root builds only the node and the protocol. Windows is not
 built: the shell's OS code sits behind `cfg(unix)` and uses portable std for its
 lock and paths, but the node uses Unix process APIs.
+
+## Releasing
+
+1. Raise `version` in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and
+   `../node/Cargo.toml` to the same number, run `cargo update --workspace` so
+   `Cargo.lock` follows, and merge that to `main`.
+2. Tag that commit `v<version>` and push the tag:
+   `git tag v0.1.0 && git push origin v0.1.0`.
+3. `.github/workflows/release.yml` builds the two DMGs and the `.deb` and
+   creates a draft prerelease with them and `SHA256SUMS`. A tag or a crate
+   version that does not match fails at once.
+4. Check the files on the draft, then publish it on GitHub. Nothing publishes
+   it for you.
+
+The macOS apps are signed ad hoc unless the repository has all five of these
+Actions secrets, in which case they and the DMGs are signed and notarized (some
+but not all of them fails the run):
+
+| Secret | Value |
+|---|---|
+| `APPLE_CERTIFICATE` | the Developer ID Application certificate and key, a `.p12`, base64 |
+| `APPLE_CERTIFICATE_PASSWORD` | the password of that `.p12` |
+| `APPLE_API_ISSUER` | the issuer id of the App Store Connect API key that notarizes |
+| `APPLE_API_KEY` | the key id of that key |
+| `APPLE_API_KEY_P8` | the text of its `.p8` file |
+
+The signing identity is read from the certificate, which must hold exactly one
+Developer ID Application identity (`scripts/ci-mac-signing.sh`).

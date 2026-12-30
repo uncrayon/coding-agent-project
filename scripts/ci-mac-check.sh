@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The macOS job's check of a packed DMG (docs/M5-PLAN.md §5 M2): the staged resources; then the app
 # copied out of the mounted DMG the way a user installs it: its resources, its ad hoc signature, and
-# apps/desktop/smoke-app.mjs on it with the quarantine attribute removed, as the README says.
+# apps/desktop/smoke-app.mjs on it with the quarantine attribute removed, as the README says. With
+# ALETHIO_EXPECT_SIGNED=1 it instead requires a Developer ID signature with the hardened runtime, a
+# stapled ticket on the DMG and the app, and Gatekeeper's yes, and removes no attribute.
 #
 #   scripts/ci-mac-check.sh <dmg> <darwin-arm64|darwin-x64> <logs dir>
 set -euo pipefail
@@ -66,10 +68,21 @@ node_bin="$(dirname "$manifest")/bin/alethio-node"
 # stand-in app has none.
 if [ -e "$node_bin" ]; then check_no_switches "$node_bin"; else echo "SKIP switches: no $node_bin"; fi
 codesign --verify --strict --deep "$app"
-sig=$(codesign -dv "$app" 2>&1 | grep -E '^Signature=' || true)
-[ "$sig" = "Signature=adhoc" ] || { echo "FAIL codesign: ${sig:-no Signature line}" >&2; exit 1; }
-echo "codesign: valid on disk, $sig"
-xattr -dr com.apple.quarantine "$app"
+if [ "${ALETHIO_EXPECT_SIGNED:-}" = 1 ]; then
+  info=$(codesign -dvv "$app" 2>&1)
+  grep -q '^Authority=Developer ID Application: ' <<<"$info" || { echo "FAIL codesign: no Developer ID Application authority" >&2; exit 1; }
+  grep -qE '^CodeDirectory .*flags=0x[0-9a-f]+\([a-z,-]*runtime' <<<"$info" || { echo "FAIL codesign: no hardened runtime flag" >&2; exit 1; }
+  xcrun stapler validate "$dmg"
+  xcrun stapler validate "$app"
+  spctl --assess --type open --context context:primary-signature -v "$dmg"
+  spctl --assess --type execute -v "$app"
+  echo "codesign: valid on disk, Developer ID, hardened runtime, stapled"
+else
+  sig=$(codesign -dv "$app" 2>&1 | grep -E '^Signature=' || true)
+  [ "$sig" = "Signature=adhoc" ] || { echo "FAIL codesign: ${sig:-no Signature line}" >&2; exit 1; }
+  echo "codesign: valid on disk, $sig"
+  xattr -dr com.apple.quarantine "$app"
+fi
 exe=("$app/Contents/MacOS/"*)
 [ ${#exe[@]} -eq 1 ] || { echo "FAIL app: Contents/MacOS holds ${#exe[@]} files" >&2; exit 1; }
 node "$root/apps/desktop/smoke-app.mjs" --app "${exe[0]}" --logs "$logs"

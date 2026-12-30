@@ -1,8 +1,8 @@
-# Handoff: from the cloud session to the Mac
+# Handoff: current state and how to resume
 
-Written 2026-11-08 (updated 2026-11-09 after M5.1 acceptance), when work moved from a Claude Code cloud session to a
-local session on the user's Mac Pro. Read this first, then `CLAUDE.md`,
-`README.md` and `docs/ARCHITECTURE.md`.
+Updated 2026-12-29. Read this first, then `CLAUDE.md`, `README.md` and
+`docs/ARCHITECTURE.md`. The first version (2026-11-08) moved the work from a
+cloud session to the user's Mac.
 
 ## 1. Where things stand
 
@@ -12,81 +12,68 @@ local session on the user's Mac Pro. Read this first, then `CLAUDE.md`,
 | M1 vertical slice | Done, verified. | `main` |
 | M2 one config, every harness | Done, verified. | `main` |
 | M3 agent graph, A2A | Done, verified. | `main` |
-| M4 run anywhere | Done, verified (five fix rounds; see §5). | `main` at `49c9b90` |
-| M5 desktop app (DMG) | Done, verified on Linux, macOS CI green on arm64 and x64. | `main` at `b9a464a` |
-| M5.1 every device a full client | Done, verified (§2). | `main` at `d03b2be` |
-| **M5.2 your own logins** | **Phase 1 built on `feat/m5-2-phase1`, hermetic acceptance passed, the live ChatGPT leg waits for the user.** G1 is `GO_GAP provisional` (`docs/M5.2-P0.md`): the user still answers T1's other-tools clause and the 13 standing GAPs. Passed 2026-11-11: `e2e-m5.2` hermetic twice on the Mac and on Linux; `e2e-m5.1`, `e2e-m5`, `e2e-m3` on the Evo; the DMG's `ci-mac-check`; `scripts/e2e/live-keyed.mjs` with real DeepSeek and OpenRouter keys on Codex, Pi and dsh. Next: the user signs in to ChatGPT in the DMG, then P0-L (L1 to L6), U4L, U5 and U6. Phase 2 and 3 are drafts. | `docs/M5.2-PLAN.md` (Phase 1), `docs/M5.2-P0.md`, `docs/M5.2-PHASE2-PLAN.md`, `docs/M5.2-PHASE3-PLAN.md` |
-| M5.3 light and ARM | Planned (§4). | |
-| M6 computer use | Plan written. | `docs/M6-PLAN.md` |
+| M4 run anywhere | Done, verified (five fix rounds; see §5). | `main` |
+| M5 desktop app | Done, verified on Linux and macOS (arm64 and x64). | `main` |
+| M5.1 every device a full client | Done, verified (§2). | `main`, PR 1 |
+| **M5.2 your own logins** | **Phase 1 merged. Hermetic acceptance passed; the formal live ChatGPT rows are open (§2).** Phases 2 and 3 are draft plans. | `main`, PR 5; `docs/M5.2-PLAN.md`, `docs/M5.2-P0.md`, `docs/M5.2-PHASE2-PLAN.md`, `docs/M5.2-PHASE3-PLAN.md` |
+| M5.3 light and ARM | Agreed, no plan written (§4). | |
+| M6 computer use | Plan written, not started. | `docs/M6-PLAN.md` |
 | M7 high-level mode | Not planned yet. | ARCHITECTURE §9 |
 
-`main` on GitHub has only verified milestones plus docs. The rule from the
-user: run each milestone with `/pstack:poteto-mode`, and push to `main` only
-when the milestone is done and tested.
+Merged after M5.2 Phase 1, outside the milestone list:
+
+| What | PR | Design |
+|---|---|---|
+| Task and Settings screens, API helpers under a spending cap | 4 | `.audit/` |
+| Rótulo design system: three appearances, icons, one size scale | 6 to 9, 14 | `design/rotulo/` |
+| Claude plan for Claude Code, through Claude Code's own sign-in | 10 | `docs/CLAUDE-PLAN-LOGIN.md` |
+| Optional Connect Cloudflare: extra agents on the user's own account | 11 | `docs/CLOUDFLARE-COMPUTE.md` |
+| OpenCode as a fifth harness, on API keys only | 12 | ARCHITECTURE §6 |
+| Every `test-all.sh` suite that runs on macOS passes | 15 | |
+
+The rule from the user: run each milestone with `/pstack:poteto-mode`, and
+push to `main` only what is done and tested.
 
 ### Branches
 
 - `main`: verified work only.
-- `wip/m5.1`: M5.1 in logical commits on top of `main`, accepted (§2).
-  **Push from here** once the user agrees.
-- `wip/m5.1-snapshot`, `wip/m5-prerebase`, `wip/m4`, `wip/m4-fix`,
-  `wip/m5`, `wip/m5-snapshot`, `wip/m5-plan`: backups from the cloud session.
-  `wip/m5` is the branch whose pushes trigger the macOS workflow
-  (`.github/workflows/desktop.yml`). The others can be deleted once M5.1 lands.
-- `docs/architecture-v0.2`: an old branch the user may delete.
+- `ccr-13858f7b-mdhyji`: the second cut of the preview video, not merged.
+- The old `wip/*` and `docs/*` branches are gone from GitHub. A clone may still
+  show stale copies until `git fetch --prune`. `scripts/ci-mac.sh` creates
+  `wip/m5` again when it runs.
 
-### The DMG to test now
+### License and releases
 
-From CI run 42386589748 at `9e6cab7` (M5, before the last hand-off and PWA
-retry fixes), artifacts expire 2026-11-14:
-`Alethio-0.1.0-arm64.dmg` and `Alethio-0.1.0-x64.dmg` on the run's page
-(`gh run download 42386589748`). It is view-only on the desktop: new tasks and
-approvals happen on a paired phone. Typing on the desktop is M5.1.
+The project is under Apache-2.0 (`LICENSE`, `NOTICE`). "Alethio" is a working
+name (§5, Other).
 
-## 2. Resume M5.1
+Pushing a tag `v<version>` runs `.github/workflows/release.yml`. It builds the
+two macOS DMGs and the Linux `.deb`, checks them, and creates a **draft**
+prerelease. A person publishes the draft. `apps/desktop/README.md` has the
+steps.
 
-**Goal.** Every paired device is a full client: start, message, stop and
-approve from the desktop; the phone keeps full control. The desktop's
-full-scope credential lives in the OS secret store (macOS Keychain, Linux
-Secret Service), held by the native shell, never in webview storage, files,
-env, argv or logs; the webview reaches the control plane through the shell
-(a Tauri custom URI scheme, not a localhost proxy another process could call).
-No secret store means view-only, with the reason shown. A per-user "approvals
-only from the phone" setting is enforced by the control plane. Screen parity
-at phone and desktop widths is tested. Plan: `docs/M5.1-PLAN.md`; probe
-results: `docs/M5.1-P0.md`.
+With the five Apple repository secrets set (they were added on 2026-12-29), the
+workflow signs the macOS app and DMG with a Developer ID and notarizes them.
+With none set it builds ad hoc. `apps/desktop/README.md` names the secrets.
 
-**State (2026-11-09).** Done and accepted at `wip/m5.1` (merge `b87d606`),
-all on the Evo X2 through `scripts/linux-box/run.sh` (§3):
+## 2. Open acceptance work
 
-- `e2e-m5.1` PASS twice in a row, with one gap reported to the user:
-  `a.secret_service_at_rest` (the Secret Service item is readable by any
-  same-user process while the app is not running; that is the OS store's
-  model, not ours).
-- Regressions: `e2e-m5`, `e2e-m1`, `e2e-m2`, `e2e-m3` PASS; `e2e-m4
-  --skip-cf` LOCAL PASS (exit 2, `g.real_github` BLOCKED as expected).
-  The full Cloudflare `e2e-m4` (deploys to and wipes `alethio-dev`) PASS
-  at `29c058d`: 27 370 Durable Object rows, under its 32 000 budget. It
-  first needed `29c058d`: `agentctl deploy` and the row counter had relied
-  on the cloud proxy for the token and now send `CLOUDFLARE_API_TOKEN`.
-- `scripts/test-all.sh` ALL GREEN (19 suites). On the Mac the control-plane
-  (316 tests), desktop and node (`--features test-auto-allow`) suites pass.
-- README and the roadmap in ARCHITECTURE §12 are updated.
-- Code review on a different model: its two real findings are fixed. The
-  Linux Secret Service session is now encrypted (Diffie-Hellman, pure-Rust
-  crypto, `8c21adb`); replication resend keys name the write, not the value,
-  so a write of an earlier value is no longer dropped after a force-promotion
-  (`4739890`, with a true/false/true test). Its low findings are in §5.
-- The attacker verification was not run in this session; decide with the
-  user whether it is needed before the push.
+**M5.2 Phase 1, live.** `docs/M5.2-P0.md` has G1 as `GO_GAP provisional`. The
+user signs in to ChatGPT in the desktop app, then rows L1 to L6, U4L, U5 and U6
+of `docs/M5.2-PLAN.md` run. No record of them passing exists. One real task did
+finish on the user's ChatGPT subscription, with a DeepSeek helper (PR 4), so the
+path works at least once. The user also still answers T1's other-tools clause
+and the 13 standing GAPs.
 
-**Left:** the user's go for the push to `main`.
+**M5.1.** Accepted with one gap the user was told about,
+`a.secret_service_at_rest`: any program of the same user can read the Secret
+Service item while the app is not running. That is the OS store's model.
 
-## 3. Working on the Mac
+## 3. Working on a local machine
 
 ### Keys
 
-The cloud session's proxy injected keys; on the Mac nothing does. Set real
+The cloud session's proxy injected keys; a local machine has no proxy. Set real
 keys as environment variables and log in to GitHub:
 
 - `DEEPSEEK_API_KEY` (and the variables each tool reads, see CLAUDE.md),
@@ -125,15 +112,16 @@ key.
 
 ### Actions budget
 
-The repo is private and macOS minutes bill at 10x. The cloud session used
-about 1 960 of the 2 000 included minutes in November. `scripts/ci-mac.sh`
-refuses a push to `wip/m5` over budget. Build DMGs on the Mac instead. The
-last CI run nearly hit its step limits (DMG packing 20 of 22 min on arm64,
-37 of 38 on x64; Spotlight on the runner was the suspect).
+macOS minutes are free on standard runners once the repository is public. While
+it was private they billed at 10x, so `scripts/ci-mac.sh` still refuses a push
+over its limits (`ci` in `scripts/e2e/tools.json`). `release.yml` has no such
+limit.
 
 ## 4. Roadmap (agreed with the user, recorded in ARCHITECTURE §12)
 
-1. **M5.1** every device a full client (§2).
+1. **M5.2** your own logins: the live rows (§2), then Phase 2 (a sandbox that
+   lets the ChatGPT and Claude plans run on one Mac) and Phase 3 (OpenCode on
+   the ChatGPT plan).
 2. **M5.3 light and ARM:** a headless install of the node and workerd as a
    service (systemd, launchd); linux-arm64 builds; a client-only desktop mode
    that connects to a remote control plane instead of running sidecars;
@@ -198,6 +186,22 @@ question 6)?
 - macOS: the Keychain may prompt again after an update (ad-hoc signature,
   new cdhash); whether WKWebView sends loopback through a system proxy has
   not been checked (Linux webviews use no proxy, `2fc698a`).
+
+**From M5.2 and after (PRs 5 to 15):**
+
+- Replica-side `UserDO`s wake every 1 to 3 ticks forever, a real Cloudflare
+  cost. Needs its own review.
+- The ChatGPT and Claude plans cannot be on at the same time on one Mac: Claude
+  Code's login needs the Keychain, which the ChatGPT sandbox denies. Phase 2.
+- While no ChatGPT grant is on, harness sessions run without a sandbox, so an
+  agent could run the user's `claude` itself (`docs/CLAUDE-PLAN-LOGIN.md` §7).
+- On Linux every login stays `no_sandbox`.
+- The Cloudflare machine image is not published, so the bundled app cannot set
+  one up. Sign-in is a pasted token until a domain allows a public OAuth client.
+- A Cloudflare machine stops a session that waits for an approval longer than
+  the idle limit, and work placed on an off machine waits until it is turned on.
+- At 932x430 the Rótulo rail has no room for its session list.
+- `Keychain::grant()` is still reachable in test-feature builds; no test does.
 
 **Other:**
 

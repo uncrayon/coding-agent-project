@@ -511,7 +511,7 @@ add('api.registry_write_response', { canonical: { version: 5 } }, { 'version-str
 
 const HEX = (c) => c.repeat(64);
 const TIP = { seq: 12, epoch: 34, sha: HEX('d') };
-const ENDPOINT = { cp: 'cf', index: 2, url: 'https://alethio-dev.uliarp15.workers.dev' };
+const ENDPOINT = { cp: 'cf', index: 2, url: 'https://alethio-dev.example.workers.dev' };
 const LINK = { from: 'local', to: 'cf', url: ENDPOINT.url, checked_at: TS };
 const MEMBER = { ...ENDPOINT, sync: true };
 const CMD = { method: 'appendCp', args: { key: 'k1', events: [] }, key: 'k1' };

@@ -21,7 +21,7 @@ run() {
 
 run pins node scripts/check-pins.mjs
 run secret-scan scripts/secret-scan.sh --self-test
-run script-tests node --test scripts/*.test.mjs
+run script-tests node --test scripts/*.test.mjs scripts/e2e/forward.test.mjs
 run typecheck pnpm -r --if-present typecheck
 run protocol scripts/protocol-check.sh
 run cargo cargo test --locked -q --features alethio-node/test-auto-allow
@@ -46,7 +46,7 @@ run design-tokens node design/rotulo/build.mjs --check
 run site-worker node site/test/worker.mjs
 run site-view node site/test/view.mjs
 [ -f scripts/e2e/view.mjs ] && run web-view-desktop node scripts/e2e/view.mjs --screens --settings --session --tree --machines --desktop --design
-run workflow node scripts/check-workflow.mjs .github/workflows/desktop.yml
+run workflow node scripts/check-workflow.mjs .github/workflows/desktop.yml .github/workflows/release.yml
 run workflow-self-test node scripts/check-workflow.mjs --self-test
 run check-bundle node scripts/check-bundle.mjs --self-test
 run ci-mac-dry-run scripts/ci-mac-dry-run.sh

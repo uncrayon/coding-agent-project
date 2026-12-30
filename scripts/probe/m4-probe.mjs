@@ -37,8 +37,6 @@ const TURN_BUDGET = 4;
 const ROW_BUDGET = 10_000;
 const P0_WORKER = "alethio-dev-p0";
 const DEV_WORKER = "alethio-dev";
-const SUBDOMAIN = "uliarp15";
-const P0_URL = `https://${P0_WORKER}.${SUBDOMAIN}.workers.dev`;
 const PORT = 8840;
 const require = createRequire(join(root, "apps/control-plane/package.json"));
 const WRANGLER = join(root, "apps/control-plane/node_modules/.bin/wrangler");
@@ -87,7 +85,20 @@ function cfApi(method, path, body) {
   }
 }
 let accountId = null;
-const account = () => (accountId ??= cfApi("GET", "/accounts").result[0].id);
+function account() {
+  if ((accountId ??= process.env.CLOUDFLARE_ACCOUNT_ID)) return accountId;
+  const r = cfApi("GET", "/accounts");
+  if (r.success) return (accountId = r.result[0]?.id);
+  console.error(`m4-probe: Cloudflare rejected GET /accounts: ${JSON.stringify(r.errors ?? r).slice(0, 300)}`);
+  process.exit(1);
+}
+const SUBDOMAIN = (() => {
+  const r = account() ? cfApi("GET", `/accounts/${account()}/workers/subdomain`) : null;
+  if (r?.result?.subdomain) return r.result.subdomain;
+  console.error(`m4-probe: cannot resolve the account's workers.dev subdomain: ${r ? JSON.stringify(r.errors ?? r).slice(0, 300) : "GET /accounts listed no account; set CLOUDFLARE_ACCOUNT_ID"}`);
+  process.exit(1);
+})();
+const P0_URL = `https://${P0_WORKER}.${SUBDOMAIN}.workers.dev`;
 const cfEnv = () => ({ ...process.env, CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || "proxy-injected", CLOUDFLARE_ACCOUNT_ID: account(), WRANGLER_SEND_METRICS: "false" });
 
 const probeKey = (() => {

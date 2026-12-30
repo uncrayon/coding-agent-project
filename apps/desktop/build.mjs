@@ -3,8 +3,10 @@
 //   node apps/desktop/build.mjs --bundle deb|app|dmg [--target <rust triple>] [--no-stage]
 // Stages the resources (stage.mjs), writes the gitignored src-tauri/tauri.product.json from the
 // repo's product.json (P0 row 1: a --config file reaches both the binary and the bundler), and runs
-// `tauri build`. A dmg is the macOS app packed by pack-dmg.sh, not Tauri's DMG bundler. Prints
-// `OK build: <bundle path>`.
+// `tauri build`. A dmg is the macOS app packed by pack-dmg.sh, not Tauri's DMG bundler. With
+// APPLE_SIGNING_IDENTITY set the app is signed with it, and Tauri notarizes and staples it when
+// APPLE_API_ISSUER, APPLE_API_KEY (the key id) and APPLE_API_KEY_PATH (the .p8 file) are set too.
+// Prints `OK build: <bundle path>`.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -20,13 +22,21 @@ if (!["deb", "app", "dmg"].includes(kind)) {
 }
 const target = opt("--target", null);
 const run = (cmd, args, o = {}) => execFileSync(cmd, args, { stdio: "inherit", ...o });
+// An unset CI secret arrives as "", which Tauri reads as set.
+for (const k of Object.keys(process.env)) if (k.startsWith("APPLE_") && !process.env[k]) delete process.env[k];
+const identity = process.env.APPLE_SIGNING_IDENTITY;
 
 const product = JSON.parse(readFileSync(join(repo, "product.json"), "utf8"));
 const tauriKind = kind === "dmg" ? "app" : kind;
 const config = {
   productName: product.name,
   identifier: product.identifier,
-  bundle: { targets: [tauriKind], resources: { "target-stage/resources/": "resources/" } },
+  bundle: {
+    targets: [tauriKind],
+    resources: { "target-stage/resources/": "resources/" },
+    // Over tauri.conf.json's ad hoc "-".
+    ...(identity && { macOS: { signingIdentity: identity, entitlements: join(import.meta.dirname, "entitlements.plist") } }),
+  },
 };
 writeFileSync(join(tauriDir, "tauri.product.json"), `${JSON.stringify(config, null, 2)}\n`);
 

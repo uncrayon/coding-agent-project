@@ -121,7 +121,7 @@ VERDICT: PARTIAL one unchanged bundle passes all 6 API checks identically on wor
 
 **PASS.** The unchanged bundle passes all six API checks on workerd (`wrangler dev`), on Celld 0.6.3 (`celld dev`) and on real Cloudflare, and all three outputs diff empty. No target forced a source or config change.
 
-The Cloudflare half was closed after the first run, once an account-scoped API token was available as a network secret (the proxy injects it; `wrangler` gets the placeholder `CLOUDFLARE_API_TOKEN=proxy-injected`). Note that `/user/tokens/verify` reports an account-scoped token as invalid; `GET /accounts` is the working check. Deployed with wrangler 4.151.3 to `https://m0-2-portability.uliarp15.workers.dev`, version `343ff3bc-f334-4a3d-80c2-e7e126ca5b40`. Output against Cloudflare:
+The Cloudflare half was closed after the first run, once an account-scoped API token was available as a network secret (the proxy injects it; `wrangler` gets the placeholder `CLOUDFLARE_API_TOKEN=proxy-injected`). Note that `/user/tokens/verify` reports an account-scoped token as invalid; `GET /accounts` is the working check. Deployed with wrangler 4.151.3 to `https://m0-2-portability.<subdomain>.workers.dev`, version `343ff3bc-f334-4a3d-80c2-e7e126ca5b40`. Output against Cloudflare:
 
 ```
 OBSERVE sql_exec_write_read: {"rows":[{"k":"a","v":"3"},{"k":"b","v":"2"}],"count":2,"columnNames":["n"]}
