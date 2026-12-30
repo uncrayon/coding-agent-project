@@ -380,11 +380,6 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
               }))}
               onPick={(v) => setWant({ ...want, harness: v as HarnessId })}
             />
-            {notReady.map((h) => (
-              <p key={h.id} class="muted small" data-testid="harness-unready" data-harness={h.id}>
-                {h.id}: {h.detail ?? h.state.replace("_", " ")}
-              </p>
-            ))}
             {pick.harness?.approval_model === "none" && (
               <p class="warn small" data-testid="no-approvals">
                 Runs tools without asking
@@ -427,6 +422,11 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
         <button data-testid="start" class="btn primary composer-run" type="submit" disabled={busy || picking || !ready || !projectReady || parsedCap.kind !== "valid" || budgetProblem !== null || !prompt.trim() || confirming}>{busy ? "Starting…" : project ? `${high ? "Start" : "Run"} in ${project.label}` : native && projectChoice.kind === "practice" ? `${high ? "Start" : "Run"} in practice` : high ? "Start" : "Run"} <kbd>⌘↵</kbd></button>
         </div>
         <details class="task-advanced" open><summary>Task options</summary>
+        {notReady.map((h) => (
+          <p key={h.id} class="muted small" data-testid="harness-unready" data-harness={h.id}>
+            {h.id}: {h.detail ?? h.state.replace("_", " ")}
+          </p>
+        ))}
         {pick?.harness && (<Picker
                   testid="pick-floor"
                   label="Approvals for the whole agent tree"

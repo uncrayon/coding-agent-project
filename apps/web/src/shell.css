@@ -97,7 +97,7 @@ html:not([data-preset]) .sidebar-action:is(:hover,[aria-current=page]) { --icon-
 @media(min-width:900px) {
   .picker-options { position:absolute; top:calc(100% + 4px); left:0; min-width:240px; max-width:min(380px,calc(100vw - 300px)); max-height:360px; overflow-y:auto; box-shadow:var(--shadow-pop); display:grid; }
   .picker-options:not(.open) { display:none; }
-  .composer-pickers>.warn,.composer-pickers>[data-testid=harness-unready] { display:none; }
+  .composer-pickers>.warn { display:none; }
 
   .phone-sessions .thumb { position:static; width:220px; background:none; }
   .phone-sessions { padding-bottom:24px; }
