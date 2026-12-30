@@ -119,6 +119,7 @@ fn claude_session_new_meta_sets_strict_mcp_config_and_pi_takes_its_hub_entry_fro
     let l = run("claude-code", Some(Effort::Low), wt.path(), ProxyEnv::Keep).0.unwrap();
     let meta = l.acp.meta.unwrap();
     assert_eq!(meta["claudeCode"]["options"]["strictMcpConfig"], true);
+    assert_eq!(meta["claudeCode"]["options"]["promptSuggestions"], false, "a suggestion is one more paid call nothing reads");
     assert_eq!(meta["claudeCode"]["options"]["effort"], "low");
     assert_eq!(l.acp.mcp, McpEntry::Acp);
     let p = run("pi", Some(Effort::High), wt.path(), ProxyEnv::Keep).0.unwrap();
@@ -376,6 +377,7 @@ mod policy {
         assert!(!l.spec.args.iter().any(|a| a == alethio_node::launch::HIDE_CLAUDE_AUTH), "the plan session is the one that may bill the plan");
         assert!(l.home_files.is_empty(), "nothing is written into the user's Claude Code settings");
         let options = &l.acp.meta.as_ref().unwrap()["claudeCode"]["options"];
+        assert_eq!(options["promptSuggestions"], false);
         assert_eq!(options["settingSources"], serde_json::json!(["user"]), "the worktree's settings, which could redirect the plan's credential, are not loaded");
         assert_eq!(options["strictMcpConfig"], serde_json::json!(true));
         assert!(options["settings"]["permissions"].is_object(), "the approval rules go in inline");

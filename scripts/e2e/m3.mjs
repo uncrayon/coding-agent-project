@@ -169,10 +169,10 @@ async function tapApprovals(roots) {
   const list = (await sessions()).filter((s) => roots.includes(s.tree?.root ?? s.session) && s.pending_approvals > 0);
   for (const s of list) {
     await page.goto(`/s/${ulidOf(s.session)}`);
-    const option = page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const option = page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     const shown = await option.waitFor({ timeout: 8000 }).then(() => true).catch(() => false);
     if (!shown) continue;
-    const always = page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind=allow_always]").first();
+    const always = page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind=allow_always]").first();
     const target = (await always.isVisible().catch(() => false)) ? always : option;
     await target.click({ timeout: 3000 }).then(() => taps.set(s.session, (taps.get(s.session) ?? 0) + 1)).catch(() => {});
     await sleep(500);
@@ -352,7 +352,7 @@ async function scenarioT() {
   void cmdline;
   for (const [name, log] of [["alpha", aLog], ["beta", bLog]]) {
     const own = procs[name];
-    const allowed = new Set(["PATH", "LANG", "TMPDIR", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NODE_OPTIONS", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "HOME", "CODEX_HOME", "ALETHIO_GATEWAY_TOKEN", "NO_BROWSER", "INITIAL_AGENT_MODE", "DSH_HOME", "DSH_AGENTS_HOME", "DSH_TELEMETRY_DISABLED", "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"]);
+    const allowed = new Set(["PATH", "LANG", "TMPDIR", "TMPPREFIX", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NODE_OPTIONS", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "HOME", "CODEX_HOME", "ALETHIO_GATEWAY_TOKEN", "NO_BROWSER", "INITIAL_AGENT_MODE", "DSH_HOME", "DSH_AGENTS_HOME", "DSH_TELEMETRY_DISABLED", "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"]);
     const extra = own ? Object.keys(own.env).filter((k) => !allowed.has(k)) : ["no process seen"];
     const tokensIn = own ? Object.values(own.env).filter((v) => /^alt_[A-Za-z0-9_-]{43}$/.test(v)) : [];
     expect(`t.${name}.environment`, extra.length === 0 && tokensIn.length === 1 && log.some((e) => e.type === "model_call" && e.payload.outcome === "ok"), `extra ${extra} tokens ${tokensIn.length}`);
@@ -407,8 +407,11 @@ async function scenarioT() {
 
   await everyEventInTheLog("t", [rootLog, aLog, bLog], all);
   const treeView = await tree(t.root);
-  const sum = [rootLog, aLog, bLog].flat().filter((e) => e.type === "model_call").reduce((n, e) => n + (e.payload.cost?.nanousd ?? 0), 0);
-  expect("t.spend", treeView.spent.nanousd === sum, `tree ${treeView.spent.nanousd} logs ${sum}`);
+  const calls = [rootLog, aLog, bLog].flat().filter((e) => e.type === "model_call");
+  const sum = calls.reduce((n, e) => n + (e.payload.cost?.nanousd ?? 0), 0);
+  // The gateway charges a call cut off after dispatch its whole reservation, which its event does not say.
+  const aborted = calls.filter((e) => e.payload.outcome === "client_aborted").length;
+  expect("t.spend", aborted ? treeView.spent.nanousd >= sum : treeView.spent.nanousd === sum, `tree ${treeView.spent.nanousd} logs ${sum} aborted ${aborted}`);
   expect("t.codex_metadata", !aLog.some((e) => e.type === "message_chunk" && e.payload.text.includes("Model metadata for")));
   observe("t.nanousd", sum);
   return t;
@@ -624,7 +627,7 @@ async function scenarioA() {
     const bodies = [await x.json(), await y.json()];
     expect("a.live_tree_cap", statuses[0] === 200 && statuses[1] === 429 && bodies.some((b) => b.error?.message === "busy"), JSON.stringify(statuses));
     await page.goto(`/s/${ulidOf(held.session)}`);
-    await page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=reject]").first().click({ timeout: 15_000 });
+    await page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=reject]").first().click({ timeout: 15_000 });
     await shot("a-inbound-rejected-approval");
     const hl = await events(held.session);
     expect("a.inbound_asks_the_phone", hl.some((e) => e.type === "approval" && e.actor.kind === "user") && !hl.some((e) => e.type === "tool_result" && e.payload.status === "completed" && JSON.stringify(e.payload).includes(w2)));

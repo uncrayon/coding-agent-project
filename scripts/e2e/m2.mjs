@@ -207,6 +207,14 @@ function environOf(pid) {
   }
 }
 
+function cmdOf(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ").slice(0, 120);
+  } catch {
+    return "";
+  }
+}
+
 function scan(paths, literals) {
   const args = [...literals.flatMap((l) => ["--literal", l]), ...paths.filter((p) => existsSync(p))];
   try {
@@ -272,9 +280,10 @@ async function scenarioS(page) {
     const version = installedVersion(h);
     expect(`s.${h}.row`, state === "ready" && text.includes(version), `state ${state}, want version ${version} in ${JSON.stringify(text)}`);
   }
-  const avail = async (m) => page.locator(`[data-testid=model-row][data-model="${m}"]`).getAttribute("data-available");
-  expect("s.models", (await avail(MODEL)) === "true" && (await avail("openrouter/deepseek-v4.1-flash")) === "false");
+  const keys = (await page.locator(".settings-keys").innerText()).replace(/\s+/g, " ");
+  expect("s.keys", keys.includes("deepseek \u00b7 configured on laptop") && keys.includes("openrouter \u00b7 not set"), keys);
   await shot(page, "settings");
+  await checkModels(page);
 
   let attempts = 0;
   const count = (ws) => /\/stream/.test(ws.url()) && attempts++;
@@ -297,6 +306,20 @@ async function scenarioS(page) {
   expect("s.stream_unauthorized", paired, "pairing screen not shown");
   await shot(sp, "unknown-cookie");
   await stranger.close();
+}
+
+/** The New task sheet offers deepseek-flash and not the OpenRouter model, whose key this node lacks. */
+async function checkModels(page) {
+  const OPENROUTER = "openrouter/deepseek-v4.1-flash";
+  const harness = (await api("/api/nodes")).body[0].capabilities.harnesses.find((h) => h.state === "ready" && h.models.includes(MODEL) && h.models.includes(OPENROUTER));
+  if (!expect("s.models.harness", !!harness, "no ready harness speaks both models")) return;
+  await page.goto("/new");
+  await page.locator(`[data-testid=pick-harness] [data-value="${harness.id}"]`).click();
+  const chip = (m) => page.locator(`[data-testid=pick-model] [data-value="${m}"]`);
+  const enabled = async (m) => (await chip(m).count()) === 1 && (await chip(m).isEnabled());
+  const listedDisabled = (await chip(OPENROUTER).count()) === 1 && (await chip(OPENROUTER).isDisabled());
+  expect("s.models", (await enabled(MODEL)) && listedDisabled, `${MODEL} enabled ${await enabled(MODEL)}, ${OPENROUTER} listed and disabled ${listedDisabled}`);
+  await shot(page, "new-task-models");
 }
 
 // ---------- scenario H ----------
@@ -330,11 +353,11 @@ async function drive(page, t, onRunning) {
     if (row?.adapter_pgid) {
       for (const pid of groupMembers(Number(row.adapter_pgid))) {
         const env = environOf(pid);
-        if (env && !t.environ.some((e) => e.pid === pid)) t.environ.push({ pid, env });
+        if (env && !t.environ.some((e) => e.pid === pid)) t.environ.push({ pid, env, cmd: cmdOf(pid) });
       }
     }
     if (["done", "failed", "cancelled"].includes(state)) return state;
-    const option = page.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const option = page.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     if (await option.isVisible().catch(() => false)) {
       await option.click({ timeout: 3000 }).then(() => t.taps++).catch(() => {});
       await sleep(300);
@@ -449,9 +472,20 @@ async function checkSession(page, t, registry) {
   expect(p("approvals_from_device"), approvals.filter((e) => e.actor.kind === "user").length === t.taps && approvals.every((e) => e.actor.kind === "user"), `taps ${t.taps} approvals ${approvals.map((e) => e.actor.kind)}`);
 
   const token = nodeToken();
-  const envBad = t.environ.filter(({ env }) => JSON.stringify(env).includes(SENTINEL) || JSON.stringify(env).includes(token) || Object.keys(env).some((k) => /^(https?|all)_proxy$/i.test(k)) || env.HOME !== home);
+  // Each rule a process's environment breaks, by name; no value is printed.
+  const broken = ({ env, cmd }) => {
+    // Codex starts a command through its own short-lived helper with no variables at all.
+    const setupHelper = Object.keys(env).length === 0 && cmd.includes(" --codex-run-as-process-setup ");
+    return [
+      JSON.stringify(env).includes(SENTINEL) && "holds the provider key",
+      JSON.stringify(env).includes(token) && "holds the node token",
+      Object.keys(env).some((k) => /^(https?|all)_proxy$/i.test(k)) && "has a proxy variable",
+      env.HOME !== home && !setupHelper && `HOME is ${env.HOME === undefined ? "unset" : env.HOME}`,
+    ].filter(Boolean);
+  };
+  const envBad = t.environ.filter((e) => broken(e).length > 0);
   const sessionToken = t.environ.map(({ env }) => env[TOKEN_VAR[h]]).find(Boolean);
-  expect(p("adapter_environ"), t.environ.length > 0 && envBad.length === 0 && !!sessionToken, `${t.environ.length} pids, bad ${envBad.map((e) => e.pid)}`);
+  expect(p("adapter_environ"), t.environ.length > 0 && envBad.length === 0 && !!sessionToken, `${t.environ.length} pids, bad ${envBad.map((e) => `${e.pid} (${e.cmd}; ${Object.keys(e.env).length} variables): ${broken(e).join(", ")}`).join(" | ")}`);
   const eventsFile = join(dirs.logs, `${ulid}-events.json`);
   writeFileSync(eventsFile, JSON.stringify(log));
   const gitLog = join(dirs.logs, `${ulid}-git.patch`);
