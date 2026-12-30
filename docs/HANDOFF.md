@@ -131,10 +131,10 @@ key.
 
 ### Actions budget
 
-macOS minutes are free on standard runners once the repository is public. While
-it was private they billed at 10x, so `scripts/ci-mac.sh` still refuses a push
-over its limits (`ci` in `scripts/e2e/tools.json`). `release.yml` has no such
-limit.
+macOS minutes are free on standard runners now that the repository is public.
+`scripts/ci-mac.sh` still counts them at the private 10x rate and refuses a push
+over its limits (`ci` in `scripts/e2e/tools.json`: 40 runs, 20,000 minutes,
+raised with the user's OK on 2026-12-30). `release.yml` has no such limit.
 
 ## 4. Roadmap (agreed with the user, recorded in ARCHITECTURE §12)
 

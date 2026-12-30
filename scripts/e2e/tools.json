@@ -106,8 +106,8 @@
     }
   ],
   "ci": {
-    "runs_max": 11,
-    "billed_minutes_max": 2000,
+    "runs_max": 40,
+    "billed_minutes_max": 20000,
     "macos_multiplier": 10,
     "timeout_minutes_max": 38,
     "branch": "wip/m5",
