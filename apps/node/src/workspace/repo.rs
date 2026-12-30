@@ -1,7 +1,7 @@
 //! The `repo` provider (M4 §1.7): a clone of the repo remote (`RepoDO`) on branch `alethio/<ulid>`,
 //! so the session can run on any node. The node clones and pushes with its own bearer; the agent's
 //! git reaches the remote only through the node's loopback `/git`, with its session token handed
-//! over by a credential helper from `ALETHIO_GIT_TOKEN`, never in a URL or a config file.
+//! over by a credential helper from `ALETHIO_GIT_AUTH`, never in a URL or a config file.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,11 +53,16 @@ fn lock_by(lock: &Mutex<()>, deadline: Instant) -> Result<MutexGuard<'_, ()>, St
     }
 }
 
-/// The env var the credential helper reads the session token from.
-pub const TOKEN_VAR: &str = "ALETHIO_GIT_TOKEN";
+/// The env var the credential helper reads the session token from. The name avoids KEY,
+/// PASSWORD, SECRET and TOKEN: dsh drops such variables from the shells it starts.
+pub const TOKEN_VAR: &str = "ALETHIO_GIT_AUTH";
 
 /// Prints the git credential from the harness's environment; the value never touches disk.
-pub(crate) const HELPER: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_TOKEN\"; }; f";
+pub(crate) const HELPER: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_AUTH\"; }; f";
+
+/// The helper a clone made before `TOKEN_VAR` was renamed still holds. The audit accepts it, so
+/// that clone's work is still pushed.
+pub(crate) const HELPER_BEFORE_RENAME: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_TOKEN\"; }; f";
 
 pub struct RepoProvider {
     ws: Workspace,

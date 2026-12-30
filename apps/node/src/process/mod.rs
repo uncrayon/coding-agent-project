@@ -1,5 +1,5 @@
-//! Harness processes: spawned in their own process group with an empty env plus the launch
-//! profile's, and the cwd set; killed as a group on a terminal state or at shutdown; and reaped on
+//! Harness processes: spawned in their own session and process group with an empty env plus the
+//! launch profile's, and the cwd set; killed as a group on a terminal state or at shutdown; and reaped on
 //! node start when a recorded group outlived the node. The group dies with the node: on Linux by
 //! `PR_SET_PDEATHSIG` on the harness, on macOS by `alethio-node guard` as the group leader (§1.7).
 //! Process facts come from the OS module (`linux.rs` or `macos.rs`).
@@ -37,6 +37,7 @@ pub struct Spawned {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ProcInfo {
+    ppid: i32,
     pgid: i32,
     start: u64,
     zombie: bool,
@@ -54,10 +55,15 @@ pub fn spawn(spec: &LaunchSpec, stderr: Stdio) -> std::io::Result<Spawned> {
     cmd.current_dir(&spec.cwd)
         .env_clear()
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(stderr);
+    // A kernel session of its own, not only a group: setpgid cannot join a group in another
+    // session, so no process outside this harness can enter the group its token is bound to.
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(std::io::Error::from));
+    }
     let mut child = tokio::process::Command::from(cmd);
     child.kill_on_drop(true);
     let child = child.spawn()?;
@@ -105,6 +111,36 @@ pub fn kill_all(wait: Duration) -> Vec<i32> {
 /// The leader's start time, as `Spawned::start_time` records it.
 pub fn proc_start_time(pid: i32) -> Option<String> {
     sys::info(pid).map(|i| i.start.to_string())
+}
+
+/// More steps than any harness's process tree has.
+const MAX_ANCESTORS: usize = 64;
+
+/// Whether the group leader `leader` started `pid`: `pid` or a process above it is `leader` or in
+/// its group. The walk refuses at init, at this node (every harness's parent) and on any read
+/// error. A child's ppid read again after its parent's facts proves they were that parent's: the
+/// kernel reparents children before it frees the parent's pid.
+pub fn started_by(pid: i32, leader: i32) -> bool {
+    let me = std::process::id() as i32;
+    if leader <= 1 || leader == me {
+        return false;
+    }
+    let Some(mut info) = sys::info(pid) else { return false };
+    let mut at = pid;
+    for _ in 0..MAX_ANCESTORS {
+        if at <= 1 || at == me {
+            return false;
+        }
+        if at == leader || info.pgid == leader {
+            return true;
+        }
+        let Some(parent) = sys::info(info.ppid) else { return false };
+        if sys::info(at).is_none_or(|i| i.ppid != info.ppid) {
+            return false;
+        }
+        (at, info) = (info.ppid, parent);
+    }
+    false
 }
 
 /// Alive and not a zombie.
@@ -241,6 +277,62 @@ mod tests {
         for pid in orphans {
             assert!(wait_dead(pid), "orphan {pid} survived reaping");
         }
+    }
+
+    #[tokio::test]
+    async fn a_harness_leads_its_own_kernel_session_and_an_outsider_cannot_join_its_group() {
+        let s = spawn(&sh("sleep 30"), Stdio::null()).unwrap();
+        let leader = Pid::from_raw(s.pgid);
+        assert_eq!(nix::unistd::getsid(Some(leader)).unwrap(), leader);
+        let mut outsider = std::process::Command::new("sleep");
+        outsider.arg("30");
+        // SAFETY: setpgid is async-signal-safe.
+        unsafe {
+            outsider.pre_exec(move || nix::unistd::setpgid(Pid::from_raw(0), leader).map_err(std::io::Error::from));
+        }
+        let joined = outsider.spawn().map(|mut c| {
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+        kill_group(s.pgid);
+        assert_eq!(joined.unwrap_err().raw_os_error(), Some(nix::errno::Errno::EPERM as i32));
+    }
+
+    #[tokio::test]
+    async fn started_by_is_true_for_a_harnesss_processes_in_any_group_and_false_for_others() {
+        let file = std::env::temp_dir().join(format!("alethio-walk-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        // A member of the group, then a shell in a session of its own and that shell's child.
+        let script = format!(
+            "sleep 30 & echo $! >>{f}; perl -MPOSIX -e 'if (fork) {{ wait; exit }} POSIX::setsid(); exec \"sh\", \"-c\", \"echo \\$\\$ >>{f}; sleep 30 & echo \\$! >>{f}; wait\"'",
+            f = file.display()
+        );
+        let mut harness = spawn(&sh(&script), Stdio::null()).unwrap();
+        let sibling = spawn(&sh("sleep 30"), Stdio::null()).unwrap();
+        let t = Instant::now();
+        let pids: Vec<i32> = loop {
+            let read: Vec<i32> = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(|l| l.parse().ok()).collect();
+            if read.len() == 3 {
+                break read;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "{read:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = std::fs::remove_file(&file);
+        let [member, detached, grandchild] = pids[..] else { unreachable!() };
+        for pid in [harness.pgid, member, detached, grandchild] {
+            assert!(started_by(pid, harness.pgid), "{pid} of {}", harness.pgid);
+        }
+        assert_ne!(sys::info(grandchild).unwrap().pgid, harness.pgid, "the walk, not the group, found it");
+        for pid in [std::process::id() as i32, 1, sibling.pgid] {
+            assert!(!started_by(pid, harness.pgid), "{pid}");
+        }
+        assert!(!started_by(member, 0) && !started_by(member, 1) && !started_by(member, sibling.pgid));
+        // The detached shell's group outlives the harness's: kill it on its own.
+        let _ = killpg(Pid::from_raw(detached), Signal::SIGKILL);
+        kill_group(harness.pgid);
+        kill_group(sibling.pgid);
+        harness.child.wait().await.unwrap();
     }
 
     #[tokio::test]

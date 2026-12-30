@@ -276,7 +276,7 @@ impl Git {
                 _ => return Ok(Some(key)),
             }
         }
-        if helpers.is_empty() || helpers == ["", repo::HELPER] {
+        if helpers.is_empty() || helpers == ["", repo::HELPER] || helpers == ["", repo::HELPER_BEFORE_RENAME] {
             return Ok(None);
         }
         Ok(helper_key)

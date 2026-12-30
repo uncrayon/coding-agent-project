@@ -185,7 +185,10 @@ target/debug/alethio-node secrets set a2a/echo/token --stdin --data .data/node
 ### Session tokens
 
 A harness's session token is accepted only from a process in its own session's
-process group (Linux), so one agent's shell cannot use another's token.
+process group, so one agent's shell cannot use another's token. Git is also
+accepted from any process that harness started, because harnesses run shell
+commands in a group of their own. A Codex agent in `workspace-write` has no
+network in its shell and must ask to run `git fetch` outside its sandbox.
 `alethio-node serve --unsafe-trust-peer-pid <pid>` admits one extra pid, for
 tests; the node prints a warning when it is set. Every event the node sends is
 scrubbed of registered secret values and key-shaped strings first.

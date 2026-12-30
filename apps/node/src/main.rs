@@ -177,7 +177,12 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: G
                 .sessions_in_states(&["starting", "running", "idle"])
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|r| Some((SessionId::parse(r.session).ok()?, r.adapter_pgid? as i32)))
+                .filter_map(|r| {
+                    // A reused pid is never the root of a session's process tree.
+                    let leader = r.adapter_pgid? as i32;
+                    (alethio_node::process::proc_start_time(leader) == r.adapter_start_time).then_some(())?;
+                    Some((SessionId::parse(r.session).ok()?, leader))
+                })
                 .collect()
         }),
         trusted_pid,

@@ -20,7 +20,7 @@ use alethio_node::workspace::provider::{PrepareReq, WorkspaceProvider};
 use alethio_node::workspace::repo::RepoProvider;
 use alethio_node::workspace::{Git, Prepared, TurnEnd};
 use alethio_protocol::*;
-use common::temp_dir;
+use common::{detached, temp_dir};
 
 struct Stack {
     url: String,
@@ -146,7 +146,7 @@ impl Node {
     }
 
     /// `script` with `sh` in the worktree as the agent of `bound`'s session would run it: its own
-    /// process group, peer-bound to `bound`, holding `token` in `ALETHIO_GIT_TOKEN`.
+    /// process group, peer-bound to `bound`, holding `token` where the credential helper reads it.
     fn agent(&self, bound: &Session, token: &SessionToken, script: &str) -> (bool, String) {
         let home = self.dir.join("agent-home");
         std::fs::create_dir_all(&home).unwrap();
@@ -157,7 +157,7 @@ impl Node {
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", &home)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("ALETHIO_GIT_TOKEN", token.expose())
+            .env(alethio_node::workspace::repo::TOKEN_VAR, token.expose())
             .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -223,7 +223,7 @@ async fn git_remote_v_git_config_l_and_a_failed_push_print_no_token_and_no_store
         outputs.push(out);
     }
     let config = std::fs::read_to_string(s.prepared.worktree.join(".git/config")).unwrap();
-    assert!(!config.contains(s.token.expose()) && config.contains("ALETHIO_GIT_TOKEN"), "the helper reads the env, the config holds no token");
+    assert!(!config.contains(s.token.expose()) && config.contains("ALETHIO_GIT_AUTH"), "the helper reads the env, the config holds no token");
     let node = n.store.node().clone();
     let drafts = outputs.iter().map(|o| Draft { eid: n.store.mint_eid(), actor: Actor::Node { node: node.clone() }, causation_id: None, body: EventBody::Error(ErrorPayload { location: "tool".into(), message: o.clone(), raw: None }) }).collect();
     n.store.append(&s.id, drafts).unwrap();
@@ -238,8 +238,37 @@ async fn a_token_from_another_sessions_group_is_403_peer_mismatch_on_git() {
     let (ok, out) = n.agent(&a, &b.token, "git ls-remote origin");
     assert!(!ok);
     assert!(out.contains("403"), "{out}");
+    assert!(out.contains("remote: peer_mismatch: run git in the foreground of your own shell"), "git tells the agent why: {out}");
     let (ok, out) = n.agent(&a, &a.token, "git ls-remote origin");
     assert!(ok, "its own token works: {out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_from_a_detached_shell_of_the_session_is_accepted() {
+    let n = node("repo-detached").await;
+    let s = n.session();
+    let (ok, out) = n.agent(&s, &s.token, &detached("git ls-remote origin"));
+    assert!(ok, "{out}");
+    let r = format!("refs/heads/alethio/{}/work", s.ulid);
+    let (ok, out) = n.agent(&s, &s.token, &detached(&format!("git -c user.name=a -c user.email=a@a commit -q --allow-empty -m agent && git push -q origin HEAD:{r}")));
+    assert!(ok, "{out}");
+    assert_eq!(stack().tip("app", &r), Some(git(&s.prepared.worktree, &["rev-parse", "HEAD"])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_shell_with_another_sessions_token_is_403_on_git() {
+    let n = node("repo-detached-peer").await;
+    let (a, b) = (n.session(), n.session());
+    let (ok, out) = n.agent(&b, &b.token, &detached("git ls-remote origin"));
+    assert!(ok, "{out}");
+    let (ok, out) = n.agent(&a, &b.token, &detached("git ls-remote origin"));
+    assert!(!ok && out.contains("peer_mismatch"), "{out}");
+}
+
+#[test]
+fn the_token_variable_survives_dshs_scrub_of_its_shells_environment() {
+    let name = alethio_node::workspace::repo::TOKEN_VAR.to_uppercase();
+    assert!(!["KEY", "PASSWORD", "SECRET", "TOKEN"].iter().any(|w| name.contains(w)), "{name}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -387,6 +416,29 @@ async fn the_audit_accepts_exactly_the_keys_a_fresh_repo_of_each_provider_has() 
         assert_eq!(refused.as_deref(), expected, "{key}={value}");
         assert_eq!(audit.audit(dir).unwrap(), None, "back to the fresh keys after {key}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clone_holding_the_helper_from_before_the_rename_audits_clean_and_is_still_pushed() {
+    let n = node("repo-old-helper").await;
+    let s = n.session();
+    let wt = &s.prepared.worktree;
+    std::fs::write(wt.join("x.txt"), "x\n").unwrap();
+    let cp = n.end(&s).expect("a checkpoint");
+    n.store.set_session_state(&s.id, "idle").unwrap();
+    let old = r#"!f() { test "$1" = get && printf 'username=alethio\npassword=%s\n' "$ALETHIO_GIT_TOKEN"; }; f"#;
+    let key = format!("credential.{}/git/app.helper", n.local);
+    config(wt, &["--unset-all", &key]);
+    config(wt, &["--add", &key, ""]);
+    config(wt, &["--add", &key, old]);
+    assert_eq!(Git::rooted(&n.dir.join("work")).audit(wt).unwrap(), None);
+    std::fs::write(wt.join("y.txt"), "y\n").unwrap();
+    git(wt, &["add", "-A"]);
+    git(wt, &["commit", "-q", "--no-verify", "-m", "unpushed"]);
+    assert_eq!(repush(&n, &s.ulid), None);
+    let tip = stack().tip("app", &format!("refs/heads/alethio/{}", s.ulid));
+    assert_eq!(tip, Some(git(wt, &["rev-parse", "HEAD"])));
+    assert_ne!(tip, Some(cp.commit));
 }
 
 /// What `repush_live` made of the session `ulid`: its push error, or `None` when it went through.

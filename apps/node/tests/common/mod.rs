@@ -334,6 +334,13 @@ fn append(log: &Mutex<CpLog>, session: &str, events: &[Value]) -> Value {
     json!({"t": "ack", "session": session, "acks": acks})
 }
 
+/// A shell command that runs `script` as harnesses run an agent's shell: in a kernel session of
+/// its own, started by a parent that waits for it. macOS has no `setsid` command.
+pub fn detached(script: &str) -> String {
+    let quoted = script.replace('\'', r"'\''");
+    format!("perl -MPOSIX -e 'if (fork) {{ wait; exit($? >> 8) }} POSIX::setsid(); exec \"sh\", \"-c\", $ARGV[0]' -- '{quoted}'")
+}
+
 pub fn temp_dir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", ulid::Ulid::generate()));
     std::fs::create_dir_all(&d).unwrap();
