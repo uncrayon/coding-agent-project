@@ -11,12 +11,15 @@ use std::time::Duration;
 use alethio_protocol::{BudgetLease, LeaseAmount, SessionId};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 
 use crate::tokens::lock_recover;
 use crate::outbox::Store;
 
 /// How long a call waits for a refill before it is `rejected_budget`.
 pub const REFILL_WAIT: Duration = Duration::from_secs(10);
+/// How often a call that waits for running calls asks again: another node may have returned some.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Held {
@@ -54,6 +57,8 @@ struct Tree {
     leased: bool,
     /// A `budget_lease` is out and unanswered.
     asking: Option<LeaseAmount>,
+    /// When the newest ask went out.
+    asked: Option<Instant>,
     /// The newest ask was not granted in full: calls are lowered to what is held, since asking
     /// on until they fit would take the cap from the tree's other machines.
     short: bool,
@@ -74,10 +79,20 @@ impl Tree {
         self.free.is_some_and(|f| room.0.saturating_add(f.tokens) < tokens || room.1.saturating_add(f.nanousd) < nanousd)
     }
 
+    fn ask_due(&self) -> bool {
+        self.asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN)
+    }
+
     /// A call of this node is running and will give back what it does not spend.
     fn running(&self) -> bool {
         self.held.reserved_tokens > 0 || self.held.reserved_nanousd > 0
     }
+}
+
+/// Waits for a change, or a while so that a waiting call can ask again. `true` past `deadline`.
+async fn wake(deadline: Instant, changed: impl Future<Output = ()>) -> bool {
+    let _ = tokio::time::timeout_at(deadline.min(Instant::now() + ASK_AGAIN / 4), changed).await;
+    Instant::now() >= deadline
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -243,10 +258,11 @@ impl TreeLeases {
     /// into the room the lease has left; it gives `None` once the call's session has no room for
     /// it, and then nothing is asked or reserved. It waits for the tree's first grant and asks
     /// once for the whole call; a tree that grants less is short, and its calls are lowered to
-    /// what is held. A call the tree cannot hold yet waits for this node's running calls to
-    /// settle. `Fits` comes with what was reserved.
+    /// what is held, to half the room if that still holds them, so overlapping calls share it. A
+    /// call the tree cannot hold yet waits for this node's running calls to settle, asking again
+    /// now and then. `Fits` comes with what was reserved.
     pub async fn reserve_lowered(&self, root: &SessionId, within: Duration, size: impl Fn(Option<(u64, u64)>) -> Option<(u64, u64)>) -> (LeaseCheck, Option<(u64, u64)>) {
-        let deadline = tokio::time::Instant::now() + within;
+        let deadline = Instant::now() + within;
         let (mut first, mut late) = (true, false);
         loop {
             let notified = self.changed.notified();
@@ -260,7 +276,15 @@ impl TreeLeases {
                     // Once lowered, a call stays so: the mark may clear for the calls after it.
                     let lower = !t.held.fits(call.0, call.1) && (t.short || late || !first);
                     if lower {
-                        let Some(lowered) = size(Some(t.held.room())) else { return (LeaseCheck::Fits, None) };
+                        // Half the room, and all of it in a dimension where half is too little.
+                        let room = t.held.room();
+                        let half = (room.0 / 2, room.1 / 2);
+                        let Some(mut lowered) = size(Some(half)) else { return (LeaseCheck::Fits, None) };
+                        if lowered.0 > half.0 || lowered.1 > half.1 {
+                            let widened = (if lowered.0 > half.0 { room.0 } else { half.0 }, if lowered.1 > half.1 { room.1 } else { half.1 });
+                            let Some(again) = size(Some(widened)) else { return (LeaseCheck::Fits, None) };
+                            lowered = again;
+                        }
                         call = lowered;
                     }
                     if t.held.fits(call.0, call.1) {
@@ -269,11 +293,11 @@ impl TreeLeases {
                         self.persist(root, t);
                         return (LeaseCheck::Fits, Some(call));
                     }
-                    if lower && !first && t.asking.is_none() && t.out_of_reach(call.0, call.1) {
-                        if !t.running() {
-                            return (LeaseCheck::Exhausted, None);
-                        }
-                    } else if t.asking.is_none() {
+                    let waits = lower && !first && t.out_of_reach(call.0, call.1);
+                    if waits && t.asking.is_none() && !t.running() {
+                        return (LeaseCheck::Exhausted, None);
+                    }
+                    if t.asking.is_none() && (!waits || t.ask_due()) {
                         self.ask(root, t, LeaseAmount { tokens: call.0, nanousd: call.1 });
                     }
                     first &= !lower;
@@ -282,12 +306,13 @@ impl TreeLeases {
             if late {
                 return (LeaseCheck::Refill, None);
             }
-            late = tokio::time::timeout_at(deadline, notified).await.is_err();
+            late = wake(deadline, notified).await;
         }
     }
 
     fn ask(&self, root: &SessionId, t: &mut Tree, want: LeaseAmount) {
         t.asking = Some(want);
+        t.asked = Some(Instant::now());
         t.free = None;
         self.send(root, want, t);
     }
@@ -315,10 +340,11 @@ impl TreeLeases {
             }
             return LeaseCheck::Fits;
         }
-        if !first && t.asking.is_none() && t.out_of_reach(tokens, nanousd) {
-            return if t.running() { LeaseCheck::Refill } else { LeaseCheck::Exhausted };
+        let waits = !first && t.out_of_reach(tokens, nanousd);
+        if waits && t.asking.is_none() && !t.running() {
+            return LeaseCheck::Exhausted;
         }
-        if t.asking.is_none() {
+        if t.asking.is_none() && (!waits || t.ask_due()) {
             self.ask(root, t, LeaseAmount { tokens, nanousd });
         }
         LeaseCheck::Refill
@@ -336,7 +362,7 @@ impl TreeLeases {
     }
 
     async fn reserve_inner(&self, root: &SessionId, tokens: u64, nanousd: u64, within: Duration, required: bool) -> LeaseCheck {
-        let deadline = tokio::time::Instant::now() + within;
+        let deadline = Instant::now() + within;
         let mut first = true;
         loop {
             let notified = self.changed.notified();
@@ -347,7 +373,7 @@ impl TreeLeases {
                 done => return done,
             }
             first = false;
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            if wake(deadline, notified).await {
                 return LeaseCheck::Refill;
             }
         }

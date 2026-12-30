@@ -121,9 +121,12 @@ async fn a_tree_that_cannot_give_a_whole_call_is_asked_once_and_the_call_fits_wh
     assert_eq!(g.send(&body).await, 200);
     assert_eq!(*asks.lock().unwrap(), [input + 150_000], "one ask, for the whole call");
     assert_eq!(leases.held(&r).unwrap().granted_tokens, cap / 2 + cap / 4, "a quarter is still the other machines'");
-    assert_eq!(Budgeted::spent(&g.calls(1).await), cap / 2 + cap / 4, "its output was lowered to what the lease holds");
+    assert_eq!(Budgeted::spent(&g.calls(1).await), (cap / 2 + cap / 4) / 2, "its output was lowered to half of what the lease holds");
 
-    assert_eq!(g.send(&body).await, 200);
+    // Until the lease's room runs out.
+    while asks.lock().unwrap().len() == 1 {
+        assert_eq!(g.send(&body).await, 200);
+    }
     let useful = input + alethio_node::gateway::limits::DEFAULT_RESERVED_OUTPUT;
     assert_eq!(asks.lock().unwrap()[1..], [useful], "a short tree is asked for a useful output, not for the whole call");
 }
@@ -260,7 +263,7 @@ async fn a_call_that_can_never_fit_is_refused_without_taking_the_rest_of_the_cap
     let asks = control_plane(leases.clone(), r.clone(), rx, cap, cap / 2, Duration::ZERO);
     let (body, _) = asking_for(150_000);
     assert_eq!(g.send(&body).await, 200);
-    assert_eq!(g.send(&big(150_000, 150_000)).await, 429);
+    assert_eq!(g.send(&big(150_000, 450_000)).await, 429);
     let asks = asks.lock().unwrap().clone();
     assert_eq!(asks.len(), 2, "one ask each: {asks:?}");
     let granted = leases.held(&r).unwrap().granted_tokens;
@@ -281,11 +284,12 @@ async fn an_api_helper_that_can_never_fit_does_not_take_the_rest_of_the_cap() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_short_tree_asks_for_whole_calls_again_once_a_lowered_ask_is_granted_in_full() {
-    let (g, r, mut rx) = leased(100_000).await;
+    // The first call's lease is too small to leave half of it to the next.
+    let (g, r, mut rx) = leased(5_000).await;
     let g = Arc::new(g);
     let leases = g.gateway.leases();
     let (body, input) = asking_for(150_000);
-    let (mut total, mut wanted) = (100_000, Vec::new());
+    let (mut total, mut wanted) = (5_000, Vec::new());
     // Short on the first ask; the other machines give their lease back before the second.
     for partly in [true, false, false] {
         let call = tokio::spawn({
@@ -460,8 +464,14 @@ async fn a_failed_durable_return_never_releases_credit_to_other_nodes() {
 /// `SwarmDO.lease` for several nodes of one tree. A dimension with no cap is granted as asked.
 struct ControlPlane {
     cap: LeaseAmount,
-    /// Each node's `(tokens, nanousd)`: granted less returned, and spent.
-    nodes: std::sync::Mutex<Vec<((u64, u64), (u64, u64))>>,
+    nodes: std::sync::Mutex<Vec<Node>>,
+}
+
+/// A node's `(tokens, nanousd)`: granted less returned, and spent.
+#[derive(Default)]
+struct Node {
+    held: (u64, u64),
+    spent: (u64, u64),
 }
 
 const NO_CAP: u64 = u64::MAX;
@@ -493,15 +503,16 @@ impl ControlPlane {
 
     fn lease(&self, i: usize, want: (u64, u64), spent: (u64, u64)) -> BudgetLease {
         let mut nodes = self.nodes.lock().unwrap();
-        nodes[i].1 = (nodes[i].1.0.max(spent.0), nodes[i].1.1.max(spent.1));
+        nodes[i].spent = (nodes[i].spent.0.max(spent.0), nodes[i].spent.1.max(spent.1));
         if want == (0, 0) {
-            nodes[i].0 = nodes[i].1;
+            nodes[i].held = nodes[i].spent;
         }
-        let held = nodes.iter().fold((0, 0), |a, n| (a.0 + n.0.0, a.1 + n.0.1));
+        let held = nodes.iter().fold((0, 0), |a, n| (a.0 + n.held.0, a.1 + n.held.1));
         let grant = |cap: u64, held: u64, want: u64| if cap == NO_CAP { want } else { want.min(cap.saturating_sub(held) / 2) };
         let g = (grant(self.cap.tokens, held.0, want.0), grant(self.cap.nanousd, held.1, want.1));
-        nodes[i].0 = (nodes[i].0.0 + g.0, nodes[i].0.1 + g.1);
-        BudgetLease { grant: LeaseAmount { tokens: g.0, nanousd: g.1 }, total_granted: LeaseAmount { tokens: nodes[i].0.0, nanousd: nodes[i].0.1 }, lease_id: format!("lease-{}", ulid::Ulid::generate()) }
+        let total = (nodes[i].held.0 + g.0, nodes[i].held.1 + g.1);
+        nodes[i].held = total;
+        BudgetLease { grant: LeaseAmount { tokens: g.0, nanousd: g.1 }, total_granted: LeaseAmount { tokens: total.0, nanousd: total.1 }, lease_id: format!("lease-{}", ulid::Ulid::generate()) }
     }
 }
 
