@@ -135,8 +135,14 @@ if [ "$sync" = 1 ]; then
     [ ! -f "$repo/.env" ] || echo .env
     git_files
   } | grep -v -e '/$' -e '^\.e2e-linux/' ${rel_out:+-e "^$rel_out/"} | sort -u >"$list"
-  COPYFILE_DISABLE=1 tar -c -f - --no-recursion --no-xattrs --no-mac-metadata -C "$repo" -T "$list" \
-    -s ",^$(bre "$gitdir")/,.git/," -s ",^$(bre "$common")/,.git/," \
+  # Both tars rename the git dirs to .git/: bsdtar (macOS) with -s, GNU tar with --transform.
+  gitdir_re=$(bre "$gitdir") common_re=$(bre "$common")
+  if tar --version | grep -q GNU; then
+    pack=(-P --transform "s,^$gitdir_re/,.git/,S" --transform "s,^$common_re/,.git/,S")
+  else
+    pack=(--no-mac-metadata -s ",^$gitdir_re/,.git/," -s ",^$common_re/,.git/,")
+  fi
+  COPYFILE_DISABLE=1 tar -c -f - --no-recursion --no-xattrs "${pack[@]}" -C "$repo" -T "$list" \
     | docker run --rm -i --platform "$platform" -v "$vol-src:/srv" "$image" sync
   say "synced $(wc -l <"$list" | tr -d ' ') files"
   rm -f "$list"
