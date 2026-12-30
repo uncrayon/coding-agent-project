@@ -479,10 +479,10 @@ where
 }
 
 async fn dispatch(store: &Store, jobs: &JobHandler, session: &SessionId, seq: Seq, eid: &EventId, job: Job) -> Result<JobResult> {
-    if store.job_seen(eid)? {
-        return Ok(JobResult::Ok);
+    if let Some(result) = store.job_seen(eid)? {
+        return Ok(result);
     }
     let result = jobs(session.clone(), seq, job).await;
-    store.record_job(eid, session, seq)?;
+    store.record_job(eid, session, seq, &result)?;
     Ok(result)
 }

@@ -357,10 +357,11 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   /** The node refused the job at `seq`. A first prompt that never ran ends its session by other means. */
-  async jobRefused(seq: number, reason: string): Promise<void> {
+  async jobRefused(seq: number, reason: string, asker: NodeId): Promise<void> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
+      if (this.info()?.node !== asker) return;
       if (this.sql.exec("SELECT 1 FROM events WHERE seq = ? AND type = 'prompt' AND seq > (SELECT min(seq) FROM events WHERE type = 'prompt')", seq).toArray().length === 0) return;
       await this.appendCp([{ rest: `refused/${seq}`, type: "error", payload: { where: "node.job", message: `the machine refused this turn: ${reason}`, raw: { seq } } }]);
     } finally {

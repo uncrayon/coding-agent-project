@@ -516,6 +516,21 @@ describe("placement and nodes on workerd", () => {
     assert.ok(again.body.kind === "prompt" && again.body.turn === 2 && again.body.text.includes(`work returned: branch alethio/${ulidOf(kid.session)}`), JSON.stringify(again.body));
   });
 
+  test("return: only the refusal of a job this machine was just sent is recorded", async () => {
+    const r = await lead();
+    const kid = await child(r, "guarded");
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    await accepted(kid.session);
+    await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done")]);
+    const wake = await fake("n1").job(r);
+    fake("n2").ack(wake, false);
+    await sleep(500);
+    fake("n1").ack(wake);
+    fake("n1").ack(wake, false);
+    await sleep(500);
+    assert.deepEqual((await events(s, p, r)).filter((e) => e.type === "error"), []);
+  });
+
   test("return: a refusal the session cannot store yet does not hold up the machine's later jobs, and is stored later", async () => {
     const r = await lead();
     const mid = await child(r, "jammed");

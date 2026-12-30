@@ -1370,6 +1370,11 @@ export class SwarmDO extends DurableObject<Env> {
               break;
             }
             case "error":
+              if (p.where === "node.job") {
+                // The person's next message can run as the refused prompt's turn, so the alarm alone would take it for seen.
+                const cur = this.agent(a.name)!;
+                if (cur.turn < cur.prompted) this.unsend(a.name);
+              }
               if (p.where === "workspace") this.noteWork(a.name, (w) => (w.reason = [w.reason, p.message as string].filter(Boolean).join("; ").slice(0, 500)));
               break;
             case "result":

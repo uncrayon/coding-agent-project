@@ -216,7 +216,8 @@ export class NodeDO extends DurableObject<Env> {
   private async jobAck(f: Frame<"job_ack">): Promise<void> {
     if (!f.result.ok) {
       console.log(`node ${this.meta.get("node")} job ${f.session}#${f.seq} not ok: ${f.result.reason}`);
-      this.sql.exec("INSERT OR IGNORE INTO refusals(session, seq, reason) VALUES (?, ?, ?)", f.session, f.seq, f.result.reason);
+      // Only for the job this link was sent: the frame alone names any session.
+      this.sql.exec("INSERT OR IGNORE INTO refusals(session, seq, reason) SELECT session, in_flight_seq, ? FROM delivery WHERE session = ? AND in_flight_seq = ?", f.result.reason, f.session, f.seq);
     }
     this.sql.exec(
       "UPDATE delivery SET acked_seq = max(acked_seq, ?), in_flight_seq = NULL WHERE session = ? AND in_flight_seq = ?",
@@ -232,7 +233,7 @@ export class NodeDO extends DurableObject<Env> {
   private async recordRefusals(): Promise<void> {
     for (const r of this.sql.exec<{ session: SessionId; seq: number; reason: string; tries: number }>("SELECT * FROM refusals").toArray()) {
       try {
-        await session(this.env, r.session).jobRefused(r.seq, r.reason);
+        await session(this.env, r.session).jobRefused(r.seq, r.reason, this.meta.get("node") as NodeId);
         this.sql.exec("DELETE FROM refusals WHERE session = ? AND seq = ?", r.session, r.seq);
       } catch (e) {
         console.log(`refusal of ${r.session}#${r.seq} not recorded: ${e}`);
