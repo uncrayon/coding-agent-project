@@ -24,9 +24,11 @@ cd "$root"
 port=${E2E_REMOTE_PORT:-8930}
 build=1
 args=()
+keep=0
 for a in "$@"; do
   case "$a" in
     --no-build) build=0 ;;
+    --keep) keep=1; args+=("$a") ;;
     *) args+=("$a") ;;
   esac
 done
@@ -94,7 +96,8 @@ cleanup() {
   local p
   p=$(ours "$run")
   [ -n "$p" ] && kill -9 $p 2>/dev/null || true
-  docker_clean
+  # --keep leaves the server and its network to look at; the next run removes them.
+  [ "$keep" = 1 ] || docker_clean
 }
 trap cleanup EXIT
 

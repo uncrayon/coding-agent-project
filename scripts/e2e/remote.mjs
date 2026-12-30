@@ -30,11 +30,18 @@ import { shellCall } from "./fake-openai.mjs";
 import { git, root, sleep } from "./lib.mjs";
 import { eventsOf, summaryOf, ulidOf } from "./m52-observe.mjs";
 import { api, claimDevice, portsFree, restartNode, startStack } from "./m52-stack.mjs";
+import { KEY_SCAN, ROWS, ranTests, unknownRows } from "./remote-checks.mjs";
 
 const { values: opt } = parseArgs({ options: { run: { type: "string" }, only: { type: "string" }, keep: { type: "boolean", default: false }, log: { type: "boolean", default: false }, live: { type: "boolean", default: false }, "stand-in": { type: "boolean", default: false }, preflight: { type: "boolean", default: false } } });
 const LIVE = opt.live;
 const STAND_IN = opt["stand-in"];
-const ONLY = new Set((opt.only ?? (LIVE ? "l,f" : "a,b,c,d,e,f,g")).split(","));
+const MODE_ROWS = LIVE ? ROWS.live : ROWS.scripted;
+const ONLY = new Set(opt.only?.split(",") ?? MODE_ROWS);
+const unknown = unknownRows([...ONLY], MODE_ROWS);
+if (unknown.length) {
+  console.log(`VERDICT: FAIL no row "${unknown.join('", "')}" ${LIVE ? "with" : "without"} --live (rows ${MODE_ROWS.join(",")})`);
+  process.exit(1);
+}
 
 // ---------- the key (--live) ----------
 
@@ -84,7 +91,9 @@ const GIVEN = /git fetch origin alethio\/[0-9A-Z]{26} && git merge [0-9a-f]{40}/
 
 const observe = (k, v) => console.log(`OBSERVE ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
 const failures = [];
+let checks = 0;
 function expect(what, ok, detail = "") {
+  checks++;
   const d = typeof detail === "string" ? detail : JSON.stringify(detail);
   observe(what, ok ? "ok" : `FAIL ${d}`.trim().slice(0, 900));
   if (!ok) failures.push(`${what}${d ? `: ${d.replace(/\s+/g, " ").slice(0, 200)}` : ""}`);
@@ -628,7 +637,6 @@ const PROMPTS = [
   ["pi", "This project has a small calculator library. Have a helper on my other machine, server, write the tests for it while you write the README. When it is done, bring its work into yours and run the tests."],
   ["opencode", "Please ask a helper on my other machine, server, to add tests for the calculator functions in this project. Meanwhile, you write a short README explaining how to use them. Once the helper has finished, pull what it did into your copy and check that the tests pass."],
 ];
-const RUNS_TESTS = /node\s+--test|(?:npm|pnpm)\s+(?:run\s+)?test/;
 
 /** One natural-language task, judged by events, commits and files; returns what was wrong. */
 async function liveTask(label, harness, prompt) {
@@ -659,7 +667,7 @@ async function liveTask(label, harness, prompt) {
   const check = spawnSync(process.execPath, ["--test"], { cwd: worktree, encoding: "utf8", env: { PATH: process.env.PATH }, timeout: 60_000 });
   need("tests_pass_in_the_parents_copy", check.status === 0 && /tests [1-9]/.test(check.stdout), check.stdout.split("\n").slice(-12).join(" "));
   const events = await eventsOf(ctx, session);
-  need("parent_ran_the_tests", events.some((e) => e.type === "tool_call" && RUNS_TESTS.test(JSON.stringify(e.payload))), "no test command in the parent's tool calls");
+  need("parent_ran_the_tests", ranTests(events), "no shell call of the parent printed a test run");
   return wrong;
 }
 
@@ -808,7 +816,7 @@ try {
   if (KEY) {
     const local = filesWithKey(RUN);
     // The server's disk is searched in place; the key goes in on stdin.
-    const remote = (await inServer(`read -r k; grep -rlaF --exclude='node.sqlite*' -- "$k" /home/node /tmp 2>/dev/null; true`, [], `${KEY}\n`)).out;
+    const remote = (await inServer(KEY_SCAN, ["/home/node", "/tmp"], `${KEY}\n`)).out;
     expect("key_not_in_logs_or_work_files", !local.length && !remote, [...local, remote].filter(Boolean));
   }
 } catch (e) {
@@ -824,5 +832,6 @@ else {
   spawnSync("docker", ["network", "rm", NET]);
 }
 if (crashed) failures.push(crashed);
+if (!checks) failures.push("no check ran");
 console.log(failures.length ? `VERDICT: FAIL ${failures.length}: ${failures.join("; ").slice(0, 1500)}` : `VERDICT: PASS rows ${[...ONLY].join(",")}${STAND_IN ? " (stand-in model, not DeepSeek)" : ""}`);
 process.exit(failures.length ? 1 : 0);
