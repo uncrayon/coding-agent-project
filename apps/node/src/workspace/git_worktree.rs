@@ -205,19 +205,24 @@ impl Workspace {
                 .any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
         let branch = branch_name(ulid);
         let last = store.session(&end.session).map_err(|e| e.to_string())?.and_then(|r| r.last_checkpoint);
-        let mut notes = Vec::new();
         let mut moved = false;
         if publish.is_some() {
             if let Err(why) = self.return_to_branch(&wt, &branch) {
                 return give_up(why);
             }
-            for stray in self.stray_refs(&wt, last.as_deref())? {
-                notes.push(format!("{stray} also has commits that are not on {branch}; they stayed on its machine"));
-            }
             moved = last.as_deref().is_some_and(|l| self.git.run(&wt, &["rev-parse", "HEAD"]).is_ok_and(|head| head != l));
         }
+        // Read against the HEAD that is returned: a merge the agent left open is completed by the
+        // checkpoint commit, which then holds the merged branch.
+        let stray_notes = || -> Result<Vec<String>, String> {
+            if publish.is_none() {
+                return Ok(vec![]);
+            }
+            let stray = self.stray_refs(&wt, last.as_deref())?;
+            Ok(stray.into_iter().map(|s| format!("{s} also has commits that are not on {branch}; they stayed on its machine")).collect())
+        };
         if !dirty && !moved {
-            let before = notes.into_iter().map(|n| self.node_error(store, n)).collect();
+            let before = stray_notes()?.into_iter().map(|n| self.node_error(store, n)).collect();
             return finish(store, &end.session, before, status_eid, status, state, None).map(|_| None);
         }
         store
@@ -263,6 +268,7 @@ impl Workspace {
         if let Some(key) = self.commit_audited(&wt, &args)? {
             return refused(key);
         }
+        let mut notes = stray_notes()?;
         let pushed = match publish.map(|p| p(&wt)) {
             Some(Ok(pushed)) => Some(pushed),
             Some(Err(e)) => {

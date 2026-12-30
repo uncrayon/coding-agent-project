@@ -659,6 +659,31 @@ async fn commits_and_stashes_left_off_the_session_branch_are_reported() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_merge_left_open_returns_the_merged_commits_and_does_not_report_them_as_left_behind() {
+    let n = node("return-open-merge").await;
+    for conflict in [false, true] {
+        let s = n.session();
+        let ours = format!("alethio/{}", s.ulid);
+        let side = format!("side-{}", s.ulid);
+        n.work(&s, &["checkout", "-q", "-b", &side]);
+        let merged = n.commit_file(&s, "shared.txt");
+        n.work(&s, &["checkout", "-q", &ours]);
+        if conflict {
+            std::fs::write(s.prepared.worktree.join("shared.txt"), "ours").unwrap();
+            n.work(&s, &["add", "shared.txt"]);
+            n.work(&s, &["commit", "-q", "--no-verify", "-m", "ours"]);
+            Git::new().run(&s.prepared.worktree, &["merge", "--no-commit", &side]).expect_err("a conflict");
+        } else {
+            n.work(&s, &["merge", "-q", "--no-ff", "--no-commit", &side]);
+        }
+        let cp = n.end(&s).expect("a checkpoint");
+        assert!(cp.pushed.is_some(), "{:?}", n.errors(&s));
+        n.work(&s, &["merge-base", "--is-ancestor", &merged, &cp.commit]);
+        assert_eq!(n.errors(&s), Vec::<String>::new(), "conflict: {conflict}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_head_that_diverged_from_the_session_branch_commits_and_pushes_nothing() {
     let n = node("return-diverged").await;
     let s = n.session();
