@@ -1,6 +1,6 @@
 # Handoff: current state and how to resume
 
-Updated 2026-12-29. Read this first, then `CLAUDE.md`, `README.md` and
+Updated 2026-12-30. Read this first, then `CLAUDE.md`, `README.md` and
 `docs/ARCHITECTURE.md`. The first version (2026-11-08) moved the work from a
 cloud session to the user's Mac.
 
@@ -30,6 +30,23 @@ Merged after M5.2 Phase 1, outside the milestone list:
 | Optional Connect Cloudflare: extra agents on the user's own account | 11 | `docs/CLOUDFLARE-COMPUTE.md` |
 | OpenCode as a fifth harness, on API keys only | 12 | ARCHITECTURE §6 |
 | Every `test-all.sh` suite that runs on macOS passes | 15 | |
+
+**Remote machines** (`docs/REMOTE-MACHINES-PLAN.md`) is the work in progress,
+outside the milestone list. Its goal: an agent can send part of its work to
+another computer that holds no model key and no login, and the work comes back.
+
+Step 1 is built on `feat/remote-return`, not on `main`:
+
+- A repo-backed child's work is pushed before its result reaches the parent.
+  The parent reads the branch and commit, or `work not returned: <reason>`.
+- A machine's token reaches only the repos of its own current sessions, and
+  only the home machine can import or move trunk.
+- Remove machine refuses the token at once, closes the link, fails every live
+  session there and tells their parents.
+
+Next: step 2, a task on a local folder can use other machines, with the result
+reviewed back into the folder; step 3, adding a machine over SSH, with model
+keys kept on the user's computer behind a proxy; step 4, EC2 start and stop.
 
 The rule from the user: run each milestone with `/pstack:poteto-mode`, and
 push to `main` only what is done and tested.
