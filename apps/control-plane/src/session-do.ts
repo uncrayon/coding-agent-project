@@ -358,11 +358,10 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   /** The node refused the job at `seq`. A first prompt that never ran ends its session by other means. */
-  async jobRefused(seq: number, reason: string, asker: NodeId): Promise<void> {
+  async jobRefused(seq: number, reason: string): Promise<void> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
-      if (this.info()?.node !== asker) return;
       if (this.sql.exec("SELECT 1 FROM events WHERE seq = ? AND type = 'prompt' AND seq > (SELECT min(seq) FROM events WHERE type = 'prompt')", seq).toArray().length === 0) return;
       await this.appendCp([{ rest: `refused/${seq}`, type: "error", payload: { where: "node.job", message: `the machine refused this turn: ${reason}`, raw: { seq } } }]);
     } finally {
@@ -433,11 +432,11 @@ export class SessionDO extends DurableObject<Env> {
    * while another is pending, because a node refuses one during a turn; false says so. Nothing is
    * written when `only` is false in the writing transaction.
    */
-  async appendCp(drafts: CpDraft[], only?: () => boolean): Promise<boolean> {
+  async appendCp(drafts: CpDraft[]): Promise<boolean> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
-      return await this.writeCp(drafts, only);
+      return await this.writeCp(drafts);
     } finally {
       this.repl.commit(resend("appendCp", { drafts }, drafts.map((d) => d.rest).join(" ")));
     }
@@ -464,7 +463,8 @@ export class SessionDO extends DurableObject<Env> {
 
   /**
    * The control plane ends a session no node has accepted (M3 §1.5): `status` before any
-   * `starting`. False once a node wrote `starting` or the session is terminal.
+   * `starting`. False once a node wrote `starting` or the session is terminal. Logged as this
+   * method, not as its append, so a resend on a new primary asks that again.
    */
   async endUnstarted(state: "cancelled" | "failed", detail: string): Promise<boolean> {
     const readOnly = this.repl.writable();
@@ -474,13 +474,13 @@ export class SessionDO extends DurableObject<Env> {
       if (!info) return false;
       let ended = false;
       // Asked in the writing transaction: a node or a removal can end or start it during the digest.
-      await this.appendCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }], () => {
+      await this.writeCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }], () => {
         const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
         return (ended = !started && !isTerminal(this.fold().state));
       });
       return ended;
     } finally {
-      this.repl.commit(null);
+      this.repl.commit(resend("endUnstarted", { state, detail }, `end/${state}`));
     }
   }
 
@@ -564,8 +564,15 @@ export class SessionDO extends DurableObject<Env> {
       if (!r) return null;
       const payload = JSON.parse(r.payload);
       const nth = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
-      // Nor does a session that ended before its first turn.
-      if ((blocked || isTerminal(this.fold().state)) && r.type === "prompt" && nth === 1) return null;
+      if (r.type === "prompt" && nth === 1) {
+        if (blocked) return null;
+        // Nor does a session that ended before its first turn. What came after still goes: the machine
+        // may hold a start whose ack was lost, and only the stop behind it ends that.
+        if (isTerminal(this.fold().state)) {
+          from = r.seq;
+          continue;
+        }
+      }
       // The node counts the turns it ran, so a prompt it refused takes no number.
       const ran = this.sql.exec<{ t: number | null }>("SELECT json_extract(payload, '$.turn') AS t FROM events WHERE seq < ? AND type = 'status' AND json_extract(payload, '$.state') = 'idle' ORDER BY seq DESC LIMIT 1", r.seq).toArray()[0]?.t;
       const jobs: Record<string, () => Promise<Job | null>> = {

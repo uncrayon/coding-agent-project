@@ -205,6 +205,32 @@ describe("repl-promote (real workerd)", () => {
     assert.equal((await append(names.moved, other, [2, "done"]))?.ok, true, "the machine it moved to is still heard");
   });
 
+  test("repl-promote: a parked end of an unstarted session ends only one still unstarted on the new primary", async () => {
+    const names = { queued: "session:00000000000000000000000720", done: "session:00000000000000000000000721" };
+    const ev = (i: number, state: string) => ({ v: 1, eid: `${NODE}/ev_${state}_${i}`, ts: new Date().toISOString(), actor: { kind: "node", node: NODE }, causation_id: null, node_seq: i, type: "status", payload: { state } });
+    const statuses = async (name: string) => ((await call(R1, "SessionDO", name, "__query", ["SELECT payload FROM events WHERE type = 'status' ORDER BY seq"])).result as { payload: string }[]).map((r) => JSON.parse(r.payload).state as string);
+    for (const name of Object.values(names)) {
+      const init = { session: name, device: "device:00000000000000000000000001", prompt: "hi", node: NODE, harness: "claude-code", model: "deepseek-flash", effort: null, created_at: new Date().toISOString(), repo: { provider: "node_local", node: NODE, name: "scratch" } };
+      assert.equal((await call(L, "SessionDO", name, "init", [init])).error, null);
+      await attach([L, R1], "SessionDO", name);
+      await converged([L, R1], "SessionDO", name);
+    }
+    await gate.gate(false);
+    try {
+      for (const name of Object.values(names)) {
+        assert.equal((await call(L, "SessionDO", name, "endUnstarted", ["cancelled", "stopped"])).error, null);
+        assert.equal((await rpc(R1, "SessionDO", name, "force")).result?.ok, true);
+      }
+      assert.equal((await call(R1, "SessionDO", names.done, "append", [NODE, [ev(1, "running"), ev(2, "done")]])).result?.ok, true);
+    } finally {
+      await gate.gate(true);
+    }
+    for (const name of Object.values(names))
+      await until(`${name}'s end to be re-sent`, async () => (await role(L, "SessionDO", name)).role === "replica" && (await rpc(L, "SessionDO", name, "quarantine")).result.parked === 0, 30_000);
+    assert.deepEqual(await statuses(names.queued), ["queued", "cancelled"]);
+    assert.deepEqual(await statuses(names.done), ["queued", "running", "done"]);
+  });
+
   test("repl-promote: settings true, false, true survives force-promotion and a repeated resend lands once", async () => {
     const cls = "UserDO";
     const name = "user:settings-resend";

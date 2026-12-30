@@ -230,6 +230,33 @@ describe("remove machine", () => {
     assert.equal((await agents(root)).find((a) => a.name === "kid").state, "failed");
   });
 
+  test("a batch queued behind another when the machine is removed never reaches its session", async () => {
+    const m = await machine("queued-batch");
+    const session = await lead(m);
+    await call(d, "SessionDO", session, "__holdAppend", []);
+    const chunk = (text: string): Draft => ({ type: "message_chunk", payload: { channel: "answer", text, parts: 1, meta: [null] } });
+    m.fake.send({ t: "events", session, events: [m.fake.event(session, chunk("first"))] });
+    m.fake.send({ t: "events", session, events: [m.fake.event(session, chunk("second"))] });
+    await until("the first batch held", async () => (await call(d, "SessionDO", session, "__appends", [])).result === 1);
+    await sleep(300);
+    // Only the link is revoked: the session is not ended, so nothing else would refuse the batch.
+    await call(d, "NodeDO", m.node, "revoke", []);
+    await call(d, "SessionDO", session, "__releaseAppend", []);
+    await sleep(500);
+    assert.deepEqual((await events(session)).filter((e) => e.type === "message_chunk").map((e) => e.payload.text), ["first"]);
+    assert.equal((await call(d, "SessionDO", session, "__appends", [])).result, 1);
+  });
+
+  test("a session ended for the removal is not ended again by a stop that was already under way", async () => {
+    const m = await machine("removed-first");
+    m.fake.close();
+    const s = await create({ node: m.node });
+    const r = await call(d, "SessionDO", s, "__interleave", ["nodeRemoved", [m.node], "endUnstarted", ["cancelled", "stopped"]]);
+    assert.equal(r.error, null);
+    assert.equal(r.result[1], false);
+    assert.deepEqual((await events(s)).filter((e) => e.type === "status" && ["done", "failed", "cancelled"].includes(e.payload.state)).map((e) => e.payload.detail), ["node_removed"]);
+  });
+
   test("a session its machine finishes while it is being ended gets no second terminal status", async () => {
     const m = await machine("finishing");
     const root = await lead();
@@ -339,6 +366,8 @@ describe("remove machine", () => {
     assert.deepEqual(close.body, { kind: "close", reason: "killed" });
     await sleep(500);
     assert.deepEqual([await closes(working), await closes(judged), await closes(bystander)], [1, 1, 0]);
+    const stopped = (await events(root)).filter((e) => e.type === "swarm" && e.payload.kind === "killed").map((e) => e.payload.subtree);
+    assert.deepEqual(stopped, [[working]], "no stop is announced for the judged child, which is only closing");
   });
 
   test("a child on the same machine is left to end as failed, not cancelled by its parent's end", async () => {

@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { FakeNode } from "../dev/fake-node.ts";
+import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
 import { startWorkerd } from "../dev/workerd.ts";
 import { ulid } from "../src/util.ts";
 import { createSession, events, paired, readSqlite, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
@@ -85,6 +85,35 @@ describe("node-link", () => {
     fake = await connect();
     assert.deepEqual(await jobsWithin(fake, 500), [], "an acked job is not sent again");
     fake.close();
+  });
+
+  test("a session stopped after its start job was lost still tells the machine, and one never sent a start gets none", async () => {
+    const limits = { budget: { tokens: null, nanousd: 1_000_000, wall_ms: 3_600_000 }, max_depth: 1, max_fanout: 1, max_agents: 2, max_pair_rounds: 1, max_turns: 8, send_back_rounds: 1, stuck_after_ms: 300_000, coordination_budget_pct: 10 };
+    const stoppedWhileQueued = async (sent: boolean) => {
+      let fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
+      await fake.hello("laptop", AGENT_CAPABILITIES);
+      if (!sent) fake.close();
+      const created = await s.api("/api/sessions", { cookie: p.cookie, body: { client_request_id: `crq-${ulid()}`, prompt: "work", node: p.node, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: p.node, name: "scratch" }, limits } });
+      assert.equal(created.status, 200, JSON.stringify(created.body));
+      const session = created.body.session as SessionId;
+      // The link drops before the job_ack.
+      if (sent) {
+        assert.equal((await fake.job(session)).body.kind, "start_session");
+        fake.close();
+      }
+      assert.equal((await s.api(`/api/sessions/${session.slice(8)}/cancel`, { cookie: p.cookie, body: { client_request_id: `stop-${ulid()}` } })).status, 200);
+      await until("the session cancelled", async () => (await events(s, p, session)).some((e) => e.type === "status" && e.payload.state === "cancelled"));
+      fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
+      await fake.hello("laptop", AGENT_CAPABILITIES);
+      const job = await fake.job(session);
+      fake.ack(job);
+      await sleep(300);
+      const later = fake.frames.filter((f) => f.t === "job" && f.session === session).length;
+      fake.close();
+      return [job.body.kind, later];
+    };
+    assert.deepEqual(await stoppedWhileQueued(true), ["cancel", 1]);
+    assert.deepEqual(await stoppedWhileQueued(false), ["cancel", 1]);
   });
 
   test("jobs for one session arrive in seq order, one at a time", async () => {

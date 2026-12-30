@@ -350,7 +350,11 @@ describe("swarm", () => {
     const theirs = await prompted(r);
     assert.equal(theirs.text, "and also");
     await fake.emit(kids[0]!, [result(1, "done ASIDE"), status("cancelled")]);
-    await refuseDuringTurn(r, theirs.job);
+    await until("the report", async () => (await events(s, p, r)).some((e) => e.type === "agent_message" && e.payload.direction === "in"));
+    await sleep(500);
+    const during = (await events(s, p, r)).filter((e) => e.type === "prompt" || (e.type === "error" && e.payload.where === "node.job"));
+    assert.deepEqual(during.map((e) => e.payload.text ?? e.payload.message), ["lead the tree", "and also"], "no prompt is written or refused during the person's turn");
+    assert.deepEqual(fake.frames.filter((f) => f.t === "job" && f.session === r && f.seq > theirs.job.seq), [], "none is sent either");
     await turn(r, 2);
     const wake = await prompted(r);
     assert.deepEqual([wake.turn, wake.text.includes("done ASIDE")], [3, true], wake.text);

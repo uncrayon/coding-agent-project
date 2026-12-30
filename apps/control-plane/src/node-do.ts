@@ -237,7 +237,7 @@ export class NodeDO extends DurableObject<Env> {
   private async recordRefusals(): Promise<void> {
     for (const r of this.sql.exec<{ session: SessionId; seq: number; reason: string; tries: number }>("SELECT * FROM refusals").toArray()) {
       try {
-        await session(this.env, r.session).jobRefused(r.seq, r.reason, this.meta.get("node") as NodeId);
+        await session(this.env, r.session).jobRefused(r.seq, r.reason);
         this.sql.exec("DELETE FROM refusals WHERE session = ? AND seq = ?", r.session, r.seq);
       } catch (e) {
         console.log(`refusal of ${r.session}#${r.seq} not recorded: ${e}`);

@@ -46,7 +46,16 @@ function testable(C: Any): Any {
 }
 export const UserDO = testable(app.UserDO);
 export const RegistryDO = testable(app.RegistryDO);
-export const SessionDO = testable(app.SessionDO);
+export class SessionDO extends testable(app.SessionDO) {
+  // The next append() waits for __releaseAppend(); __appends counts the calls that reached this object.
+  __holdAppend() { const me = this as Any; me.appends = 0; me.held = new Promise((r) => (me.release = r)); }
+  __releaseAppend() { (this as Any).release(); }
+  __appends() { return (this as Any).appends; }
+  append(from: Any, events: Any) {
+    const me = this as Any; const held = me.held; me.held = null; me.appends = (me.appends ?? 0) + 1;
+    return held ? held.then(() => super.append(from, events)) : super.append(from, events);
+  }
+}
 export const SwarmDO = testable(app.SwarmDO);
 export const TaskBoardDO = testable(app.TaskBoardDO);
 export const TopicDO = testable(app.TopicDO);
