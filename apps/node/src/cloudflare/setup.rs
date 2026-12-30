@@ -239,10 +239,21 @@ impl Setup<'_> {
     }
 }
 
-/// A setup error from after a machine was enrolled. One line: the desktop shows only the last.
+/// A setup error from after a machine was enrolled. The desktop shows only the last line's
+/// first 400 characters, so a long one loses its middle and keeps the hints at its end.
 fn leftover(e: impl std::fmt::Display) -> String {
+    const HINT: &str = ". Any \"Cloudflare\" machine this left behind can be removed in Machines.";
     let e = e.to_string();
-    format!("{}. Any \"Cloudflare\" machine this left behind can be removed in Machines.", e.trim_end().trim_end_matches('.'))
+    let e = e.trim_end().trim_end_matches('.');
+    let (before, last) = e.split_at(e.rfind('\n').map_or(0, |i| i + 1));
+    let (chars, room) = (last.chars().count(), 400 - HINT.len());
+    let last = if chars <= room {
+        last.to_string()
+    } else {
+        let tail = 80;
+        format!("{}…{}", last.chars().take(room - tail - 1).collect::<String>(), last.chars().skip(chars - tail).collect::<String>())
+    };
+    format!("{before}{last}{HINT}")
 }
 
 /// The providers whose keys may go to Cloudflare: the relay's `PROVIDER_HOSTS`.
@@ -387,6 +398,16 @@ mod tests {
         let late = setup.run(SetupInput { codes: vec!["c".into()], providers: vec![] }).await.unwrap_err();
         assert!(late.starts_with("the relay bundle ") && late.ends_with(". Any \"Cloudflare\" machine this left behind can be removed in Machines."), "{late}");
         assert_eq!(leftover("wrangler deploy failed."), "wrangler deploy failed. Any \"Cloudflare\" machine this left behind can be removed in Machines.");
+    }
+
+    #[test]
+    fn a_long_last_line_keeps_both_hints_inside_what_the_desktop_shows() {
+        let e = format!("wrangler deploy failed.\n(could not remove what it left: {}; delete alethio-compute in the dashboard)", "é".repeat(600));
+        let error = leftover(e);
+        // What `App::cf` in the desktop shell shows.
+        let shown: String = error.lines().last().unwrap().chars().take(400).collect();
+        assert!(shown.starts_with("(could not remove what it left: "), "{shown}");
+        assert!(shown.ends_with("; delete alethio-compute in the dashboard). Any \"Cloudflare\" machine this left behind can be removed in Machines."), "{shown}");
     }
 
     #[test]

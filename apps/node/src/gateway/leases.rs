@@ -220,37 +220,51 @@ impl TreeLeases {
         self.granted.notify_waiters();
     }
 
-    /// Before a call is sized: waits for the tree's first grant, and asks once for the whole
-    /// call when the lease cannot hold it. `Some` is what the call must be lowered into, as
-    /// `(tokens, nanousd)`, because the tree could not give it all.
-    pub async fn provide(&self, root: &SessionId, tokens: u64, nanousd: u64, within: Duration) -> Option<(u64, u64)> {
+    /// Sizes a call that may be lowered and reserves it in one step, so two calls never count on
+    /// the same room. `size` gives the call's `(tokens, nanousd)`, whole for `None` or lowered
+    /// into the room the lease has left. It waits for the tree's first grant and asks once for
+    /// the whole call; a tree that grants less is short, and its calls are lowered to what is
+    /// held. `Fits` comes with what was reserved.
+    pub async fn reserve_lowered(&self, root: &SessionId, within: Duration, size: impl Fn(Option<(u64, u64)>) -> (u64, u64)) -> (LeaseCheck, (u64, u64)) {
         let deadline = tokio::time::Instant::now() + within;
+        let (mut first, mut late) = (true, false);
         loop {
             let notified = self.granted.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let room = {
+            {
                 let mut trees = lock_recover(&self.trees);
-                let t = trees.get_mut(root).filter(|t| t.leased || t.asking.is_some())?;
-                if t.leased && t.held.fits(tokens, nanousd) {
-                    return None;
+                let Some(t) = trees.get_mut(root).filter(|t| t.leased || t.asking.is_some()) else { return (LeaseCheck::Fits, size(None)) };
+                if t.leased {
+                    let mut call = size(None);
+                    let lower = !t.held.fits(call.0, call.1) && (t.short || late);
+                    if lower {
+                        let h = &t.held;
+                        call = size(Some((h.granted_tokens.saturating_sub(h.reserved_tokens + h.spent_tokens), h.granted_nanousd.saturating_sub(h.reserved_nanousd + h.spent_nanousd))));
+                    }
+                    if t.held.fits(call.0, call.1) {
+                        t.held.reserved_tokens += call.0;
+                        t.held.reserved_nanousd += call.1;
+                        self.persist(root, t);
+                        return (LeaseCheck::Fits, call);
+                    }
+                    if lower && t.exhausted && !first {
+                        return (LeaseCheck::Exhausted, call);
+                    }
+                    if t.asking.is_none() {
+                        let want = LeaseAmount { tokens: call.0, nanousd: call.1 };
+                        t.asking = Some(want);
+                        t.asking_whole = !lower;
+                        t.exhausted = false;
+                        self.send(root, want, t);
+                    }
+                    first &= !lower;
                 }
-                let h = &t.held;
-                let room = t.leased.then(|| (h.granted_tokens.saturating_sub(h.reserved_tokens + h.spent_tokens), h.granted_nanousd.saturating_sub(h.reserved_nanousd + h.spent_nanousd)));
-                if t.leased && t.short {
-                    return room;
-                }
-                if t.asking.is_none() {
-                    let want = LeaseAmount { tokens, nanousd };
-                    t.asking = Some(want);
-                    t.asking_whole = true;
-                    self.send(root, want, t);
-                }
-                room
-            };
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return room;
             }
+            if late {
+                return (LeaseCheck::Refill, size(None));
+            }
+            late = tokio::time::timeout_at(deadline, notified).await.is_err();
         }
     }
 
