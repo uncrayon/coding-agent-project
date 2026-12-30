@@ -79,7 +79,7 @@ pub struct RepoProvider {
     /// Held while a session's branch is pushed, by ulid.
     pushing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     push_deadline: Duration,
-    /// How long one attempt of a push may move no byte before git gives it up.
+    /// How long one attempt of a push may take to connect, or move no byte, before it is given up.
     push_stall: Duration,
 }
 
@@ -138,11 +138,11 @@ impl RepoProvider {
             return Err(format!("git config sets {key}; refusing to push"));
         }
         let mut env = self.up.env();
-        // Below 1 byte/s for this long, a connection that was accepted and never answered
-        // included, git fails the attempt and it is retried. A slow push that moves is not cut.
+        // A request below 1 byte/s for this long fails the attempt, as does (in `run_deadline`)
+        // a connection that takes this long to send one. A slow push that moves is not cut.
         env.extend([("GIT_HTTP_LOW_SPEED_LIMIT".into(), "1".into()), ("GIT_HTTP_LOW_SPEED_TIME".into(), self.push_stall.as_secs().to_string())]);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        self.git().run_deadline(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("+{commit}:{git_ref}")], &env, deadline)?;
+        self.git().run_deadline(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("+{commit}:{git_ref}")], &env, deadline, self.push_stall)?;
         Ok(PushedRef { repo: repo.clone(), git_ref: GitRef::parse(git_ref)?, commit: Sha1::parse(commit)? })
     }
 

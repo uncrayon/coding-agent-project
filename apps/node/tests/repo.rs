@@ -896,12 +896,21 @@ async fn a_push_to_a_remote_that_never_answers_is_stopped_at_the_deadline() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_whose_first_connection_is_never_answered_is_given_up_early_and_retried() {
-    let mut n = node("return-push-stalls").await;
+    first_connection_never_answered("http", "return-push-stalls").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_whose_first_tls_handshake_is_never_answered_is_given_up_early_and_retried() {
+    first_connection_never_answered("https", "return-push-tls-stalls").await;
+}
+
+async fn first_connection_never_answered(scheme: &str, name: &str) {
+    let mut n = node(name).await;
     n.provider = n.provider.with_push_deadline(Duration::from_secs(30)).with_push_stall(Duration::from_secs(2));
     let s = n.session();
     std::fs::write(s.prepared.worktree.join("x.txt"), "x\n").unwrap();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    *n.up.current.lock().unwrap() = format!("http://{}", silent.local_addr().unwrap());
+    *n.up.current.lock().unwrap() = format!("{scheme}://{}", silent.local_addr().unwrap());
     let (current, url) = (n.up.current.clone(), stack().url.clone());
     // Holds the first connection open, unanswered, while the remote comes back at its own URL.
     let held = std::thread::spawn(move || {
