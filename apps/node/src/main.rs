@@ -424,7 +424,9 @@ async fn serve(args: Args) -> Result<ExitCode> {
         4001 => eprintln!("serve: the control plane refused this machine's token (it was probably removed). To add it again, run alethio-node enroll with a new code."),
         _ => eprintln!("serve: stopped, control plane closed with {code}"),
     }
-    Ok(ExitCode::from(2))
+    // Returning would drop the runtime, which waits for a push that is still retrying, after
+    // `node.lock` is released.
+    std::process::exit(2)
 }
 
 fn identity_cmd(args: Args) -> Result<()> {

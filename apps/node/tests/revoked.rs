@@ -89,6 +89,48 @@ async fn close_4001_mid_turn_exits_2_saying_how_to_add_the_machine_again_and_lea
     gone(&members).await;
 }
 
+/// A session on a remote repo whose turn ends with work to push. Its clone is made here: the
+/// fake control plane serves no git, it only refuses it.
+fn start_with_work_to_push(cp: &FakeCp, dir: &Path) {
+    let ulid = ulid::Ulid::generate().to_string();
+    let wt = dir.join("work/worktrees").join(&ulid);
+    std::fs::create_dir_all(&wt).unwrap();
+    let git = alethio_node::workspace::Git::new();
+    git.run(&wt, &["init", "-q", "-b", &format!("alethio/{ulid}")]).unwrap();
+    git.run(&wt, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "base"]).unwrap();
+    alethio_node::workspace::Git::rooted(&dir.join("work")).record_anchors(&wt, None).unwrap();
+    std::fs::write(wt.join("work.txt"), "work\n").unwrap();
+    let repo = json!({"provider": "remote", "repo": "app", "base": "refs/heads/main"});
+    cp.push_job(&format!("session:{ulid}"), 2, &format!("cp/{ulid}/prompt"), json!({"kind": "start_session", "prompt": "noperm", "harness": "claude-code", "model": "deepseek-flash", "repo": repo, "registry": {"version": 0, "sha256": "", "items": []}}));
+}
+
+/// `serve` holds the data dir's lock, so it must be gone once it says the machine was removed, not
+/// when the push it was retrying gives up.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_4001_while_a_push_is_retried_exits_at_once() {
+    let dir = temp_dir("revoked-push");
+    let mut cp = FakeCp::start(TOKEN).await;
+    enroll(&cp, &dir);
+    start_with_work_to_push(&cp, &dir);
+    let log = dir.join("serve.log");
+    let mut child = serve(&dir, &log);
+    let t = Instant::now();
+    while cp.log.lock().unwrap().git_refused == 0 {
+        assert!(t.elapsed() < Duration::from_secs(20), "no push: {}", std::fs::read_to_string(&log).unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    cp.set_script(Script { on_connect: OnConnect::Close(4001), ..Default::default() });
+    cp.restart().await;
+    let t = Instant::now();
+    while !std::fs::read_to_string(&log).unwrap().contains("refused this machine's token") {
+        assert!(t.elapsed() < Duration::from_secs(20), "never said: {}", std::fs::read_to_string(&log).unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.expect("serve is gone within 5 s of saying so").unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn enrolled_again_serve_parks_the_old_nodes_unsent_events_and_runs_a_new_session() {
     let dir = temp_dir("reenroll");
