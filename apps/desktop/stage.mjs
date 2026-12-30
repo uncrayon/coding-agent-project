@@ -4,8 +4,9 @@
 // Writes <out>/resources (default apps/desktop/src-tauri/target-stage/resources) and its
 // bundle-manifest.json, which lists every staged file with its SHA-256. Harness trees come from
 // `pnpm deploy` with the hoisted linker, so the only symlinks are node_modules/.bin entries, which
-// become sh wrappers (Tauri's resource copy follows symlinks). On macOS every Mach-O file is signed
-// ad hoc, innermost first (P0 row M6). Prints `OK stage: <n> files, <MB> MB, platform=<p>`.
+// become sh wrappers (Tauri's resource copy follows symlinks). On macOS every Mach-O file is signed,
+// innermost first (P0 row M6): ad hoc, or with APPLE_SIGNING_IDENTITY when that is set. The repo's
+// LICENSE and NOTICE and the generated THIRD-PARTY-NOTICES.txt ship in the resources. Prints `OK stage: <n> files, <MB> MB, platform=<p>`.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -110,6 +111,13 @@ function deploy(id, dest) {
   if (links.length) throw new Error(`${id}: symlinks left after staging: ${links.slice(0, 5).join(", ")}`);
 }
 
+/** OpenCode's optional packages bring baseline and musl builds beside the one the node runs
+ * (apps/node/src/launch.rs); each is over 200 MB and check-bundle refuses it. */
+function opencodeVariants(dest) {
+  const modules = join(dest, "node_modules");
+  for (const d of readdirSync(modules)) if (/^opencode-(linux|darwin)-/.test(d) && d !== `opencode-${platform}`) rmSync(join(modules, d), { recursive: true, force: true });
+}
+
 /** The claude-code tree without the Claude Agent SDK or the CLI it carries (§1.8). */
 function claudeBase(dest) {
   deploy("claude-code", dest);
@@ -125,7 +133,13 @@ function claudeBase(dest) {
   if (nested.length) throw new Error(`claude-code base: a nested SDK copy is left: ${nested[0]}`);
 }
 
-/** Ad hoc signatures for every Mach-O file, deepest paths first, before Tauri signs the app. */
+function notices() {
+  for (const f of ["LICENSE", "NOTICE"]) copyFileSync(join(repo, f), join(res, f));
+  sh(process.execPath, [join(repo, "scripts/third-party-notices.mjs"), "--out", join(res, "THIRD-PARTY-NOTICES.txt"), "--target", triple, "--resources", res], { cwd: repo });
+}
+
+/** Signs every Mach-O file, deepest paths first, before Tauri signs the app. A Developer ID
+ * signature has what notarization asks of each one: hardened runtime and a secure timestamp. */
 function signMachO() {
   const files = [];
   walk(res, (p, st) => {
@@ -134,7 +148,11 @@ function signMachO() {
     if ([0xcffaedfe, 0xcefaedfe, 0xcafebabe, 0xfeedfacf].includes(head)) files.push(p);
   });
   files.sort((a, b) => b.split("/").length - a.split("/").length);
-  for (const f of files) sh("codesign", ["--force", "--sign", "-", "--timestamp=none", f]);
+  const identity = process.env.APPLE_SIGNING_IDENTITY;
+  const how = identity
+    ? ["--sign", identity, "--options", "runtime", "--timestamp", "--entitlements", join(import.meta.dirname, "entitlements.plist")]
+    : ["--sign", "-", "--timestamp=none"];
+  for (const f of files) sh("codesign", ["--force", ...how, f]);
   return files.length;
 }
 
@@ -172,7 +190,9 @@ await nodeRuntime();
 await controlPlane();
 copyFileSync(join(repo, "apps/node/data/gateway-profile.json"), join(res, "gateway-profile.json"));
 for (const id of bundle.harnesses) deploy(id, join(res, "harness", id));
+opencodeVariants(join(res, "harness/opencode"));
 claudeBase(join(res, bundle.claude_code_base));
+notices();
 const signed = platform.startsWith("darwin") ? signMachO() : 0;
 const n = manifest();
 let bytes = 0;

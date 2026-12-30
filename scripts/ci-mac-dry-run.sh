@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the macOS jobs' own steps on Linux before a push spends a macOS run (a ci-mac.sh gate): for
-# each of desktop.yml's arm64 and x64 jobs, the `run:` lines of its paths, Pack the DMG and Check
-# steps as the workflow has them, against a stand-in app named from product.json, with hdiutil,
+# each of the arm64 and x64 jobs of desktop.yml and release.yml, the `run:` lines of its paths, Pack
+# the DMG and Check steps as the workflow has them (and release.yml's signing steps, with a stub
+# identity), against a stand-in app named from product.json, with hdiutil,
 # ditto, codesign, xattr, sudo, corepack and pnpm replaced by stubs that check the arguments they
 # get, and node's check-bundle and smoke-app calls recorded instead of run. It catches wrong paths,
 # names and arguments, which is what runs 3 and 4 failed on; not macOS behavior.
@@ -47,8 +48,9 @@ STUB
 cat >"$bin/codesign" <<STUB
 #!/usr/bin/env bash
 echo "codesign \$*" >>"$calls"
-[ -d "\${@: -1}/Contents/MacOS" ] || { echo "stub codesign: \${@: -1} is not an app" >&2; exit 1; }
+[ -d "\${@: -1}/Contents/MacOS" ] || [[ "\${@: -1}" = *.dmg && -s "\${@: -1}" ]] || { echo "stub codesign: \${@: -1} is not an app" >&2; exit 1; }
 [ "\$1" = -dv ] && echo "Signature=adhoc" >&2
+[ "\$1" = -dvv ] && printf '%s\n' "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1" "Authority=Developer ID Application: Stub (STUB)" >&2
 exit 0
 STUB
 cat >"$bin/xattr" <<STUB
@@ -64,6 +66,9 @@ case "\$1" in
   *) exec "$real_node" "\$@" ;;
 esac
 STUB
+for stub in security xcrun spctl; do
+  printf '#!/usr/bin/env bash\necho "%s $*" >>"%s"\n' "$stub" "$calls" >"$bin/$stub"
+done
 chmod +x "$bin"/*
 
 cat >"$bin/sudo" <<STUB
@@ -85,7 +90,7 @@ ws="$work/ws"
 mkdir -p "$ws"
 for f in apps scripts product.json; do ln -s "$root/$f" "$ws/$f"; done
 
-# The `run:` script of step <id> in job <job> of desktop.yml (the layout check-workflow.mjs reads).
+# The `run:` script of step <id> in job <job> of $workflow (the layout check-workflow.mjs reads).
 step() {
   "$real_node" -e '
     const [file, job, id] = process.argv.slice(1);
@@ -101,10 +106,20 @@ step() {
     if (r < 0) throw new Error(`step ${id} in job ${job} has no run`);
     const inline = st[r].slice("        run:".length).trim();
     console.log(inline !== "|" ? inline : st.slice(r + 1).filter((l) => l.startsWith("          ") || !l.trim()).map((l) => l.slice(10)).join("\n"));
-  ' "$root/.github/workflows/desktop.yml" "$1" "$2"
+  ' "$root/.github/workflows/$workflow" "$1" "$2"
+}
+
+# Runs step <id> of the current job in the workspace, expressions substituted.
+in_ws() { (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(sub "$(step "$job" "$1")")"); }
+want_calls() {
+  local want
+  for want in "$@"; do
+    grep -q -- "$want" "$calls" || { cat "$calls"; echo "FAIL dry run: $workflow $job: no call matching: $want"; exit 1; }
+  done
 }
 
 jobs=0
+for workflow in desktop.yml release.yml; do
 for job in arm64 x64; do
   out="$work/$job.out"
   : >"$out"
@@ -128,11 +143,22 @@ for job in arm64 x64; do
   (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(sub "$(step "$job" dmg)")") >"$work/pack.log"
   grep -q "^OK dmg: $(get dmg)" "$work/pack.log" || { cat "$work/pack.log"; echo "FAIL dry run: $job: Pack the DMG printed no OK line for $(get dmg)"; exit 1; }
   (cd "$ws" && PATH="$bin:$PATH" bash -e -c "$(sub "$(step "$job" check)")") >"$work/check.log" 2>&1 || { cat "$work/check.log"; echo "FAIL dry run: $job: the Check step"; exit 1; }
-  for want in "check-bundle.mjs $ws/apps/desktop/src-tauri/target-stage/resources --platform darwin-$job\$" "check-bundle.mjs .*/$name.app/Contents/Resources/resources --platform darwin-$job --ignore-top icon.icns" "codesign --verify --strict --deep .*/$name.app\$" "xattr -dr com.apple.quarantine .*/$name.app\$" "smoke-app.mjs --app .*/$name.app/Contents/MacOS/alethio-desktop --logs $RUNNER_TEMP/smoke-logs\$" "hdiutil create .*-srcfolder" "hdiutil detach" "xattr -dr com.apple.quarantine $RUNNER_TEMP/ci-mac-check\.[^/]*/$name.app\$"; do
-    grep -q -- "$want" "$calls" || { cat "$calls"; echo "FAIL dry run: $job: no call matching: $want"; exit 1; }
-  done
+  want_calls "check-bundle.mjs $ws/apps/desktop/src-tauri/target-stage/resources --platform darwin-$job\$" "check-bundle.mjs .*/$name.app/Contents/Resources/resources --platform darwin-$job --ignore-top icon.icns" "codesign --verify --strict --deep .*/$name.app\$" "xattr -dr com.apple.quarantine .*/$name.app\$" "smoke-app.mjs --app .*/$name.app/Contents/MacOS/alethio-desktop --logs $RUNNER_TEMP/smoke-logs\$" "hdiutil create .*-srcfolder" "hdiutil detach" "xattr -dr com.apple.quarantine $RUNNER_TEMP/ci-mac-check\.[^/]*/$name.app\$"
   grep -q '^codesign: valid on disk, Signature=adhoc$' "$work/check.log" || { cat "$work/check.log"; echo "FAIL dry run: $job: no codesign line"; exit 1; }
+  if [ "$workflow" = release.yml ]; then
+    : >"$calls"
+    export APPLE_CERTIFICATE=c3R1Yg== APPLE_CERTIFICATE_PASSWORD=stub APPLE_SIGNING_IDENTITY=stub-identity APPLE_ID=stub-id APPLE_PASSWORD=stub APPLE_TEAM_ID=STUB
+    in_ws keychain
+    in_ws notarize
+    (export ALETHIO_EXPECT_SIGNED=1; in_ws check) >"$work/check.log" 2>&1 || { cat "$work/check.log"; echo "FAIL dry run: $job: the signed Check step"; exit 1; }
+    : >"$RUNNER_TEMP/signing.keychain-db"
+    in_ws unkeychain
+    unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+    want_calls "security create-keychain " "security import .*-f pkcs12" "security delete-keychain " "codesign --force --sign stub-identity --timestamp $(get dmg)\$" "xcrun notarytool submit $(get dmg) .*--wait" "xcrun stapler staple $(get dmg)\$" "xcrun stapler validate .*/$name.app\$" "spctl --assess --type execute -v .*/$name.app\$"
+    if grep -q "^xattr " "$calls"; then echo "FAIL dry run: $job: the signed check removed an attribute"; exit 1; fi
+  fi
   rm -rf "$ws/target"
   jobs=$((jobs + 1))
 done
-echo "OK ci-mac dry run: $jobs jobs, paths, Pack the DMG and Check steps from desktop.yml, $(grep -c '^PACK ' "$work/pack.log") pack phases"
+done
+echo "OK ci-mac dry run: $jobs jobs, paths, Pack the DMG and Check steps from desktop.yml and release.yml, $(grep -c '^PACK ' "$work/pack.log") pack phases"

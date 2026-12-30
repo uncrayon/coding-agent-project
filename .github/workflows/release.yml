@@ -1,0 +1,378 @@
+name: release
+
+# A pushed tag v<version> builds the two DMGs and the .deb and puts them on a DRAFT GitHub
+# prerelease; a person publishes it (apps/desktop/README.md, "Releasing"). The macOS jobs run
+# desktop.yml's build steps without its caches, so a release is a clean build. With the six Apple
+# secrets set the apps and DMGs are signed and notarized; with none they are signed ad hoc.
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: The tag names the app's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG is not v$version, the version in tauri.conf.json"; exit 1; }
+          for f in apps/node/Cargo.toml apps/desktop/src-tauri/Cargo.toml; do
+            crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$f")
+            [ "$crate" = "$version" ] || { echo "$f has version $crate, not $version, the version in tauri.conf.json"; exit 1; }
+          done
+      - id: signing
+        name: All of the Apple secrets or none
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set_names=() missing=()
+          for n in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -n "${!n}" ]; then set_names+=("$n"); else missing+=("$n"); fi
+          done
+          if [ ${#set_names[@]} -eq 0 ]; then echo "signed=false" >> "$GITHUB_OUTPUT"
+          elif [ ${#missing[@]} -eq 0 ]; then echo "signed=true" >> "$GITHUB_OUTPUT"
+          else echo "Apple signing needs all six secrets; missing: ${missing[*]}"; exit 1
+          fi
+
+  arm64:
+    needs: tag
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      ARCH: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+      - id: paths
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          name=$(node -p 'require("./product.json").name')
+          version=$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')
+          {
+            echo "app=target/release/bundle/macos/$name.app"
+            echo "dmg=target/release/bundle/dmg/$name-$version-$ARCH.dmg"
+            echo "artifact=$name-$version-$ARCH.dmg"
+          } >> "$GITHUB_OUTPUT"
+      - name: Rust 1.97.0
+        timeout-minutes: 5
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          rustup default 1.97.0
+      - name: Install
+        timeout-minutes: 8
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: pnpm install --frozen-lockfile
+      - name: Build the PWA and the control plane
+        timeout-minutes: 5
+        run: |
+          pnpm --filter @alethio/web build
+          pnpm --filter @alethio/control-plane build
+      - name: Build the node
+        timeout-minutes: 12
+        run: cargo build --release --locked -p alethio-node
+      - id: keychain
+        name: Import the signing certificate into a temporary keychain
+        if: needs.tag.outputs.signed == 'true'
+        timeout-minutes: 3
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          pw=$(openssl rand -hex 24)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          security import "$RUNNER_TEMP/certificate.p12" -f pkcs12 -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" login.keychain-db
+      - id: app
+        name: Build the app
+        timeout-minutes: 25
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: node apps/desktop/build.mjs --bundle app
+      - id: dmg
+        name: Pack the DMG
+        timeout-minutes: 20
+        run: apps/desktop/pack-dmg.sh "${{ steps.paths.outputs.app }}" "${{ steps.paths.outputs.dmg }}"
+      - id: notarize
+        name: Sign, notarize and staple the DMG
+        if: needs.tag.outputs.signed == 'true'
+        timeout-minutes: 12
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "${{ steps.paths.outputs.dmg }}"
+          xcrun notarytool submit "${{ steps.paths.outputs.dmg }}" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          # A rejected submission has no ticket, so this fails even where notarytool exited 0.
+          xcrun stapler staple "${{ steps.paths.outputs.dmg }}"
+      - id: check
+        name: Check the DMG and smoke-test the app from it
+        timeout-minutes: 10
+        env:
+          ALETHIO_EXPECT_SIGNED: ${{ needs.tag.outputs.signed == 'true' && '1' || '0' }}
+        run: scripts/ci-mac-check.sh "${{ steps.paths.outputs.dmg }}" "darwin-$ARCH" "$RUNNER_TEMP/smoke-logs"
+      - id: unkeychain
+        name: Delete the temporary keychain
+        if: always() && needs.tag.outputs.signed == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          if [ -e "$RUNNER_TEMP/signing.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/signing.keychain-db"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.paths.outputs.artifact }}
+          path: ${{ steps.paths.outputs.dmg }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-arm64
+          path: ${{ runner.temp }}/smoke-logs
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
+  x64:
+    needs: tag
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    env:
+      ARCH: x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+      - id: paths
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          name=$(node -p 'require("./product.json").name')
+          version=$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')
+          {
+            echo "app=target/release/bundle/macos/$name.app"
+            echo "dmg=target/release/bundle/dmg/$name-$version-$ARCH.dmg"
+            echo "artifact=$name-$version-$ARCH.dmg"
+          } >> "$GITHUB_OUTPUT"
+      - name: Rust 1.97.0
+        timeout-minutes: 5
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          rustup default 1.97.0
+      - name: Install
+        timeout-minutes: 8
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: pnpm install --frozen-lockfile
+      - name: Build the PWA and the control plane
+        timeout-minutes: 5
+        run: |
+          pnpm --filter @alethio/web build
+          pnpm --filter @alethio/control-plane build
+      - name: Build the node
+        timeout-minutes: 20
+        run: cargo build --release --locked -p alethio-node
+      - id: keychain
+        name: Import the signing certificate into a temporary keychain
+        if: needs.tag.outputs.signed == 'true'
+        timeout-minutes: 3
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          pw=$(openssl rand -hex 24)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          security import "$RUNNER_TEMP/certificate.p12" -f pkcs12 -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" login.keychain-db
+      - id: app
+        name: Build the app
+        timeout-minutes: 40
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: node apps/desktop/build.mjs --bundle app
+      - id: dmg
+        name: Pack the DMG
+        timeout-minutes: 20
+        run: apps/desktop/pack-dmg.sh "${{ steps.paths.outputs.app }}" "${{ steps.paths.outputs.dmg }}"
+      - id: notarize
+        name: Sign, notarize and staple the DMG
+        if: needs.tag.outputs.signed == 'true'
+        timeout-minutes: 20
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "${{ steps.paths.outputs.dmg }}"
+          xcrun notarytool submit "${{ steps.paths.outputs.dmg }}" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          # A rejected submission has no ticket, so this fails even where notarytool exited 0.
+          xcrun stapler staple "${{ steps.paths.outputs.dmg }}"
+      - id: check
+        name: Check the DMG and smoke-test the app from it
+        timeout-minutes: 10
+        env:
+          ALETHIO_EXPECT_SIGNED: ${{ needs.tag.outputs.signed == 'true' && '1' || '0' }}
+        run: scripts/ci-mac-check.sh "${{ steps.paths.outputs.dmg }}" "darwin-$ARCH" "$RUNNER_TEMP/smoke-logs"
+      - id: unkeychain
+        name: Delete the temporary keychain
+        if: always() && needs.tag.outputs.signed == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          if [ -e "$RUNNER_TEMP/signing.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/signing.keychain-db"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.paths.outputs.artifact }}
+          path: ${{ steps.paths.outputs.dmg }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-x64
+          path: ${{ runner.temp }}/smoke-logs
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
+  linux:
+    needs: tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+      - name: System libraries
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev libssl-dev libdbus-1-dev
+      - name: Rust 1.97.0
+        timeout-minutes: 5
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          rustup default 1.97.0
+      - name: Install
+        timeout-minutes: 8
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+      - name: Build the PWA and the control plane
+        timeout-minutes: 5
+        run: |
+          pnpm --filter @alethio/web build
+          pnpm --filter @alethio/control-plane build
+      - name: Build the node
+        timeout-minutes: 20
+        run: cargo build --release --locked -p alethio-node
+      - name: Build the .deb
+        timeout-minutes: 25
+        run: node apps/desktop/build.mjs --bundle deb
+      - id: check
+        name: Check the resources in the .deb
+        timeout-minutes: 5
+        run: |
+          x=$(mktemp -d)
+          dpkg-deb -x target/release/bundle/deb/*.deb "$x"
+          manifest=$(find "$x/usr/lib" -name bundle-manifest.json -path '*/resources/bundle-manifest.json')
+          node scripts/check-bundle.mjs "$(dirname "$manifest")" --platform linux-x64
+          for f in LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do test -s "$(dirname "$manifest")/$f"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb-x64
+          path: target/release/bundle/deb/*.deb
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    needs: [tag, arm64, x64, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Put the files on a draft prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          SIGNED: ${{ needs.tag.outputs.signed }}
+        run: |
+          mkdir in out
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir in
+          find in -type f \( -name '*.dmg' -o -name '*.deb' \) -exec cp {} out/ \;
+          [ "$(find out -name '*.dmg' | wc -l)" -eq 2 ] && [ "$(find out -name '*.deb' | wc -l)" -eq 1 ] || { ls -l out; echo "expected two DMGs and one .deb"; exit 1; }
+          (cd out && sha256sum -- *.dmg *.deb > SHA256SUMS)
+          if [ "$SIGNED" = true ]; then
+            notes="The macOS apps are signed and notarized. Checksums are in SHA256SUMS."
+          else
+            notes="The macOS apps are not notarized: macOS blocks the first open (see the README, \"The desktop app\"). Checksums are in SHA256SUMS."
+          fi
+          # A re-run finds its own draft; a published release is never touched.
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null); then
+            [ "$draft" = true ] || { echo "release $TAG is already published"; exit 1; }
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber out/*
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag --title "$TAG" --notes "$notes" out/*
+          fi
