@@ -971,13 +971,14 @@ fn trickle(chunk: usize, pause: Duration) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_push_that_keeps_moving_outlasts_the_stall_limit() {
     let mut n = node("return-push-slow").await;
-    n.provider = n.provider.with_push_stall(Duration::from_secs(2));
+    // Longer than a busy machine keeps the remote silent, shorter than half the push.
+    n.provider = n.provider.with_push_stall(Duration::from_secs(6));
     let s = n.session();
     let tip = n.commit_file(&s, "a.txt");
-    *n.up.current.lock().unwrap() = trickle(16, Duration::from_millis(250));
+    *n.up.current.lock().unwrap() = trickle(16, Duration::from_millis(500));
     let started = Instant::now();
     assert_eq!(repush(&n, &s.ulid), None);
-    assert!(started.elapsed() > Duration::from_secs(4), "the push was not slow: {:?}", started.elapsed());
+    assert!(started.elapsed() > Duration::from_secs(12), "the push was not slow: {:?}", started.elapsed());
     assert_eq!(stack().tip("app", &branch_ref(&s)), Some(tip));
 }
 

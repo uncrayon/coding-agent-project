@@ -127,7 +127,7 @@ done
 gh run view "$id" -R "$repo" --log > "$out/run.log" 2>&1 || true
 [ "$conclusion" = success ] || gh run view "$id" -R "$repo" --log-failed > "$out/failed.log" 2>&1 || true
 gh run download "$id" -R "$repo" -D "$out" > /dev/null 2>&1 || echo "NOTE no artifacts downloaded for $id"
-if [ "$conclusion" != success ] && grep -qiE 'spending limit|recent account payments|billing' "$out/run.log" "$out/failed.log" 2>/dev/null; then
+if [ "$conclusion" != success ] && grep -qiE 'spending limit|recent account payments' "$out/run.log" "$out/failed.log" 2>/dev/null; then
   conclusion="BLOCKED_billing"
 fi
 read -r this_billed source < <(billed_of "$id")
