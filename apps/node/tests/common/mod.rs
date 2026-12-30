@@ -60,6 +60,9 @@ pub struct Script {
     /// Answer a hello naming feature `capabilities` with `capability_updates: true`, as an M5
     /// control plane does.
     pub capability_updates: bool,
+    /// Refuse a batch holding an event another node minted, as `nodeBatchViolation` does. Off for
+    /// the tests whose outbox does not use the id `claim` hands out.
+    pub own_events_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -274,7 +277,11 @@ async fn connection(stream: tokio::net::TcpStream, token: String, node: String, 
             }
             "capabilities" => log.lock().unwrap().capabilities.push(frame.clone()),
             "set_login_result" => log.lock().unwrap().login_results.push(frame.clone()),
-            "events" => replies.push(append(&log, frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap())),
+            "events" => {
+                let (session, events) = (frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap());
+                let own = !script.own_events_only || events.iter().all(|e| e["eid"].as_str().unwrap().split('/').next() == Some(node.as_str()));
+                replies.push(if own { append(&log, session, events) } else { json!({"t": "reject", "session": session, "reason": "forbidden", "eid": null}) });
+            }
             "job_ack" => {
                 let s = frame["session"].as_str().unwrap().to_string();
                 in_flight_job.remove(&s);
