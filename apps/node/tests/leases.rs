@@ -76,6 +76,62 @@ async fn a_call_beyond_the_lease_waits_for_a_refill_and_is_rejected_budget_when_
     assert_eq!(*g.upstream_seen.lock().unwrap(), 2);
 }
 
+/// A request that names far more output than the tree's cap can hold, as dsh does.
+fn greedy() -> (serde_json::Value, u64) {
+    let mut body = common::upstream::request();
+    body["max_tokens"] = 150_000.into();
+    let input = alethio_node::gateway::limits::reserved_input(serde_json::to_vec(&body).unwrap().len());
+    (body, input)
+}
+
+/// `SwarmDO` grants at most half of what no node holds, so a node that asks on until a whole
+/// call fits takes the tree's cap from the nodes beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_call_does_not_take_the_trees_cap_from_the_other_machines() {
+    let cap = 200_000;
+    let (g, r, mut rx) = leased(cap / 2).await;
+    let g = Arc::new(g);
+    let leases = g.gateway.leases();
+    let (body, input) = greedy();
+    let call = tokio::spawn({
+        let g = g.clone();
+        async move { g.send(&body).await }
+    });
+    let control_plane = tokio::spawn({
+        let leases = leases.clone();
+        let r = r.clone();
+        async move {
+            let mut granted = cap / 2;
+            while let Some(f) = rx.recv().await {
+                let want = serde_json::from_str::<Value>(&f).unwrap()["want"]["tokens"].as_u64().unwrap();
+                let n = want.min((cap - granted) / 2);
+                granted += n;
+                leases.on_grant(&r, &grant(n, granted));
+            }
+        }
+    });
+    assert_eq!(call.await.unwrap(), 200);
+    control_plane.abort();
+    assert_eq!(leases.held(&r).unwrap().granted_tokens, cap / 2, "the other half is still the other machines'");
+    assert_eq!(Budgeted::spent(&g.calls(1).await), cap / 2, "its output was lowered to what the lease holds ({input} of input)");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_too_small_for_a_useful_output_asks_for_that_much_not_for_the_whole_request() {
+    let (g, r, mut rx) = leased(one_call()).await;
+    let g = Arc::new(g);
+    let (body, input) = greedy();
+    let call = tokio::spawn({
+        let g = g.clone();
+        async move { g.send(&body).await }
+    });
+    let ask = frame(&mut rx).await;
+    let useful = input + alethio_node::gateway::limits::DEFAULT_RESERVED_OUTPUT;
+    assert_eq!(ask["want"]["tokens"], useful);
+    g.gateway.leases().on_grant(&r, &grant(useful, one_call() + useful));
+    assert_eq!(call.await.unwrap(), 200);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_drop_keeps_spending_inside_the_held_lease_only() {
     let (g, r, mut rx) = leased(2 * one_call()).await;

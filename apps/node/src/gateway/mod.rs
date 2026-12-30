@@ -942,17 +942,28 @@ impl Gateway {
         };
         // A capped call asks for no more output than its session has room for: the request's
         // max_tokens is lowered to fit, down to MIN_OUTPUT, so a call that fits is never refused
-        // for an output it was not going to use in full.
-        if let (Some((tokens_left, nanousd_left)), Some(asked)) = (self.room(&grant.session), out[field].as_u64()) {
-            let mut fit = asked;
-            if let Some(t) = tokens_left {
-                fit = fit.min(t.saturating_sub(input));
-            }
-            if let Some(n) = nanousd_left {
-                let (base, per_k) = (cost(0), cost(1000).saturating_sub(cost(0)));
-                if per_k > 0 {
-                    fit = fit.min(n.saturating_sub(base).saturating_mul(1000) / per_k);
+        // for an output it was not going to use in full. A tree's lease lowers it too, but not
+        // under DEFAULT_RESERVED_OUTPUT: asking on until a huge max_tokens fits would take the
+        // cap from the tree's other machines.
+        let session_room = self.room(&grant.session);
+        let lease_room = root.as_ref().and_then(|r| self.leases.room(r));
+        if let Some(asked) = out[field].as_u64() {
+            let fitting = |tokens_left: Option<u64>, nanousd_left: Option<u64>| {
+                let mut fit = asked;
+                if let Some(t) = tokens_left {
+                    fit = fit.min(t.saturating_sub(input));
                 }
+                if let Some(n) = nanousd_left {
+                    let (base, per_k) = (cost(0), cost(1000).saturating_sub(cost(0)));
+                    if per_k > 0 {
+                        fit = fit.min(n.saturating_sub(base).saturating_mul(1000) / per_k);
+                    }
+                }
+                fit
+            };
+            let mut fit = session_room.map_or(asked, |(t, n)| fitting(t, n));
+            if let Some((t, n)) = lease_room {
+                fit = fit.min(fitting(Some(t), Some(n)).max(limits::DEFAULT_RESERVED_OUTPUT));
             }
             if fit < asked && fit >= limits::MIN_OUTPUT.min(asked) {
                 out[field] = json!(fit);

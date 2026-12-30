@@ -133,6 +133,15 @@ impl TreeLeases {
         lock_recover(&self.trees).get(root).filter(|t| t.leased).map(|t| t.held)
     }
 
+    /// What `root`'s lease still holds beside its spend and running reservations, `(tokens,
+    /// nanousd)`: nothing before the first grant, `None` for a tree that is not leased.
+    pub fn room(&self, root: &SessionId) -> Option<(u64, u64)> {
+        let trees = lock_recover(&self.trees);
+        let t = trees.get(root).filter(|t| t.leased || t.asking.is_some())?;
+        let h = &t.held;
+        Some((h.granted_tokens.saturating_sub(h.reserved_tokens + h.spent_tokens), h.granted_nanousd.saturating_sub(h.reserved_nanousd + h.spent_nanousd)))
+    }
+
     fn send(&self, root: &SessionId, want: LeaseAmount, tree: &Tree) {
         if !*lock_recover(&self.enabled) {
             return;
