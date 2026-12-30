@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use alethio_node::launch::HarnessPaths;
 use alethio_node::outbox::Store;
 use alethio_node::supervisor::{Config, Policy, Start, Supervisor};
+use alethio_node::workspace::provider::{Launch, LaunchCmd, PrepareReq, WorkspaceProvider, WsError};
+use alethio_node::workspace::{Prepared, TurnEnd};
 use alethio_protocol::*;
 use common::{fake_harness_dir, node_bin, temp_dir};
 
@@ -339,4 +341,57 @@ mod panic {
         assert_eq!(again, JobResult::Failed { reason: "session is not running on this node".into() });
         assert_eq!(p.r.sup.handle_job(p.s.clone(), Job::Cancel).await, JobResult::Failed { reason: "session is not running on this node".into() });
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_end_of_turn_leaves_no_pending_checkpoint_to_end_the_session_twice() {
+    let r = rig("sup-index-lock").await;
+    let (s, h) = r.start();
+    let req = r.wait_for(&s, "approval_request").await;
+    std::fs::write(r.dir.join("work/repos/scratch/.git/worktrees").join(&s.as_str()[8..]).join("index.lock"), "").unwrap();
+    assert_eq!(r.decide(&s, request_id(&req), "allow").await, JobResult::Ok);
+    assert_eq!(h.await.unwrap().state, "failed");
+    assert!(r.store.pending_checkpoints().unwrap().is_empty());
+    let before = types(&r.store, &s);
+    alethio_node::supervisor::recover(&r.store, &r.dir.join("work")).unwrap();
+    assert_eq!(types(&r.store, &s), before);
+}
+
+/// The git-worktree provider with a checkpoint that needs the runtime to make progress meanwhile,
+/// as a slow push needs the node link and the gateway to.
+struct NeedsTheRuntime(Arc<dyn WorkspaceProvider>, tokio::runtime::Handle);
+
+impl WorkspaceProvider for NeedsTheRuntime {
+    fn id(&self) -> WorkspaceProviderId {
+        self.0.id()
+    }
+    fn probe(&self) -> WorkspaceInfo {
+        self.0.probe()
+    }
+    fn prepare(&self, req: &PrepareReq) -> Result<Prepared, WsError> {
+        self.0.prepare(req)
+    }
+    fn launch(&self, prepared: &Prepared, cmd: LaunchCmd) -> Launch {
+        self.0.launch(prepared, cmd)
+    }
+    fn checkpoint(&self, store: &Store, end: TurnEnd) -> Result<Option<Checkpoint>, WsError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.1.spawn(async move { tx.send(()) });
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| WsError::Failed("the checkpoint held the runtime".into()))?;
+        self.0.checkpoint(store, end)
+    }
+    fn discard(&self, prepared: &Prepared) -> Result<(), WsError> {
+        self.0.discard(prepared)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_checkpoint_runs_off_the_async_workers() {
+    let r = rig("sup-blocking-checkpoint").await;
+    let git = r.sup.providers().0[&WorkspaceProviderId::GitWorktree].clone();
+    r.sup.add_providers(vec![Arc::new(NeedsTheRuntime(git, tokio::runtime::Handle::current()))]);
+    let (s, h) = r.start();
+    let req = r.wait_for(&s, "approval_request").await;
+    assert_eq!(r.decide(&s, request_id(&req), "allow").await, JobResult::Ok);
+    assert_eq!(h.await.unwrap().state, "done", "{:?}", types(&r.store, &s));
 }

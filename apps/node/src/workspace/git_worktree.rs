@@ -9,10 +9,14 @@ use alethio_protocol::*;
 use super::{Git, Prepared, TurnEnd, branch_name, finish, state_name, trailer_args, trailer_value};
 use crate::outbox::{Draft, PendingCheckpoint, Store};
 
-/// Untracked files that look like secrets never enter a fork (M3 §1.12).
-/// Where a checkpoint commit was published, run after the commit and before its event.
-pub type Publish<'a> = dyn Fn(&Path, &str) -> Result<Option<PushedRef>, String> + 'a;
+/// Sends the checkpoint of a private clone to where the parent can reach it, run after the commit
+/// and before its event.
+pub type Publish<'a> = dyn Fn(&Path) -> Result<PushedRef, String> + 'a;
 
+/// How much of a failed push's message reaches the session's log.
+const PUSH_ERROR_MAX: usize = 500;
+
+/// Untracked files that look like secrets never enter a fork (M3 §1.12).
 const FORK_EXCLUDE_GLOBS: [&str; 6] = [".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12"];
 
 pub struct Workspace {
@@ -166,12 +170,14 @@ impl Workspace {
 
     /// The checkpoint order at the end of a turn (§1.8, steps 1 to 4).
     pub fn end_turn(&self, store: &Store, end: TurnEnd) -> Result<Option<Checkpoint>, String> {
-        self.end_turn_with(store, end, &|_, _| Ok(None))
+        self.end_turn_with(store, end, None)
     }
 
     /// [`Self::end_turn`] with `publish` run between the commit and the `workspace` event, so the
-    /// event can name where the commit went (the repo provider's push).
-    pub fn end_turn_with(&self, store: &Store, end: TurnEnd, publish: &Publish<'_>) -> Result<Option<Checkpoint>, String> {
+    /// event can name where the commit went (the repo provider's push). With `publish` the
+    /// worktree is a private clone: whatever the agent did there must end up published, or an
+    /// `error` event says why not.
+    pub fn end_turn_with(&self, store: &Store, end: TurnEnd, publish: Option<&Publish<'_>>) -> Result<Option<Checkpoint>, String> {
         let ulid = &end.session.as_str()["session:".len()..];
         let wt = self.worktree_path(ulid);
         let status_eid = store.mint_eid();
@@ -180,12 +186,16 @@ impl Workspace {
         if end.share {
             return finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None);
         }
-        let refused = |key: String| {
-            let e = self.node_error(store, format!("git config sets {key}; no checkpoint committed"));
+        let give_up = |why: String| {
+            let e = self.node_error(store, why);
             finish(store, &end.session, vec![e], status_eid.clone(), status.clone(), state, None).map(|_| None)
         };
+        let refused = |key: String| give_up(format!("git config sets {key}; no checkpoint committed"));
         if wt.exists() && let Some(key) = self.git.audit(&wt)? {
             return refused(key);
+        }
+        if publish.is_some() && !wt.exists() {
+            return give_up("the working copy is gone; nothing was returned".into());
         }
         let dirty = wt.exists()
             && self
@@ -193,8 +203,22 @@ impl Workspace {
                 .run(&wt, &["status", "--porcelain", "-uall", "--ignore-submodules=all"])?
                 .lines()
                 .any(|l| !end.unchanged_generated.iter().any(|g| l.get(3..) == Some(g.as_str())));
-        if !dirty {
-            return finish(store, &end.session, vec![], status_eid, status, state, None).map(|_| None);
+        let branch = branch_name(ulid);
+        let last = store.session(&end.session).map_err(|e| e.to_string())?.and_then(|r| r.last_checkpoint);
+        let mut notes = Vec::new();
+        let mut moved = false;
+        if publish.is_some() {
+            if let Err(why) = self.return_to_branch(&wt, &branch) {
+                return give_up(why);
+            }
+            for stray in self.stray_refs(&wt, last.as_deref())? {
+                notes.push(format!("{stray} also has commits that are not on {branch}; they stayed on its machine"));
+            }
+            moved = last.as_deref().is_some_and(|l| self.git.run(&wt, &["rev-parse", "HEAD"]).is_ok_and(|head| head != l));
+        }
+        if !dirty && !moved {
+            let before = notes.into_iter().map(|n| self.node_error(store, n)).collect();
+            return finish(store, &end.session, before, status_eid, status, state, None).map(|_| None);
         }
         store
             .put_pending_checkpoint(&PendingCheckpoint {
@@ -205,8 +229,8 @@ impl Workspace {
             })
             .map_err(|e| e.to_string())?;
         let head = self.git.run(&wt, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_else(|_| "detached".into());
-        if head != format!("refs/heads/{}", branch_name(ulid)) {
-            let e = self.node_error(store, format!("HEAD is {head}, not {}; no checkpoint committed", branch_name(ulid)));
+        if head != format!("refs/heads/{branch}") {
+            let e = self.node_error(store, format!("HEAD is {head}, not {branch}; no checkpoint committed"));
             return finish(store, &end.session, vec![e], status_eid, status, state, None).map(|_| None);
         }
         let parent = self.git.run(&wt, &["rev-parse", "HEAD"])?;
@@ -232,11 +256,59 @@ impl Workspace {
         }
         let mut args = vec!["commit", "-q", "--no-verify", "--no-gpg-sign", "-m", &message];
         args.extend(trailers.iter().map(String::as_str));
+        // The agent may have committed everything itself; the checkpoint still marks the end.
+        if publish.is_some() {
+            args.push("--allow-empty");
+        }
         if let Some(key) = self.commit_audited(&wt, &args)? {
             return refused(key);
         }
-        let pushed = publish(&wt, &self.git.run(&wt, &["rev-parse", "HEAD"])?)?;
-        self.complete(store, &end.session, &end.repo, status_eid, status, state, &parent, pushed).map(Some)
+        let pushed = match publish.map(|p| p(&wt)) {
+            Some(Ok(pushed)) => Some(pushed),
+            Some(Err(e)) => {
+                let e: String = e.chars().take(PUSH_ERROR_MAX).collect();
+                notes.push(format!("push of {branch} failed: {e}"));
+                None
+            }
+            None => None,
+        };
+        let before = notes.into_iter().map(|n| self.node_error(store, n)).collect();
+        self.complete(store, &end.session, &end.repo, before, status_eid, status, state, &parent, pushed).map(Some)
+    }
+
+    /// Puts HEAD on `branch` when that loses no commit and no change.
+    fn return_to_branch(&self, wt: &Path, branch: &str) -> Result<(), String> {
+        let full = format!("refs/heads/{branch}");
+        let head = self.git.run(wt, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_else(|_| "detached".into());
+        if head == full {
+            return Ok(());
+        }
+        let contains = |ancestor: &str, of: &str| self.git.run(wt, &["merge-base", "--is-ancestor", ancestor, of]).is_ok();
+        let missing = self.git.run(wt, &["rev-parse", "-q", "--verify", &full]).is_err();
+        let checkout: &[&str] = if missing || contains(&full, "HEAD") {
+            &["checkout", "-q", "-B", branch]
+        } else if contains("HEAD", &full) {
+            &["checkout", "-q", branch]
+        } else {
+            return Err(format!("HEAD is {head}, and {branch} has commits it does not; nothing was committed or returned"));
+        };
+        self.git.run(wt, checkout).map(|_| ()).map_err(|e| format!("HEAD is {head}, and {branch} could not be checked out; nothing was committed or returned: {e}"))
+    }
+
+    /// The agent's other branches and its stash that hold commits neither on HEAD, nor at `last`,
+    /// nor on the remote.
+    fn stray_refs(&self, wt: &Path, last: Option<&str>) -> Result<Vec<String>, String> {
+        let refs = self.git.run(wt, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/stash"])?;
+        let mut stray = Vec::new();
+        for r in refs.lines() {
+            let mut args = vec!["rev-list", "--count", r, "--not", "HEAD"];
+            args.extend(last);
+            args.push("--remotes");
+            if self.git.run(wt, &args)? != "0" {
+                stray.push(r.strip_prefix("refs/heads/").map_or_else(|| "the stash".into(), |b| format!("branch {b}")));
+            }
+        }
+        Ok(stray)
     }
 
     /// Pathspecs that leave the index's gitlinks out of `add -A`. Staging a gitlink makes git
@@ -270,14 +342,15 @@ impl Workspace {
         }
     }
 
-    /// Step 4: `workspace` (caused by the status) then `status`, and the pending row cleared,
-    /// in one outbox transaction. `parent` is the commit before the checkpoint.
+    /// Step 4: `before`, `workspace` (caused by the status) then `status`, and the pending row
+    /// cleared, in one outbox transaction. `parent` is the commit before the checkpoint.
     #[allow(clippy::too_many_arguments)]
     fn complete(
         &self,
         store: &Store,
         session: &SessionId,
         repo: &RepoRef,
+        mut before: Vec<Draft>,
         status_eid: EventId,
         status: EventBody,
         state: &str,
@@ -289,7 +362,7 @@ impl Workspace {
         let commit = self.git.run(&wt, &["rev-parse", "HEAD"])?;
         let since = store.session(session).map_err(|e| e.to_string())?.and_then(|r| r.last_checkpoint).unwrap_or_else(|| parent.to_string());
         let agent_commits: u64 = self.git.run(&wt, &["rev-list", "--count", &format!("{since}..{parent}")])?.parse().map_err(|e| format!("{e}"))?;
-        let files_changed = self.git.run(&wt, &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])?.lines().count() as u64;
+        let files_changed = self.git.run(&wt, &["diff", "--name-only", "--no-ext-diff", "--no-renames", &since, "HEAD"])?.lines().count() as u64;
         let trailer = |k: &str| self.git.run(&wt, &["log", "-1", &format!("--format=%(trailers:key={k},valueonly)"), "HEAD"]);
         let checkpoint = Checkpoint {
             op: CheckpointOp::Checkpoint,
@@ -315,7 +388,8 @@ impl Workspace {
             causation_id: Some(status_eid.clone()),
             body: EventBody::Workspace(checkpoint.clone()),
         };
-        finish(store, session, vec![ws], status_eid, status, state, Some(&commit)).map(|_| checkpoint)
+        before.push(ws);
+        finish(store, session, before, status_eid, status, state, Some(&commit)).map(|_| checkpoint)
     }
 
     /// On node start, for each checkpoint a crash interrupted: complete it when the branch head
@@ -338,10 +412,21 @@ impl Workspace {
                 _ => StatusState::Done,
             };
             if causation == p.status_eid.as_str() {
-                let repo = RepoRef::NodeLocal { node: self.node.clone(), name: self.repo_name_of(&wt)? };
                 let parent = self.git.run(&wt, &["rev-parse", "HEAD^"])?;
+                let mut before = vec![];
+                // A clone of the repo remote records its origin. Nothing is pushed here: the node is
+                // still starting, so the parent is told the branch did not arrive.
+                let repo = match self.git.anchors(&wt)?.and_then(|a| a.origin) {
+                    Some(origin) => {
+                        let (_, name) = origin.rsplit_once("/git/").ok_or_else(|| format!("origin {origin} names no repo"))?;
+                        let base = store.session(&p.session).map_err(|e| e.to_string())?.and_then(|r| r.last_checkpoint).unwrap_or_else(|| parent.clone());
+                        before.push(self.node_error(store, format!("this machine restarted before {} was pushed", branch_name(ulid))));
+                        RepoRef::Remote { repo: RepoName::parse(name)?, base: RepoBase::Commit(Sha1::parse(base)?) }
+                    }
+                    None => RepoRef::NodeLocal { node: self.node.clone(), name: self.repo_name_of(&wt)? },
+                };
                 let status = EventBody::Status(StatusChange { state, stop_reason: p.stop_reason.clone(), detail: None, turn: None, login: None });
-                self.complete(store, &p.session, &repo, p.status_eid, status, &p.state, &parent, None)?;
+                self.complete(store, &p.session, &repo, before, p.status_eid, status, &p.state, &parent, None)?;
             } else {
                 let status = EventBody::Status(StatusChange {
                     state: StatusState::Failed,
@@ -609,6 +694,42 @@ mod tests {
         assert_eq!(events[0].eid, status_eid);
         assert!(matches!(&events[0].body, EventBody::Status(s) if s.state == StatusState::Failed && s.detail.as_deref() == Some("node restarted before checkpoint")));
         assert_eq!(t.head_count(&wt), 1);
+    }
+
+    #[test]
+    fn a_local_session_clean_after_its_own_commit_gives_only_status() {
+        let t = setup("local-own-commit");
+        let wt = t.prepare();
+        t.git(&wt, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "own"]);
+        t.end();
+        assert_eq!(t.types(), ["status"]);
+        assert_eq!(t.head_count(&wt), 2);
+    }
+
+    #[test]
+    fn a_clone_recovered_after_a_restart_is_reported_as_remote_and_not_pushed() {
+        let t = setup("recover-clone");
+        let wt = t.ws.worktree_path(&t.ulid);
+        std::fs::create_dir_all(&wt).unwrap();
+        Git::new().run(&wt, &["init", "-q", "-b", &branch_name(&t.ulid)]).unwrap();
+        t.ws.git().record_anchors(&wt, Some("http://127.0.0.1:1/git/app")).unwrap();
+        t.git(&wt, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "base"]);
+        let base = t.git(&wt, &["rev-parse", "HEAD"]);
+        t.store.set_last_checkpoint(&t.session, &base).unwrap();
+        let status_eid = t.store.mint_eid();
+        t.store.put_pending_checkpoint(&PendingCheckpoint { session: t.session.clone(), status_eid: status_eid.clone(), stop_reason: None, state: "done".into() }).unwrap();
+        let trailers = [format!("Agent-Session: {}", t.session), format!("Causation-Id: {status_eid}"), "Harness: claude-code".into(), "Model: deepseek-flash".into()];
+        let mut args = vec!["commit", "-q", "--no-verify", "--allow-empty", "-m", "cp"];
+        args.extend(trailers.iter().flat_map(|x| ["--trailer", x.as_str()]));
+        t.git(&wt, &args);
+
+        t.ws.recover_checkpoints(&t.store).unwrap();
+        assert_eq!(t.types(), ["error", "workspace", "status"]);
+        assert_eq!(t.last_error(), format!("this machine restarted before alethio/{} was pushed", t.ulid));
+        let events = t.events();
+        let c = checkpoint(&events[1]);
+        assert_eq!(c.repo, RepoRef::Remote { repo: RepoName::parse("app").unwrap(), base: RepoBase::Commit(Sha1::parse(base).unwrap()) });
+        assert_eq!(c.pushed, None);
     }
 
     fn plain_git(dir: &Path, args: &[&str]) -> String {
