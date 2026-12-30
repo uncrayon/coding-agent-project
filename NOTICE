@@ -1,0 +1,5 @@
+Alethio
+Copyright 2026 Ulises Rayon
+
+Third-party components keep their own licenses; release bundles list them in THIRD-PARTY-NOTICES.txt.
+The bundled fonts IBM Plex Mono and Instrument Sans are under the SIL Open Font License 1.1: apps/desktop/ui/fonts/IBM-Plex-Mono-LICENSE.txt, apps/desktop/ui/fonts/Instrument-Sans-LICENSE.txt.

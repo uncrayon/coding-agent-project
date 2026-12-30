@@ -1,6 +1,7 @@
 {
   "name": "@alethio/desktop",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "bundle": "node build.mjs --bundle"

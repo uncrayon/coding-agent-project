@@ -1,6 +1,7 @@
 {
   "name": "@alethio/harness-codex",
   "private": true,
+  "license": "Apache-2.0",
   "dependencies": {
     "@agentclientprotocol/codex-acp": "catalog:"
   }

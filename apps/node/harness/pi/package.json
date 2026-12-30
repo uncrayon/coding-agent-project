@@ -1,6 +1,7 @@
 {
   "name": "@alethio/harness-pi",
   "private": true,
+  "license": "Apache-2.0",
   "dependencies": {
     "@earendil-works/pi-coding-agent": "catalog:",
     "pi-acp": "catalog:"
