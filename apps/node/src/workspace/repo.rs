@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use alethio_protocol::*;
@@ -31,11 +31,24 @@ fn retrying<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T, String>
             Ok(done) => return Ok(done),
             Err(e) => e,
         };
-        // The config audit and the remote's refusal of a ref give the same answer every time.
-        let refused = e.contains("refusing to push") || e.contains("rejected]");
+        // The config audit and the remote's refusal of a ref give the same answer every time,
+        // except the refusal of a compare-and-swap that another push of the ref won.
+        let refused = e.contains("refusing to push") || (e.contains("rejected]") && !e.contains("push expected"));
         match waits.next() {
             Some(wait) if !refused && Instant::now() + wait < deadline => std::thread::sleep(wait),
             _ => return Err(e),
+        }
+    }
+}
+
+/// `lock`, unless its holder keeps it past `deadline`.
+fn lock_by(lock: &Mutex<()>, deadline: Instant) -> Result<MutexGuard<'_, ()>, String> {
+    loop {
+        match lock.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Err("another push of this branch did not finish in time".into()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -56,12 +69,14 @@ pub struct RepoProvider {
     sessions: Mutex<HashMap<String, RepoName>>,
     /// Sessions whose last re-push failed, by ulid: the next welcome tries them again.
     unpushed: Mutex<HashSet<String>>,
+    /// Held while a session's branch is pushed, by ulid.
+    pushing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     push_deadline: Duration,
 }
 
 impl RepoProvider {
     pub fn new(work_root: &Path, node: NodeId, up: GitUpstream, local: &str, redactor: Arc<Redactor>) -> Self {
-        RepoProvider { ws: Workspace::new(work_root, node), up, local: local.trim_end_matches('/').to_string(), redactor, sessions: Mutex::default(), unpushed: Mutex::default(), push_deadline: PUSH_DEADLINE }
+        RepoProvider { ws: Workspace::new(work_root, node), up, local: local.trim_end_matches('/').to_string(), redactor, sessions: Mutex::default(), unpushed: Mutex::default(), pushing: Mutex::default(), push_deadline: PUSH_DEADLINE }
     }
 
     /// Replaces the 90 s a push may take.
@@ -98,6 +113,10 @@ impl RepoProvider {
     /// branch the agent amended through; the remote allows it in the session's own namespace.
     fn push_branch(&self, wt: &Path, repo: &RepoName, ulid: &str, deadline: Instant) -> Result<PushedRef, String> {
         let git_ref = format!("refs/heads/{}", branch_name(ulid));
+        // A re-push and the checkpoint push can run at once, and the one that resolved the older
+        // commit would force it over the newer if it reached the remote last.
+        let lock = lock_recover(&self.pushing).entry(ulid.to_string()).or_default().clone();
+        let _pushing = lock_by(&lock, deadline)?;
         // Resolved once: the agent of a live session can move the branch while this runs.
         let commit = self.git().run(wt, &["rev-parse", &git_ref])?;
         if let Some(key) = self.git().audit(wt)? {
@@ -344,10 +363,23 @@ mod tests {
 
     #[test]
     fn a_refused_push_is_not_retried_and_a_transport_failure_is_until_the_deadline() {
-        for refused in [" ! [remote rejected] a -> b (no)", " ! [rejected] a -> b (stale info)", "git config sets x; refusing to push"] {
+        for refused in [" ! [remote rejected] a -> b (no)", " ! [rejected] a -> b (stale info)", " ! [remote rejected] a -> b (non-fast-forward: trunk moves only by fast-forward)", "git config sets x; refusing to push"] {
             assert_eq!(attempts(refused, PUSH_DEADLINE), 1, "{refused}");
         }
         // The first wait is 2 s and the second 5 s, which would pass this deadline.
         assert_eq!(attempts("unable to access", Duration::from_secs(3)), 2);
+        for lost in ["stale old value", "non-fast-forward"] {
+            let lost = format!(" ! [remote rejected] a -> b ({lost} (ref is at 1111111, push expected 0000000))");
+            assert_eq!(attempts(&lost, Duration::from_secs(3)), 2, "{lost}");
+        }
+    }
+
+    #[test]
+    fn a_held_branch_lock_is_waited_for_no_longer_than_the_deadline() {
+        let lock = Mutex::new(());
+        let held = lock.lock().unwrap();
+        assert!(lock_by(&lock, Instant::now() + Duration::from_millis(100)).is_err());
+        drop(held);
+        assert!(lock_by(&lock, Instant::now()).is_ok());
     }
 }

@@ -3,11 +3,12 @@
 
 mod common;
 
-use std::io::{BufRead as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use alethio_node::gateway::{Gateway, GatewayProfile, pricing::PriceTable};
@@ -740,11 +741,14 @@ async fn a_push_that_fails_once_is_retried_and_arrives() {
     let n = node("return-push-retry").await;
     let s = n.session();
     std::fs::write(s.prepared.worktree.join("x.txt"), "x\n").unwrap();
-    *n.up.current.lock().unwrap() = "http://127.0.0.1:1".into();
+    // The first attempt's connection is closed unanswered, and only then is the remote back.
+    let flaky = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    *n.up.current.lock().unwrap() = format!("http://{}", flaky.local_addr().unwrap());
     let (current, url) = (n.up.current.clone(), stack().url.clone());
     let back = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(1));
+        let (conn, _) = flaky.accept().unwrap();
         *current.lock().unwrap() = url;
+        drop(conn);
     });
     let cp = n.end(&s).unwrap();
     back.join().unwrap();
@@ -782,4 +786,93 @@ async fn a_re_push_that_failed_is_tried_again_on_the_next_welcome() {
     assert!(again.len() == 1 && again[0].1.is_ok(), "{again:?}");
     assert_eq!(stack().tip("app", &branch_ref(&s)), Some(tip));
     assert!(n.provider.repush_failed(&n.store).is_empty());
+}
+
+/// A forwarder to the remote that holds the first request holding `marker` until `release`.
+struct Gate {
+    url: String,
+    held: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+fn gate(marker: &'static str) -> Gate {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (held_tx, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let once = Arc::new(Mutex::new(Some((held_tx, released))));
+    let target = stack().url.strip_prefix("http://").unwrap().trim_end_matches('/');
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, mut server) = (client.unwrap(), TcpStream::connect(target).unwrap());
+            let (mut back_from, mut back_to) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut back_from, &mut back_to);
+                let _ = back_to.shutdown(Shutdown::Write);
+            });
+            let once = once.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0; 8192];
+                while let Ok(n @ 1..) = client.read(&mut buf) {
+                    if buf[..n].windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                        let first = once.lock().unwrap().take();
+                        if let Some((held, released)) = first {
+                            held.send(()).unwrap();
+                            let _ = released.recv();
+                        }
+                    }
+                    if server.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    Gate { url, held, release }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_re_push_that_overlaps_the_checkpoint_does_not_put_the_older_commit_over_it() {
+    let n = node("return-repush-overlap").await;
+    let s = n.session();
+    n.commit_file(&s, "a.txt");
+    let gate = gate("service=git-receive-pack");
+    *n.up.current.lock().unwrap() = gate.url.clone();
+    let cp = std::thread::scope(|scope| {
+        let again = scope.spawn(|| repush(&n, &s.ulid));
+        gate.held.recv_timeout(Duration::from_secs(30)).expect("the re-push reached the remote");
+        n.commit_file(&s, "b.txt");
+        let end = scope.spawn(|| n.end(&s));
+        // Time for the checkpoint's push to overtake the held one, if nothing keeps them apart.
+        let waited = Instant::now();
+        while !end.is_finished() && waited.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        gate.release.send(()).unwrap();
+        assert_eq!(again.join().unwrap(), None);
+        end.join().unwrap().expect("a checkpoint")
+    });
+    assert_eq!(cp.pushed.map(|p| p.commit.to_string()), Some(cp.commit.clone()), "{:?}", n.errors(&s));
+    assert_eq!(stack().tip("app", &branch_ref(&s)), Some(cp.commit));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_loses_the_remotes_compare_and_swap_is_retried() {
+    let n = node("return-push-cas").await;
+    let s = n.session();
+    let tip = n.commit_file(&s, "a.txt");
+    let gate = gate("/git-receive-pack HTTP");
+    *n.up.current.lock().unwrap() = gate.url.clone();
+    std::thread::scope(|scope| {
+        let again = scope.spawn(|| repush(&n, &s.ulid));
+        gate.held.recv_timeout(Duration::from_secs(30)).expect("the re-push sent its pack");
+        // Another push of the branch lands between the advertisement and the receive.
+        let remote = stack().up().remote(&app(), &s.ulid);
+        let other = Command::new("git").current_dir(&s.prepared.worktree).env_clear().env("PATH", "/usr/bin:/bin").envs(stack().up().env()).args(["push", "-q", &remote, &format!("{}:{}", s.prepared.base, branch_ref(&s))]).output().unwrap();
+        assert!(other.status.success(), "{}", String::from_utf8_lossy(&other.stderr));
+        gate.release.send(()).unwrap();
+        assert_eq!(again.join().unwrap(), None);
+    });
+    assert_eq!(stack().tip("app", &branch_ref(&s)), Some(tip));
 }
