@@ -30,7 +30,7 @@ import { shellCall } from "./fake-openai.mjs";
 import { git, root, sleep } from "./lib.mjs";
 import { eventsOf, summaryOf, ulidOf } from "./m52-observe.mjs";
 import { api, claimDevice, portsFree, restartNode, startStack } from "./m52-stack.mjs";
-import { KEY_SCAN, ROWS, ranTests, unknownRows } from "./remote-checks.mjs";
+import { KEY_SCAN, ROWS, namesBlockedGit, ranTests, unknownRows } from "./remote-checks.mjs";
 
 const { values: opt } = parseArgs({ options: { run: { type: "string" }, only: { type: "string" }, keep: { type: "boolean", default: false }, log: { type: "boolean", default: false }, live: { type: "boolean", default: false }, "stand-in": { type: "boolean", default: false }, preflight: { type: "boolean", default: false } } });
 const LIVE = opt.live;
@@ -333,7 +333,9 @@ function parentPlan(tag, kids, { first = null, then = "merge", outside = false }
     if (!settled) return { tool: "wait", args: { agents: kids.map((k) => k.name), timeout_ms: 20_000 } };
     const command = settled.match(GIVEN)?.[0];
     if (!command || then !== "merge") return { text: "read the report" };
-    if (!outs.some((o) => o.includes("MERGEDONE"))) return { sh: `${command} 2>&1; echo "EXIT=$?"; echo MERGEDONE`, outside };
+    // A parent with files of its own does as the line says before it runs the command.
+    const own = first && settled.includes("Commit your own uncommitted files first") ? "git add -A && git commit -qm 'my own files' && " : "";
+    if (!outs.some((o) => o.includes("MERGEDONE"))) return { sh: `{ ${own}${command}; } 2>&1; echo "EXIT=$?"; echo MERGEDONE`, outside };
     return { text: "merged" };
   });
 }
@@ -438,10 +440,12 @@ async function rowA() {
     const r = await oneChild("a.dsh_cap_1usd", "a-dsh-cap", "dsh", KID.committed, { limits: { ...LIMITS, budget: { ...LIMITS.budget, nanousd: 1_000_000_000 } } });
     if (r.child) observe("a.dsh_cap_1usd.given_command", `${/EXIT=0/.test(mergeOutput(r.parent)) ? "ran" : "did not run"}, kid.txt ${JSON.stringify(inParent(r.session, "kid.txt"))}`);
   });
-  // Not judged: the child's history starts from a snapshot of the parent's uncommitted files.
+  // The child's history starts from a snapshot of the parent's uncommitted files.
   await attempt("a.dirty_parent", async () => {
     const r = await oneChild("a.dirty_parent", "a-dirty", "pi", KID.committed, { first: "echo mine > note.txt" });
-    observe("a.dirty_parent.given_command_with_the_parents_file_still_uncommitted", mergeOutput(r.parent).replace(/\s+/g, " ").slice(0, 500));
+    if (!r.child) return;
+    expectMerged("a.dirty_parent", r);
+    expect("a.dirty_parent.parents_own_file_kept", inParent(r.session, "note.txt") === "mine\n", inParent(r.session, "note.txt"));
   });
 }
 
@@ -500,7 +504,7 @@ async function rowD() {
     observe("d.git_requests_refused", gateway.blocked);
     expect("d.link_stayed_up", (await online) === true && (await stillOnline()) === true);
     const line = workLine(r.parent.outs);
-    expect("d.parent_told_not_returned_with_reason", /^work not returned: \S.{10,}/.test(line), line);
+    expect("d.parent_told_not_returned_with_reason", namesBlockedGit(line), line);
     const ref = spawnSync("git", ["-C", userClone(), "rev-parse", "--verify", "-q", `origin/alethio/${ulidOf(r.child.session)}`], { encoding: "utf8" }).stdout.trim();
     const commit = line.match(/Commit ([0-9a-f]{40}) is only on machine/)?.[1];
     expect("d.line_names_the_commit_left_on_the_server", !!commit && commit !== ref, `line ${commit}, remote ${ref || "no ref"}`);

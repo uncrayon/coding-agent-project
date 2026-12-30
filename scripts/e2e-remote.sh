@@ -38,11 +38,14 @@ if ! flock -n 9; then
   echo "VERDICT: FAIL another e2e-remote run holds .e2e/remote.lock"
   exit 1
 fi
+# Every way out ends with a verdict: a step that fails before the run prints its own.
+trap 'echo "VERDICT: FAIL e2e-remote.sh line $LINENO: $BASH_COMMAND"' ERR
+# Before the preflight: remote.mjs imports packages.
+[ "$build" = 0 ] || pnpm install --frozen-lockfile --silent
 node scripts/e2e/remote.mjs --preflight ${args[@]+"${args[@]}"} || exit $?
 
 image=$(node -e 'console.log(require("./scripts/e2e/images.json").images.find((i) => i.id === "node").ref)')
 if [ "$build" = 1 ]; then
-  pnpm install --frozen-lockfile --silent
   pnpm -r --silent build
   cargo build --release --locked -q -p alethio-node
   # The server's binary links against the image's older glibc, so it is built inside the image
@@ -101,6 +104,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+trap - ERR
 echo "RUN $run"
 E2E_REMOTE_RUN=$run E2E_REMOTE_PORT=$port node scripts/e2e/remote.mjs --run "$run" ${args[@]+"${args[@]}"} 2>&1 | tee "$run/e2e.log"
 exit "${PIPESTATUS[0]}"

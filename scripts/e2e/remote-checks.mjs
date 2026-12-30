@@ -4,6 +4,9 @@ export const ROWS = { scripted: ["a", "b", "c", "d", "e", "f", "g"], live: ["l",
 
 export const unknownRows = (asked, rows) => asked.filter((r) => !rows.includes(r));
 
+/** Row d's line must give the test's own refusal of git as the reason, not any reason at all. */
+export const namesBlockedGit = (line) => /^work not returned: .*(git is blocked by the test|error: 503)/s.test(line);
+
 /** A test runner's summary with a test counted (node's TAP and spec reporters). */
 const TEST_SUMMARY = /(?:#|ℹ) (?:tests|pass) [1-9]/;
 

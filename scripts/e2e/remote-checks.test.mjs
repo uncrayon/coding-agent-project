@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { KEY_SCAN, ROWS, ranTests, unknownRows } from "./remote-checks.mjs";
+import { KEY_SCAN, ROWS, namesBlockedGit, ranTests, unknownRows } from "./remote-checks.mjs";
 
 // The shapes each harness's events had in a run of e2e-remote.
 const ev = (type, tool_call_id, payload) => ({ type, payload: { tool_call_id, raw: {}, ...payload } });
@@ -27,6 +27,14 @@ test("a test runner's count in a shell call's output is a test run, on every har
   assert.equal(ranTests([shell("c", "npm test"), delta("c", "# tes"), delta("c", "ts 1\n")]), true, "codex");
   assert.equal(ranTests([shell("o", "npm test"), result("o", "ℹ tests 2\nℹ pass 2\n")]), true, "opencode");
   assert.equal(ranTests([ev("tool_call", "d", { kind: "other", raw_input: { command: "npm test" } }), result("d", TAP)]), true, "dsh");
+});
+
+test("a line that gives some other reason than the refused git does not name it", () => {
+  assert.equal(namesBlockedGit("work not returned: push of alethio/X failed: git push -q u r failed: remote: git is blocked by the test. Commit c is only on machine node:n"), true);
+  assert.equal(namesBlockedGit("work not returned: push of alethio/X failed: fatal: unable to access 'u': The requested URL returned error: 503"), true);
+  assert.equal(namesBlockedGit("work not returned: its machine did not push it. Commit c is only on machine node:n"), false);
+  assert.equal(namesBlockedGit("work not returned: the session failed"), false);
+  assert.equal(namesBlockedGit("work returned: branch alethio/X, note: git is blocked by the test"), false);
 });
 
 test("a row letter the mode does not have is named", () => {
