@@ -103,7 +103,8 @@ key.
   bundle and the signature and smoke-tests the app (control plane healthy,
   node enrolled and connected, harnesses answer ACP initialize, quit and
   crash leave no processes).
-- **Needs Linux:** the acceptance scripts `e2e-m1` to `e2e-m5.1` (Xvfb, the
+- **Needs Linux:** `e2e-remote.sh` (two machines through Docker, as an ordinary
+  user) and the acceptance scripts `e2e-m1` to `e2e-m5.1` (Xvfb, the
   `.deb`, `/proc`, Docker, a second Unix user, bind mounts) and parts of
   `test-all.sh`. They run on the Evo X2 inside a privileged Ubuntu 24.04
   container: `scripts/linux-box/run.sh -- scripts/e2e-m5.1.sh` with
