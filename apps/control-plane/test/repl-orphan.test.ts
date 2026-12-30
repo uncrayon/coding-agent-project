@@ -143,7 +143,8 @@ describe("repl-orphan (real workerd)", () => {
     try {
       const name = "topic:00000000000000000000000907:stale-fence";
       await written(L, name);
-      assert.equal((await rpc(L, name, "attach", conf(name, [L, R, C], { userEpoch: 33 }))).error, null);
+      // L's set leaves C out until the end, so only R can fence it, and it stays deposed with no leader to copy.
+      assert.equal((await rpc(L, name, "attach", conf(name, [L, R], { userEpoch: 33 }))).error, null);
       assert.equal((await rpc(R, name, "attach", conf(name, [L, R, C], { userEpoch: 33 }))).error, null);
       await converged([L, R], TOPIC, name);
       assert.deepEqual(await role(R, TOPIC, name).then((v) => [v.role, v.epoch, v.primary]), ["replica", 33, "local"], "R follows L at 33");
@@ -157,6 +158,10 @@ describe("repl-orphan (real workerd)", () => {
       const st = (await rpc(C, name, "state")).result.peers.find((p: { cp: string }) => p.cp === "cf");
       assert.equal(st.last_error, "ship: stale_epoch, cf saw epoch 33 from local");
       assert.deepEqual([(await role(L, TOPIC, name)).role, (await role(R, TOPIC, name)).role], ["primary", "replica"]);
+      // Once the set's primary reaches it, it copies that log and follows.
+      assert.equal((await rpc(L, name, "attach", conf(name, [L, R, C], { userEpoch: 33 }))).error, null);
+      await converged([L, C], TOPIC, name);
+      assert.deepEqual(await role(C, TOPIC, name).then((v) => [v.role, v.epoch, v.primary]), ["replica", 33, "local"], "C follows L at 33");
     } finally {
       await C.stop();
     }
