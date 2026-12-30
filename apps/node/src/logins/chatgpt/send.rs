@@ -258,6 +258,7 @@ mod tests {
         let sends = futures::future::join_all((0..20).map(|_| r.models_call())).await;
         assert!(sends.iter().all(|s| s.as_ref().is_ok_and(|res| res.status() == 200)));
         r.until("the refresh", |r| r.fake.refresh_tokens().len() == 2).await;
+        r.settled().await;
         assert_eq!(r.fake.refreshes().len(), 1, "one refresh, while the token still in hand served the sends");
         assert!(r.bearers()[1..=20].iter().all(|b| *b == first_access));
 

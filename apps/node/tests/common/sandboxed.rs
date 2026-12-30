@@ -1,5 +1,6 @@
 //! A supervisor whose launches read `any_on` from a `LoginsOn` stub and take the real profile
-//! when it is on (M5.2 §1.9), running the scripted fake agent as Claude Code.
+//! when it is on (M5.2 §1.9), running the scripted fake agent as Claude Code. Off macOS the rig
+//! has no sandbox, as `serve` has none there.
 #![allow(dead_code)]
 
 use std::path::PathBuf;
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use alethio_node::launch::HarnessPaths;
 use alethio_node::outbox::Store;
+#[cfg(target_os = "macos")]
 use alethio_node::process::sandbox::{NodeDirs, Sandbox, SandboxData};
 use alethio_node::supervisor::{Config, Confine, Policy, Start, Supervisor, TurnReport};
 use alethio_protocol::*;
@@ -20,38 +22,68 @@ pub struct Rig {
     pub store: Arc<Store>,
     pub node: NodeId,
     pub logins: Arc<LoginsOn>,
+    #[cfg(target_os = "macos")]
     pub sandbox: Arc<Sandbox>,
     pub local: alethio_node::supervisor::Local,
 }
 
 pub async fn rig(name: &str, on: bool) -> Rig {
-    rig_with(name, on, |_| {}).await
+    let (dir, node) = fresh(name);
+    rig_in(dir, node, on).await
 }
 
 /// A rig whose `Sandbox` `edit` changes before the supervisor takes it.
+#[cfg(target_os = "macos")]
 pub async fn rig_with(name: &str, on: bool, edit: impl FnOnce(&mut Sandbox)) -> Rig {
-    let dir = std::fs::canonicalize(super::temp_dir(name)).unwrap();
-    let node = NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap();
-    rig_in(dir, node, on, edit).await
+    let (dir, node) = fresh(name);
+    build(dir, node, on, edit).await
 }
 
 /// A rig on `dir` as `node`, as a node restarted on the same data dir would be.
-pub async fn rig_in(dir: PathBuf, node: NodeId, on: bool, edit: impl FnOnce(&mut Sandbox)) -> Rig {
+pub async fn rig_in(dir: PathBuf, node: NodeId, on: bool) -> Rig {
+    #[cfg(target_os = "macos")]
+    return build(dir, node, on, |_| {}).await;
+    #[cfg(not(target_os = "macos"))]
+    return build(dir, node, on).await;
+}
+
+fn fresh(name: &str) -> (PathBuf, NodeId) {
+    let dir = std::fs::canonicalize(super::temp_dir(name)).unwrap();
+    (dir, NodeId::parse(format!("node:{}", ulid::Ulid::generate())).unwrap())
+}
+
+async fn build(dir: PathBuf, node: NodeId, on: bool, #[cfg(target_os = "macos")] edit: impl FnOnce(&mut Sandbox)) -> Rig {
     let store = Arc::new(Store::open(&dir.join("node.sqlite"), node.clone()).unwrap());
     let paths = HarnessPaths { node_bin: super::node_bin(), harness_dir: super::fake_harness_dir(&dir), claude_bin: "/bin/false".into() };
     let local = super::local(&dir, &store).await;
     let (data, work) = (dir.join("data"), dir.join("work"));
     std::fs::create_dir_all(&data).unwrap();
-    let sandbox_data = SandboxData::bundled();
-    let node_dirs = NodeDirs::from_env(&sandbox_data, &data, &work, &paths.harness_dir, None).unwrap();
-    let mut sandbox = Sandbox::new(sandbox_data, node_dirs, PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")));
-    edit(&mut sandbox);
-    let sandbox = Arc::new(sandbox);
+    #[cfg(target_os = "macos")]
+    let sandbox = {
+        let sandbox_data = SandboxData::bundled();
+        let node_dirs = NodeDirs::from_env(&sandbox_data, &data, &work, &paths.harness_dir, None).unwrap();
+        let mut sandbox = Sandbox::new(sandbox_data, node_dirs, PathBuf::from(env!("CARGO_BIN_EXE_alethio-node")));
+        edit(&mut sandbox);
+        Arc::new(sandbox)
+    };
     let logins = LoginsOn::new(on);
     let cfg = Config { data_dir: data, work_root: work, paths, policy: Policy::AskUser, local: local.clone() };
     let sup = Supervisor::new(store.clone(), cfg);
-    sup.set_confine(Confine { logins: logins.clone(), sandbox: Ok(sandbox.clone()), no_sandbox: false, env_capture: Some(dir.join("env")) });
-    Rig { dir, sup, store, node, logins, sandbox, local }
+    #[cfg(target_os = "macos")]
+    let confined = Ok(sandbox.clone());
+    #[cfg(not(target_os = "macos"))]
+    let confined = Err("no sandbox on this OS".into());
+    sup.set_confine(Confine { logins: logins.clone(), sandbox: confined, no_sandbox: false, env_capture: Some(dir.join("env")) });
+    Rig {
+        dir,
+        sup,
+        store,
+        node,
+        logins,
+        #[cfg(target_os = "macos")]
+        sandbox,
+        local,
+    }
 }
 
 pub fn start(prompt: &str, repo: RepoRef) -> Start {

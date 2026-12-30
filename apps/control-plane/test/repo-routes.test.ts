@@ -48,8 +48,9 @@ describe("repo-routes", () => {
     const d = join(s.tmp, "pushed");
     seedRepo(d, [{ "a.txt": "a\n" }]);
     await s.git(d, ["push", "-q", s.remote("pushed", P1), "HEAD:main"]);
-    await until("the alarm registers it", () => s.sql("SELECT 1 FROM objects WHERE name = 'repo:default:pushed'", "UserDO").length === 1);
-    assert.equal(s.sql<{ value: string }>("SELECT value FROM settings WHERE key = 'registered' AND value = '1'").length, 2, "both repos registered");
+    // RepoDO marks itself registered only after UserDO has its row.
+    await until("both repos registered", () => s.sql("SELECT 1 FROM settings WHERE key = 'registered' AND value = '1'").length === 2);
+    assert.equal(s.sql("SELECT 1 FROM objects WHERE name = 'repo:default:pushed'", "UserDO").length, 1);
   });
 
   test("trunk must be a branch outside alethio/", async () => {

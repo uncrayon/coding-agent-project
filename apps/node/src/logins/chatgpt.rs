@@ -1600,6 +1600,18 @@ mod rig {
             }
         }
 
+        /// Waits until no refresh is running. The fake holds an answer's new tokens before
+        /// the broker has settled them.
+        pub async fn settled(&self) {
+            for _ in 0..1500 {
+                if self.refreshing().await != "running" {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the refresh never settled");
+        }
+
         pub async fn until(&self, what: &str, mut f: impl FnMut(&Self) -> bool) {
             for _ in 0..1500 {
                 if f(self) {

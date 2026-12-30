@@ -5,13 +5,19 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use alethio_node::logins::chatgpt::GrantPresence;
+#[cfg(target_os = "macos")]
 use alethio_node::logins::{Consent, SignInAdmission, SignInError, SignOutOpts};
+#[cfg(target_os = "macos")]
 use alethio_node::process::sandbox::{LaunchGate, SandboxHealth};
-use alethio_protocol::{LoginFailure, LoginProvider::Openai, LoginRefusal, LoginState};
+#[cfg(target_os = "macos")]
+use alethio_protocol::LoginFailure;
+use alethio_protocol::{LoginProvider::Openai, LoginRefusal, LoginState};
 use common::logins::*;
 use common::{FakeCp, temp_dir};
 
@@ -25,10 +31,12 @@ async fn until(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn login_column(data: &Path, sql: &str) -> rusqlite::types::Value {
     rusqlite::Connection::open(data.join("login.sqlite")).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 fn login_exec(data: &Path, sql: &str) {
     rusqlite::Connection::open(data.join("login.sqlite")).unwrap().execute(sql, []).unwrap();
 }
@@ -366,6 +374,7 @@ async fn cli(data: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String,
 
 /// This process as the running node: the rig's `Logins` behind the loopback server, the node
 /// token in `node.sqlite`, and `node.lock` held with the server's port, so the CLI finds it.
+#[cfg(target_os = "macos")]
 async fn in_process(r: &LoginsRig) -> std::fs::File {
     use std::io::Write as _;
     let conn = alethio_node::outbox::open_db(&r.node_db()).unwrap();
@@ -388,6 +397,7 @@ async fn in_process(r: &LoginsRig) -> std::fs::File {
     lock
 }
 
+#[cfg(target_os = "macos")]
 fn files_holding(root: &Path, needle: &str) -> Vec<PathBuf> {
     let mut found = vec![];
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -401,6 +411,7 @@ fn files_holding(root: &Path, needle: &str) -> Vec<PathBuf> {
     found
 }
 
+#[cfg(target_os = "macos")]
 fn param(url: &str, key: &str) -> String {
     url::Url::parse(url).unwrap().query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.to_string()).unwrap()
 }
@@ -521,7 +532,9 @@ mod setlogin {
     use alethio_node::connector::{self, Link};
     use alethio_protocol::{GatewayInfo, JobResult, NodeCapabilities};
     use futures::FutureExt as _;
-    use serde_json::{Value, json};
+    #[cfg(target_os = "macos")]
+    use serde_json::Value;
+    use serde_json::json;
 
     /// The rig's `Logins` on a node link to a fake control plane.
     pub(super) async fn linked(r: &LoginsRig) -> (FakeCp, tokio::task::JoinHandle<connector::Stop>) {
@@ -538,6 +551,7 @@ mod setlogin {
     }
 
     /// One `SetLogin`; its `SetLoginResult`'s outcome.
+    #[cfg(target_os = "macos")]
     pub(super) async fn set_login(cp: &FakeCp, action: &str) -> Value {
         let call = ulid::Ulid::generate().to_string();
         cp.send_node(json!({"t": "set_login", "call": call, "provider": "openai", "action": {"kind": action}}));
@@ -626,9 +640,12 @@ mod setlogin {
 
 mod gate {
     use super::*;
-    use alethio_node::auth::{LiveLogins, Resolved};
+    use alethio_node::auth::LiveLogins;
+    #[cfg(target_os = "macos")]
+    use alethio_node::auth::Resolved;
     use alethio_node::supervisor::{Config, LoginGate, Policy, Start, Supervisor};
     use alethio_protocol::{HarnessId, ModelSource, RegistrySnapshot, RepoRef};
+    #[cfg(target_os = "macos")]
     use serde_json::json;
 
     fn plan_start(harness: &str, model: &str) -> Start {
@@ -704,13 +721,20 @@ mod gate {
 /// Offers into `hello` and `capabilities` (§1.3, unit L1b) through the real connector, on a
 /// fake control plane that takes `capabilities` frames.
 mod offers {
+    #[cfg(target_os = "macos")]
     use super::*;
+    #[cfg(target_os = "macos")]
     use alethio_node::connector::{self, Link};
+    #[cfg(target_os = "macos")]
     use alethio_protocol::{GatewayInfo, HarnessInfo, JobResult, LoginDetail, NodeCapabilities};
+    #[cfg(target_os = "macos")]
     use common::fake_oauth::{ApiAnswer, RefreshAnswer};
+    #[cfg(target_os = "macos")]
     use futures::FutureExt as _;
+    #[cfg(target_os = "macos")]
     use serde_json::{Value, json};
 
+    #[cfg(target_os = "macos")]
     pub(super) fn harness(id: &str, state: &str) -> HarnessInfo {
         serde_json::from_value(json!({
             "id": id, "version": "1", "adapter_version": "1", "models": [], "efforts": [], "state": state, "detail": null,
@@ -719,10 +743,12 @@ mod offers {
         .unwrap()
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn every_harness() -> Vec<HarnessInfo> {
         ["claude-code", "codex", "dsh", "pi"].map(|h| harness(h, "ready")).to_vec()
     }
 
+    #[cfg(target_os = "macos")]
     fn listed(slugs: &[&str]) -> Value {
         let mut models: Vec<Value> = slugs.iter().map(|s| json!({"slug": s, "display_name": s, "visibility": "list", "context_window": 272000, "max_output_tokens": 128000})).collect();
         models.push(json!({"slug": "gpt-hidden-internal", "display_name": "Hidden", "visibility": "hide", "context_window": 8000, "max_output_tokens": 1000}));
@@ -730,6 +756,7 @@ mod offers {
     }
 
     /// The rig's `Logins` on a node link that names `logins` with `capabilities`, as `serve` does.
+    #[cfg(target_os = "macos")]
     pub(super) async fn link(r: &LoginsRig, harnesses: Vec<HarnessInfo>) -> (FakeCp, tokio::task::JoinHandle<connector::Stop>) {
         let cp = FakeCp::start(TOKEN).await;
         cp.set_script(common::Script { capability_updates: true, ..common::Script::default() });
@@ -746,22 +773,27 @@ mod offers {
     }
 
     /// Each harness's `logins` in a `hello` or `capabilities` frame; a harness with none has no key.
+    #[cfg(target_os = "macos")]
     pub(super) fn offered(frame: &Value) -> Vec<(String, Value)> {
         frame["capabilities"]["harnesses"].as_array().unwrap().iter().map(|h| (h["id"].as_str().unwrap().to_string(), h["logins"].clone())).collect()
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn hello(cp: &FakeCp) -> Value {
         cp.log.lock().unwrap().last_hello.clone().unwrap()
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn last_capabilities(cp: &FakeCp) -> Option<Value> {
         cp.log.lock().unwrap().capabilities.last().cloned()
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn on_openai(state: &str, models: &[&str]) -> Value {
         json!([{"provider": "openai", "state": state, "models": models}])
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn each_openai_harness(offer: Value) -> Vec<(String, Value)> {
         vec![("claude-code".into(), Value::Null), ("codex".into(), offer.clone()), ("dsh".into(), offer.clone()), ("pi".into(), offer)]
     }
@@ -830,6 +862,7 @@ mod offers {
     }
 
     /// When each `/v1/models` request reached the fake after `t0`, polled every 20 ms.
+    #[cfg(target_os = "macos")]
     async fn models_times(r: &LoginsRig, t0: Instant, n: usize, limit: Duration) -> Vec<Duration> {
         let mut times = vec![];
         let mut seen = r.fake.seen("/v1/models").len();
@@ -843,6 +876,7 @@ mod offers {
         times
     }
 
+    #[cfg(target_os = "macos")]
     fn quick(c: &mut alethio_node::gateway::plan::PlanConfig) {
         (c.unavailable_recheck_s, c.unavailable_recheck_max_s) = (1, 2);
     }

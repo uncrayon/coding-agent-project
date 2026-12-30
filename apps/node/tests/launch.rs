@@ -434,6 +434,7 @@ mod policy {
 }
 
 mod lifecycle {
+    #[cfg(target_os = "macos")]
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -547,7 +548,7 @@ mod lifecycle {
                 let store = alethio_node::outbox::Store::open(&dir.join("node.sqlite"), node.clone()).unwrap();
                 alethio_node::supervisor::recover(&store, &dir.join("work")).unwrap();
                 until("the group is reaped", || alethio_node::process::group_members(pgid).is_empty()).await;
-                let r = sandboxed::rig_in(dir, node, false, |_| {}).await;
+                let r = sandboxed::rig_in(dir, node, false).await;
                 let last = statuses(&r, &s).pop().unwrap();
                 assert_eq!((last.state, last.detail.as_deref(), last.login), (StatusState::Failed, Some("node restarted mid-turn"), None));
                 let events = r.store.events(&s).unwrap().len();
