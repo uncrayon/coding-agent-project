@@ -331,7 +331,9 @@ with the harness ready, the workspace provider and the model. The `placement`
 event lists every other node and why it was ineligible. **Let agents use my
 other machines** in New task sets the tree's machine allow-list; an agent may
 then spawn a child on another listed machine (`agents__spawn` with
-`node: "<name>"`). Work for an offline node waits in the queue. With
+`node: "<name>"`). If one machine in a task is compromised, it can start agents
+on the other machines you allow, at the task's approval floor. Work for an
+offline node waits in the queue. With
 `on_offline: "move"` and `move_after_ms` (10 s to 1 h) it moves to another
 capable node, but only while no job for it has gone out.
 
@@ -339,6 +341,17 @@ A tree's budget is shared across machines by leases: each node holds a part of
 the tree's remaining budget, reserves each model call's maximum cost before
 sending it, and returns what it did not spend when the tree's last session on
 that machine ends.
+
+**Remove machine**, on a machine's card in **Machines**, cuts it off at once: its
+token is refused, its link closes and its name is free again. Every agent on it,
+queued ones included, ends as failed, work it has not sent back is lost, and
+those agents' unfinished children on other machines are stopped. A parent agent
+is told why. Files and keys already on that machine stay there. To use it again,
+enroll it with a new code. Removing needs only the permission that stops an
+agent. A control plane with no deployment id, which is what the desktop runs,
+does not let the home machine be removed. Elsewhere it can be, and `repo push`
+and `repo clone` then stop until the next machine is enrolled, which becomes
+home.
 
 ### Workspace providers
 

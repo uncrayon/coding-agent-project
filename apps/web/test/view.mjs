@@ -1080,7 +1080,7 @@ async function parity(browser) {
 
     const total = emptyTotal();
     const params = { session: work.ulid, tree: work.ulid };
-    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login", "recorded checkpoint"];
+    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login", "recorded checkpoint", "paired machine"];
     const run = async (label, page, o = {}) => {
       await page.goto("/");
       const me = o.unpaired ? null : await page.evaluate(async () => (await fetch("/api/me")).json());

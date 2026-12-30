@@ -368,9 +368,12 @@ export function NewTask({ nav, nodes, high = false, recipe }: { nav: Navigate; n
           <span class="chip mono">{project?.label ?? "Practice workspace"}</span>
         </div>
         {nodes && nodes.length > 1 && (
-          <label class="small check">
-            <input type="checkbox" data-testid="new-task-allow-machines" checked={allowOthers} onChange={(e) => setAllowOthers(e.currentTarget.checked)} /> Let agents use my other machines
-          </label>
+          <>
+            <label class="small check">
+              <input type="checkbox" data-testid="new-task-allow-machines" checked={allowOthers} onChange={(e) => setAllowOthers(e.currentTarget.checked)} /> Let agents use my other machines
+            </label>
+            <p class="muted small" data-testid="new-task-machines-note">If one machine in a task is compromised, it can start agents on the other machines you allow.</p>
+          </>
         )}
         {allowOthers && nodes?.some((n) => (n.capabilities.features ?? []).includes("cloudflare_compute")) && (
           <p class="muted small" data-testid="new-task-cloudflare-note">Includes your Cloudflare machines, for helpers when this computer is busy. Cloudflare bills container hours past your plan's included usage.</p>
