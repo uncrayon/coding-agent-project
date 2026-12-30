@@ -9,8 +9,19 @@
 import { connect, createServer as createTcpServer } from "node:net";
 import { createServer } from "node:http";
 import { parseArgs } from "node:util";
+import { account } from "../../packages/agentctl/src/cmd-deploy.ts";
 
-export const DEFAULT_ALLOW = ["api.deepseek.com:443", "alethio-dev.uliarp15.workers.dev:443"];
+/** A caller that also needs a Worker of its own adds `<workersHost(name)>:443`. */
+export const DEFAULT_ALLOW = ["api.deepseek.com:443"];
+
+/** `name`'s workers.dev host, under the subdomain of the account Cloudflare's API answers for. */
+export async function workersHost(name) {
+  try {
+    return `${name}.${(await account()).subdomain}.workers.dev`;
+  } catch (e) {
+    throw new Error(`cannot resolve the account's workers.dev subdomain for ${name} (set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, or run without the Cloudflare legs): ${e.message}`, { cause: e });
+  }
+}
 
 export function startForwarder({ host, port, upstream, allow, log = () => {} }) {
   const up = upstream ? new URL(upstream) : null;

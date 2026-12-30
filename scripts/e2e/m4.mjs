@@ -34,6 +34,7 @@ import { chromium } from "playwright";
 import { budgetVerdict, byWindow, dailyRowCap, measure as measureCfRows, rowsToday, workersPlan } from "./cf-rows.mjs";
 import { cleanupCf } from "./cf-cleanup.mjs";
 import { chainOf, compare, localObjects, objectFile } from "./digest.mjs";
+import { DEFAULT_ALLOW, workersHost } from "./forward.mjs";
 import { git, groupMembers, nodeEnv, root, sleep, sqlite } from "./lib.mjs";
 import { Writer } from "./writer.mjs";
 import { deployedSha } from "../../packages/agentctl/src/cmd-deploy.ts";
@@ -47,7 +48,9 @@ const MODEL = "deepseek-flash";
 const IMAGES = JSON.parse(readFileSync(join(root, "scripts/e2e/images.json"), "utf8")).images;
 const PIN = Object.fromEntries(IMAGES.map((i) => [i.id, i.ref]));
 const CF_NAME = "alethio-dev";
-const CF_URL = "https://alethio-dev.uliarp15.workers.dev";
+// --skip-cf needs no Cloudflare token, so it looks nothing up.
+const CF_HOST = opt["skip-cf"] ? null : await workersHost(CF_NAME).catch((e) => (console.log(`VERDICT: FAIL ${e.message}`), process.exit(1)));
+const CF_URL = CF_HOST && `https://${CF_HOST}`;
 /**
  * Rows a run may write on Cloudflare: full runs measured 26 654 to 29 077 (2026-11-07, GraphQL), plus
  * 10%; each retry of a scenario adds the most one scenario wrote (m, 8 910), plus 12%. At most 2 retries.
@@ -594,7 +597,7 @@ async function setup() {
   temporary.push(["image", N2_IMAGE]);
 
   const upstream = process.env.HTTPS_PROXY ?? process.env.https_proxy;
-  fwd = startHelper("scripts/e2e/forward.mjs", ["--listen", `${BRIDGE}:${PORT + 3}`, ...(upstream ? ["--upstream", upstream] : [])], logs.fwd);
+  fwd = startHelper("scripts/e2e/forward.mjs", ["--listen", `${BRIDGE}:${PORT + 3}`, "--allow", [...DEFAULT_ALLOW, ...(CF_HOST ? [`${CF_HOST}:443`] : [])].join(","), ...(upstream ? ["--upstream", upstream] : [])], logs.fwd);
   relay = startHelper("scripts/egress-relay.mjs", ["--port", String(PORT + 2)], logs.relay, { NODE_USE_ENV_PROXY: "1" });
   await Promise.all([fwd.ready, relay.ready]);
 

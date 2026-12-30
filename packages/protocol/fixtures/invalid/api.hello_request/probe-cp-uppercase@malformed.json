@@ -2,7 +2,7 @@
   "probe": [
     {
       "cp": "Cf",
-      "url": "https://alethio-dev.uliarp15.workers.dev"
+      "url": "https://alethio-dev.example.workers.dev"
     }
   ]
 }

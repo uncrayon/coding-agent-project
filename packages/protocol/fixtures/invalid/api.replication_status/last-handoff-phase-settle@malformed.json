@@ -2,7 +2,7 @@
   "self": {
     "cp": "cf",
     "index": 2,
-    "url": "https://alethio-dev.uliarp15.workers.dev",
+    "url": "https://alethio-dev.example.workers.dev",
     "role": "replica"
   },
   "primary": {
@@ -16,7 +16,7 @@
       "cp": {
         "cp": "cf",
         "index": 2,
-        "url": "https://alethio-dev.uliarp15.workers.dev",
+        "url": "https://alethio-dev.example.workers.dev",
         "sync": true
       },
       "role": "replica",
@@ -30,7 +30,7 @@
     {
       "from": "local",
       "to": "cf",
-      "url": "https://alethio-dev.uliarp15.workers.dev",
+      "url": "https://alethio-dev.example.workers.dev",
       "checked_at": "2026-11-05T08:00:00.123Z"
     }
   ],

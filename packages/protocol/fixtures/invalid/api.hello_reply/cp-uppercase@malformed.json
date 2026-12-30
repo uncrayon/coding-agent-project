@@ -1,7 +1,7 @@
 {
   "cp": "Cf",
   "index": 2,
-  "url": "https://alethio-dev.uliarp15.workers.dev",
+  "url": "https://alethio-dev.example.workers.dev",
   "schema": {
     "UserDO": 9,
     "SessionDO": 7,
