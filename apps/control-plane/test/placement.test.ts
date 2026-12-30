@@ -516,6 +516,30 @@ describe("placement and nodes on workerd", () => {
     assert.ok(again.body.kind === "prompt" && again.body.turn === 2 && again.body.text.includes(`work returned: branch alethio/${ulidOf(kid.session)}`), JSON.stringify(again.body));
   });
 
+  test("return: a refusal the session cannot store yet does not hold up the machine's later jobs, and is stored later", async () => {
+    const r = await lead();
+    const mid = await child(r, "jammed");
+    const leaf = await child(mid.session, "under", "n2");
+    await fake("n2").emit(mid.session, [answer("waiting"), status("idle", { turn: 1 })]);
+    await until("jammed idle", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === "jammed")?.state === "idle");
+    await accepted(leaf.session, "LEAF");
+    await fake("n2").emit(leaf.session, [checkpoint(leaf.session, true), status("done")]);
+    await fake("n2").job(mid.session);
+    // The session's storage fails the write of a refusal until `until`.
+    const failing = Math.floor(Date.now() / 1000) + 15;
+    await s.wd.kill();
+    writeSqlite(s.data, "SessionDO", [`CREATE TRIGGER jam BEFORE INSERT ON events WHEN NEW.type = 'error' AND CAST(strftime('%s', 'now') AS INTEGER) < ${failing} BEGIN SELECT RAISE(ABORT, 'injected'); END`], `SELECT 1 FROM events WHERE eid LIKE '%${ulidOf(mid.session)}/%' AND type = 'prompt'`);
+    await s.restart();
+    await connect(nodes.n1!, p.token, "laptop", caps(["claude-code", "dsh"]));
+    await connect(nodes.n2!, n2Token, "n2", caps(["claude-code", "codex"]));
+    fake("n2").ack(await fake("n2").job(mid.session), false);
+    assert.equal((await fake("n1").coord(r, "agents__cancel", { agent: "jammed" })).ok, true);
+    assert.equal((await fake("n2").job(mid.session)).body.kind, "close");
+    const logged = async () => (await events(s, p, mid.session)).some((e) => e.type === "error" && e.payload.where === "node.job");
+    assert.equal(await logged(), false, "the write was still failing");
+    await until("the refusal is stored", logged, 40_000);
+  });
+
   test("return: a wake its parent's offline machine has not started is not sent twice", async () => {
     const r = await lead();
     const kid = await child(r, "patient");

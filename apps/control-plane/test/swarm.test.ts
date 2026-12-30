@@ -356,6 +356,20 @@ describe("swarm", () => {
     assert.deepEqual([wake.turn, wake.text.includes("done ASIDE")], [3, true], wake.text);
   });
 
+  test("a refused wake takes none of a conversation's turns", async () => {
+    const { r, kids } = await idleLead(["spare"], { conversation: true, limits: { ...LIMITS, max_turns: 2 } });
+    await finish(kids[0]!, "done SPARE");
+    fake.ack(await fake.job(r), false);
+    await until("the refusal is logged", async () => (await events(s, p, r)).some((e) => e.type === "error" && e.payload.where === "node.job"));
+    await fake.emit(kids[0]!, [status("done")]);
+    await until("the child ended", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents[1].state === "done");
+    const turnsShown = async () => ((await s.api("/api/sessions", { cookie: p.cookie })).body as { session: string; conversation: { turn: number } }[]).find((x) => x.session === r)!.conversation.turn;
+    await until("the list shows the one turn that ran", async () => (await turnsShown()) === 1);
+    const sent = await s.api(`/api/sessions/${ulidOf(r)}/messages`, { cookie: p.cookie, body: { client_request_id: `crq-${ulid()}`, text: "go on" } });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal((await prompted(r)).turn, 2);
+  });
+
   for (const dimension of ["tokens", "nanousd"] as const) {
     test(`a refused first request reports its ${dimension} cap even before any spend`, async () => {
       const r = await root("one small request", { ...LIMITS, budget: { tokens: 4_000_000, nanousd: 10_000_000, wall_ms: 3_600_000 } });

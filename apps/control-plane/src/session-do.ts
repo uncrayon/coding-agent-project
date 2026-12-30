@@ -334,9 +334,14 @@ export class SessionDO extends DurableObject<Env> {
     };
   }
 
-  /** Turns started so far: every prompt is one, the node numbers them the same way (`nextCommand`). */
+  /** Turns run or still to come: every prompt is one, except one the node refused. */
   private turns(): number {
-    return this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt'").one().n;
+    return this.sql
+      .exec<{ n: number }>(
+        `SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq NOT IN
+           (SELECT ifnull(json_extract(payload, '$.raw.seq'), 0) FROM events WHERE type = 'error' AND json_extract(payload, '$.where') = 'node.job')`,
+      )
+      .one().n;
   }
 
   /** A prompt the node has neither answered with `idle` nor refused: the turn it starts is under way or still to come. */
