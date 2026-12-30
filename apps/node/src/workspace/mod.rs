@@ -89,8 +89,8 @@ pub struct TurnEnd {
     pub stop_reason: Option<String>,
     /// `Models`, when the session's calls named more than one served model.
     pub models: Option<String>,
-    /// Compiler output still byte-equal to what was generated: never committed, never dirty.
-    pub unchanged_generated: Vec<String>,
+    /// Compiler output as `(path, sha256)`: a file still holding it is never committed, never dirty.
+    pub generated: Vec<(String, String)>,
     /// A `share` child: the worktree belongs to its owner, so no checkpoint here (M3 §1.12).
     pub share: bool,
 }
