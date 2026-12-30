@@ -532,6 +532,25 @@ describe("placement and nodes on workerd", () => {
     assert.equal(await wakes(r), 1, "the alarm saw the log still waiting for this turn");
   });
 
+  for (const [i, how] of ["ends", "falls silent"].entries()) test(`return: a root that waits for a grandchild whose parent failed is engaged when the grandchild ${how}`, async () => {
+    const r = await lead();
+    const mid = await child(r, `gone${i}`);
+    const leaf = await child(mid.session, `orphan${i}`, "n2");
+    await accepted(leaf.session, "LEAF");
+    await fake("n1").emit(r, [answer("waiting"), status("idle", { turn: 1 })]);
+    await fake("n2").emit(mid.session, [status("failed", { detail: "boom" })]);
+    const wake = await fake("n1").job(r);
+    fake("n1").ack(wake);
+    await fake("n1").emit(r, [status("running", { turn: 2 }), answer("noted"), status("idle", { turn: 2 })]);
+    await sleep(300);
+    assert.equal((await events(s, p, r)).filter((e) => e.type === "close_request").length, 0, "the grandchild is still closing");
+    if (how === "ends") await fake("n2").emit(leaf.session, [checkpoint(leaf.session, true), status("done")]);
+    else await age([`orphan${i}`], r, 121_000);
+    const close = await fake("n1").job(r);
+    fake("n1").ack(close);
+    assert.deepEqual(close.body, { kind: "close", reason: "done" });
+  });
+
   test("return: cancelling an accepted remote child that is still closing finishes it at once", async () => {
     const r = await lead();
     const kid = await child(r, "hung");

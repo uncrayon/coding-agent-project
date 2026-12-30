@@ -1405,7 +1405,8 @@ export class SwarmDO extends DurableObject<Env> {
       if (turnEnded || ended) await this.engine(me.name);
       this.settleWaiters();
       await this.flush();
-      if (ended && me.parent) await this.engine(me.parent);
+      // Every ancestor: one may wait on this agent through a parent that has itself ended.
+      if (ended) for (const x of this.chain(me).slice(1)) await this.engine(x.name);
     } finally {
       this.repl.commit(resend("progress", { sessionId, items, upto: _upto }, `${sessionId}@${_upto}`));
     }
@@ -1629,7 +1630,7 @@ export class SwarmDO extends DurableObject<Env> {
         // A terminal one still unreported: a crash fell between the fold and the engine.
         if (!this.terminal(a) && !silent) continue;
         await this.reportEnd(a);
-        wake.add(a.parent!);
+        for (const x of this.chain(a).slice(1)) wake.add(x.name);
       }
       for (const a of this.all()) {
         if (!this.live(a)) continue;
