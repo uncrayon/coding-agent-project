@@ -437,24 +437,29 @@ export class SessionDO extends DurableObject<Env> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
-      const info = this.info();
-      if (!info) return true;
-      const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
-      let held = false;
-      const { fresh } = this.ctx.storage.transactionSync(() => {
-        if (only && !only()) return { fresh: [] };
-        const pending = this.promptPending();
-        return this.write(info.session, built.filter((e, i) => {
-          if (drafts[i]!.type !== "prompt" || !pending || this.seqOf(e.eid)) return true;
-          held = true;
-          return false;
-        }));
-      });
-      await this.published(fresh);
-      return !held;
+      return await this.writeCp(drafts, only);
     } finally {
       this.repl.commit(resend("appendCp", { drafts }, drafts.map((d) => d.rest).join(" ")));
     }
+  }
+
+  /** `appendCp` without the commit, for a caller that logs its own command. */
+  private async writeCp(drafts: CpDraft[], only?: () => boolean): Promise<boolean> {
+    const info = this.info();
+    if (!info) return true;
+    const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
+    let held = false;
+    const { fresh } = this.ctx.storage.transactionSync(() => {
+      if (only && !only()) return { fresh: [] };
+      const pending = this.promptPending();
+      return this.write(info.session, built.filter((e, i) => {
+        if (drafts[i]!.type !== "prompt" || !pending || this.seqOf(e.eid)) return true;
+        held = true;
+        return false;
+      }));
+    });
+    await this.published(fresh);
+    return !held;
   }
 
   /**
@@ -479,14 +484,17 @@ export class SessionDO extends DurableObject<Env> {
     }
   }
 
-  /** The machine was removed: the session fails, queued or running, unless it already ended or left it. */
+  /**
+   * The machine was removed: the session fails, queued or running, unless it already ended or left
+   * it. Logged as this method, not as its append, so a resend on a new primary asks that again.
+   */
   async nodeRemoved(gone: NodeId): Promise<void> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
-      await this.appendCp([{ rest: END_REMOVED, type: "status", payload: { state: "failed", detail: "node_removed" } }], () => this.info()?.node === gone && !isTerminal(this.fold().state));
+      await this.writeCp([{ rest: END_REMOVED, type: "status", payload: { state: "failed", detail: "node_removed" } }], () => this.info()?.node === gone && !isTerminal(this.fold().state));
     } finally {
-      this.repl.commit(null);
+      this.repl.commit(resend("nodeRemoved", { gone }, END_REMOVED));
     }
   }
 

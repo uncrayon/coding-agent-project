@@ -117,7 +117,7 @@ export const RESEND: Record<ReplClass, Record<string, readonly string[] | "*">> 
     removeNode: ["target"],
   },
   RegistryDO: { put: ["item", "device", "writeId"], remove: ["kind", "name", "device", "writeId"] },
-  SessionDO: { append: ["from", "events"], appendCp: ["drafts"], decide: ["device", "d"], cancel: ["device", "clientRequestId"], closeRequest: "*", message: ["device", "req"] },
+  SessionDO: { append: ["from", "events"], appendCp: ["drafts"], nodeRemoved: ["gone"], decide: ["device", "d"], cancel: ["device", "clientRequestId"], closeRequest: "*", message: ["device", "req"] },
   SwarmDO: { coord: ["sessionId", "call", "tool", "rawArgs", "fork"], kill: ["name", "reason", "by"], progress: ["sessionId", "items", "upto"], lease: ["from", "want", "spent"], stopConversation: ["by", "running"] },
   TaskBoardDO: { write: ["by", "w", "label", "call", "writeId"] },
   TopicDO: { subscribe: ["agent", "session", "writeId"], publish: ["from", "message_id"] },
