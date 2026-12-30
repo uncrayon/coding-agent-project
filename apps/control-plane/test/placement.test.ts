@@ -387,7 +387,7 @@ describe("placement and nodes on workerd", () => {
     const held = wait(r, "kid");
     await fake("n2").emit(kid.session, [checkpoint(kid.session, true), status("done", { stop_reason: "end_turn" })]);
     const w = await held;
-    assert.ok(w.text.includes(`verdict accept_unchecked after 0 send-back(s)\nwork returned: branch ${branch}, commit ${COMMIT}. Get it with: git fetch origin ${branch} && git merge ${COMMIT}\nresult:\nKDONE`), w.text);
+    assert.ok(w.text.includes(`verdict accept_unchecked after 0 send-back(s)\nwork returned: branch ${branch}, commit ${COMMIT}. Commit your own uncommitted files first, then get it with: git fetch origin ${branch} && git merge ${COMMIT}\nresult:\nKDONE`), w.text);
     assert.deepEqual((w.data as { finished: { work: unknown }[] }).finished[0]!.work, { branch, commit: COMMIT, returned: true, note: null });
     await fake("n2").emit(kid.session, [failure("a late recovery report"), checkpoint(kid.session, false)]);
     await until("the late events are folded", async () => (await events(s, p, kid.session)).some((e) => e.type === "workspace" && !e.payload.pushed));

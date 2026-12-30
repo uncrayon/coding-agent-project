@@ -101,8 +101,12 @@ pub async fn gateway(delay: Duration, statuses: Vec<u16>) -> Budgeted {
 
 impl Budgeted {
     pub async fn call(&self) -> u16 {
+        self.send(&request()).await
+    }
+
+    pub async fn send(&self, body: &Value) -> u16 {
         let c = reqwest::Client::builder().no_proxy().build().unwrap();
-        let resp = c.post(format!("{}/anthropic/v1/messages", self.url)).bearer_auth(&self.token).json(&request()).send().await.unwrap();
+        let resp = c.post(format!("{}/anthropic/v1/messages", self.url)).bearer_auth(&self.token).json(body).send().await.unwrap();
         let status = resp.status().as_u16();
         let _ = resp.bytes().await;
         status

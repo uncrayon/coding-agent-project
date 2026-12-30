@@ -942,17 +942,39 @@ impl Gateway {
         };
         // A capped call asks for no more output than its session has room for: the request's
         // max_tokens is lowered to fit, down to MIN_OUTPUT, so a call that fits is never refused
-        // for an output it was not going to use in full.
-        if let (Some((tokens_left, nanousd_left)), Some(asked)) = (self.room(&grant.session), out[field].as_u64()) {
-            let mut fit = asked;
-            if let Some(t) = tokens_left {
-                fit = fit.min(t.saturating_sub(input));
-            }
-            if let Some(n) = nanousd_left {
-                let (base, per_k) = (cost(0), cost(1000).saturating_sub(cost(0)));
-                if per_k > 0 {
-                    fit = fit.min(n.saturating_sub(base).saturating_mul(1000) / per_k);
+        // for an output it was not going to use in full. A tree too short to lease the whole call
+        // lowers it too, but not under DEFAULT_RESERVED_OUTPUT.
+        let (done, mut cut) = self.start(&calls);
+        // The call's one wait for the tree's lease, shared with the reservation below.
+        let mut lease_wait = self.leases.refill_wait();
+        if let Some(asked) = out[field].as_u64() {
+            let fitting = |tokens_left: Option<u64>, nanousd_left: Option<u64>| {
+                let mut fit = asked;
+                if let Some(t) = tokens_left {
+                    fit = fit.min(t.saturating_sub(input));
                 }
+                if let Some(n) = nanousd_left {
+                    let (base, per_k) = (cost(0), cost(1000).saturating_sub(cost(0)));
+                    if per_k > 0 {
+                        fit = fit.min(n.saturating_sub(base).saturating_mul(1000) / per_k);
+                    }
+                }
+                fit
+            };
+            let in_session = || self.room(&grant.session).map_or(asked, |(t, n)| fitting(t, n));
+            // An explicit API helper is never lowered for the lease: it is reserved whole or refused.
+            let lease_room = match root.as_ref().filter(|_| !required) {
+                Some(r) => {
+                    let (whole, began) = (in_session(), Instant::now());
+                    let room = self.leases.provide(r, input + whole, cost(whole), lease_wait).await;
+                    lease_wait = lease_wait.saturating_sub(began.elapsed());
+                    room
+                }
+                None => None,
+            };
+            let mut fit = in_session();
+            if let Some((t, n)) = lease_room {
+                fit = fit.min(fitting(Some(t), Some(n)).max(limits::DEFAULT_RESERVED_OUTPUT));
             }
             if fit < asked && fit >= limits::MIN_OUTPUT.min(asked) {
                 out[field] = json!(fit);
@@ -960,7 +982,6 @@ impl Gateway {
         }
         let max_tokens = out[field].as_u64().unwrap_or(0);
         let nanousd = cost(max_tokens);
-        let (done, mut cut) = self.start(&calls);
         if required {
             let acquired = tokio::select! {
                 permit = calls.api_slot.clone().acquire_owned() => permit.ok(),
@@ -971,7 +992,7 @@ impl Gateway {
             };
             r.api_slot = Some(permit);
         }
-        let reservation = match self.reserve_call(&grant.session, root, body.len(), max_tokens, nanousd, required).await {
+        let reservation = match self.reserve_call(&grant.session, root, body.len(), max_tokens, nanousd, required, lease_wait).await {
             Ok(res) => res,
             Err(error) => {
                 if required && matches!(error, "session_budget_reached_nanousd" | "tree_budget_reached") {
@@ -1021,7 +1042,8 @@ impl Gateway {
     }
 
     /// Books the call's reservation in its session and, for a tree, in the root's lease.
-    async fn reserve_call(self: &Arc<Self>, session: &SessionId, root: Option<SessionId>, body_bytes: usize, max_tokens: u64, nanousd: u64, required: bool) -> Result<limits::Reservation, &'static str> {
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_call(self: &Arc<Self>, session: &SessionId, root: Option<SessionId>, body_bytes: usize, max_tokens: u64, nanousd: u64, required: bool, within: Duration) -> Result<limits::Reservation, &'static str> {
         if required && root.is_none() { return Err("api_helper_tree_lease_required"); }
         if required && !lock_recover(&self.fences).get(session).is_some_and(|f| f.durable && !f.storage_failed && f.limits.nanousd.is_some()) { return Err("api_helper_session_budget_required"); }
         let reservation = self.reserve_for_call(session, body_bytes, max_tokens, nanousd, required).map_err(|reason| match reason {
@@ -1033,9 +1055,9 @@ impl Gateway {
         if let Some(root) = root {
             let reservation = booked.reservation.as_ref().expect("an armed reservation");
             let check = if required {
-                self.leases.reserve_required(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await
+                self.leases.reserve_required(&root, reservation.tokens, reservation.nanousd, within).await
             } else {
-                self.leases.reserve(&root, reservation.tokens, reservation.nanousd, self.leases.refill_wait()).await
+                self.leases.reserve(&root, reservation.tokens, reservation.nanousd, within).await
             };
             match check {
                 leases::LeaseCheck::Fits => booked.reservation.as_mut().expect("an armed reservation").root = Some(root),
@@ -1081,7 +1103,7 @@ impl Gateway {
             return end(self, r, plan::Ending::Busy, None);
         };
         let root = lock_recover(&self.roots).get(&grant.session).cloned();
-        match self.reserve_call(&grant.session, root, body_bytes, 0, 0, false).await {
+        match self.reserve_call(&grant.session, root, body_bytes, 0, 0, false, self.leases.refill_wait()).await {
             Ok(res) => r.reservation = Some(res),
             Err(error) => return refuse(self, r, StatusCode::TOO_MANY_REQUESTS, ModelCallOutcome::RejectedBudget, error),
         }

@@ -49,6 +49,11 @@ struct Tree {
     leased: bool,
     /// A `budget_lease` is out and unanswered.
     asking: Option<LeaseAmount>,
+    /// `asking` is one call's whole size, so a smaller grant says the tree is short.
+    asking_whole: bool,
+    /// A whole call was not granted in full: calls are lowered to what is held, since asking
+    /// on until they fit would take the cap from the tree's other machines.
+    short: bool,
     /// The newest grant added nothing: the tree's cap is spent.
     exhausted: bool,
     /// This node's live sessions of the tree.
@@ -202,13 +207,51 @@ impl TreeLeases {
         let t = trees.entry(root.clone()).or_insert_with(|| self.restored(root));
         if !t.seen_grants.insert(lease.lease_id.clone()) { return; }
         t.leased = true;
-        t.asking = None;
+        if let Some(want) = t.asking.take()
+            && std::mem::take(&mut t.asking_whole)
+        {
+            t.short = lease.grant.tokens < want.tokens || lease.grant.nanousd < want.nanousd;
+        }
         t.held.granted_tokens = t.held.granted_tokens.max(lease.total_granted.tokens);
         t.held.granted_nanousd = t.held.granted_nanousd.max(lease.total_granted.nanousd);
         t.exhausted = lease.grant == LeaseAmount::default();
         self.persist(root, t);
         drop(trees);
         self.granted.notify_waiters();
+    }
+
+    /// Before a call is sized: waits for the tree's first grant, and asks once for the whole
+    /// call when the lease cannot hold it. `Some` is what the call must be lowered into, as
+    /// `(tokens, nanousd)`, because the tree could not give it all.
+    pub async fn provide(&self, root: &SessionId, tokens: u64, nanousd: u64, within: Duration) -> Option<(u64, u64)> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let notified = self.granted.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let room = {
+                let mut trees = lock_recover(&self.trees);
+                let t = trees.get_mut(root).filter(|t| t.leased || t.asking.is_some())?;
+                if t.leased && t.held.fits(tokens, nanousd) {
+                    return None;
+                }
+                let h = &t.held;
+                let room = t.leased.then(|| (h.granted_tokens.saturating_sub(h.reserved_tokens + h.spent_tokens), h.granted_nanousd.saturating_sub(h.reserved_nanousd + h.spent_nanousd)));
+                if t.leased && t.short {
+                    return room;
+                }
+                if t.asking.is_none() {
+                    let want = LeaseAmount { tokens, nanousd };
+                    t.asking = Some(want);
+                    t.asking_whole = true;
+                    self.send(root, want, t);
+                }
+                room
+            };
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return room;
+            }
+        }
     }
 
     /// One attempt to reserve inside `root`'s lease. `first` is the call's first attempt: it may

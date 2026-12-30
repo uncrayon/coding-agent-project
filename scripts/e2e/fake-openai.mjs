@@ -209,7 +209,7 @@ async function streamResponse(res, body, reply, { truncate = false, failCode = n
   }
   if (reply.kind === "tool") {
     for (let k = 0; k < Math.max(1, reply.parallel ?? 1); k++) {
-      const item = { id: id("fc"), type: "function_call", status: "completed", call_id: id("call"), name: reply.call.name, arguments: JSON.stringify(reply.call.args) };
+      const item = { id: id("fc"), type: "function_call", status: "completed", call_id: id("call"), name: reply.call.name, ...(reply.call.namespace ? { namespace: reply.call.namespace } : {}), arguments: JSON.stringify(reply.call.args) };
       const idx = output.length;
       sse(res, { type: "response.output_item.added", sequence_number: seq++, output_index: idx, item: { ...item, status: "in_progress", arguments: "" } });
       sse(res, { type: "response.function_call_arguments.delta", sequence_number: seq++, item_id: item.id, output_index: idx, delta: item.arguments });

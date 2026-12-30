@@ -96,13 +96,20 @@ pub fn kill_group(pgid: i32) {
     let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
 }
 
-/// Kills every group this process spawned and still owns, then waits up to `wait` for their
-/// members to be gone. Returns the groups it signalled.
+/// Kills every group this process spawned and still owns, and whatever else those started, then
+/// waits up to `wait` for them to be gone. Returns the groups it signalled.
 pub fn kill_all(wait: Duration) -> Vec<i32> {
     let groups: Vec<(i32, String)> = std::mem::take(&mut *live());
+    // Read before the kill, while each still has its parent: a harness's shell tool may start a
+    // group of its own.
+    let ours: Vec<i32> = groups.iter().filter(|(g, start)| proc_start_time(*g).as_ref() == Some(start)).map(|(g, _)| *g).collect();
+    let below: Vec<i32> = sys::pids().into_iter().filter(|p| ours.iter().any(|g| started_by(*p, *g))).collect();
     let killed: Vec<i32> = groups.into_iter().filter(|(g, start)| reap_orphan(*g, start)).map(|(g, _)| g).collect();
+    for pid in &below {
+        let _ = nix::sys::signal::kill(Pid::from_raw(*pid), Signal::SIGKILL);
+    }
     let t = Instant::now();
-    while t.elapsed() < wait && killed.iter().any(|g| !group_members(*g).is_empty()) {
+    while t.elapsed() < wait && (killed.iter().any(|g| !group_members(*g).is_empty()) || below.iter().any(|p| is_alive(*p))) {
         std::thread::sleep(Duration::from_millis(20));
     }
     killed
