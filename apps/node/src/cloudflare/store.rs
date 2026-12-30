@@ -38,7 +38,7 @@ pub struct Machine {
     pub name: String,
     /// What the user asked for; the bridge makes it so.
     pub on: bool,
-    /// Why the bridge turned it off by itself: `idle`, `monthly_budget`, `start_failed`.
+    /// Why the bridge turned it off by itself: `idle`, `monthly_budget`, `start_failed`, `removed`.
     #[serde(default)]
     pub off_reason: Option<String>,
     /// SHA-256 (hex) of the machine's node token, so the bridge knows whose stream a socket is.

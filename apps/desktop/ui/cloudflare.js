@@ -6,7 +6,7 @@
 const cf = { status: null, busy: null, error: "", notice: "", confirm: null, providers: {}, unavailable: false };
 const CF_POLL_MS = 5000;
 const cfProviders = { deepseek: "DeepSeek", openrouter: "OpenRouter" };
-const cfOffReasons = { idle: "turned off after being idle", monthly_budget: "turned off: this month's hours are used", over_limit: "turned off: over the machine count", start_failed: "could not start; see the Worker in your dashboard" };
+const cfOffReasons = { idle: "turned off after being idle", monthly_budget: "turned off: this month's hours are used", over_limit: "turned off: over the machine count", start_failed: "could not start; see the Worker in your dashboard", removed: "removed from your machines; run Remove and set up again to use it" };
 const cfRefusals = {
   invalid_token: "Cloudflare did not accept this token.",
   wrong_account: "This token is not for that account ID.",
@@ -107,6 +107,10 @@ async function cfSetup() {
   }
   const r = await cfCall({ action: "setup", machines: 1, providers }, "setup");
   if (r?.url) cf.notice = "Cloudflare machine ready. Turn it on to use it.";
+  else if (!r && cf.error) {
+    cf.error += `. Any "Cloudflare" machine this left behind can be removed in Machines.`;
+    cfRender();
+  }
 }
 
 function cfMachineRow(s, m) {
@@ -131,9 +135,11 @@ function cfLimitsBlock(s) {
 }
 
 async function cfTeardown() {
-  if (await cfCall({ action: "teardown" }, "teardown")) {
+  const r = await cfCall({ action: "teardown" }, "teardown");
+  if (r) {
     cf.confirm = null;
     cf.notice = "Removed from your Cloudflare account.";
+    if (r.not_removed?.length) cf.notice += ` Could not remove ${r.not_removed.join(", ")} from your machines; remove it in Machines.`;
     cfRender();
   }
 }

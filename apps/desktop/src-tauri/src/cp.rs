@@ -88,6 +88,17 @@ pub fn revoke(http: &reqwest::blocking::Client, t: &Target, c: &Credential) -> R
     }
 }
 
+/// `DELETE /api/nodes/<ulid>`: the machine's token is refused from then on. 404 is a machine
+/// that is already gone.
+pub fn remove_node(http: &reqwest::blocking::Client, t: &Target, c: &Credential, node: &str) -> Result<(), String> {
+    let ulid = node.strip_prefix("node:").unwrap_or(node);
+    let r = http.delete(t.url(&format!("/api/nodes/{ulid}"))).header("origin", &t.origin).header("cookie", cookie(c)).send().map_err(|e| e.without_url().to_string())?;
+    match r.status().as_u16() {
+        204 | 404 => Ok(()),
+        s => Err(format!("removing the machine answered {s}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -113,6 +124,26 @@ mod tests {
             }
         });
         (addr, hits)
+    }
+
+    #[test]
+    fn removing_a_machine_sends_the_cookie_and_the_origin_and_takes_404_as_removed() {
+        for (status, removed) in [(204, true), (404, true), (403, false), (409, false), (500, false)] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let t = Target::loopback(l.local_addr().unwrap());
+            let served = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+            });
+            let got = remove_node(&blocking(), &t, &Credential::new("c1".into()), "node:01JCF00000000000000000000A");
+            assert_eq!(got.is_ok(), removed, "{status}: {got:?}");
+            let sent = served.join().unwrap();
+            assert!(sent.starts_with("delete /api/nodes/01jcf00000000000000000000a "), "{sent}");
+            assert!(sent.contains("\r\ncookie: alethio_device=c1\r\n") && sent.contains(&format!("\r\norigin: {}\r\n", t.origin.to_str().unwrap())), "{sent}");
+        }
     }
 
     #[test]

@@ -177,8 +177,10 @@ included allowance are billed by Cloudflare, before the first setup.
   secrets from stdin (`wrangler secret bulk`).
 - **On / off** (`cloudflare machine on|off`): the bridge's `/machine/start` and `/machine/stop`.
 - **Remove** (`cloudflare teardown`): deletes the Worker (its Durable Objects with it), the
-  container application and its images, revokes each machine's node in the control plane, and
-  forgets the relay secret. Disconnect offers it first.
+  container application and its images, and forgets the relay secret. Disconnect offers it first.
+  The desktop then removes each machine's node from the control plane (`DELETE /api/nodes/<id>`),
+  also when the teardown failed, and names the ones it could not remove. After `teardown` run by
+  hand, remove them in Machines. A machine removed there is turned off as `removed`.
 
 Names are fixed (`alethio-compute`, image `alethio-node`) and listed in Settings, so the user can
 find and delete them in the dashboard too.
