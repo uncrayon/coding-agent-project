@@ -69,6 +69,10 @@
     "x86_64-apple-darwin",
     "x86_64-pc-windows-gnu"
   ],
+  "apt_release": {
+    "id": "ubuntu",
+    "version_id": "24.04"
+  },
   "apt": [
     {
       "package": "libwebkit2gtk-4.1-dev",
