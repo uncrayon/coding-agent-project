@@ -522,7 +522,8 @@ export class SwarmDO extends DurableObject<Env> {
     const profile = a.profile ? (t.registry.items.find((i) => i.kind === "profile" && i.name === a.profile) as Extract<RegistryItem, { kind: "profile" }> | undefined) : undefined;
     if (a.profile && !profile) return err("not_found", `no profile ${a.profile} in this tree's registry`);
     const harness = (a.harness ?? profile?.harness ?? null) as HarnessId | null;
-    const model = a.model ?? profile?.model ?? null;
+    // OpenCode shows its agent the model under the provider name the node gives it, `alethio/`.
+    const model = (a.model ?? profile?.model ?? null)?.replace(/^alethio\//, "") ?? null;
     if (!harness || !model) return err("invalid", "give harness and model, or a profile that names them");
     const source: ModelSource = a.funding === "api" ? { kind: "gateway" } : a.funding === "openai_subscription" ? { kind: "login", provider: "openai" } : this.source(me);
     const mixedApi = loginOf(t.source) !== null && source.kind === "gateway";
@@ -547,6 +548,8 @@ export class SwarmDO extends DurableObject<Env> {
     if ("ok" in where) return where;
     const status = await node(this.env, where.node).status();
     if (!status.capabilities?.features?.includes("agents")) return err("unavailable", `${where.name} does not run agent trees`);
+    const models = status.capabilities?.harnesses.find((h) => h.id === harness)?.models ?? [];
+    if (source.kind === "gateway" && models.length && !models.includes(model)) return err("invalid", `${where.name} has no model ${model} for ${harness}; its models are ${models.join(", ")}`);
     if (!enforces(harness, t.floor)) return err("not_allowed", `${harness} cannot enforce this tree's approval floor ${t.floor}; a child is never more permissive than its tree`);
     const refuse = async (limit: string, spent: number, cap: number, text: string) => {
       this.emit(me, `refuse/${call}`, [{ type: "swarm", payload: { kind: "limit", limit, scope: me.session, spent, cap, action: "refused" } }]);

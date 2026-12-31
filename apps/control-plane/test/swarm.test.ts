@@ -260,6 +260,19 @@ describe("swarm", () => {
     assert.equal(pi.code, "invalid", "file criteria need fork");
   });
 
+  test("a helper's model is taken as OpenCode names it, and a model its machine does not have is refused with those it has", async () => {
+    const r = await root();
+    const named = await spawn(r, "opencodes-name", { model: "alethio/deepseek-flash" });
+    assert.equal(named.ok, true, named.text);
+    const start = await startChild((named.data as { session: SessionId }).session);
+    assert.equal(start.model, "deepseek-flash");
+    const unknown = await spawn(r, "unknown", { model: "deepseek-turbo" });
+    assert.equal(unknown.code, "invalid", unknown.text);
+    assert.match(unknown.text, /deepseek-turbo.*deepseek-flash/);
+    const tree = await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie });
+    assert.deepEqual(tree.body.agents.map((a: { name: string }) => a.name), ["root", "opencodes-name"], "a refused spawn creates no helper");
+  });
+
   const idle = (root: SessionId, name: string) =>
     until(`${name} idle`, async () => (await s.api(`/api/trees/${ulidOf(root)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === name)?.state === "idle");
 
