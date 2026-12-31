@@ -2,10 +2,17 @@
 //! every git call hardened against the repo's own config and hooks, and the end-of-turn
 //! checkpoint whose `Causation-Id` trailer is the `eid` of the turn's terminal `status`.
 
+use std::io::{BufRead as _, BufReader};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use alethio_protocol::*;
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 
 use crate::outbox::{Draft, Store};
 
@@ -84,10 +91,28 @@ pub struct TurnEnd {
     pub stop_reason: Option<String>,
     /// `Models`, when the session's calls named more than one served model.
     pub models: Option<String>,
-    /// Compiler output still byte-equal to what was generated: never committed, never dirty.
-    pub unchanged_generated: Vec<String>,
+    /// Compiler output as `(path, sha256)`: a file still holding it is never committed, never dirty.
+    pub generated: Vec<(String, String)>,
     /// A `share` child: the worktree belongs to its owner, so no checkpoint here (M3 §1.12).
     pub share: bool,
+}
+
+/// A generated file that changed stays in the checkpoint, and is reported: read in `wt` as it is
+/// returned.
+pub fn report_changed_generated(store: &Store, session: &SessionId, wt: &Path, generated: &[(String, String)]) {
+    let changed: Vec<Draft> = generated
+        .iter()
+        .filter(|(path, sha)| std::fs::read(wt.join(path)).is_ok_and(|bytes| &crate::hub::trust::sha256_hex(&bytes) != sha))
+        .map(|(path, _)| Draft {
+            eid: store.mint_eid(),
+            actor: Actor::Node { node: store.node().clone() },
+            causation_id: None,
+            body: EventBody::Error(ErrorPayload { location: "compiler".into(), message: format!("generated_file_changed {path}"), raw: None }),
+        })
+        .collect();
+    if !changed.is_empty() && let Err(e) = store.append(session, changed) {
+        eprintln!("workspace: outbox append failed for {session}: {e}");
+    }
 }
 
 /// What a session's workspace is, once prepared.
@@ -189,11 +214,15 @@ impl Git {
         Ok(c)
     }
 
+    fn failure(cmd: &Command, why: &str) -> String {
+        let args: Vec<_> = cmd.get_args().skip(OVERRIDES.len() * 2).map(|a| a.to_string_lossy().into_owned()).collect();
+        format!("git {} failed: {}", args.join(" "), why.trim())
+    }
+
     fn output(&self, mut cmd: Command) -> Result<String, String> {
         let out = cmd.output().map_err(|e| format!("git: {e}"))?;
         if !out.status.success() {
-            let args: Vec<_> = cmd.get_args().skip(OVERRIDES.len() * 2).map(|a| a.to_string_lossy().into_owned()).collect();
-            return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(Git::failure(&cmd, &String::from_utf8_lossy(&out.stderr)));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     }
@@ -206,6 +235,57 @@ impl Git {
         let mut cmd = self.command(dir, args)?;
         cmd.envs(extra.iter().copied());
         self.output(cmd)
+    }
+
+    /// [`Self::run_env`] for a call that talks to an http(s) remote: at `deadline`, or once a
+    /// connection has taken `connect` without a request going out on it, its whole process group
+    /// is killed, so the transport helper git started goes with it. git's low-speed limit does not
+    /// act while curl resolves, connects or shakes hands. Stdout is discarded.
+    pub fn run_deadline(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)], deadline: Instant, connect: Duration) -> Result<(), String> {
+        let mut cmd = self.command(dir, args)?;
+        // The trace on stderr is how this sees a request go out. git redacts credentials in it.
+        cmd.envs(extra.iter().copied()).envs([("GIT_TRACE_CURL", "1"), ("GIT_TRACE_CURL_NO_DATA", "1")]).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
+        let mut pipe = BufReader::new(child.stderr.take().expect("piped"));
+        let connecting = Arc::new(AtomicBool::new(true));
+        let seen = connecting.clone();
+        let reader = std::thread::spawn(move || {
+            let (mut err, mut line) = (Vec::new(), Vec::new());
+            while matches!(pipe.read_until(b'\n', &mut line), Ok(1..)) {
+                let text = String::from_utf8_lossy(&line);
+                if text.contains(" == Info:   Trying ") {
+                    seen.store(true, Ordering::Relaxed);
+                } else if text.contains(" => Send header: GET ") || text.contains(" => Send header: POST ") {
+                    seen.store(false, Ordering::Relaxed);
+                }
+                if ![" == Info:", " => Send ", " <= Recv "].iter().any(|t| text.contains(t)) {
+                    err.extend_from_slice(&line);
+                }
+                line.clear();
+            }
+            err
+        });
+        let mut connecting_since = None;
+        let status = loop {
+            match child.try_wait().map_err(|e| format!("git: {e}"))? {
+                Some(status) => break Ok(status),
+                None if Instant::now() >= deadline => break Err("it did not finish in time and was stopped"),
+                None if !connecting.load(Ordering::Relaxed) => connecting_since = None,
+                None if connecting_since.get_or_insert_with(Instant::now).elapsed() >= connect => break Err("the remote did not answer the connection in time and it was stopped"),
+                None => {}
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if status.is_err() {
+            let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+            let _ = child.wait();
+        }
+        let err = reader.join().unwrap_or_default();
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err(Git::failure(&cmd, &String::from_utf8_lossy(&err))),
+            Err(why) => Err(Git::failure(&cmd, why)),
+        }
     }
 
     /// The first key in `dir`'s repo or worktree config that is not one the node itself writes.
@@ -236,7 +316,7 @@ impl Git {
                 _ => return Ok(Some(key)),
             }
         }
-        if helpers.is_empty() || helpers == ["", repo::HELPER] {
+        if helpers.is_empty() || helpers == ["", repo::HELPER] || helpers == ["", repo::HELPER_BEFORE_RENAME] {
             return Ok(None);
         }
         Ok(helper_key)

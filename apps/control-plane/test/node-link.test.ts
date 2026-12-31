@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { FakeNode } from "../dev/fake-node.ts";
+import { AGENT_CAPABILITIES, FakeNode } from "../dev/fake-node.ts";
 import { startWorkerd } from "../dev/workerd.ts";
 import { ulid } from "../src/util.ts";
 import { createSession, events, paired, readSqlite, sleep, stack, until, writeSqlite, type Paired, type Stack } from "./lib.ts";
@@ -85,6 +85,68 @@ describe("node-link", () => {
     fake = await connect();
     assert.deepEqual(await jobsWithin(fake, 500), [], "an acked job is not sent again");
     fake.close();
+  });
+
+  test("a session stopped after its start job was lost still tells the machine, and one never sent a start gets none", async () => {
+    const limits = { budget: { tokens: null, nanousd: 1_000_000, wall_ms: 3_600_000 }, max_depth: 1, max_fanout: 1, max_agents: 2, max_pair_rounds: 1, max_turns: 8, send_back_rounds: 1, stuck_after_ms: 300_000, coordination_budget_pct: 10 };
+    const stoppedWhileQueued = async (sent: boolean) => {
+      let fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
+      await fake.hello("laptop", AGENT_CAPABILITIES);
+      if (!sent) fake.close();
+      const created = await s.api("/api/sessions", { cookie: p.cookie, body: { client_request_id: `crq-${ulid()}`, prompt: "work", node: p.node, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: p.node, name: "scratch" }, limits } });
+      assert.equal(created.status, 200, JSON.stringify(created.body));
+      const session = created.body.session as SessionId;
+      // The link drops before the job_ack.
+      if (sent) {
+        assert.equal((await fake.job(session)).body.kind, "start_session");
+        fake.close();
+      }
+      assert.equal((await s.api(`/api/sessions/${session.slice(8)}/cancel`, { cookie: p.cookie, body: { client_request_id: `stop-${ulid()}` } })).status, 200);
+      await until("the session cancelled", async () => (await events(s, p, session)).some((e) => e.type === "status" && e.payload.state === "cancelled"));
+      fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
+      await fake.hello("laptop", AGENT_CAPABILITIES);
+      const cancel = await fake.job(session);
+      fake.ack(cancel);
+      const close = await fake.job(session);
+      fake.ack(close);
+      await sleep(300);
+      const later = fake.frames.filter((f) => f.t === "job" && f.session === session).length;
+      fake.close();
+      return [cancel.body.kind, close.body.kind, later];
+    };
+    assert.deepEqual(await stoppedWhileQueued(true), ["cancel", "close", 2]);
+    assert.deepEqual(await stoppedWhileQueued(false), ["cancel", "close", 2]);
+  });
+
+  test("a child whose start job was lost is told to close when its tree is stopped or it times out unstarted", async () => {
+    const limits = { budget: { tokens: null, nanousd: 1_000_000, wall_ms: 3_600_000 }, max_depth: 1, max_fanout: 1, max_agents: 2, max_pair_rounds: 1, max_turns: 8, send_back_rounds: 1, stuck_after_ms: 300_000, coordination_budget_pct: 10 };
+    for (const how of ["stop", "timeout"] as const) {
+      let fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
+      await fake.hello("laptop", AGENT_CAPABILITIES);
+      const created = await s.api("/api/sessions", { cookie: p.cookie, body: { client_request_id: `crq-${ulid()}`, prompt: "lead", node: p.node, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: p.node, name: "scratch" }, limits, approval_floor: "none" } });
+      assert.equal(created.status, 200, JSON.stringify(created.body));
+      const root = created.body.session as SessionId;
+      fake.ack(await fake.job(root));
+      await fake.emit(root, [{ type: "status", payload: { state: "starting" } }, { type: "status", payload: { state: "running", turn: 1 } }]);
+      const spawned = await fake.coord(root, "agents__spawn", { name: "kid", harness: "codex", model: "deepseek-flash", workspace: "fork", brief: { goal: "do the thing", acceptance: [{ id: "c1", text: "say done", check: { kind: "result_contains", text: "done" } }], report: "one line", roster: [] } });
+      const kid = (spawned.data as { session: SessionId }).session;
+      // The machine has the start; its job_ack never arrives.
+      assert.equal((await fake.job(kid)).body.kind, "start_session");
+      fake.close();
+      if (how === "stop") assert.equal((await s.api(`/api/sessions/${root.slice(8)}/cancel`, { cookie: p.cookie, body: { client_request_id: `stop-${ulid()}` } })).status, 200);
+      else {
+        await s.wd.kill();
+        writeSqlite(s.data, "SwarmDO", [`UPDATE agents SET created_at = created_at - 600000 WHERE session = '${kid}'`], `SELECT 1 FROM agents WHERE session = '${kid}'`);
+        await s.restart();
+      }
+      await until("the child ended", async () => (await events(s, p, kid)).some((e) => e.type === "status" && ["cancelled", "failed"].includes(e.payload.state)), 30_000);
+      fake = await FakeNode.connect(s.url, p.token, p.node as NodeId);
+      await fake.hello("laptop", AGENT_CAPABILITIES);
+      const job = await fake.job(kid);
+      assert.deepEqual(job.body, { kind: "close", reason: how === "stop" ? "cancelled" : "failed" }, how);
+      fake.ack(job);
+      fake.close();
+    }
   });
 
   test("jobs for one session arrive in seq order, one at a time", async () => {

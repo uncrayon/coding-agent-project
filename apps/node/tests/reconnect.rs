@@ -132,6 +132,26 @@ async fn job_dedupe_by_eid_runs_each_job_once() {
     }
 }
 
+/// The ack of a refusal can be lost with its link: the control plane sends the job again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redelivered_refused_job_is_refused_again() {
+    let dir = temp_dir("refused");
+    let store = Arc::new(Store::open(&dir.join("node.sqlite"), node_id()).unwrap());
+    let cp = FakeCp::start(TOKEN).await;
+    let session = session_id();
+    let eid = format!("cp/{}/prompt/r1", &session.as_str()[8..]);
+    let body = json!({"kind": "prompt", "text": "go", "turn": 2});
+    cp.push_job(session.as_str(), 4, &eid, body.clone());
+    cp.push_job(session.as_str(), 4, &eid, body);
+    let jobs: JobHandler = Arc::new(|_, _, _| async { JobResult::Failed { reason: "turn_mismatch: a turn is running".into() } }.boxed());
+    let conn = tokio::spawn(connector::run(store.clone(), link(&cp, TOKEN), jobs));
+    wait_until("two job acks", Duration::from_secs(10), || cp.log.lock().unwrap().job_acks.len() == 2).await;
+    conn.abort();
+    for ack in &cp.log.lock().unwrap().job_acks {
+        assert_eq!(ack["result"], json!({"ok": false, "reason": "turn_mismatch: a turn is running"}));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_token_stops_without_retry() {
     let dir = temp_dir("badtoken");

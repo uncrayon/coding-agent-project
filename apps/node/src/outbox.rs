@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use alethio_protocol::{AckEntry, Actor, EventBody, EventId, NodeEvent, NodeId, NodeSeq, Seq, SessionId};
+use alethio_protocol::{AckEntry, Actor, EventBody, EventId, JobResult, NodeEvent, NodeId, NodeSeq, Seq, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use tokio::sync::Notify;
 
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS identity(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS outbox(eid TEXT PRIMARY KEY, session TEXT, node_seq INTEGER, body TEXT,
   created_at TEXT, acked_seq INTEGER, UNIQUE(session, node_seq));
 CREATE TABLE IF NOT EXISTS jobs_seen(eid TEXT PRIMARY KEY, session TEXT, seq INTEGER, done_at TEXT);
+CREATE TABLE IF NOT EXISTS jobs_refused(eid TEXT PRIMARY KEY, reason TEXT);
 CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY, acp_session_id TEXT, worktree TEXT, branch TEXT,
   harness TEXT, model TEXT, state TEXT, adapter_pgid INTEGER, adapter_start_time TEXT, last_checkpoint TEXT);
 CREATE TABLE IF NOT EXISTS pending_checkpoint(session TEXT PRIMARY KEY, status_eid TEXT, stop_reason TEXT, state TEXT);
@@ -284,17 +285,26 @@ impl Store {
         Ok(n > 0 && has)
     }
 
-    pub fn job_seen(&self, eid: &EventId) -> Result<bool> {
+    /// What the job was answered, `None` when it never ran.
+    pub fn job_seen(&self, eid: &EventId) -> Result<Option<JobResult>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row("SELECT 1 FROM jobs_seen WHERE eid = ?", [eid.as_str()], |_| Ok(())).optional()?.is_some())
+        let reason: Option<Option<String>> = conn
+            .query_row("SELECT r.reason FROM jobs_seen s LEFT JOIN jobs_refused r USING (eid) WHERE s.eid = ?", [eid.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(reason.map(|r| r.map_or(JobResult::Ok, |reason| JobResult::Failed { reason })))
     }
 
-    pub fn record_job(&self, eid: &EventId, session: &SessionId, seq: Seq) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+    pub fn record_job(&self, eid: &EventId, session: &SessionId, seq: Seq, result: &JobResult) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT OR IGNORE INTO jobs_seen(eid, session, seq, done_at) VALUES (?, ?, ?, ?)",
             params![eid.as_str(), session.as_str(), seq.0 as i64, now_rfc3339()],
         )?;
+        if let JobResult::Failed { reason } = result {
+            tx.execute("INSERT OR IGNORE INTO jobs_refused(eid, reason) VALUES (?, ?)", params![eid.as_str(), reason])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -33,6 +33,8 @@ export interface BriefContext {
   contracts: { name: string; version: number }[];
   /** Where the child can reread this file. */
   file: string;
+  /** The branch a fork's work is committed on; null for a share child. */
+  branch: string | null;
 }
 
 /** The brief, rendered once; the sha256 in its first line covers the rest of the text. */
@@ -50,7 +52,8 @@ export function briefBody(b: BriefContext): string {
   lines.push("", "## Roster", `You may message your parent (${b.parent.name}), your own children${b.brief.roster?.length ? `, and ${b.brief.roster.join(", ")}` : ""}.`);
   const cap = (v: number | null, f: (n: number) => string) => (v === null ? "shared with parent" : f(v));
   lines.push("", "## Budget", `tokens ${cap(b.budget.tokens, String)}; USD ${cap(b.budget.nanousd, usd)}; wall time ${cap(b.budget.wall_ms, (n) => `${Math.round(n / 1000)} s`)}`);
-  lines.push("", "## Coordination", "Use the alethio-coordination skill. Your final answer at the end of your turn is your result.", `This brief is also in ${b.file}.`);
+  const work = b.branch ? [`Leave your work in the working copy: Alethio commits it on branch ${b.branch} and hands it to your parent when you finish. If you commit yourself, stay on that branch.`] : [];
+  lines.push("", "## Coordination", "Use the alethio-coordination skill. Your final answer at the end of your turn is your result.", ...work, `This brief is also in ${b.file}.`);
   return `${lines.join("\n")}\n`;
 }
 

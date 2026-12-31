@@ -16,13 +16,16 @@ import {
 } from "@alethio/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { config, session, swarm, user, type Env } from "./env.ts";
-import { fail, iso, Meta, migrate, ulid, type Failure } from "./util.ts";
+import { closedSocket, fail, iso, Meta, migrate, ulid, type Failure } from "./util.ts";
 import { loginsOffFor, speaksLogin } from "./logins.ts";
+import { Alarms } from "./repl/hooks.ts";
 
 const SCHEMA = [
   ["CREATE TABLE delivery(session TEXT PRIMARY KEY, acked_seq INTEGER, in_flight_seq INTEGER)"],
   // M4: whether any job of the session ever went out on a link; a session that never sent one may move (§1.6).
   ["ALTER TABLE delivery ADD COLUMN sent INTEGER NOT NULL DEFAULT 0"],
+  // Refused jobs their SessionDO has not recorded yet.
+  ["CREATE TABLE refusals(session TEXT, seq INTEGER, reason TEXT, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session, seq))", "CREATE TABLE local_meta(key TEXT PRIMARY KEY, value TEXT)"],
 ];
 
 export const CLOSE = { badToken: 4001, badProtocol: 4002, replaced: 4003, moved: 4409, notYet: 4503 } as const;
@@ -39,6 +42,7 @@ type Frame<T extends NodeToCp["t"]> = Extract<NodeToCp, { t: T }>;
 export class NodeDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private meta: Meta;
+  private alarms: Alarms;
   /** Per-session tail of event forwarding, so batches append in arrival order. */
   private chains = new Map<string, Promise<void>>();
   /** `SetLogin` calls waiting for their `SetLoginResult`, by call id. Memory only: a call never outlives its request. */
@@ -49,6 +53,7 @@ export class NodeDO extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     this.meta = new Meta(this.sql);
     migrate(this.sql, SCHEMA);
+    this.alarms = new Alarms(ctx);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -69,6 +74,8 @@ export class NodeDO extends DurableObject<Env> {
 
   /** The node link upgrade. The Worker has already authenticated the node token. */
   async fetch(req: Request): Promise<Response> {
+    // A connect authenticated just before the removal.
+    if (this.meta.get("revoked")) return closedSocket(CLOSE.badToken, "machine removed");
     const nodeId = req.headers.get("x-alethio-node")!;
     for (const old of this.ctx.getWebSockets()) old.close(CLOSE.replaced, "replaced by a newer socket");
     this.meta.set("node", nodeId);
@@ -195,6 +202,8 @@ export class NodeDO extends DurableObject<Env> {
   private forward(ws: CfWebSocket, f: Frame<"events">): Promise<void> {
     const from = this.meta.get("node") as NodeId;
     const run = async () => {
+      // Queued before the removal.
+      if (this.meta.get("revoked")) return;
       try {
         const r = await session(this.env, f.session).append(from, f.events as NodeEvent[]);
         this.send(ws, r.ok ? { t: "ack", session: f.session, acks: r.acks } : { t: "reject", session: f.session, ...r.reject });
@@ -209,14 +218,38 @@ export class NodeDO extends DurableObject<Env> {
   }
 
   private async jobAck(f: Frame<"job_ack">): Promise<void> {
-    if (!f.result.ok) console.log(`node ${this.meta.get("node")} job ${f.session}#${f.seq} not ok: ${f.result.reason}`);
+    if (!f.result.ok) {
+      console.log(`node ${this.meta.get("node")} job ${f.session}#${f.seq} not ok: ${f.result.reason}`);
+      // Only for the job this link was sent: the frame alone names any session.
+      this.sql.exec("INSERT OR IGNORE INTO refusals(session, seq, reason) SELECT session, in_flight_seq, ? FROM delivery WHERE session = ? AND in_flight_seq = ?", f.result.reason, f.session, f.seq);
+    }
     this.sql.exec(
       "UPDATE delivery SET acked_seq = max(acked_seq, ?), in_flight_seq = NULL WHERE session = ? AND in_flight_seq = ?",
       f.seq,
       f.session,
       f.seq,
     );
+    if (!f.result.ok) await this.recordRefusals();
     await this.deliver(f.session);
+  }
+
+  /** A session that cannot take a refusal now is asked again by the alarm, so it never holds up delivery. */
+  private async recordRefusals(): Promise<void> {
+    for (const r of this.sql.exec<{ session: SessionId; seq: number; reason: string; tries: number }>("SELECT * FROM refusals").toArray()) {
+      try {
+        await session(this.env, r.session).jobRefused(r.seq, r.reason);
+        this.sql.exec("DELETE FROM refusals WHERE session = ? AND seq = ?", r.session, r.seq);
+      } catch (e) {
+        console.log(`refusal of ${r.session}#${r.seq} not recorded: ${e}`);
+        this.sql.exec("UPDATE refusals SET tries = tries + 1 WHERE session = ? AND seq = ?", r.session, r.seq);
+        this.alarms.set("own", Date.now() + Math.min(1000 * 2 ** r.tries, 300_000));
+      }
+    }
+  }
+
+  async alarm(): Promise<void> {
+    this.alarms.due(Date.now());
+    await this.recordRefusals();
   }
 
   /** Sends the session's next undelivered command, one in flight at a time. Idempotent. */
@@ -285,6 +318,14 @@ export class NodeDO extends DurableObject<Env> {
     if (row?.sent) return false;
     this.sql.exec("DELETE FROM delivery WHERE session = ?", sessionId);
     return true;
+  }
+
+  /** The machine was removed: this link and every later one is closed, and no frame is taken. */
+  revoke(): void {
+    this.meta.set("revoked", "1");
+    this.meta.set("socket", "");
+    for (const ws of this.ctx.getWebSockets()) ws.close(CLOSE.badToken, "machine removed");
+    for (const waiting of this.calls.values()) waiting.settle(fail(503, { error: "node_offline" }));
   }
 
   /**

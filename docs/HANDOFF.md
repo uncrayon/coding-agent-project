@@ -1,6 +1,6 @@
 # Handoff: current state and how to resume
 
-Updated 2026-12-29. Read this first, then `CLAUDE.md`, `README.md` and
+Updated 2026-12-30. Read this first, then `CLAUDE.md`, `README.md` and
 `docs/ARCHITECTURE.md`. The first version (2026-11-08) moved the work from a
 cloud session to the user's Mac.
 
@@ -30,6 +30,24 @@ Merged after M5.2 Phase 1, outside the milestone list:
 | Optional Connect Cloudflare: extra agents on the user's own account | 11 | `docs/CLOUDFLARE-COMPUTE.md` |
 | OpenCode as a fifth harness, on API keys only | 12 | ARCHITECTURE §6 |
 | Every `test-all.sh` suite that runs on macOS passes | 15 | |
+
+**Remote machines** (`docs/REMOTE-MACHINES-PLAN.md`) is the work in progress,
+outside the milestone list. Its goal: an agent can send part of its work to
+another computer that holds no model key and no login, and the work comes back.
+
+Step 1 is done. `scripts/e2e-remote.sh` passes on two machines, with the scripted
+model and with DeepSeek (`--live`):
+
+- A repo-backed child's work is pushed before its result reaches the parent.
+  The parent reads the branch and commit, or `work not returned: <reason>`.
+- A machine's token reaches only the repos of its own current sessions, and
+  only the home machine can import or move trunk.
+- Remove machine refuses the token at once, closes the link, fails every live
+  session there and tells their parents.
+
+Next: step 2, a task on a local folder can use other machines, with the result
+reviewed back into the folder; step 3, adding a machine over SSH, with model
+keys kept on the user's computer behind a proxy; step 4, EC2 start and stop.
 
 The rule from the user: run each milestone with `/pstack:poteto-mode`, and
 push to `main` only what is done and tested.
@@ -103,7 +121,8 @@ key.
   bundle and the signature and smoke-tests the app (control plane healthy,
   node enrolled and connected, harnesses answer ACP initialize, quit and
   crash leave no processes).
-- **Needs Linux:** the acceptance scripts `e2e-m1` to `e2e-m5.1` (Xvfb, the
+- **Needs Linux:** `e2e-remote.sh` (two machines through Docker, as an ordinary
+  user) and the acceptance scripts `e2e-m1` to `e2e-m5.1` (Xvfb, the
   `.deb`, `/proc`, Docker, a second Unix user, bind mounts) and parts of
   `test-all.sh`. They run on the Evo X2 inside a privileged Ubuntu 24.04
   container: `scripts/linux-box/run.sh -- scripts/e2e-m5.1.sh` with
@@ -112,10 +131,10 @@ key.
 
 ### Actions budget
 
-macOS minutes are free on standard runners once the repository is public. While
-it was private they billed at 10x, so `scripts/ci-mac.sh` still refuses a push
-over its limits (`ci` in `scripts/e2e/tools.json`). `release.yml` has no such
-limit.
+macOS minutes are free on standard runners now that the repository is public.
+`scripts/ci-mac.sh` still counts them at the private 10x rate and refuses a push
+over its limits (`ci` in `scripts/e2e/tools.json`: 40 runs, 20,000 minutes,
+raised with the user's OK on 2026-12-30). `release.yml` has no such limit.
 
 ## 4. Roadmap (agreed with the user, recorded in ARCHITECTURE §12)
 
@@ -200,6 +219,10 @@ question 6)?
   one up. Sign-in is a pasted token until a domain allows a public OAuth client.
 - A Cloudflare machine stops a session that waits for an approval longer than
   the idle limit, and work placed on an off machine waits until it is turned on.
+- A machine keeps its share of a task's budget while any session of the task is
+  open on it. Four or more busy agents on one machine can hold most of a small
+  budget unspent, and an agent on another machine is then refused. The fix is to
+  return an idle machine's share; it changes what a machine may spend offline.
 - At 932x430 the Rótulo rail has no room for its session list.
 - `Keychain::grant()` is still reachable in test-feature builds; no test does.
 

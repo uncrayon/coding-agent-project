@@ -129,6 +129,26 @@ async fn native_tools_are_listed_by_policy_and_a_call_round_trips_through_the_li
     assert!(r.frames.try_recv().is_err(), "a denied call sends no frame");
 }
 
+/// Codex shows its model `structuredContent` in place of the text, so the text must be in both.
+#[tokio::test]
+async fn the_structured_result_of_a_native_call_carries_the_text() {
+    let mut r = rig().await;
+    let sid = r.init().await;
+    for (ok, data, expected) in [
+        (false, Value::Null, json!({"reply": "why it was refused"})),
+        (true, json!({"agents": []}), json!({"agents": [], "reply": "why it was refused"})),
+    ] {
+        let (url, token, sid) = (r.url.clone(), r.token.clone(), sid.clone());
+        let call = tokio::spawn(async move {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            client.post(&url).bearer_auth(&token).header("mcp-session-id", sid).json(&call_body(2, "agents__status", json!({"agents": null}))).send().await.unwrap().json::<Value>().await.unwrap()
+        });
+        let frame: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(5), r.frames.recv()).await.unwrap().unwrap()).unwrap();
+        r.coord.on_reply(HubCallId::parse(frame["call"].as_str().unwrap()).unwrap(), CoordReply { ok, code: None, text: "why it was refused".into(), data });
+        assert_eq!(call.await.unwrap()["result"]["structuredContent"], expected);
+    }
+}
+
 #[tokio::test]
 async fn a_secret_value_in_arguments_is_rejected_on_the_node_and_redacted_in_the_log() {
     let mut r = rig().await;

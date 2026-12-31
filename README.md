@@ -185,7 +185,10 @@ target/debug/alethio-node secrets set a2a/echo/token --stdin --data .data/node
 ### Session tokens
 
 A harness's session token is accepted only from a process in its own session's
-process group (Linux), so one agent's shell cannot use another's token.
+process group, so one agent's shell cannot use another's token. Git is also
+accepted from any process that harness started, because harnesses run shell
+commands in a group of their own. A Codex agent in `workspace-write` has no
+network in its shell and must ask to run `git fetch` outside its sandbox.
 `alethio-node serve --unsafe-trust-peer-pid <pid>` admits one extra pid, for
 tests; the node prints a warning when it is set. Every event the node sends is
 scrubbed of registered secret values and key-shaped strings first.
@@ -328,7 +331,9 @@ with the harness ready, the workspace provider and the model. The `placement`
 event lists every other node and why it was ineligible. **Let agents use my
 other machines** in New task sets the tree's machine allow-list; an agent may
 then spawn a child on another listed machine (`agents__spawn` with
-`node: "<name>"`). Work for an offline node waits in the queue. With
+`node: "<name>"`). If one machine in a task is compromised, it can start agents
+on the other machines you allow, at the task's approval floor. Work for an
+offline node waits in the queue. With
 `on_offline: "move"` and `move_after_ms` (10 s to 1 h) it moves to another
 capable node, but only while no job for it has gone out.
 
@@ -336,6 +341,17 @@ A tree's budget is shared across machines by leases: each node holds a part of
 the tree's remaining budget, reserves each model call's maximum cost before
 sending it, and returns what it did not spend when the tree's last session on
 that machine ends.
+
+**Remove machine**, on a machine's card in **Machines**, cuts it off at once: its
+token is refused, its link closes and its name is free again. Every agent on it,
+queued ones included, ends as failed, work it has not sent back is lost, and
+those agents' unfinished children on other machines are stopped. A parent agent
+is told why. Files and keys already on that machine stay there. To use it again,
+enroll it with a new code. Removing needs only the permission that stops an
+agent. A control plane with no deployment id, which is what the desktop runs,
+does not let the home machine be removed. Elsewhere it can be, and `repo push`
+and `repo clone` then stop until the next machine is enrolled, which becomes
+home.
 
 ### Workspace providers
 
@@ -370,14 +386,22 @@ phone or with `PUT /api/repos/<name> {"trunk":"main"}`, then import an
 existing history with `alethio-node repo push <name> --dir <git dir> --data
 <node dir>`; it pushes in batches under the 32 MiB pack limit P0 measured on
 Cloudflare (objects up to 16 MiB). Agents reach the remote only through their
-node, with the node's bearer and a pusher fixed by the session token: an agent
-sees trunk plus its own `alethio/<ulid>` refs, can push only those, and cannot
-move trunk. A forked child starts from its parent's snapshot ref
-`alethio/snap/<parent ulid>/<call>`. `alethio-node repo clone <name> <dest>`
-clones through the node. Mirroring trunk to GitHub is configured with
-`settings.mirror` and a node started with `--features mirror` and a
-`github/token` secret; it is tested only against a local bare repository,
-because there are no GitHub credentials here.
+node, with the node's bearer and a pusher fixed by the session token. The
+control plane serves a request only when that session is on the calling
+machine, is on that repo, and ended less than 24 h ago or not at all. Such a
+machine can read every branch of the repo; the agent can push only
+`alethio/<ulid>` and `alethio/snap/<ulid>/...`, and cannot move trunk. A forked
+child starts from its parent's snapshot ref
+`alethio/snap/<parent ulid>/<call>`.
+
+`alethio-node repo push` and `alethio-node repo clone <name> <dest>` work only
+from the home machine: the first one enrolled, or the first one enrolled after
+the home machine was removed. Only `repo push` moves trunk.
+
+Mirroring trunk to GitHub is configured with `settings.mirror`; the home
+machine runs it, started with `--features mirror` and a `github/token` secret.
+It is tested only against a local bare repository, because there are no GitHub
+credentials here.
 
 Packs are stored as chunks in `RepoDO`'s own SQLite on every target. R2 is not
 used: the account answers `GET r2/buckets` with code 10042 "Please enable R2
@@ -461,7 +485,8 @@ ignored. Real delivery from GitHub is BLOCKED here: no GitHub credentials.
 | `scripts/e2e-m4.sh` | The M4 acceptance run: a second node in its own Docker container, placement and the offline queue, the container and dolt providers, a signed GitHub webhook, replication from local workerd to the `alethio-dev` Worker on Cloudflare (sync) and to Celld (async) with matching chain shas and table digests, the phone on the replica, a migration, a cross-node tree sharing code through the repo remote, a hand-off from the phone and a force-promote with park-and-resend, all under a deterministic writer. Ends with `VERDICT: PASS`. | a few turns per scenario, at most $0.10 |
 | `scripts/e2e-m5.sh` | The M5 acceptance run: the `.deb` built from the tree, installed with apt and driven by `tauri-driver` as the user `alethio-e2e` under Xvfb; keys typed into the setup window and scanned for; the QR code decoded and a phone Chromium paired over the LAN; the desktop's own cookie refused on every write; a Claude Code session approved from the phone; one-word turns on Codex, Pi and `dsh`; a cold harness probe; killed sidecars; reset pairing; no process left after a quit or a crash. Ends with `VERDICT: PASS`. | a few turns, at most $0.03 |
 | `scripts/e2e-m5.1.sh` | The M5.1 acceptance run: the same installed `.deb` with gnome-keyring on a private D-Bus session; the desktop's credential in the Secret Service and nowhere else; a phone paired, and a machine paired from the phone; a Claude Code conversation started in the desktop's window, approved on the phone, followed up, approved and ended from the desktop; one follow-up each on Codex, Pi and `dsh`; a same-user agent probe of every file, process, listener and the keyring that must obtain nothing; view-only and back; screen parity at phone and desktop widths; quit and crash; reset pairing; a secret scan. Prints `GAP` lines for the user to accept and ends with `VERDICT: PASS`. | a few turns, at most $0.03 |
-| `scripts/ci-mac.sh` | Pushes `wip/m5` to run the `desktop` workflow (macOS DMGs and their smoke test), within 8 runs and 2,000 billed minutes; `--budget` prints what is used. | none |
+| `scripts/e2e-remote.sh` | Two real machines: this host and a second node in its own container, enrolled with a pairing code. Work comes back to a parent on Pi, OpenCode, `dsh` and Codex (or the parent is told why not), the machine token's reach, and Remove machine clicked in the web page. A scripted model by default; `--live` uses DeepSeek. Linux only, not part of `test-all.sh`. Ends with a `VERDICT:` line; `docs/HANDOFF.md` lists what is known to fail. | none; `--live` a few turns |
+| `scripts/ci-mac.sh` | Pushes `wip/m5` to run the `desktop` workflow (macOS DMGs and their smoke test), within the run and minute limits in `scripts/e2e/tools.json`; `--budget` prints what is used. | none |
 | `scripts/secret-scan.sh <paths>` | Looks for provider keys, session tokens and given literals in files; `--cached` scans staged files. | none |
 
 The acceptance scripts store the provider key the node uses as a node secret:

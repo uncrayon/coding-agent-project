@@ -1,8 +1,9 @@
 // The Worker's git and repo routes (docs/M4-PLAN.md §1.8, §1.11), in index.ts's route-table shape so
 // the table takes them as they are. Git is node-bearer only: the node fixed `<pusher>` from the
-// session's own token before it forwarded the request (§1.7).
-import { parseApi } from "@alethio/protocol";
-import { repo, user, type Env } from "../env.ts";
+// session's own token before it forwarded the request (§1.7), and `refusedPusher` checks that the
+// node may act as it.
+import { parseApi, type NodeId } from "@alethio/protocol";
+import { repo, session, user, type Env } from "../env.ts";
 import { GRANT, READ, type Ctx, type Route } from "../scope.ts";
 import { fail, failure, json } from "../util.ts";
 import { MIRROR_URL } from "./mirror.ts";
@@ -14,11 +15,21 @@ const NAME = "([a-z][a-z0-9-]{0,31})";
 const FORWARD = ["content-type", "content-encoding", "accept", "git-protocol"];
 
 
+/** Why `node` may not use git on `name` as `pusher` (docs/REMOTE-MACHINES-PLAN.md §1.3), or null. */
+async function refusedPusher(env: Env, node: NodeId, name: string, pusher: string): Promise<string | null> {
+  if (pusher === "import") return (await user(env).isHome(node)) ? null : "only the home machine can import or clone a whole repo";
+  const s = await session(env, `session:${pusher}`).gitRepo();
+  return s && s.node === node && s.repo === name ? null : `this machine runs no session ${pusher} on repo ${name}`;
+}
+
 async function git(c: Ctx): Promise<Response> {
   const [name, pusher] = c.params as [string, string];
   if (!PUSHER.test(pusher)) return new Response("not found\n", { status: 404 });
+  const refused = await refusedPusher(c.env, c.who as NodeId, name, pusher);
+  // 403, not 401: git answers a 401 by asking for credentials.
+  if (refused) return new Response(`${refused}\n`, { status: 403 });
   const op = c.url.pathname.slice(`/git/${name}/a/${pusher}/`.length);
-  const headers = new Headers({ "x-alethio-repo": name, "x-alethio-pusher": pusher, "x-alethio-node": c.who });
+  const headers = new Headers({ "x-alethio-repo": name, "x-alethio-pusher": pusher });
   for (const h of FORWARD) {
     const v = c.req.headers.get(h);
     if (v) headers.set(h, v);

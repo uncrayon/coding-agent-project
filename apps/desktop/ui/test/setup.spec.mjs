@@ -821,6 +821,29 @@ test("a deployed machine: the switch, its states, the hours, teardown and discon
   assert.equal(await page.locator(id("cf-confirm-disconnect")).count(), 0);
 });
 
+test("a removed machine says so, and teardown and setup name what stays in Machines", async (ctx) => {
+  const page = await ctx.page();
+  await cfShow(page, { ...cfDeployed, machines: [{ ...cfDeployed.machines[0], off_reason: "removed" }] }, { teardown: { not_removed: ["Cloudflare 1"] } });
+  assert.match(await page.locator(id("cf-machine-1")).innerText(), /Off: removed from your machines; run Remove and set up again to use it/);
+  await page.locator(id("cf-teardown")).click();
+  await page.locator(id("cf-teardown-confirm")).click();
+  await page.waitForFunction(() => document.querySelector("#cloudflare-notice").textContent.length > 0);
+  assert.equal(await page.locator("#cloudflare-notice").innerText(), "Removed from your Cloudflare account. Could not remove Cloudflare 1 from your machines; remove it in Machines.");
+  await page.evaluate(() => {
+    window.__mock.status.keys = [{ provider: "deepseek", set: true, health: "ready" }];
+  });
+  await page.evaluate(() => poll());
+  await cfShow(page, cfConnected);
+  await page.evaluate(() => {
+    window.__mock.replies.cloudflare = (args) => (args.req.action === "status" ? window.__cf : Promise.reject(new Error("wrangler deploy failed")));
+  });
+  await page.locator(id("cf-send-deepseek")).check();
+  await page.locator(id("cf-setup")).click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="cloudflare-error"]').textContent.includes("failed"));
+  // The node knows whether a machine was enrolled before the failure and says so itself.
+  assert.equal(await text(page, "cloudflare-error"), "wrangler deploy failed");
+});
+
 for (const style of ["original", "quiet", "low-light"])
   test(`the cloud compute card in the ${style} preset: visible text, no overflow at 640 px`, async (ctx) => {
     const page = await ctx.page("#connections", true);

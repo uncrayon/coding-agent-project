@@ -20,26 +20,39 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
     }
     // SAFETY: the kernel filled all `size` bytes.
     let bsd = unsafe { bsd.assume_init() };
-    Some(ProcInfo { pgid: bsd.pbi_pgid as i32, start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec, zombie: bsd.pbi_status == libc::SZOMB })
+    Some(ProcInfo { ppid: bsd.pbi_ppid as i32, pgid: bsd.pbi_pgid as i32, start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec, zombie: bsd.pbi_status == libc::SZOMB })
 }
 
-/// The kernel's list of the group's pids, then each one's facts.
-pub fn group_members(pgid: i32) -> Vec<(i32, u64)> {
+/// `PROC_ALL_PIDS` in `sys/proc_info.h`.
+const PROC_ALL_PIDS: u32 = 1;
+
+/// The kernel's list of pids of one kind.
+fn list(kind: u32, arg: u32) -> Vec<i32> {
     // SAFETY: a null buffer asks for the size the list needs, in bytes.
-    let need = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32, std::ptr::null_mut(), 0) };
+    let need = unsafe { libc::proc_listpids(kind, arg, std::ptr::null_mut(), 0) };
     if need <= 0 {
         return vec![];
     }
     let mut pids = vec![0i32; need as usize / 4 + 64];
     let bytes = (pids.len() * 4) as i32;
     // SAFETY: the buffer holds `bytes` bytes.
-    let n = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32, pids.as_mut_ptr().cast(), bytes) };
+    let n = unsafe { libc::proc_listpids(kind, arg, pids.as_mut_ptr().cast(), bytes) };
     if n <= 0 {
         return vec![];
     }
     pids.truncate(n as usize / 4);
-    pids.into_iter()
-        .filter(|&pid| pid > 0)
+    pids.retain(|&pid| pid > 0);
+    pids
+}
+
+/// Every process's pid.
+pub fn pids() -> Vec<i32> {
+    list(PROC_ALL_PIDS, 0)
+}
+
+/// The group's pids, then each one's facts.
+pub fn group_members(pgid: i32) -> Vec<(i32, u64)> {
+    list(PROC_PGRP_ONLY, pgid as u32).into_iter()
         .filter_map(|pid| {
             let i = info(pid)?;
             (!i.zombie && i.pgid == pgid).then_some((pid, i.start))

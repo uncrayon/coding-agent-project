@@ -351,6 +351,10 @@ pub struct NodeView {
     #[ts(type = "number | null")]
     pub max_live_sessions: Option<u64>,
     pub agents: Vec<NodeAgent>,
+    /// The one machine that may import and clone whole repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub home: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]

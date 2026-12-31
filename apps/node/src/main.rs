@@ -173,12 +173,8 @@ async fn local_services(args: &Args, data: &Path, store: &Arc<Store>, profile: G
             if !peer_ok {
                 return vec![];
             }
-            groups_store
-                .sessions_in_states(&["starting", "running", "idle"])
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|r| Some((SessionId::parse(r.session).ok()?, r.adapter_pgid? as i32)))
-                .collect()
+            let rows = groups_store.sessions_in_states(&["starting", "running", "idle"]).unwrap_or_default();
+            alethio_node::peer::live_leaders(rows)
         }),
         trusted_pid,
     };
@@ -389,19 +385,25 @@ async fn serve(args: Args) -> Result<ExitCode> {
     opts.harnesses = harness_updates;
     opts.models = Some(models_rx);
     opts.logins = Some(logins);
-    let repush_store = store.clone();
+    let report_repush = |pushed: Vec<(String, std::result::Result<PushedRef, String>)>| {
+        for (ulid, r) in pushed {
+            match r {
+                Ok(p) => eprintln!("serve: re-pushed {} at {}", p.git_ref, p.commit),
+                Err(e) => eprintln!("serve: re-push of alethio/{ulid} failed: {e}"),
+            }
+        }
+    };
+    let (moved_repo, repush_store) = (repo.clone(), store.clone());
     opts.on_moved = Some(Arc::new(move |reason| {
         if reason == MovedReason::Force {
-            let (repo, store) = (repo.clone(), repush_store.clone());
-            tokio::task::spawn_blocking(move || {
-                for (ulid, r) in repo.repush_live(&store) {
-                    match r {
-                        Ok(p) => eprintln!("serve: re-pushed {} at {}", p.git_ref, p.commit),
-                        Err(e) => eprintln!("serve: re-push of alethio/{ulid} failed: {e}"),
-                    }
-                }
-            });
+            let (repo, store) = (moved_repo.clone(), repush_store.clone());
+            tokio::task::spawn_blocking(move || report_repush(repo.repush_live(&store)));
         }
+    }));
+    let repush_store = store.clone();
+    opts.on_welcome = Some(Arc::new(move || {
+        let (repo, store) = (repo.clone(), repush_store.clone());
+        tokio::task::spawn_blocking(move || report_repush(repo.repush_failed(&store)));
     }));
     if let Some(ms) = args.opt("--cp-failover-ms") {
         opts.failover = Duration::from_millis(ms.parse()?);
@@ -416,8 +418,15 @@ async fn serve(args: Args) -> Result<ExitCode> {
     let link = Link { coord: Some(coord), cp_url: id.cp_url, token: id.token, name: id.name, version: env!("CARGO_PKG_VERSION").into(), capabilities, ping_every: Duration::from_secs(15) };
     eprintln!("serve: node {} connecting", store.node());
     let connector::Stop::Fatal(code) = connector::run_with(store, link, jobs, opts).await;
-    eprintln!("serve: stopped, control plane closed with {code}");
-    Ok(ExitCode::from(2))
+    // Only macOS has a guard to stop the harness groups once this process is gone.
+    tokio::task::spawn_blocking(|| alethio_node::process::kill_all(Duration::from_secs(2))).await?;
+    match code {
+        4001 => eprintln!("serve: the control plane refused this machine's token (it was probably removed). To add it again, run alethio-node enroll with a new code."),
+        _ => eprintln!("serve: stopped, control plane closed with {code}"),
+    }
+    // Returning would drop the runtime, which waits for a push that is still retrying, after
+    // `node.lock` is released.
+    std::process::exit(2)
 }
 
 fn identity_cmd(args: Args) -> Result<()> {

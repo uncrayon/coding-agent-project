@@ -22,7 +22,7 @@ fn ep(cp: &str, index: u64, url: &str) -> Value {
 }
 
 fn script(cp: &str, endpoints: Vec<Value>, on_connect: OnConnect) -> Script {
-    Script { cp: Some(cp.into()), endpoints, on_connect, capability_updates: false }
+    Script { cp: Some(cp.into()), endpoints, on_connect, ..Script::default() }
 }
 
 struct Node {
@@ -171,7 +171,7 @@ async fn a_replicas_close_4409_without_a_frame_falls_back_to_the_next_url() {
     let (mut a, b) = pair().await;
     let n = node(&a, Duration::from_secs(60), Duration::from_secs(30));
     until("welcome", Duration::from_secs(10), || n.cps.url(&CpId::parse("cf").unwrap()).is_some()).await;
-    a.set_script(Script { cp: None, endpoints: vec![], on_connect: OnConnect::Close(4409), capability_updates: false });
+    a.set_script(Script { cp: None, endpoints: vec![], on_connect: OnConnect::Close(4409), capability_updates: false, own_events_only: false });
     a.restart().await;
     until("a connect to cf", Duration::from_secs(10), || b.connect_count() >= 1).await;
     n.append(1);

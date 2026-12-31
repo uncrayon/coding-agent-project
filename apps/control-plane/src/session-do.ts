@@ -58,13 +58,16 @@ const SCHEMA = [
 ];
 
 const EPOCH = 16 as Epoch;
+const END_REMOVED = "end/node_removed";
 const COMMANDS = "('prompt','approval','cancel_request','close_request')";
-/** Event types SwarmDO folds into a tree (spend, turns, results, approvals). */
-const PROGRESS = "('model_call','status','result','approval_request','approval','tool_call')";
+/** Event types SwarmDO folds into a tree (spend, turns, results, approvals, what came of the work). */
+const PROGRESS = "('model_call','status','result','approval_request','approval','tool_call','workspace','error','placement')";
 const FRAME_BUDGET = 512 << 10;
 const MAX_PAGE = 1000;
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 60_000;
+/** How long after a session ends its machine may still use git as it: a late push. */
+const GIT_AFTER_END_MS = 24 * 60 * 60_000;
 
 export interface InitArgs {
   session: SessionId;
@@ -332,19 +335,38 @@ export class SessionDO extends DurableObject<Env> {
     };
   }
 
-  /** Turns started so far: every prompt is one, the node numbers them the same way (`nextCommand`). */
+  /** Turns run or still to come: every prompt is one, except one the node refused. */
   private turns(): number {
-    return this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt'").one().n;
+    return this.sql
+      .exec<{ n: number }>(
+        `SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq NOT IN
+           (SELECT ifnull(json_extract(payload, '$.raw.seq'), 0) FROM events WHERE type = 'error' AND json_extract(payload, '$.where') = 'node.job')`,
+      )
+      .one().n;
   }
 
-  /** A prompt the node has not yet answered with `idle`: the turn it starts is under way. */
-  private promptPending(): boolean {
+  /** A prompt the node has neither answered with `idle` nor refused: the turn it starts is under way or still to come. */
+  promptPending(): boolean {
     const r = this.sql
-      .exec<{ p: number | null; i: number | null }>(
-        "SELECT (SELECT max(seq) FROM events WHERE type = 'prompt') AS p, (SELECT max(seq) FROM events WHERE type = 'status' AND json_extract(payload, '$.state') = 'idle') AS i",
+      .exec<{ p: number | null; i: number | null; x: number | null }>(
+        `SELECT (SELECT max(seq) FROM events WHERE type = 'prompt') AS p,
+           (SELECT max(seq) FROM events WHERE type = 'status' AND json_extract(payload, '$.state') = 'idle') AS i,
+           (SELECT max(json_extract(payload, '$.raw.seq')) FROM events WHERE type = 'error' AND json_extract(payload, '$.where') = 'node.job') AS x`,
       )
       .one();
-    return (r.p ?? 0) > (r.i ?? 0);
+    return (r.p ?? 0) > Math.max(r.i ?? 0, r.x ?? 0);
+  }
+
+  /** The node refused the job at `seq`. A first prompt that never ran ends its session by other means. */
+  async jobRefused(seq: number, reason: string): Promise<void> {
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      if (this.sql.exec("SELECT 1 FROM events WHERE seq = ? AND type = 'prompt' AND seq > (SELECT min(seq) FROM events WHERE type = 'prompt')", seq).toArray().length === 0) return;
+      await this.appendCp([{ rest: `refused/${seq}`, type: "error", payload: { where: "node.job", message: `the machine refused this turn: ${reason}`, raw: { seq } } }]);
+    } finally {
+      this.repl.commit(null);
+    }
   }
 
   private closeRequested(): boolean {
@@ -393,27 +415,56 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   /**
-   * Appends control-plane events (M3: spawn, messages, pings, validations, board ops, swarm
-   * notices, close requests, prompts of later turns). Idempotent by `rest`.
+   * The machine and repo git requests under this session's ulid must match; null when it has no
+   * repo remote, and 24 h after it first ended. Not `updated_at`: an ended session still takes appends.
    */
-  async appendCp(drafts: CpDraft[]): Promise<Seq[]> {
+  gitRepo(): { node: NodeId; repo: string } | null {
+    const info = this.info();
+    if (info?.repo.provider !== "remote") return null;
+    const ended = this.sql.exec<{ ts: string }>("SELECT ts FROM events WHERE type = 'status' AND json_extract(payload, '$.state') IN ('done','failed','cancelled') ORDER BY seq LIMIT 1").toArray()[0];
+    if (ended && !(Date.now() - Date.parse(ended.ts) < GIT_AFTER_END_MS)) return null;
+    return { node: info.node, repo: info.repo.repo };
+  }
+
+  /**
+   * Appends control-plane events (M3: spawn, messages, pings, validations, board ops, swarm
+   * notices, close requests, prompts of later turns). Idempotent by `rest`. A prompt is left out
+   * while another is pending, because a node refuses one during a turn; false says so. Nothing is
+   * written when `only` is false in the writing transaction.
+   */
+  async appendCp(drafts: CpDraft[]): Promise<boolean> {
     const readOnly = this.repl.writable();
     if (readOnly) throw new ReadOnlyError(readOnly);
     try {
-      const info = this.info();
-      if (!info) return [];
-      const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
-      const { seqs, fresh } = this.ctx.storage.transactionSync(() => this.write(info.session, built));
-      await this.published(fresh);
-      return seqs;
+      return await this.writeCp(drafts);
     } finally {
       this.repl.commit(resend("appendCp", { drafts }, drafts.map((d) => d.rest).join(" ")));
     }
   }
 
+  /** `appendCp` without the commit, for a caller that logs its own command. */
+  private async writeCp(drafts: CpDraft[], only?: () => boolean): Promise<boolean> {
+    const info = this.info();
+    if (!info) return true;
+    const built = await Promise.all(drafts.map((d) => cpEvent(info.session, d.rest, d.actor ?? { kind: "control_plane" }, { type: d.type, payload: d.payload } as Pick<Event, "type" | "payload">, d.causation_id ?? null)));
+    let held = false;
+    const { fresh } = this.ctx.storage.transactionSync(() => {
+      if (only && !only()) return { fresh: [] };
+      const pending = this.promptPending();
+      return this.write(info.session, built.filter((e, i) => {
+        if (drafts[i]!.type !== "prompt" || !pending || this.seqOf(e.eid)) return true;
+        held = true;
+        return false;
+      }));
+    });
+    await this.published(fresh);
+    return !held;
+  }
+
   /**
    * The control plane ends a session no node has accepted (M3 §1.5): `status` before any
-   * `starting`. False once a node wrote `starting` or the session is terminal.
+   * `starting`. False once a node wrote `starting` or the session is terminal. Logged as this
+   * method, not as its append, so a resend on a new primary asks that again.
    */
   async endUnstarted(state: "cancelled" | "failed", detail: string): Promise<boolean> {
     const readOnly = this.repl.writable();
@@ -421,12 +472,29 @@ export class SessionDO extends DurableObject<Env> {
     try {
       const info = this.info();
       if (!info) return false;
-      const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
-      if (started || isTerminal(this.fold().state)) return false;
-      await this.appendCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }]);
-      return true;
+      let ended = false;
+      // Asked in the writing transaction: a node or a removal can end or start it during the digest.
+      await this.writeCp([{ rest: `end/${state}`, type: "status", payload: { state, detail } }], () => {
+        const started = this.sql.exec("SELECT 1 FROM events WHERE type = 'status' AND json_extract(payload, '$.state') != 'queued' LIMIT 1").toArray().length > 0;
+        return (ended = !started && !isTerminal(this.fold().state));
+      });
+      return ended;
     } finally {
-      this.repl.commit(null);
+      this.repl.commit(resend("endUnstarted", { state, detail }, `end/${state}`));
+    }
+  }
+
+  /**
+   * The machine was removed: the session fails, queued or running, unless it already ended or left
+   * it. Logged as this method, not as its append, so a resend on a new primary asks that again.
+   */
+  async nodeRemoved(gone: NodeId): Promise<void> {
+    const readOnly = this.repl.writable();
+    if (readOnly) throw new ReadOnlyError(readOnly);
+    try {
+      await this.writeCp([{ rest: END_REMOVED, type: "status", payload: { state: "failed", detail: "node_removed" } }], () => this.info()?.node === gone && !isTerminal(this.fold().state));
+    } finally {
+      this.repl.commit(resend("nodeRemoved", { gone }, END_REMOVED));
     }
   }
 
@@ -444,6 +512,8 @@ export class SessionDO extends DurableObject<Env> {
         | { kind: "reject"; reject: RejectReason }
         | { kind: "conflict"; conflict: Draft; existing: string };
       const outcome = this.ctx.storage.transactionSync((): Outcome => {
+        // Batches already on their way, or re-sent, when the session was ended for the machine's removal.
+        if (this.seqOf(`cp/${info.session.slice("session:".length)}/${END_REMOVED}`)) return { kind: "reject", reject: { reason: "forbidden", eid: null } };
         const last = this.sql.exec<{ n: number | null }>("SELECT max(node_seq) AS n FROM events WHERE origin = ?", from).one().n ?? 0;
         let expected = last + 1;
         const fresh: Draft[] = [];
@@ -493,11 +563,21 @@ export class SessionDO extends DurableObject<Env> {
       const r = this.sql.exec<Row>(`SELECT * FROM events WHERE seq > ? AND type IN ${COMMANDS} ORDER BY seq LIMIT 1`, from).toArray()[0];
       if (!r) return null;
       const payload = JSON.parse(r.payload);
-      const turn = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
-      if (blocked && r.type === "prompt" && turn === 1) return null;
+      const nth = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'prompt' AND seq <= ?", r.seq).one().n;
+      if (r.type === "prompt" && nth === 1) {
+        if (blocked) return null;
+        // Nor does a session that ended before its first turn. What came after still goes: the machine
+        // may hold a start whose ack was lost, and only the stop behind it ends that.
+        if (isTerminal(this.fold().state)) {
+          from = r.seq;
+          continue;
+        }
+      }
+      // The node counts the turns it ran, so a prompt it refused takes no number.
+      const ran = this.sql.exec<{ t: number | null }>("SELECT json_extract(payload, '$.turn') AS t FROM events WHERE seq < ? AND type = 'status' AND json_extract(payload, '$.state') = 'idle' ORDER BY seq DESC LIMIT 1", r.seq).toArray()[0]?.t;
       const jobs: Record<string, () => Promise<Job | null>> = {
         prompt: async () =>
-          turn === 1
+          nth === 1
             ? {
                 kind: "start_session",
                 prompt: payload.text,
@@ -510,7 +590,7 @@ export class SessionDO extends DurableObject<Env> {
                 ...(info.source ? { source: info.source } : {}),
               }
             : agents
-              ? { kind: "prompt", text: payload.text, turn }
+              ? { kind: "prompt", text: payload.text, turn: ran == null ? nth : ran + 1 }
               : null,
         approval: async () => ({ kind: "approval_decision", decision: payload }),
         cancel_request: async () => ({ kind: "cancel" }),
@@ -749,6 +829,8 @@ export class SessionDO extends DurableObject<Env> {
     const payload: PlacementPayload = { node: placed.node, previous: info.node, reason: "moved_offline", need: needOf(need), candidates: placed.candidates };
     const event = await cpEvent(info.session, `placement/${moves + 1}`, { kind: "control_plane" }, { type: "placement", payload } as Pick<Event, "type" | "payload">);
     const { fresh } = this.ctx.storage.transactionSync(() => {
+      // Ended, started or moved during the awaits above.
+      if (this.movable()?.node !== info.node) return { fresh: [] };
       this.meta.set("info", JSON.stringify({ ...info, node: placed.node }));
       this.meta.set("placed_at", Date.now());
       this.local.set("kicked_seq", 0);

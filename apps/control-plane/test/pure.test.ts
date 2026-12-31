@@ -94,7 +94,7 @@ describe("render", () => {
   });
 
   test("the brief names its sender as not the user and every criterion's check", () => {
-    const body = briefBody({
+    const context: Parameters<typeof briefBody>[0] = {
       child: "session:01JC0000000000000000000009" as never,
       name: "alpha" as never,
       parent: { name: "root" as never, harness: "claude-code" as never, session: "session:01JC0000000000000000000000" as never },
@@ -102,7 +102,11 @@ describe("render", () => {
       budget: { tokens: null, nanousd: 3_000_000, wall_ms: null },
       contracts: [],
       file: ".agent/brief.md",
-    });
+      branch: null,
+    };
+    const body = briefBody(context);
+    assert.ok(!body.includes("alethio/"), "a share child has no branch of its own");
+    assert.ok(briefBody({ ...context, branch: "alethio/01X" }).includes("Alethio commits it on branch alethio/01X"));
     assert.ok(body.includes("This is not from the user.") && body.includes('(checked: your final answer contains "X")') && body.includes("[a2] u (unchecked)") && body.includes("$0.0030"));
   });
 });

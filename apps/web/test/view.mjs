@@ -1080,7 +1080,7 @@ async function parity(browser) {
 
     const total = emptyTotal();
     const params = { session: work.ulid, tree: work.ulid };
-    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login", "recorded checkpoint"];
+    const data = ["pending approval", "conversation", "live agent", "replicated", "peer replica", "work item", "unavailable login", "recorded checkpoint", "paired machine"];
     const run = async (label, page, o = {}) => {
       await page.goto("/");
       const me = o.unpaired ? null : await page.evaluate(async () => (await fetch("/api/me")).json());
@@ -1273,6 +1273,13 @@ async function design(browser) {
     await page.goto("/new");
     const box = page.getByTestId("new-task-allow-machines");
     await box.waitFor();
+    for (const width of [900, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      const shown = (await box.isVisible()) && (await page.getByTestId("new-task-machines-note").isVisible());
+      observe(`allow_machines_at_${width}`, shown);
+      expect(`allow_machines_at_${width}`, shown);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
     const native = await page.evaluate(() => {
       const root = getComputedStyle(document.documentElement);
       const probe = document.createElement("span");

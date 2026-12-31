@@ -11,14 +11,12 @@ import { GIT_ENV, gitStack, pushGate, seedRepo, type GitStack } from "./git-stac
 import { until } from "./lib.ts";
 import { call, deployment, type Deployment } from "./repl-stack.ts";
 
-const P1 = "01JB4TWKCRQRP9P82N4BENY100";
-const P2 = "01JB4TWKCRQRP9P82N4BENY200";
-const P3 = "01JB4TWKCRQRP9P82N4BENY300";
-const P4 = "01JB4TWKCRQRP9P82N4BENY400";
 const MIB = 1 << 20;
 
 describe("git-receive", () => {
   let s: GitStack;
+  let P1: string, P2: string, P3: string, P4: string;
+  const trunkUrl = (repo = "demo") => s.remote(repo, "import");
   const refs = () => Object.fromEntries(s.sql<{ name: string; tip: string }>("SELECT name, tip FROM refs").map((r) => [r.name, r.tip]));
   const head = async (dir: string, rev = "HEAD") => (await s.git(dir, ["rev-parse", rev])).out.trim();
   const commit = async (dir: string, file: string, text: string) => {
@@ -30,6 +28,7 @@ describe("git-receive", () => {
 
   before(async () => {
     s = await gitStack();
+    [P1, P2, P3, P4] = [await s.session("demo"), await s.session("demo"), await s.session("demo"), await s.session("demo")];
   });
   after(() => s.stop());
 
@@ -37,7 +36,7 @@ describe("git-receive", () => {
     const a = join(s.tmp, "a");
     seedRepo(a, [{ "README.md": "hello\n", "src/main.rs": "fn main() {}\n" }, { "README.md": "hello again\n" }]);
     await s.git(a, ["remote", "add", "origin", s.remote("demo", P1)]);
-    await s.git(a, ["push", "-q", "origin", "main"]);
+    await s.git(a, ["push", "-q", trunkUrl(), "main"]);
     await s.git(a, ["push", "-q", "origin", `main:alethio/${P1}`]);
     const tip = await commit(a, "work.txt", "agent work");
     await s.git(a, ["push", "-q", "origin", `HEAD:alethio/snap/${P1}/feature`]);
@@ -52,7 +51,8 @@ describe("git-receive", () => {
     assert.match(asP2, /refs\/heads\/alethio\//, "upload-pack shows every ref");
     const versions = s.sql<{ pusher: string; pack: string | null }>("SELECT pusher, pack FROM ref_versions ORDER BY id");
     assert.equal(versions.length, 3);
-    assert.ok(versions.every((v) => v.pusher === P1 && v.pack !== null));
+    assert.deepEqual(versions.map((v) => v.pusher), ["import", P1, P1]);
+    assert.ok(versions.every((v) => v.pack !== null));
     assert.equal(s.sql("SELECT 1 FROM packs").length, 3, "one pack per push, the empty one included");
   });
 
@@ -76,7 +76,7 @@ describe("git-receive", () => {
     try {
       const dirs = ["r1", "r2"].map((d) => join(s.tmp, d));
       for (const [i, d] of dirs.entries()) {
-        await s.git(s.tmp, ["clone", "-q", `${proxy.url}/git/demo/a/${[P1, P2][i]}`, d]);
+        await s.git(s.tmp, ["clone", "-q", `${proxy.url}/git/demo/a/import`, d]);
         await commit(d, `race-${i}.txt`, String(i));
       }
       const packs = s.sql("SELECT 1 FROM packs").length;
@@ -130,11 +130,23 @@ describe("git-receive", () => {
     assert.equal(refs()[`refs/heads/alethio/snap/${P1}/feature`], undefined);
 
     const trunk = refs()["refs/heads/main"];
-    const force = await s.git(c, ["push", "-f", "origin", "HEAD:main"], { ok: false });
+    const force = await s.git(c, ["push", "-f", trunkUrl(), "HEAD:main"], { ok: false });
     assert.match(force.out, /! \[remote rejected\] HEAD -> main \(non-fast-forward: trunk moves only by fast-forward\)/);
-    const del = await s.git(c, ["push", "origin", ":main"], { ok: false });
+    const del = await s.git(c, ["push", trunkUrl(), ":main"], { ok: false });
     assert.match(del.out, /! \[remote rejected\] main \(trunk cannot be deleted\)/);
     assert.equal(refs()["refs/heads/main"], trunk);
+  });
+
+  test("a session cannot move trunk, even by fast-forward; an import can", async () => {
+    const d = join(s.tmp, "forward");
+    await s.git(s.tmp, ["clone", "-q", s.remote("demo", P1), d]);
+    const trunk = refs()["refs/heads/main"];
+    const tip = await commit(d, "forward.txt", "on top of trunk");
+    const asSession = await s.git(d, ["push", "origin", "HEAD:main"], { ok: false });
+    assert.match(asSession.out, /! \[remote rejected\] HEAD -> main \(trunk moves only by an import from your home machine; push alethio\/<you>\/\.\.\.\)/);
+    assert.equal(refs()["refs/heads/main"], trunk);
+    await s.git(d, ["push", "-q", trunkUrl(), "HEAD:main"]);
+    assert.equal(refs()["refs/heads/main"], tip);
   });
 
   test("receivePack's command is stored as args_sha256 only", async () => {
@@ -164,11 +176,13 @@ describe("git-receive", () => {
     for (let i = 0; i < 3; i++) writeFileSync(join(big, "blobs", `r${i}`), randomBytes((PACK_MAX_BYTES + MIB) / 3 + 1024));
     await s.git(big, ["add", "-A"]);
     await s.git(big, ["commit", "-q", "-m", "random"]);
-    const chunks = s.sql("SELECT 1 FROM pack_chunks").length;
-    const r = await s.git(big, ["push", s.remote("big", P1), "HEAD:main"], { ok: false });
+    // Not the covers: compaction of the earlier pushes can run while this one is refused.
+    const stored = () => s.sql("SELECT 1 FROM pack_chunks WHERE pack NOT IN (SELECT id FROM packs WHERE level > 0)").length;
+    const chunks = stored();
+    const r = await s.git(big, ["push", trunkUrl("big"), "HEAD:main"], { ok: false });
     assert.notEqual(r.code, 0);
     assert.match(r.out, new RegExp(`remote unpack failed: error pack over ${PACK_MAX_BYTES / MIB} MiB; import with alethio-node repo push`));
-    assert.equal(s.sql("SELECT 1 FROM pack_chunks").length, chunks, "no chunk stored");
+    assert.equal(stored(), chunks, "no chunk stored");
     assert.equal(s.sql("SELECT 1 FROM settings WHERE value = 'big'").length, 0, "the repo was not even created");
   });
 });
@@ -186,7 +200,7 @@ describe("git-receive on a replica", () => {
     const cookie = (await claim(L.codes.device, "device")).headers.get("set-cookie")!.split(";")[0]!;
     const rep = await fetch(`${L.url}/api/replication/deployments`, { method: "POST", headers: { "content-type": "application/json", origin: L.url, cookie }, body: JSON.stringify({ url: R.url, sync: null, client_request_id: "git-rep" }) });
     assert.equal(rep.status, 200, await rep.text());
-    await until("the node token on the replica", async () => (await fetch(`${R.url}/git/fresh/a/${P1}/info/refs?service=git-receive-pack`, { headers: { authorization: `Bearer ${token}` } })).status === 200, 40_000);
+    await until("the node token on the replica", async () => (await fetch(`${R.url}/git/fresh/a/import/info/refs?service=git-receive-pack`, { headers: { authorization: `Bearer ${token}` } })).status === 200, 40_000);
   });
   after(async () => {
     for (const d of [L, R]) await d?.stop();
@@ -196,7 +210,7 @@ describe("git-receive on a replica", () => {
     const dir = mkdtempSync(join(tmpdir(), "git-replica-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     seedRepo(dir, [{ "a.txt": "a" }]);
-    const push = spawnSync("git", ["-c", `http.extraHeader=Authorization: Bearer ${token}`, "push", `${R.url}/git/fresh/a/${P1}`, "main"], { cwd: dir, env: { ...process.env, ...GIT_ENV, HOME: dir }, encoding: "utf8" });
+    const push = spawnSync("git", ["-c", `http.extraHeader=Authorization: Bearer ${token}`, "push", `${R.url}/git/fresh/a/import`, "main"], { cwd: dir, env: { ...process.env, ...GIT_ENV, HOME: dir }, encoding: "utf8" });
     assert.notEqual(push.status, 0, `${push.stdout}${push.stderr}`);
     assert.match(push.stderr, /409/);
     const refs = (await call(R, "RepoDO", "repo:default:fresh", "__query", ["SELECT name FROM sqlite_master WHERE name = 'refs'"])).result as unknown[];

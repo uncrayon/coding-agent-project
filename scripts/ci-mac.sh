@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # The only way a macOS run of the desktop workflow is triggered (docs/M5-PLAN.md §5). It applies the
 # two budget limits in scripts/e2e/tools.json (ci.runs_max runs of desktop.yml on the repository, any
-# event, any branch, re-run attempts included; 2,000 billed macOS minutes, counting this run's worst case),
+# event, any branch, re-run attempts included; ci.billed_minutes_max macOS minutes at the private 10x rate, counting this run's worst case),
 # runs the local gates, force-pushes one commit to refs/heads/wip/m5 and nowhere else, follows the run
 # to its end, downloads its artifacts and logs into .probe/ci-mac/<id>/, and prints
-#   CI_RUN <k>/<runs_max> id=<id> sha=<sha> billed=<m>/2000 conclusion=<c>
+#   CI_RUN <k>/<runs_max> id=<id> sha=<sha> billed=<m>/<billed_max> conclusion=<c>
 # It never re-runs a run, never opens a pull request, and never pushes another ref.
 #
 #   scripts/ci-mac.sh                 push HEAD; the tree must be clean and HEAD carry a CI-Arches trailer
@@ -127,7 +127,7 @@ done
 gh run view "$id" -R "$repo" --log > "$out/run.log" 2>&1 || true
 [ "$conclusion" = success ] || gh run view "$id" -R "$repo" --log-failed > "$out/failed.log" 2>&1 || true
 gh run download "$id" -R "$repo" -D "$out" > /dev/null 2>&1 || echo "NOTE no artifacts downloaded for $id"
-if [ "$conclusion" != success ] && grep -qiE 'spending limit|recent account payments|billing' "$out/run.log" "$out/failed.log" 2>/dev/null; then
+if [ "$conclusion" != success ] && grep -qiE 'spending limit|recent account payments' "$out/run.log" "$out/failed.log" 2>/dev/null; then
   conclusion="BLOCKED_billing"
 fi
 read -r this_billed source < <(billed_of "$id")

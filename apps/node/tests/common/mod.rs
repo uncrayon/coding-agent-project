@@ -38,6 +38,8 @@ pub struct CpLog {
     pub jobs: HashMap<String, VecDeque<(u64, String, Value)>>,
     pub job_acks: Vec<Value>,
     pub claims: Vec<Value>,
+    /// Git requests, every one refused with 401 as for a removed machine.
+    pub git_refused: usize,
     /// Node-level frames to send once welcomed (M5.2 `set_login`, `logins_off`), in order.
     pub to_node: VecDeque<Value>,
     /// Every `set_login_result` frame, as sent.
@@ -60,6 +62,9 @@ pub struct Script {
     /// Answer a hello naming feature `capabilities` with `capability_updates: true`, as an M5
     /// control plane does.
     pub capability_updates: bool,
+    /// Refuse a batch holding an event another node minted, as `nodeBatchViolation` does. Off for
+    /// the tests whose outbox does not use the id `claim` hands out.
+    pub own_events_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -195,11 +200,29 @@ async fn claim(mut stream: tokio::net::TcpStream, token: String, node: String, l
     stream.write_all(resp.as_bytes()).await.unwrap();
 }
 
+async fn refuse_git(mut stream: tokio::net::TcpStream, log: Arc<Mutex<CpLog>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Read the whole request: closing on unread bytes would reset the connection instead.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut chunk).await {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => return,
+        }
+    }
+    log.lock().unwrap().git_refused += 1;
+    let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+}
+
 async fn connection(stream: tokio::net::TcpStream, token: String, node: String, log: Arc<Mutex<CpLog>>, script: Arc<Mutex<Script>>, connects: Arc<std::sync::atomic::AtomicUsize>) {
     let mut head = [0u8; 32];
     let n = stream.peek(&mut head).await.unwrap_or(0);
     if head[..n].starts_with(b"POST /api/pair/claim") {
         return claim(stream, token, node, log).await;
+    }
+    if head[..n].starts_with(b"GET /git/") {
+        return refuse_git(stream, log).await;
     }
     let want = format!("Bearer {token}");
     let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
@@ -274,7 +297,11 @@ async fn connection(stream: tokio::net::TcpStream, token: String, node: String, 
             }
             "capabilities" => log.lock().unwrap().capabilities.push(frame.clone()),
             "set_login_result" => log.lock().unwrap().login_results.push(frame.clone()),
-            "events" => replies.push(append(&log, frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap())),
+            "events" => {
+                let (session, events) = (frame["session"].as_str().unwrap(), frame["events"].as_array().unwrap());
+                let own = !script.own_events_only || events.iter().all(|e| e["eid"].as_str().unwrap().split('/').next() == Some(node.as_str()));
+                replies.push(if own { append(&log, session, events) } else { json!({"t": "reject", "session": session, "reason": "forbidden", "eid": null}) });
+            }
             "job_ack" => {
                 let s = frame["session"].as_str().unwrap().to_string();
                 in_flight_job.remove(&s);
@@ -332,6 +359,13 @@ fn append(log: &Mutex<CpLog>, session: &str, events: &[Value]) -> Value {
         next += 1;
     }
     json!({"t": "ack", "session": session, "acks": acks})
+}
+
+/// A shell command that runs `script` as harnesses run an agent's shell: in a kernel session of
+/// its own, started by a parent that waits for it. macOS has no `setsid` command.
+pub fn detached(script: &str) -> String {
+    let quoted = script.replace('\'', r"'\''");
+    format!("perl -MPOSIX -e 'if (fork) {{ wait; exit($? >> 8) }} POSIX::setsid(); exec \"sh\", \"-c\", $ARGV[0]' -- '{quoted}'")
 }
 
 pub fn temp_dir(name: &str) -> PathBuf {

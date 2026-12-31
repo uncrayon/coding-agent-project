@@ -81,6 +81,18 @@ async function setLogin(node: string, req: SetLoginRequest): Promise<SetLoginRes
   return { ok: false, failure: err.ok ? err.value : { error: "malformed", status: r.status } };
 }
 
+/** Cuts a machine off. The reply has no body. */
+async function removeNode(node: string): Promise<{ ok: true } | { ok: false; failure: Failure }> {
+  try {
+    const r = await fetch(`/api/nodes/${ulidOf(node)}`, { method: "DELETE", credentials: "same-origin" });
+    if (r.ok) return { ok: true };
+    const err = parseApi("api_error", await r.text());
+    return { ok: false, failure: err.ok ? err.value : { error: "malformed", status: r.status } };
+  } catch {
+    return { ok: false, failure: { error: "network" } };
+  }
+}
+
 export interface RepoSummary {
   repo: string;
   trunk: string;
@@ -106,6 +118,7 @@ export const api = {
   putSettings: (s: UserSettings) => send("PUT", "/api/me/settings", s),
   nodes: () => call("GET", "/api/nodes", "node_view_list"),
   setLogin,
+  removeNode,
   replication: () => call("GET", "/api/replication", "replication_status"),
   handoff: (to: string, client_request_id: string) => send("POST", "/api/replication/handoff", { to, client_request_id }),
   force: (acknowledge_lag: number, client_request_id: string) => send("POST", "/api/replication/force", { acknowledge_lag, client_request_id }),

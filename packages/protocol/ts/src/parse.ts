@@ -1708,6 +1708,7 @@ function nodeView(v: unknown, p: string): P.NodeView {
       const a = obj(x, ap);
       return { session: sessionId(a.session, `${ap}.session`), name: nullable(a.name, `${ap}.name`, agentName), root: nullable(a.root, `${ap}.root`, sessionId), state: sessionState(a.state, `${ap}.state`) };
     }),
+    ...(o.home === undefined ? {} : { home: bool(o.home, `${p}.home`) }),
   };
 }
 

@@ -1,7 +1,7 @@
 //! macOS: a process holds the socket when one of its TCP fds, read with `proc_pidfdinfo`
 //! (`PROC_PIDFDSOCKETINFO`), has the peer as its local end and us as its foreign end. Only the
-//! pids the caller names are read, so a socket is never attributed by a global search. The
-//! `socket_fdinfo` layout is `sys/proc_info.h`'s, as libproc 0.14.11's bindings give it; `libc`
+//! pids the caller names are read, and it names only a session's own processes, so a socket is
+//! never attributed by a global search. The `socket_fdinfo` layout is `sys/proc_info.h`'s, as libproc 0.14.11's bindings give it; `libc`
 //! has the calls but not this struct. Any error reads as "does not hold".
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -189,7 +189,8 @@ pub fn holds(pid: i32, s: &Socket) -> bool {
     })
 }
 
-/// Every pid; for logs and `--unsafe-trust-peer-pid` only.
+/// Every pid: for logs, `--unsafe-trust-peer-pid`, and the candidates `started_by` filters by
+/// ancestry before reading any descriptor.
 pub fn all_pids() -> Vec<i32> {
     // SAFETY: a null buffer asks for the size the list needs, in bytes.
     let need = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };

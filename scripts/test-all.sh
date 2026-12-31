@@ -21,7 +21,7 @@ run() {
 
 run pins node scripts/check-pins.mjs
 run secret-scan scripts/secret-scan.sh --self-test
-run script-tests node --test scripts/*.test.mjs scripts/e2e/forward.test.mjs
+run script-tests node --test scripts/*.test.mjs scripts/e2e/forward.test.mjs scripts/e2e/remote-checks.test.mjs
 run typecheck pnpm -r --if-present typecheck
 run protocol scripts/protocol-check.sh
 run cargo cargo test --locked -q --features alethio-node/test-auto-allow

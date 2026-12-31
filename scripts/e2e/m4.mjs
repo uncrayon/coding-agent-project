@@ -349,7 +349,7 @@ async function tapApprovals(pg, base, roots, taps) {
   const list = (await sessionsOn(base)).filter((s) => (roots.includes(s.tree?.root ?? s.session) || roots.includes(s.session)) && s.pending_approvals > 0);
   for (const s of list) {
     await pg.goto(`/s/${ulidOf(s.session)}`);
-    const option = pg.locator("[data-testid=approval-tray] [data-testid=approval-option][data-option-kind^=allow]").first();
+    const option = pg.locator("[data-testid=approval-card][data-pending=true] [data-testid=approval-option][data-option-kind^=allow]").first();
     if (!(await option.waitFor({ timeout: 8000 }).then(() => true).catch(() => false))) continue;
     await option.click({ timeout: 3000 }).then(() => taps.set(s.session, (taps.get(s.session) ?? 0) + 1)).catch(() => {});
     await sleep(500);
@@ -1166,6 +1166,8 @@ async function scenarioX() {
     if (s && TERMINAL.has(s.state)) throw new Inconclusive(`the root ended ${s.state} before the spawn`);
     return s && ["running", "awaiting_approval"].includes(s.state) ? agentProcess(rootS, "claude-code") : null;
   }, 180_000);
+  const gitToken = rp.env.ALETHIO_GIT_AUTH;
+  if (!gitToken) throw new Fail("the root's agent has no ALETHIO_GIT_AUTH");
   (secrets.tokens ??= []).push(rp.token);
   writeFileSync(join(rp.worktree, "parent.txt"), `${NP}\n`);
   const brief = { goal: `Read the file parent.txt. Create the file kid.txt whose content is the text of parent.txt followed by a new line with ${NK}. Then reply KDONE.`, acceptance: [{ id: "k1", text: `kid.txt holds ${NK}`, check: { kind: "file_contains", path: "kid.txt", text: NK } }], report: "one line", roster: [] };
@@ -1245,7 +1247,7 @@ async function scenarioX() {
   }
   const accepted = kidLog.some((e) => e.type === "validation" && e.payload.verdict === "accept");
   expect("x.shared_code", ok && !!snap && accepted, `snap ${snap}, accept ${accepted}, ${why.join("; ")}`);
-  const tokens = [rp.token, rp.env.ALETHIO_GIT_TOKEN].filter(Boolean);
+  const tokens = [rp.token, gitToken];
   const allEvents = JSON.stringify([...rootLog, ...kidLog]);
   expect("x.no_token_in_git_or_events", tokens.every((t) => !gitOut.includes(t) && !allEvents.includes(t)), "a session token appeared");
   const spend = done.reduce((n, s) => n + s.spend_nanousd, 0);

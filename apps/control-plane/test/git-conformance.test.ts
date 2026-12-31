@@ -8,9 +8,6 @@ import { after, before, describe, test } from "node:test";
 import { decodeEntries } from "../src/git/indexer.ts";
 import { gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
 
-const P1 = "01JB4TWKCRQRP9P82N4BENY100";
-const P2 = "01JB4TWKCRQRP9P82N4BENY200";
-
 /** 40 commits over 60 files, each commit editing a few lines, so the pack holds delta chains; one merge. */
 function history(): Record<string, string>[] {
   const files = Array.from({ length: 60 }, (_, f) => Array.from({ length: 80 }, (_, l) => `file ${f} line ${l} ${"abcdefgh".repeat(l % 9)}`));
@@ -28,6 +25,8 @@ function history(): Record<string, string>[] {
 describe("git-conformance", () => {
   let s: GitStack;
   let seed: string;
+  let P1: string, P2: string;
+  const trunkUrl = () => s.remote("demo", "import");
   const dir = (name: string) => join(s.tmp, name);
   const rev = async (d: string, r = "HEAD") => (await s.git(d, ["rev-parse", r])).out.trim();
   const fsck = async (d: string) => {
@@ -48,6 +47,7 @@ describe("git-conformance", () => {
 
   before(async () => {
     s = await gitStack();
+    [P1, P2] = [await s.session("demo"), await s.session("demo")];
     seed = dir("seed");
     seedRepo(seed, history());
     await s.git(seed, ["checkout", "-q", "-b", "side", "HEAD~5"]);
@@ -55,7 +55,7 @@ describe("git-conformance", () => {
     await s.git(seed, ["checkout", "-q", "main"]);
     await s.git(seed, ["merge", "-q", "--no-edit", "side"]);
     await s.git(seed, ["repack", "-adq", "--depth=50"]);
-    await s.git(seed, ["remote", "add", "origin", s.remote("demo", P1)]);
+    await s.git(seed, ["remote", "add", "origin", trunkUrl()]);
   });
   after(() => s.stop());
 
@@ -93,7 +93,7 @@ describe("git-conformance", () => {
     try {
       const dirs = ["race-a", "race-b"].map(dir);
       for (const [i, d] of dirs.entries()) {
-        await s.git(s.tmp, ["clone", "-q", `${gate.url}/git/demo/a/${[P1, P2][i]}`, d]);
+        await s.git(s.tmp, ["clone", "-q", `${gate.url}/git/demo/a/import`, d]);
         await commit(d, `race-${i}.txt`, `racer ${i}`);
       }
       const pushes = Promise.all(dirs.map((d) => s.git(d, ["push", "origin", "HEAD:main"], { ok: false })));
@@ -123,7 +123,7 @@ describe("git-conformance", () => {
     for (let i = 0; i < 4; i++) {
       await s.git(w1, ["reset", "-q", "--hard", refs()["refs/heads/main"]!]);
       await commit(w1, `w1-${i}.txt`, `w1 ${i}`);
-      await s.git(w1, ["push", "-q", "origin", "HEAD:main"]);
+      await s.git(w1, ["push", "-q", trunkUrl(), "HEAD:main"]);
       pushes++;
       await commit(w1, `w1b-${i}.txt`, `only on alethio/${P1}`);
       await s.git(w1, ["push", "-q", "--force", "origin", `HEAD:alethio/${P1}`]);

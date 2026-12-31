@@ -5,7 +5,7 @@
 import type { Permission } from "@alethio/protocol";
 
 /** A data condition an action needs on the page, which a seeded run provides and the walker reports when it does not. */
-export type When = "pending approval" | "conversation" | "live agent" | "replicated" | "peer replica" | "sync replica" | "claims paused" | "work item" | "unavailable login" | "native desktop" | "workspace review" | "recorded checkpoint";
+export type When = "pending approval" | "conversation" | "live agent" | "replicated" | "peer replica" | "sync replica" | "claims paused" | "work item" | "unavailable login" | "paired machine" | "native desktop" | "workspace review" | "recorded checkpoint";
 
 export interface Action {
   testid: string;
@@ -65,6 +65,7 @@ export const SCREENS: Screen[] = [
     path: "/machines",
     root: "machines",
     actions: [
+      { testid: "machine-remove", needs: "act", when: "paired machine", reveal: "machine-head" },
       { testid: "machine-login-check", needs: "act", when: "unavailable login" },
       { testid: "machine-login-sign-out", needs: "act", when: "unavailable login" },
     ],
@@ -147,6 +148,8 @@ export const IGNORED_TESTIDS: Record<string, string> = {
   "open-tree": "opens the session's tree",
   "block-spawn": "opens a child session",
   "machine-agent": "opens an agent's session",
+  "machine-head": "shows a machine's agents and its remove button",
+  "machine-remove-confirm": "the second tap of machine-remove",
   "machine-workspace": "shows a workspace provider's detail",
   expand: "shows the rest of a long block",
   "stream-retry": "reconnects the stream after it gave up",

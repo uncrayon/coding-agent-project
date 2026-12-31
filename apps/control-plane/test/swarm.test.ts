@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { AGENT_CAPABILITIES, FakeNode, type Draft } from "../dev/fake-node.ts";
 import { ulid } from "../src/util.ts";
-import { events, paired, stack, until, type Paired, type Stack } from "./lib.ts";
+import { events, paired, sleep, stack, until, type Paired, type Stack } from "./lib.ts";
 
 const LIMITS: TreeLimits = {
   budget: { tokens: null, nanousd: 50_000_000, wall_ms: 3_600_000 },
@@ -54,10 +54,10 @@ const modelCall = (nanousd: number) => ({
   },
 }) satisfies Draft;
 
-async function root(prompt = "lead the tree", limits = LIMITS): Promise<SessionId> {
+async function root(prompt = "lead the tree", limits = LIMITS, extra: object = {}): Promise<SessionId> {
   const r = await s.api("/api/sessions", {
     cookie: p.cookie,
-    body: { client_request_id: `crq-${Math.random()}`, prompt, node: p.node, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: p.node, name: "scratch" }, limits, approval_floor: "none" },
+    body: { client_request_id: `crq-${Math.random()}`, prompt, node: p.node, harness: "claude-code", model: "deepseek-flash", repo: { provider: "node_local", node: p.node, name: "scratch" }, limits, approval_floor: "none", ...extra },
   });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const session = r.body.session as SessionId;
@@ -81,6 +81,47 @@ const brief = (criteria: unknown[], roster: string[] = []) => ({ goal: "do the t
 async function spawn(parent: SessionId, name: string, extra: object = {}, criteria: unknown[] = [{ id: "c1", text: "say done", check: { kind: "result_contains", text: "done" } }]) {
   const r = await fake.coord(parent, "agents__spawn", { name, harness: "codex", model: "deepseek-flash", workspace: "fork", brief: brief(criteria), ...extra });
   return r;
+}
+
+type JobFrame = Awaited<ReturnType<FakeNode["job"]>>;
+
+/** After accepting `job`, the node is in a turn: it refuses any prompt that follows, as supervisor.rs does. */
+async function refuseDuringTurn(session: SessionId, job: JobFrame) {
+  await sleep(500);
+  if (fake.frames.some((f) => f.t === "job" && f.session === session && f.seq > job.seq)) fake.ack(await fake.job(session), false);
+}
+
+/** The next prompt the node gets for `session`, accepted. */
+async function prompted(session: SessionId) {
+  const job = await fake.job(session);
+  fake.ack(job);
+  assert.ok(job.body.kind === "prompt", JSON.stringify(job.body));
+  return { job, turn: job.body.turn, text: job.body.text };
+}
+
+/** One later turn as the node reports it. */
+const turn = (session: SessionId, n: number) => fake.emit(session, [status("running", { turn: n }), result(n, `turn ${n}`), status("idle", { turn: n })]);
+
+/** A child that answers and idles, so that it is judged and its report sent. */
+async function finish(session: SessionId, text: string) {
+  await fake.emit(session, [result(1, text), status("idle", { turn: 1 })]);
+  const close = await fake.job(session);
+  fake.ack(close);
+  assert.equal(close.body.kind, "close");
+}
+
+/** A root that has ended its first turn, with a started child per name. */
+async function idleLead(names: string[], extra: object = {}) {
+  const r = await root("lead the tree", LIMITS, extra);
+  const kids: SessionId[] = [];
+  for (const name of names) {
+    const c = ((await spawn(r, name)).data as { session: SessionId }).session;
+    await startChild(c);
+    kids.push(c);
+  }
+  await fake.emit(r, [result(1, "waiting"), status("idle", { turn: 1 })]);
+  await until("root idle", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents[0].state === "idle");
+  return { r, kids };
 }
 
 const types = async (session: string) => (await events(s, p, session)).map((e) => e.type);
@@ -133,6 +174,7 @@ describe("swarm", () => {
     const w = await wait;
     assert.equal(w.ok, true, w.text);
     assert.ok(w.text.includes("verdict accept") && w.text.includes("ROUND-2 NA"), w.text);
+    assert.ok(w.text.includes(`\nwork: branch alethio/${ulidOf(child)} in your own repository; its last changes are committed when agents__status shows it done\nresult:`), w.text);
     const after = await events(s, p, child);
     assert.deepEqual(after.filter((e) => e.type === "validation").map((e) => e.payload.verdict), ["send_back", "accept"]);
     await fake.emit(child, [status("done", { stop_reason: "end_turn" })]);
@@ -216,6 +258,148 @@ describe("swarm", () => {
     assert.equal(grand.code, "killed");
     const pi = await fake.coord(r, "agents__spawn", { name: "pi1", harness: "pi", model: "deepseek-flash", workspace: "share", brief: brief([{ id: "c", text: "x", check: { kind: "file_exists", path: "x" } }]) });
     assert.equal(pi.code, "invalid", "file criteria need fork");
+  });
+
+  test("a helper's model is taken as OpenCode names it, and a model its machine does not have is refused with those it has", async () => {
+    const r = await root();
+    const named = await spawn(r, "opencodes-name", { model: "alethio/deepseek-flash" });
+    assert.equal(named.ok, true, named.text);
+    const start = await startChild((named.data as { session: SessionId }).session);
+    assert.equal(start.model, "deepseek-flash");
+    const unknown = await spawn(r, "unknown", { model: "deepseek-turbo" });
+    assert.equal(unknown.code, "invalid", unknown.text);
+    assert.match(unknown.text, /deepseek-turbo.*deepseek-flash/);
+    const tree = await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie });
+    assert.deepEqual(tree.body.agents.map((a: { name: string }) => a.name), ["root", "opencodes-name"], "a refused spawn creates no helper");
+  });
+
+  const idle = (root: SessionId, name: string) =>
+    until(`${name} idle`, async () => (await s.api(`/api/trees/${ulidOf(root)}`, { cookie: p.cookie })).body.agents.find((a: { name: string }) => a.name === name)?.state === "idle");
+
+  test("a parent held in agents__wait gets a failed child's verdict in that reply", async () => {
+    const r = await root();
+    const child = ((await spawn(r, "f")).data as { session: SessionId }).session;
+    await startChild(child);
+    const held = fake.coord(r, "agents__wait", { agents: ["f"], timeout_ms: 20_000 });
+    await fake.emit(child, [status("failed", { detail: "boom" })]);
+    const w = await held;
+    assert.match(w.text, /verdict failed[^\n]*\nf ended failed: boom\nresult:/);
+  });
+
+  test("an idle one-turn root is woken once when its child fails, not closed", async () => {
+    const r = await root();
+    const child = ((await spawn(r, "f")).data as { session: SessionId }).session;
+    await startChild(child);
+    await fake.emit(r, [result(1, "waiting"), status("idle", { turn: 1 })]);
+    await idle(r, "root");
+    await fake.emit(child, [status("failed", { detail: "boom" })]);
+    const wake = await fake.job(r);
+    fake.ack(wake);
+    assert.ok(wake.body.kind === "prompt" && wake.body.text.includes("f ended failed: boom"), JSON.stringify(wake.body));
+    await sleep(300);
+    assert.deepEqual((await types(r)).filter((t) => t === "close_request"), []);
+  });
+
+  test("an idle mid-level agent is sent back once when its child fails, not escalated", async () => {
+    const r = await root();
+    const mid = ((await spawn(r, "mid")).data as { session: SessionId }).session;
+    await startChild(mid);
+    const leaf = ((await spawn(mid, "leaf")).data as { session: SessionId }).session;
+    await startChild(leaf);
+    await fake.emit(mid, [result(1, "waiting"), status("idle", { turn: 1 })]);
+    await idle(r, "mid");
+    await fake.emit(leaf, [status("failed", { detail: "boom" })]);
+    const next = await fake.job(mid);
+    fake.ack(next);
+    assert.equal(next.body.kind, "prompt");
+    await sleep(300);
+    const log = await events(s, p, mid);
+    assert.deepEqual(log.filter((e) => e.type === "validation").map((e) => e.payload.verdict), ["send_back"]);
+    assert.equal(log.filter((e) => e.type === "close_request").length, 0);
+  });
+
+  test("a child that finishes while its parent's wake is not yet a turn is reported when that turn ends", async () => {
+    const { r, kids } = await idleLead(["one", "two"]);
+    await finish(kids[0]!, "done ONE");
+    const first = await prompted(r);
+    assert.ok(first.text.includes("done ONE"), first.text);
+    await finish(kids[1]!, "done TWO");
+    await refuseDuringTurn(r, first.job);
+    await turn(r, 2);
+    const next = await prompted(r);
+    assert.deepEqual([next.turn, next.text.includes("done TWO")], [3, true], next.text);
+  });
+
+  test("a wake that is not yet a turn keeps a one-turn root open when its child's session ends", async () => {
+    const { r, kids } = await idleLead(["solo"]);
+    await finish(kids[0]!, "done SOLO");
+    await prompted(r);
+    await fake.emit(kids[0]!, [status("done")]);
+    await sleep(300);
+    assert.ok(!(await types(r)).includes("close_request"), "the root has not read the report yet");
+    await turn(r, 2);
+    assert.deepEqual((await fake.job(r)).body, { kind: "close", reason: "done" });
+  });
+
+  test("a send-back that is not yet a turn is not judged again", async () => {
+    const r = await root();
+    const c = ((await spawn(r, "back")).data as { session: SessionId }).session;
+    await startChild(c);
+    await fake.emit(c, [result(1, "not yet"), status("idle", { turn: 1 })]);
+    const sendBack = await prompted(c);
+    assert.equal((await fake.coord(r, "agents__ping", { agent: "back", note: "hurry" })).ok, true);
+    await refuseDuringTurn(c, sendBack.job);
+    const log = await events(s, p, c);
+    assert.deepEqual([log.filter((e) => e.type === "validation" && e.payload.validator === "response").map((e) => e.payload.verdict), log.filter((e) => e.type === "close_request").length], [["send_back"], 0]);
+  });
+
+  test("a child's report that arrives beside the person's next message is delivered after that turn", async () => {
+    const { r, kids } = await idleLead(["aside"], { conversation: true });
+    // A cancelled child no longer holds the person up, and reports once its session ends.
+    assert.equal((await fake.coord(r, "agents__cancel", { agent: "aside" })).ok, true);
+    fake.ack(await fake.job(kids[0]!));
+    const sent = await s.api(`/api/sessions/${ulidOf(r)}/messages`, { cookie: p.cookie, body: { client_request_id: `crq-${ulid()}`, text: "and also" } });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    const theirs = await prompted(r);
+    assert.equal(theirs.text, "and also");
+    await fake.emit(kids[0]!, [result(1, "done ASIDE"), status("cancelled")]);
+    await until("the report", async () => (await events(s, p, r)).some((e) => e.type === "agent_message" && e.payload.direction === "in"));
+    await sleep(500);
+    const during = (await events(s, p, r)).filter((e) => e.type === "prompt" || (e.type === "error" && e.payload.where === "node.job"));
+    assert.deepEqual(during.map((e) => e.payload.text ?? e.payload.message), ["lead the tree", "and also"], "no prompt is written or refused during the person's turn");
+    assert.deepEqual(fake.frames.filter((f) => f.t === "job" && f.session === r && f.seq > theirs.job.seq), [], "none is sent either");
+    await turn(r, 2);
+    const wake = await prompted(r);
+    assert.deepEqual([wake.turn, wake.text.includes("done ASIDE")], [3, true], wake.text);
+  });
+
+  test("a refused wake takes none of a conversation's turns", async () => {
+    const { r, kids } = await idleLead(["spare"], { conversation: true, limits: { ...LIMITS, max_turns: 2 } });
+    await finish(kids[0]!, "done SPARE");
+    fake.ack(await fake.job(r), false);
+    await until("the refusal is logged", async () => (await events(s, p, r)).some((e) => e.type === "error" && e.payload.where === "node.job"));
+    await fake.emit(kids[0]!, [status("done")]);
+    await until("the child ended", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents[1].state === "done");
+    const turnsShown = async () => ((await s.api("/api/sessions", { cookie: p.cookie })).body as { session: string; conversation: { turn: number } }[]).find((x) => x.session === r)!.conversation.turn;
+    await until("the list shows the one turn that ran", async () => (await turnsShown()) === 1);
+    const sent = await s.api(`/api/sessions/${ulidOf(r)}/messages`, { cookie: p.cookie, body: { client_request_id: `crq-${ulid()}`, text: "go on" } });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal((await prompted(r)).turn, 2);
+  });
+
+  test("a report in a refused wake reaches the parent after the person's next turn", async () => {
+    const { r, kids } = await idleLead(["lost"], { conversation: true });
+    await finish(kids[0]!, "done LOST");
+    fake.ack(await fake.job(r), false);
+    await until("the refusal is logged", async () => (await events(s, p, r)).some((e) => e.type === "error" && e.payload.where === "node.job"));
+    await fake.emit(kids[0]!, [status("done")]);
+    await until("the child ended", async () => (await s.api(`/api/trees/${ulidOf(r)}`, { cookie: p.cookie })).body.agents[1].state === "done");
+    const sent = await s.api(`/api/sessions/${ulidOf(r)}/messages`, { cookie: p.cookie, body: { client_request_id: `crq-${ulid()}`, text: "go on" } });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal((await prompted(r)).turn, 2);
+    await turn(r, 2);
+    const wake = await prompted(r);
+    assert.deepEqual([wake.turn, wake.text.includes("done LOST")], [3, true], wake.text);
   });
 
   for (const dimension of ["tokens", "nanousd"] as const) {

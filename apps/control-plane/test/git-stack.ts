@@ -32,12 +32,16 @@ export interface GitStack {
   tmp: string;
   /** `http://…/git/<repo>/a/<pusher>`. */
   remote(repo: string, pusher: string): string;
-  /** git with the node bearer on every request, no system or global config. */
-  git(cwd: string, args: string[], o?: { input?: string; ok?: boolean }): Promise<{ code: number; out: string }>;
+  /** git with a node bearer on every request (`token`, else the paired node's), no system or global config. */
+  git(cwd: string, args: string[], o?: { input?: string; ok?: boolean; token?: string }): Promise<{ code: number; out: string }>;
+  /** Enrolls another node. It is not the home machine. */
+  enroll(name: string): Promise<{ node: string; token: string }>;
+  /** The ulid of a new session on `repo`, pinned to `node` (else the paired one): a pusher git accepts from that node. */
+  session(repo: string, node?: string): Promise<string>;
   api(path: string, o?: { method?: string; body?: unknown; cookie?: string | null; origin?: string | null }): Promise<{ status: number; body: any }>;
   sql<T = Record<string, unknown>>(query: string, cls?: string): T[];
   /** Rewrites rows while workerd is stopped, then starts it again. */
-  edit(statements: string[], where: string): Promise<void>;
+  edit(statements: string[], where: string, cls?: string): Promise<void>;
   restart(): Promise<void>;
   stop(): Promise<void>;
 }
@@ -59,8 +63,8 @@ export async function gitStack(): Promise<GitStack> {
   });
   const { port, url, env } = started;
   let wd = started.wd;
-  const claim = async (code: string, kind: string) => {
-    const r = await fetch(`${url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", ...(kind === "device" ? { origin: url } : {}) }, body: JSON.stringify({ code, kind, name: kind }) });
+  const claim = async (code: string, kind: string, name = kind) => {
+    const r = await fetch(`${url}/api/pair/claim`, { method: "POST", headers: { "content-type": "application/json", ...(kind === "device" ? { origin: url } : {}) }, body: JSON.stringify({ code, kind, name }) });
     if (r.status !== 200) throw new Error(`claim ${kind}: ${r.status} ${await r.text()}`);
     return { body: (await r.json()) as { token?: string; node?: string }, cookie: r.headers.get("set-cookie")?.split(";")[0] ?? "" };
   };
@@ -77,7 +81,7 @@ export async function gitStack(): Promise<GitStack> {
     tmp,
     remote: (repo, pusher) => `${url}/git/${repo}/a/${pusher}`,
     async git(cwd, args, o = {}) {
-      const argv = ["-c", `http.extraHeader=Authorization: Bearer ${token}`, "-c", "init.defaultBranch=main", ...args];
+      const argv = ["-c", `http.extraHeader=Authorization: Bearer ${o.token ?? token}`, "-c", "init.defaultBranch=main", ...args];
       try {
         const p = run("git", argv, { cwd, env: { ...process.env, ...GIT_ENV, HOME: home }, maxBuffer: 256 * MIB });
         if (o.input !== undefined) {
@@ -109,10 +113,21 @@ export async function gitStack(): Promise<GitStack> {
       }
       return { status: r.status, body };
     },
+    async enroll(name) {
+      const minted = await s.api("/api/pair/codes", { body: { kind: "node" } });
+      if (minted.status !== 200) throw new Error(`mint node: ${minted.status} ${JSON.stringify(minted.body)}`);
+      const n = (await claim(minted.body.code, "node", name)).body;
+      return { node: n.node!, token: n.token! };
+    },
+    async session(repo, node = s.node) {
+      const r = await s.api("/api/sessions", { body: { client_request_id: `crq-${Math.random()}`, prompt: "use git", node, harness: "codex", model: "deepseek-flash", repo: { provider: "remote", repo, base: "refs/heads/main" } } });
+      if (r.status !== 200) throw new Error(`session on ${repo}: ${r.status} ${JSON.stringify(r.body)}`);
+      return String(r.body.session).slice("session:".length);
+    },
     sql: (query, cls = "RepoDO") => readSqlite(data, cls, query) as never,
-    async edit(statements, where) {
+    async edit(statements, where, cls = "RepoDO") {
       await wd.kill();
-      writeSqlite(data, "RepoDO", statements, where);
+      writeSqlite(data, cls, statements, where);
       wd = await startWorkerd({ data, port, env, quiet: true });
     },
     async restart() {

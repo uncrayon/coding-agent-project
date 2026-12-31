@@ -424,6 +424,69 @@ export class UserDO extends DurableObject<Env> {
   }
 
   /**
+   * Cuts a machine off (docs/REMOTE-MACHINES-PLAN.md §1.4): its token is refused, its link closes
+   * and the sessions on it fail. Idempotent, so a repeat finishes what a failed call left.
+   */
+  async removeNode(target: NodeId): Promise<{ removed: true } | Failure> {
+    const readOnly = this.repl.writable();
+    if (readOnly) return readOnly;
+    // Committed before any await: another request's commit would take the row and leave the resend command behind.
+    try {
+      if (!this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node'", target)) return fail(404, { error: "not_found" });
+      if (config(this.env).cp === null && this.isHome(target)) return fail(409, { error: "not_allowed", message: "this is the machine Alethio itself runs on" });
+      this.sql.exec("UPDATE devices SET revoked_at = ? WHERE device_id = ? AND kind = 'node' AND revoked_at IS NULL", iso(), target);
+      this.sql.exec("INSERT OR IGNORE INTO local_meta(key, value) VALUES (?, '')", `revoke/${target}`);
+    } finally {
+      this.repl.commit(resend("removeNode", { target }, `remove-node/${target}`));
+    }
+    // Armed before the first await that can fail: once removed, the machine is no longer listed to remove again.
+    await this.scheduleAlarm();
+    await this.revokeLinks();
+    await this.endRemoved();
+    await this.scheduleAlarm();
+    return { removed: true };
+  }
+
+  /** Removed machines whose NodeDO has not yet confirmed that their link is closed. */
+  private unrevoked(): NodeId[] {
+    return this.sql
+      .exec<{ key: string }>("SELECT key FROM local_meta WHERE key LIKE 'revoke/%'")
+      .toArray()
+      .map((r) => r.key.slice("revoke/".length) as NodeId);
+  }
+
+  private async revokeLinks(): Promise<void> {
+    for (const target of this.unrevoked()) {
+      try {
+        await node(this.env, target).revoke();
+        this.sql.exec("DELETE FROM local_meta WHERE key = ?", `revoke/${target}`);
+      } catch (e) {
+        console.log(`link of removed ${target} not closed: ${e}`);
+      }
+    }
+  }
+
+  /** Sessions the list still shows live on a removed machine. */
+  private removedLive(): { session: SessionId; node: NodeId }[] {
+    return this.sql
+      .exec<{ session: SessionId; node: NodeId }>(
+        `SELECT s.session, s.node FROM sessions s JOIN devices d ON d.device_id = s.node
+         WHERE d.kind = 'node' AND d.revoked_at IS NOT NULL AND s.state NOT IN ${TERMINAL}`,
+      )
+      .toArray();
+  }
+
+  private async endRemoved(): Promise<void> {
+    for (const r of this.removedLive()) {
+      try {
+        await session(this.env, r.session).nodeRemoved(r.node);
+      } catch (e) {
+        console.log(`session ${r.session} on removed ${r.node} not ended: ${e}`);
+      }
+    }
+  }
+
+  /**
    * The phone side of pairing as the shell shows it. Sees the bootstrap codes first, so the
    * code's hour starts no later than the shell's first poll.
    */
@@ -576,6 +639,19 @@ export class UserDO extends DurableObject<Env> {
     return { device, name: String(row?.name ?? ""), scope: scopeOf(kind), kind, permissions: permissionsOf(kind, this.settings()) };
   }
 
+  /**
+   * The one machine that may import and clone whole repos: the first enrolled, then whichever
+   * enrolls first after it was removed. Never one that was already there.
+   */
+  isHome(node: NodeId): boolean {
+    type Row = { device_id: string; created_at: string; revoked_at: string | null };
+    let home: Row | undefined;
+    for (const d of this.sql.exec<Row>("SELECT device_id, created_at, revoked_at FROM devices WHERE kind = 'node' ORDER BY device_id").toArray()) {
+      if (!home || (home.revoked_at && home.revoked_at <= d.created_at)) home = d;
+    }
+    return home?.device_id === node && !home.revoked_at;
+  }
+
   listNodes(): { node: NodeId; name: string; last_seen: string }[] {
     return this.sql
       .exec<{ device_id: string; name: string; last_seen: string }>(
@@ -661,6 +737,7 @@ export class UserDO extends DurableObject<Env> {
     return nodes.map((n) => ({
       node: n.node,
       name: n.name,
+      ...(this.isHome(n.node) ? { home: true } : {}),
       online: n.online,
       last_seen: n.last_seen ?? "",
       capabilities: n.caps ?? { os: "", harnesses: [], gateway: { models: [] } },
@@ -968,6 +1045,8 @@ export class UserDO extends DurableObject<Env> {
       s.conversation ? JSON.stringify(s.conversation) : null,
       s.source ? JSON.stringify(s.source) : null,
     );
+    // A create, spawn or move that chose the machine just before its removal: the alarm ends it.
+    if (this.one("SELECT 1 FROM devices WHERE device_id = ? AND kind = 'node' AND revoked_at IS NOT NULL", s.node)) void this.scheduleAlarm();
   }
 
   listSessions(): SessionSummary[] {
@@ -1001,7 +1080,7 @@ export class UserDO extends DurableObject<Env> {
     const codes = this.one("SELECT min(expires_at) AS at FROM pairing_codes WHERE created_by != 'bootstrap'")?.at;
     const nonces = this.one("SELECT min(exp) AS at FROM login_nonces")?.at;
     const nextExpiry = codes === null || codes === undefined ? nonces : nonces === null || nonces === undefined ? codes : Math.min(Number(codes), Number(nonces));
-    const want = Math.min(pendingInit ? Date.now() + INIT_RETRY_MS : Infinity, nextExpiry === null || nextExpiry === undefined ? Infinity : Number(nextExpiry));
+    const want = Math.min(pendingInit || this.unrevoked().length || this.removedLive().length ? Date.now() + INIT_RETRY_MS : Infinity, nextExpiry === null || nextExpiry === undefined ? Infinity : Number(nextExpiry));
     if (want === Infinity) return;
     const current = this.alarms.at("own");
     if (current === null || current > want) this.alarms.set("own", want);
@@ -1028,6 +1107,8 @@ export class UserDO extends DurableObject<Env> {
           // initSession re-armed the alarm.
         }
       }
+      await this.revokeLinks();
+      await this.endRemoved();
       await this.scheduleAlarm();
     } finally {
       this.repl.commit(null);

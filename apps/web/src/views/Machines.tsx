@@ -76,7 +76,60 @@ function Login({ n, l }: { n: NodeView; l: MachineLogin }) {
   );
 }
 
+/** Removing a machine: the button, and the sheet that says what stops before it is done. */
+function Remove({ n }: { n: NodeView }) {
+  const { readOnly } = useReplication();
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const show = (on: boolean) => {
+    setConfirm(on);
+    setError(null);
+  };
+  const remove = async () => {
+    setBusy(true);
+    setError(null);
+    const r = await api.removeNode(n.node);
+    setBusy(false);
+    if (r.ok) setConfirm(false);
+    else setError(r.failure.error === "not_allowed" ? r.failure.message : `${n.name} was not removed. Try again.`);
+  };
+  return (
+    <>
+      <div class="chips">
+        <button type="button" class="btn danger small-btn" data-testid="machine-remove" disabled={readOnly} onClick={() => show(true)}>
+          Remove machine
+        </button>
+      </div>
+      {confirm && (
+        <div class="sheet" role="dialog" aria-label="Remove machine">
+          <p>
+            Remove <strong>{n.name}</strong>? It loses access at once.
+          </p>
+          {n.live_sessions > 0 && (
+            <p>{n.live_sessions === 1 ? "1 running agent stops, and work it has not sent back is lost." : `${n.live_sessions} running agents stop, and work they have not sent back is lost.`}</p>
+          )}
+          {n.home && <p class="form-error">This is your home machine. Importing and copying whole projects stops until you add a new machine.</p>}
+          <p class="muted small">Files and keys already on that machine stay there. To use it again, add it with a new code.</p>
+          {error && (
+            <p class="form-error" role="alert">
+              {error}
+            </p>
+          )}
+          <button type="button" class="btn danger wide" data-testid="machine-remove-confirm" disabled={busy || readOnly} onClick={remove}>
+            Remove {n.name}
+          </button>
+          <button type="button" class="btn secondary wide" onClick={() => show(false)}>
+            Keep it
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
+  const can = useCan();
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<string | null>(null);
   const logins = machineLogins(n);
@@ -94,9 +147,10 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
       data-workspaces={workspaces.filter((w) => w.ready).map((w) => w.provider).join(",")}
       data-live={n.live_sessions}
     >
-      <button type="button" class="machine-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button type="button" class="machine-head" data-testid="machine-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span class={`dot ${n.online ? "on" : ""}`} />
         <span class="machine-name">{n.name}</span>
+        {n.home && <span class="tag">home</span>}
         {(n.capabilities.features ?? []).includes("cloudflare_compute") && <span class="pill" data-testid="machine-cloudflare" title="Runs in a container on your Cloudflare account">Cloudflare</span>}
         <span class="pill" data-state={n.online ? "ready" : "not_installed"}>
           {n.online ? "online" : `last seen ${n.last_seen ? relTime(n.last_seen) : "never"}`}
@@ -110,6 +164,11 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
         {n.capabilities.os || "unknown OS"}
         {n.cp ? ` · linked to ${n.cp}` : ""}
       </span>
+      {n.home && (
+        <span class="muted small" data-testid="machine-home">
+          The only machine that can import and copy whole projects.
+        </span>
+      )}
       <div class="chips">
         {n.capabilities.harnesses.map((h) => {
           const view = harnessView(h);
@@ -158,6 +217,7 @@ function Machine({ n, nav }: { n: NodeView; nav: Navigate }) {
             ))}
           </ul>
         ))}
+      {open && can("act") && <Remove n={n} />}
     </li>
   );
 }

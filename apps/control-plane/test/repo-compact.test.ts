@@ -10,11 +10,10 @@ import { COVER_MIN } from "../src/git/compact.ts";
 import { gitStack, pushGate, seedRepo, type GitStack } from "./git-stack.ts";
 import { until } from "./lib.ts";
 
-const P1 = "01JB4TWKCRQRP9P82N4BENY100";
-const P2 = "01JB4TWKCRQRP9P82N4BENY200";
-
 describe("repo-compact", () => {
   let s: GitStack;
+  let P1: string, P2: string;
+  const trunkUrl = () => s.remote("demo", "import");
   const dir = (name: string) => join(s.tmp, name);
   const rev = async (d: string, r = "HEAD") => (await s.git(d, ["rev-parse", r])).out.trim();
   const fsck = async (d: string) => {
@@ -35,6 +34,7 @@ describe("repo-compact", () => {
 
   before(async () => {
     s = await gitStack();
+    [P1, P2] = [await s.session("demo"), await s.session("demo")];
   });
   after(() => s.stop());
 
@@ -46,7 +46,7 @@ describe("repo-compact", () => {
     for (let i = 1; i <= 12; i++) {
       await commit(w, "src/a.txt", `${"a\n".repeat(500)}push ${i}\n`);
       await commit(w, `n${i}.txt`, `push ${i}\n`);
-      await s.git(w, ["push", "-q", "origin", i % 3 === 0 ? `HEAD:alethio/${P1}` : "HEAD:main"]);
+      await s.git(w, i % 3 === 0 ? ["push", "-q", "origin", `HEAD:alethio/${P1}`] : ["push", "-q", trunkUrl(), "HEAD:main"]);
       if (i === 1 || i === 5 || i === 9) {
         old.push(dir(`old-${i}`));
         await s.git(s.tmp, ["clone", "-q", s.remote("demo", P2), old.at(-1)!]);
@@ -67,7 +67,7 @@ describe("repo-compact", () => {
 
     await s.edit(["UPDATE packs SET covered_at = '2000-01-01T00:00:00.000Z' WHERE covered_by IS NOT NULL"], "SELECT 1 FROM packs WHERE level = 1");
     await commit(w, "after.txt", "after the grace\n");
-    await s.git(w, ["push", "-q", "origin", "HEAD:main"]);
+    await s.git(w, ["push", "-q", trunkUrl(), "HEAD:main"]);
     await until("covered chunks are deleted", () => s.sql("SELECT 1 FROM pack_chunks WHERE pack IN (SELECT id FROM packs WHERE covered_by IS NOT NULL)").length === 0, 15_000);
     assert.equal(s.sql("SELECT 1 FROM pack_index WHERE pack IN (SELECT id FROM packs WHERE covered_by IS NOT NULL)").length, 0, "and their entry tables");
 
@@ -82,9 +82,9 @@ describe("repo-compact", () => {
   test("race loser leaves no pack to collect", async () => {
     const gate = await pushGate(s.url);
     try {
-      const dirs = [P1, P2].map((p) => dir(`race-${p}`));
-      for (const [i, p] of [P1, P2].entries()) {
-        await s.git(s.tmp, ["clone", "-q", `${gate.url}/git/demo/a/${p}`, dirs[i]!]);
+      const dirs = ["race-0", "race-1"].map(dir);
+      for (const i of dirs.keys()) {
+        await s.git(s.tmp, ["clone", "-q", `${gate.url}/git/demo/a/import`, dirs[i]!]);
         await commit(dirs[i]!, `race-${i}.txt`, String(i));
       }
       const pushes = Promise.all(dirs.map((d) => s.git(d, ["push", "origin", "HEAD:main"], { ok: false })));

@@ -17,7 +17,7 @@ import base, * as app from "./index.ts";
 import { replRoute } from "./repl/routes.ts";
 type Any = any;
 const CLASSES: Record<string, Any> = { UserDO: app.UserDO, RegistryDO: app.RegistryDO, SessionDO: app.SessionDO, SwarmDO: app.SwarmDO, TaskBoardDO: app.TaskBoardDO, TopicDO: app.TopicDO, RepoDO: app.RepoDO };
-const NS: Record<string, string> = { UserDO: "USER", RegistryDO: "REGISTRY", SessionDO: "SESSION", SwarmDO: "SWARM", TaskBoardDO: "BOARD", TopicDO: "TOPIC", RepoDO: "REPO" };
+const NS: Record<string, string> = { UserDO: "USER", RegistryDO: "REGISTRY", SessionDO: "SESSION", SwarmDO: "SWARM", TaskBoardDO: "BOARD", TopicDO: "TOPIC", RepoDO: "REPO", NodeDO: "NODE" };
 function testable(C: Any): Any {
   return class extends C {
     __pending() { return (this as Any).ctx.storage.sql.exec("SELECT count(*) AS n FROM repl_pending").one().n; }
@@ -33,17 +33,41 @@ function testable(C: Any): Any {
     }
     __query(q: string) { return (this as Any).ctx.storage.sql.exec(q).toArray(); }
     __install() { (this as Any).repl.obj.install(); return true; }
+    // The second call starts while the first is at its first await. \`before\` runs ahead of both with
+    // nothing between, so this object's own alarm cannot act on it first.
+    async __interleave(a: string, aArgs: Any[], b: string, bArgs: Any[], before: string[] = []) {
+      for (const s of before) (this as Any).ctx.storage.sql.exec(s);
+      const first = (this as Any)[a](...aArgs);
+      const second = (this as Any)[b](...bArgs);
+      return [await first, await second];
+    }
     __alarm() { return (this as Any).ctx.storage.getAlarm(); }
   };
 }
 export const UserDO = testable(app.UserDO);
 export const RegistryDO = testable(app.RegistryDO);
-export const SessionDO = testable(app.SessionDO);
+export class SessionDO extends testable(app.SessionDO) {
+  // The next append() waits for __releaseAppend(); __appends counts the calls that reached this object.
+  __holdAppend() { const me = this as Any; me.appends = 0; me.held = new Promise((r) => (me.release = r)); }
+  __releaseAppend() { (this as Any).release(); }
+  __appends() { return (this as Any).appends; }
+  append(from: Any, events: Any) {
+    const me = this as Any; const held = me.held; me.held = null; me.appends = (me.appends ?? 0) + 1;
+    return held ? held.then(() => super.append(from, events)) : super.append(from, events);
+  }
+}
 export const SwarmDO = testable(app.SwarmDO);
 export const TaskBoardDO = testable(app.TaskBoardDO);
 export const TopicDO = testable(app.TopicDO);
 export const RepoDO = testable(app.RepoDO);
-export const NodeDO = app.NodeDO;
+export class NodeDO extends (app.NodeDO as Any) {
+  // The next revoke() throws, as an unreachable NodeDO would.
+  __failRevoke() { (this as Any).failRevoke = true; }
+  revoke() {
+    if ((this as Any).failRevoke) { (this as Any).failRevoke = false; throw new Error("revoke failed"); }
+    return super.revoke();
+  }
+}
 export default {
   async fetch(req: Request, env: Any): Promise<Response> {
     const url = new URL(req.url);

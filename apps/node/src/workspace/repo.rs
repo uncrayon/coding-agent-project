@@ -1,11 +1,12 @@
 //! The `repo` provider (M4 §1.7): a clone of the repo remote (`RepoDO`) on branch `alethio/<ulid>`,
 //! so the session can run on any node. The node clones and pushes with its own bearer; the agent's
 //! git reaches the remote only through the node's loopback `/git`, with its session token handed
-//! over by a credential helper from `ALETHIO_GIT_TOKEN`, never in a URL or a config file.
+//! over by a credential helper from `ALETHIO_GIT_AUTH`, never in a URL or a config file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use alethio_protocol::*;
 
@@ -16,11 +17,54 @@ use crate::outbox::Store;
 use crate::redact::Redactor;
 use crate::tokens::lock_recover;
 
-/// The env var the credential helper reads the session token from.
-pub const TOKEN_VAR: &str = "ALETHIO_GIT_TOKEN";
+/// How long a checkpoint's push may take, retries included: under the 120 s the control plane
+/// waits for news of a closed session.
+const PUSH_DEADLINE: Duration = Duration::from_secs(90);
+/// The waits between a checkpoint push's attempts, in seconds.
+const PUSH_BACKOFF: [u64; 4] = [2, 5, 15, 30];
+/// One stalled attempt must leave room for others inside [`PUSH_DEADLINE`].
+const PUSH_STALL: Duration = Duration::from_secs(25);
+
+/// Runs `attempt` until it succeeds, is refused, or the next wait would pass `deadline`.
+fn retrying<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let mut waits = PUSH_BACKOFF.into_iter().map(Duration::from_secs);
+    loop {
+        let e = match attempt() {
+            Ok(done) => return Ok(done),
+            Err(e) => e,
+        };
+        // The config audit and the remote's refusal of a ref give the same answer every time,
+        // except the refusal of a compare-and-swap that another push of the ref won.
+        let refused = e.contains("refusing to push") || (e.contains("rejected]") && !e.contains("push expected"));
+        match waits.next() {
+            Some(wait) if !refused && Instant::now() + wait < deadline => std::thread::sleep(wait),
+            _ => return Err(e),
+        }
+    }
+}
+
+/// `lock`, unless its holder keeps it past `deadline`.
+fn lock_by(lock: &Mutex<()>, deadline: Instant) -> Result<MutexGuard<'_, ()>, String> {
+    loop {
+        match lock.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Err("another push of this branch did not finish in time".into()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// The env var the credential helper reads the session token from. The name avoids KEY,
+/// PASSWORD, SECRET and TOKEN: dsh drops such variables from the shells it starts.
+pub const TOKEN_VAR: &str = "ALETHIO_GIT_AUTH";
 
 /// Prints the git credential from the harness's environment; the value never touches disk.
-pub(crate) const HELPER: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_TOKEN\"; }; f";
+pub(crate) const HELPER: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_AUTH\"; }; f";
+
+/// The helper a clone made before `TOKEN_VAR` was renamed still holds. The audit accepts it, so
+/// that clone's work is still pushed.
+pub(crate) const HELPER_BEFORE_RENAME: &str = "!f() { test \"$1\" = get && printf 'username=alethio\\npassword=%s\\n' \"$ALETHIO_GIT_TOKEN\"; }; f";
 
 pub struct RepoProvider {
     ws: Workspace,
@@ -30,11 +74,30 @@ pub struct RepoProvider {
     redactor: Arc<Redactor>,
     /// The sessions this provider prepared: their repo, by ulid.
     sessions: Mutex<HashMap<String, RepoName>>,
+    /// Sessions whose last re-push failed, by ulid: the next welcome tries them again.
+    unpushed: Mutex<HashSet<String>>,
+    /// Held while a session's branch is pushed, by ulid.
+    pushing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    push_deadline: Duration,
+    /// How long one attempt of a push may take to connect, or move no byte, before it is given up.
+    push_stall: Duration,
 }
 
 impl RepoProvider {
     pub fn new(work_root: &Path, node: NodeId, up: GitUpstream, local: &str, redactor: Arc<Redactor>) -> Self {
-        RepoProvider { ws: Workspace::new(work_root, node), up, local: local.trim_end_matches('/').to_string(), redactor, sessions: Mutex::default() }
+        RepoProvider { ws: Workspace::new(work_root, node), up, local: local.trim_end_matches('/').to_string(), redactor, sessions: Mutex::default(), unpushed: Mutex::default(), pushing: Mutex::default(), push_deadline: PUSH_DEADLINE, push_stall: PUSH_STALL }
+    }
+
+    /// Replaces the 90 s a push may take.
+    pub fn with_push_deadline(mut self, deadline: Duration) -> Self {
+        self.push_deadline = deadline;
+        self
+    }
+
+    /// Replaces the 25 s an attempt may stall, in whole seconds.
+    pub fn with_push_stall(mut self, stall: Duration) -> Self {
+        self.push_stall = stall;
+        self
     }
 
     fn git(&self) -> &Git {
@@ -61,18 +124,51 @@ impl RepoProvider {
         format!("{}/git/{repo}", self.local)
     }
 
-    /// Pushes the session's branch to the repo remote with the node's credential.
-    fn push_branch(&self, wt: &Path, repo: &RepoName, ulid: &str) -> Result<PushedRef, String> {
-        let commit = self.git().run(wt, &["rev-parse", "HEAD"])?;
+    /// Pushes `alethio/<ulid>` to the repo remote with the node's credential. The `+` lets a
+    /// branch the agent amended through; the remote allows it in the session's own namespace.
+    fn push_branch(&self, wt: &Path, repo: &RepoName, ulid: &str, deadline: Instant) -> Result<PushedRef, String> {
         let git_ref = format!("refs/heads/{}", branch_name(ulid));
-        self.audited_node_git(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("HEAD:{git_ref}")])?;
+        // A re-push and the checkpoint push can run at once, and the one that resolved the older
+        // commit would force it over the newer if it reached the remote last.
+        let lock = lock_recover(&self.pushing).entry(ulid.to_string()).or_default().clone();
+        let _pushing = lock_by(&lock, deadline)?;
+        // Resolved once: the agent of a live session can move the branch while this runs.
+        let commit = self.git().run(wt, &["rev-parse", &git_ref])?;
+        if let Some(key) = self.git().audit(wt)? {
+            return Err(format!("git config sets {key}; refusing to push"));
+        }
+        let mut env = self.up.env();
+        // A request below 1 byte/s for this long fails the attempt, as does (in `run_deadline`)
+        // a connection that takes this long to send one. A slow push that moves is not cut.
+        env.extend([("GIT_HTTP_LOW_SPEED_LIMIT".into(), "1".into()), ("GIT_HTTP_LOW_SPEED_TIME".into(), self.push_stall.as_secs().to_string())]);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.git().run_deadline(wt, &["push", "-q", &self.up.remote(repo, ulid), &format!("+{commit}:{git_ref}")], &env, deadline, self.push_stall)?;
         Ok(PushedRef { repo: repo.clone(), git_ref: GitRef::parse(git_ref)?, commit: Sha1::parse(commit)? })
+    }
+
+    /// [`Self::push_branch`] retried with backoff inside one deadline.
+    fn push_retrying(&self, wt: &Path, repo: &RepoName, ulid: &str) -> Result<PushedRef, String> {
+        let deadline = Instant::now() + self.push_deadline;
+        retrying(deadline, || self.push_branch(wt, repo, ulid, deadline))
     }
 
     /// On `moved` with reason `force`: pushes `alethio/<ulid>` of every live session again, so a
     /// promoted primary that missed the last push gets it (the CAS takes it as a fast-forward).
     pub fn repush_live(&self, store: &Store) -> Vec<(String, Result<PushedRef, String>)> {
         let sessions = lock_recover(&self.sessions).clone();
+        self.repush(store, sessions)
+    }
+
+    /// On `welcome`: the re-pushes that failed, again. The first try can run before the link has
+    /// reached the deployment that took over.
+    pub fn repush_failed(&self, store: &Store) -> Vec<(String, Result<PushedRef, String>)> {
+        let failed = std::mem::take(&mut *lock_recover(&self.unpushed));
+        let mut sessions = lock_recover(&self.sessions).clone();
+        sessions.retain(|ulid, _| failed.contains(ulid));
+        self.repush(store, sessions)
+    }
+
+    fn repush(&self, store: &Store, sessions: HashMap<String, RepoName>) -> Vec<(String, Result<PushedRef, String>)> {
         sessions
             .into_iter()
             .filter(|(ulid, _)| {
@@ -80,8 +176,10 @@ impl RepoProvider {
                 s.and_then(|s| store.session(&s).ok().flatten()).is_some_and(|r| matches!(r.state.as_str(), "starting" | "running" | "idle"))
             })
             .map(|(ulid, repo)| {
-                let wt = self.ws.worktree_path(&ulid);
-                let r = self.push_branch(&wt, &repo, &ulid);
+                let r = self.push_retrying(&self.ws.worktree_path(&ulid), &repo, &ulid);
+                if r.is_err() {
+                    lock_recover(&self.unpushed).insert(ulid.clone());
+                }
                 (ulid, r)
             })
             .collect()
@@ -154,20 +252,12 @@ impl WorkspaceProvider for RepoProvider {
     }
 
     /// The M1 checkpoint commit, then the push of `alethio/<ulid>`; `pushed` names it. A push
-    /// that fails leaves the commit local (the next checkpoint or a re-push sends it).
+    /// that fails after its retries leaves the commit local and an `error` event in the log.
     fn checkpoint(&self, store: &Store, end: TurnEnd) -> Result<Option<Checkpoint>, WsError> {
         let RepoRef::Remote { repo, .. } = &end.repo else { return Err(WsError::Failed("not a remote workspace".into())) };
         let (repo, ulid) = (repo.clone(), end.session.as_str()["session:".len()..].to_string());
-        let publish = |wt: &Path, _commit: &str| -> Result<Option<PushedRef>, String> {
-            match self.push_branch(wt, &repo, &ulid) {
-                Ok(p) => Ok(Some(p)),
-                Err(e) => {
-                    eprintln!("repo: push of {} failed: {e}", branch_name(&ulid));
-                    Ok(None)
-                }
-            }
-        };
-        Ok(self.ws.end_turn_with(store, end, &publish)?)
+        let publish = |wt: &Path| self.push_retrying(wt, &repo, &ulid);
+        Ok(self.ws.end_turn_with(store, end, Some(&publish))?)
     }
 
     fn discard(&self, prepared: &Prepared) -> Result<(), WsError> {
@@ -273,4 +363,41 @@ pub fn clone(git: &Git, up: &GitUpstream, repo: &RepoName, dest: &Path) -> Resul
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     git.run_env(parent, &["clone", "-q", &up.remote(repo, "import"), &dest.display().to_string()], &env)?;
     Ok(dest.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attempts(error: &str, within: Duration) -> usize {
+        let mut n = 0;
+        let out: Result<(), String> = retrying(Instant::now() + within, || {
+            n += 1;
+            Err(error.into())
+        });
+        assert_eq!(out, Err(error.into()));
+        n
+    }
+
+    #[test]
+    fn a_refused_push_is_not_retried_and_a_transport_failure_is_until_the_deadline() {
+        for refused in [" ! [remote rejected] a -> b (no)", " ! [rejected] a -> b (stale info)", " ! [remote rejected] a -> b (non-fast-forward: trunk moves only by fast-forward)", "git config sets x; refusing to push"] {
+            assert_eq!(attempts(refused, PUSH_DEADLINE), 1, "{refused}");
+        }
+        // The first wait is 2 s and the second 5 s, which would pass this deadline.
+        assert_eq!(attempts("unable to access", Duration::from_secs(3)), 2);
+        for lost in ["stale old value", "non-fast-forward"] {
+            let lost = format!(" ! [remote rejected] a -> b ({lost} (ref is at 1111111, push expected 0000000))");
+            assert_eq!(attempts(&lost, Duration::from_secs(3)), 2, "{lost}");
+        }
+    }
+
+    #[test]
+    fn a_held_branch_lock_is_waited_for_no_longer_than_the_deadline() {
+        let lock = Mutex::new(());
+        let held = lock.lock().unwrap();
+        assert!(lock_by(&lock, Instant::now() + Duration::from_millis(100)).is_err());
+        drop(held);
+        assert!(lock_by(&lock, Instant::now()).is_ok());
+    }
 }

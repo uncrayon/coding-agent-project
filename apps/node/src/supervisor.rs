@@ -800,10 +800,11 @@ impl Supervisor {
             cmd.reply(JobResult::Failed { reason: "session ended".into() });
         }
         self.bypass_check(&session);
-        let unchanged = self.generated_check(&session, &report.worktree, &generated);
+        // A checkpoint reports the generated files itself, on the tree it returns.
         match result {
             Ok(Ended { login: Some(why), mode, .. }) => {
                 report.mode = mode;
+                workspace::report_changed_generated(&self.store, &session, &report.worktree, &generated);
                 let detail = format!("login {}", serde_json::to_value(&why).ok().and_then(|v| v["kind"].as_str().map(str::to_string)).unwrap_or_default());
                 self.finish_failed_login(&session, report, &detail, Some(why))
             }
@@ -815,9 +816,10 @@ impl Supervisor {
                     None if stop == "cancelled" => StatusState::Cancelled,
                     None => StatusState::Done,
                 };
-                self.finish_turn(&session, &start, state, Some(stop), unchanged, prepared.share, report)
+                self.finish_turn(&session, &start, state, Some(stop), generated, prepared.share, report).await
             }
             Err(e) => {
+                workspace::report_changed_generated(&self.store, &session, &report.worktree, &generated);
                 self.error(&session, "acp", e.clone());
                 self.finish_failed(&session, report, &e)
             }
@@ -834,39 +836,33 @@ impl Supervisor {
         }
     }
 
-    /// Generated files still equal to what the compiler wrote are kept out of the checkpoint;
-    /// a changed one stays in it and is reported.
-    fn generated_check(&self, session: &SessionId, worktree: &Path, generated: &[(String, String)]) -> Vec<String> {
-        let mut unchanged = Vec::new();
-        for (path, sha) in generated {
-            match std::fs::read(worktree.join(path)) {
-                Ok(bytes) if &sha256_hex(&bytes) == sha => unchanged.push(path.clone()),
-                Ok(_) => self.error(session, "compiler", format!("generated_file_changed {path}")),
-                Err(_) => {}
-            }
-        }
-        unchanged
-    }
-
     fn finish_failed(&self, session: &SessionId, report: TurnReport, detail: &str) -> TurnReport {
         self.finish_failed_login(session, report, detail, None)
     }
 
     fn finish_failed_login(&self, session: &SessionId, mut report: TurnReport, detail: &str, login: Option<LoginFailure>) -> TurnReport {
         let body = EventBody::Status(StatusChange { state: StatusState::Failed, stop_reason: None, detail: Some(detail.into()), turn: None, login });
-        self.log_one(session, self.node_actor(), body);
-        let _ = self.store.set_session_state(session, "failed");
+        // `finish` also drops a pending checkpoint, so the next node start does not end the
+        // session a second time.
+        if let Err(e) = workspace::finish(&self.store, session, vec![], self.store.mint_eid(), fit(body), "failed", None) {
+            eprintln!("supervisor: outbox append failed for {session}: {e}");
+        }
         report.state = "failed".into();
         report
     }
 
-    /// The end of a turn (§1.8 step 5): a checkpoint commit and `workspace` event when the tree
-    /// is dirty, then the terminal `status`, whose `eid` the commit names as `Causation-Id`.
+    /// The end of a turn (§1.8 step 5): a checkpoint commit and `workspace` event when there is
+    /// work to record, then the terminal `status`, whose `eid` the commit names as `Causation-Id`.
     #[allow(clippy::too_many_arguments)]
-    fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, unchanged_generated: Vec<String>, share: bool, mut report: TurnReport) -> TurnReport {
+    async fn finish_turn(&self, session: &SessionId, start: &Start, state: StatusState, stop_reason: Option<String>, generated: Vec<(String, String)>, share: bool, mut report: TurnReport) -> TurnReport {
         let (model, models) = self.served_models(session, &start.model);
-        let end = workspace::TurnEnd { session: session.clone(), harness: start.harness.clone(), model, repo: start.repo.clone(), state, stop_reason, models, unchanged_generated, share };
-        let checkpointed = self.providers().for_ref(&start.repo).and_then(|p| p.checkpoint(&self.store, end));
+        let end = workspace::TurnEnd { session: session.clone(), harness: start.harness.clone(), model, repo: start.repo.clone(), state, stop_reason, models, generated, share };
+        // Git, and a push that can wait on a slow network, stay off the async workers: the node
+        // link and every other session run on those.
+        let (providers, store, repo) = (self.providers(), self.store.clone(), start.repo.clone());
+        let checkpointed = tokio::task::spawn_blocking(move || providers.for_ref(&repo).and_then(|p| p.checkpoint(&store, end)).map_err(|e| e.to_string()))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = checkpointed {
             eprintln!("supervisor: end of turn for {session} failed: {e}");
             return self.finish_failed(session, report, &format!("end of turn: {e}"));
